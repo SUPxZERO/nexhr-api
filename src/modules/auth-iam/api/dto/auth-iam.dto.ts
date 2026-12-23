@@ -1,4 +1,53 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { z } from 'zod';
+
+export const loginRequestSchema = z.object({
+  email: z.string().trim().email(),
+  password: z.string().min(1),
+});
+
+export class LoginRequestDto {
+  @ApiProperty({ example: 'owner@jl-enterprise.local' })
+  email!: string;
+
+  @ApiProperty({ example: 'ChangeMe123!' })
+  password!: string;
+}
+
+export class AuthUserDto {
+  @ApiProperty({ example: '00000000-0000-0000-0000-000000000001' })
+  userId!: string;
+
+  @ApiProperty({ example: 'owner@jl-enterprise.local' })
+  email!: string;
+
+  @ApiProperty({ example: false })
+  mfaEnabled!: boolean;
+
+  @ApiProperty({ example: false })
+  isSystemPrincipal!: boolean;
+
+  @ApiProperty({ example: 'ACTIVE' })
+  status!: string;
+}
+
+export class AuthSessionResponseDto {
+  @ApiProperty({ type: AuthUserDto })
+  user!: AuthUserDto;
+
+  @ApiProperty({ example: 'a1b2c3d4...' })
+  csrfToken!: string;
+}
+
+export class AuthMeUserResponseDto {
+  @ApiProperty({ type: AuthUserDto })
+  user!: AuthUserDto;
+}
+
+export class LogoutResponseDto {
+  @ApiProperty({ example: true })
+  ok!: boolean;
+}
 
 export class AuthStatusResponseDto {
   @ApiProperty({ example: 'auth-iam' })
@@ -18,8 +67,8 @@ export class AuthStatusResponseDto {
   })
   subModules!: string[];
 
-  @ApiProperty({ example: 'RS256', enum: ['RS256', 'EdDSA'] })
-  tokenAlgorithm!: 'RS256' | 'EdDSA';
+  @ApiProperty({ example: 'HS256', enum: ['RS256', 'EdDSA', 'HS256'] })
+  tokenAlgorithm!: 'RS256' | 'EdDSA' | 'HS256';
 
   @ApiProperty({ example: 30 })
   refreshTtlDays!: number;

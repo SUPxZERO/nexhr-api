@@ -5,11 +5,14 @@ import type {
   ActiveUserRoleRecord,
   BreakGlassLeaseInput,
   BreakGlassLeaseRecord,
+  CreateUserSessionInput,
   GrantEffectType,
   IAuthRbacRepository,
   PermissionDenialInput,
   RoleGrantRecord,
   ScopeTierType,
+  UserAccountRecord,
+  UserSessionRecord,
 } from '../interfaces/auth-rbac.repository.interface';
 
 interface PrismaUserRoleRow {
@@ -336,5 +339,107 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
       expiresAt: input.expiresAt,
       createdAt,
     };
+  }
+
+  async findUserAccountByEmail(
+    email: string,
+  ): Promise<UserAccountRecord | null> {
+    // Global IAM table (omits FORCE RLS per AGENTS.md)
+    const row = await this.tenantPrisma.userAccount.findUnique({
+      where: { email: email.trim().toLowerCase() },
+      select: {
+        userId: true,
+        email: true,
+        passwordHash: true,
+        tokenVersion: true,
+        mfaEnabled: true,
+        isSystemPrincipal: true,
+        status: true,
+      },
+    });
+    return row ?? null;
+  }
+
+  async findUserAccountById(
+    userId: string,
+  ): Promise<UserAccountRecord | null> {
+    // Global IAM table (omits FORCE RLS per AGENTS.md)
+    const row = await this.tenantPrisma.userAccount.findUnique({
+      where: { userId },
+      select: {
+        userId: true,
+        email: true,
+        passwordHash: true,
+        tokenVersion: true,
+        mfaEnabled: true,
+        isSystemPrincipal: true,
+        status: true,
+      },
+    });
+    return row ?? null;
+  }
+
+  async createUserSession(
+    input: CreateUserSessionInput,
+  ): Promise<UserSessionRecord> {
+    // Global IAM table (omits FORCE RLS per AGENTS.md)
+    return this.tenantPrisma.userSession.create({
+      data: {
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        userId: input.userId,
+        activeTenantId: input.activeTenantId,
+        refreshTokenHash: input.refreshTokenHash,
+        tokenVersion: input.tokenVersion,
+        userAgent: input.userAgent,
+        ipAddress: input.ipAddress,
+        expiresAt: input.expiresAt,
+      },
+      select: {
+        sessionId: true,
+        userId: true,
+        activeTenantId: true,
+        refreshTokenHash: true,
+        tokenVersion: true,
+        userAgent: true,
+        ipAddress: true,
+        expiresAt: true,
+        revokedAt: true,
+        createdAt: true,
+      },
+    });
+  }
+
+  async findActiveSessionById(
+    sessionId: string,
+  ): Promise<UserSessionRecord | null> {
+    // Global IAM table (omits FORCE RLS per AGENTS.md)
+    const row = await this.tenantPrisma.userSession.findFirst({
+      where: {
+        sessionId,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      select: {
+        sessionId: true,
+        userId: true,
+        activeTenantId: true,
+        refreshTokenHash: true,
+        tokenVersion: true,
+        userAgent: true,
+        ipAddress: true,
+        expiresAt: true,
+        revokedAt: true,
+        createdAt: true,
+      },
+    });
+    return row ?? null;
+  }
+
+  async revokeSession(sessionId: string): Promise<void> {
+    // Global IAM table (omits FORCE RLS per AGENTS.md)
+    await this.tenantPrisma.userSession.updateMany({
+      where: { sessionId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
   }
 }

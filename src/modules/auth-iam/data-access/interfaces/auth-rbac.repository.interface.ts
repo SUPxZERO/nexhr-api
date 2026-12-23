@@ -60,6 +60,40 @@ export interface BreakGlassLeaseRecord {
   createdAt: Date;
 }
 
+export interface UserAccountRecord {
+  userId: string;
+  email: string;
+  passwordHash: string;
+  tokenVersion: number;
+  mfaEnabled: boolean;
+  isSystemPrincipal: boolean;
+  status: string;
+}
+
+export interface UserSessionRecord {
+  sessionId: string;
+  userId: string;
+  activeTenantId: string | null;
+  refreshTokenHash: string;
+  tokenVersion: number;
+  userAgent: string | null;
+  ipAddress: string | null;
+  expiresAt: Date;
+  revokedAt: Date | null;
+  createdAt: Date;
+}
+
+export interface CreateUserSessionInput {
+  sessionId?: string;
+  userId: string;
+  activeTenantId: string | null;
+  refreshTokenHash: string;
+  tokenVersion: number;
+  userAgent: string | null;
+  ipAddress: string | null;
+  expiresAt: Date;
+}
+
 export interface IAuthRbacRepository {
   findActiveUserRoles(
     tenantId: string,
@@ -80,4 +114,14 @@ export interface IAuthRbacRepository {
   createBreakGlassLease(
     input: BreakGlassLeaseInput,
   ): Promise<BreakGlassLeaseRecord>;
+
+  findUserAccountByEmail(email: string): Promise<UserAccountRecord | null>;
+
+  findUserAccountById(userId: string): Promise<UserAccountRecord | null>;
+
+  createUserSession(input: CreateUserSessionInput): Promise<UserSessionRecord>;
+
+  findActiveSessionById(sessionId: string): Promise<UserSessionRecord | null>;
+
+  revokeSession(sessionId: string): Promise<void>;
 }

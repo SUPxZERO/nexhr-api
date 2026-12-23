@@ -2,12 +2,15 @@
 # Production uses Railway Managed PostgreSQL 16 (PostGIS + pgvector) + Railway Managed Redis + Cloudflare R2.
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    build:
+      context: ./docker
+      dockerfile: Dockerfile.postgres
     container_name: nexhr-dev-postgres
     environment:
       POSTGRES_DB: nexhr_dev
       POSTGRES_USER: nexhr
       POSTGRES_PASSWORD: nexhr_dev_password
+      POSTGRES_APP_PASSWORD: nexhr_dev_password
     ports:
       - '5432:5432'
     volumes:
