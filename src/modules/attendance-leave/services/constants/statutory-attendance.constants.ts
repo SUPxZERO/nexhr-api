@@ -55,8 +55,12 @@ export const ATTENDANCE_INGEST_DEFAULTS = {
   MAX_CLOCK_SKEW_SECONDS: 300,
   /** Default branch geofence radius in meters. */
   DEFAULT_GEOFENCE_RADIUS_METERS: 150,
-  /** Rotating TOTP QR code validity period in seconds. */
-  TOTP_QR_ROTATION_SECONDS: 30,
+  /** Rotating TOTP QR code validity period in seconds (15s anti-replay cadence). */
+  TOTP_QR_ROTATION_SECONDS: 15,
+  /** Maximum accepted offline Dexie punch queue age in hours (72h). */
+  OFFLINE_SYNC_MAX_AGE_HOURS: 72,
+  /** ATT-06 iBeacon proximity check is deferred out of R1. */
+  IBEACON_ATT06_ENABLED_IN_R1: false,
   /** Default Asia/Phnom_Penh UTC offset in minutes (+7h). */
   TIMEZONE_OFFSET_MINUTES: 420,
 } as const;
@@ -77,12 +81,20 @@ export const STATUTORY_LEAVE_DEFAULTS = {
   ANNUAL_LEAVE_DAYS_PER_MONTH: 1.5,
   /** Additional annual leave day granted every N years of seniority. */
   SENIORITY_BONUS_INTERVAL_YEARS: 3,
-  /** Sick leave sliding-scale employer pay percentages by month tier. */
+  /**
+   * 3-tier MLVT sick leave employer pay percentages (Cambodia Labor Law / seed 3_TIER_MLVT):
+   * - Month 1 (days 1-30): 100%
+   * - Month 2-3 (days 31-90): 60%
+   * - Month 4+ (days 91+): 0%
+   */
   SICK_LEAVE_SLIDING_SCALE_PCT: {
     MONTH_1: 100,
-    MONTH_2: 60,
-    MONTH_3: 40,
-    MONTH_4_TO_6: 0,
+    MONTH_2_TO_3: 60,
+    MONTH_4_PLUS: 0,
+  },
+  SICK_LEAVE_TIER_MAX_DAYS: {
+    TIER_1_MAX: 30,
+    TIER_2_MAX: 90,
   },
   /** Statutory maternity leave duration in calendar days. */
   MATERNITY_LEAVE_DAYS: 90,

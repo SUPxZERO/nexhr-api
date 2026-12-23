@@ -20,9 +20,9 @@ export interface LeaveEntitlementEstimate {
 /**
  * Statutory Leave & GiST Overlap Guard sub-module.
  * Enforces Cambodian Labor Law annual leave accrual (18d/yr + 1d per 3y),
- * sick-leave sliding scale (M1 100%, M2 60%, M3 40%, M4-6 0%), maternity
- * leave (90d: 50% employer + 70% NSSF), PostgreSQL GiST overlap detection,
- * and atomic row-locked balance deduction.
+ * 3-tier sick-leave sliding scale (Month 1 1-30d: 100%, Month 2-3 31-90d: 60%,
+ * Month 4+ 91+d: 0%), maternity leave (90d: 50% employer + 70% NSSF),
+ * PostgreSQL GiST overlap detection ('[]'), and atomic balance deduction.
  */
 @Injectable()
 export class StatutoryLeaveGistService {
@@ -50,12 +50,38 @@ export class StatutoryLeaveGistService {
     };
   }
 
+  /**
+   * 3-tier MLVT sick leave pay percentage by month tier:
+   * - Tier 1 (Month 1, 1-30d): 100%
+   * - Tier 2 (Month 2-3, 31-90d): 60%
+   * - Tier 3 (Month 4+, 91+d): 0%
+   */
   getSickLeavePayPercentage(monthTier: number): number {
     const scale = STATUTORY_LEAVE_DEFAULTS.SICK_LEAVE_SLIDING_SCALE_PCT;
     if (monthTier <= 1) return scale.MONTH_1;
-    if (monthTier === 2) return scale.MONTH_2;
-    if (monthTier === 3) return scale.MONTH_3;
-    return scale.MONTH_4_TO_6;
+    if (monthTier === 2 || monthTier === 3) return scale.MONTH_2_TO_3;
+    return scale.MONTH_4_PLUS;
+  }
+
+  /**
+   * 3-tier MLVT sick leave pay percentage by cumulative sick days.
+   */
+  getSickLeavePayPercentageByDays(cumulativeDays: number): number {
+    const scale = STATUTORY_LEAVE_DEFAULTS.SICK_LEAVE_SLIDING_SCALE_PCT;
+    const limits = STATUTORY_LEAVE_DEFAULTS.SICK_LEAVE_TIER_MAX_DAYS;
+    if (cumulativeDays <= limits.TIER_1_MAX) return scale.MONTH_1;
+    if (cumulativeDays <= limits.TIER_2_MAX) return scale.MONTH_2_TO_3;
+    return scale.MONTH_4_PLUS;
+  }
+
+  /**
+   * Resolves 3-tier sick leave tier index (1, 2, or 3) from cumulative days.
+   */
+  getSickLeaveTier(cumulativeDays: number): 1 | 2 | 3 {
+    const limits = STATUTORY_LEAVE_DEFAULTS.SICK_LEAVE_TIER_MAX_DAYS;
+    if (cumulativeDays <= limits.TIER_1_MAX) return 1;
+    if (cumulativeDays <= limits.TIER_2_MAX) return 2;
+    return 3;
   }
 
   async checkOverlaps(

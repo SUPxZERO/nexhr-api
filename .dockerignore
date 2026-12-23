@@ -1,0 +1,39 @@
+# Dependencies & package manager cache
+node_modules/
+.pnpm-store/
+
+# Version control & editor metadata
+.git/
+.github/
+.gitignore
+.vscode/
+.idea/
+
+# Environment & secrets (defense in depth — never send to Docker daemon)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Build outputs, caches & local storage
+dist/
+*.tsbuildinfo
+.local-r2/
+coverage/
+tmp/
+logs/
+*.log
+
+# Documentation & tests
+*.md
+docs/
+**/*.spec.ts
+**/*.test.ts
+test/
+
+# OS files
+.DS_Store
+Thumbs.db

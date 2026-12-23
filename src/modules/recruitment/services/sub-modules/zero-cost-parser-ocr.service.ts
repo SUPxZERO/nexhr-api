@@ -1,9 +1,16 @@
-import { Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  PayloadTooLargeException,
+  UnsupportedMediaTypeException,
+} from '@nestjs/common';
+import * as mammoth from 'mammoth';
 
 export type SupportedCvMimeType =
   | 'application/pdf'
   | 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-  | 'text/plain';
+  | 'text/plain'
+  | 'text/markdown';
 
 export type CvSectionKey =
   | 'SUMMARY'
@@ -32,6 +39,7 @@ export interface OcrFallbackDecision {
 export interface LocalParserPipelineConfig {
   queueName: 'cv-eval-local';
   concurrency: 8;
+  maxFileSizeBytes: number;
   ocrThresholdCharsPerPage: number;
   bakedLanguages: readonly ['eng', 'khm'];
   externalApiCallsAllowed: false;
@@ -60,9 +68,31 @@ export interface ParsedCvDocument {
   processingMs: number;
 }
 
+interface UnpdfModule {
+  extractText: (
+    source: Uint8Array,
+    options?: { mergePages?: boolean },
+  ) => Promise<{ totalPages: number; text: string | string[] }>;
+}
+
+const ALLOWED_MIME_TYPES = new Set<string>([
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'text/plain',
+  'text/markdown',
+]);
+
+const EXTENSION_MIME_MAP: Record<string, SupportedCvMimeType> = {
+  '.pdf': 'application/pdf',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+};
+
 export const LOCAL_CV_PARSER_CONFIG: LocalParserPipelineConfig = {
   queueName: 'cv-eval-local',
   concurrency: 8,
+  maxFileSizeBytes: 10 * 1024 * 1024, // 10 MB cap
   ocrThresholdCharsPerPage: 30,
   bakedLanguages: ['eng', 'khm'],
   externalApiCallsAllowed: false,
@@ -84,9 +114,30 @@ const SECTION_PATTERNS: ReadonlyArray<{ key: CvSectionKey; pattern: RegExp }> = 
   { key: 'CONTACT', pattern: /^(?:contact|coordonnées|ទំនាក់ទំនង)\b/i },
 ];
 
+// ESM-safe dynamic import so CommonJS TypeScript compiles cleanly without downgrading to require().
+const importEsmModule = new Function(
+  'specifier',
+  'return import(specifier)',
+) as (specifier: string) => Promise<UnpdfModule>;
+
+function getFileExtension(fileName: string): string {
+  const lower = fileName.trim().toLowerCase();
+  const lastDot = lower.lastIndexOf('.');
+  return lastDot >= 0 ? lower.slice(lastDot) : '';
+}
+
 @Injectable()
 export class ZeroCostParserOcrService {
-  verifyMagicBytes(headerBytes: Uint8Array): MagicByteCheckResult {
+  private unpdfPromise: Promise<UnpdfModule> | null = null;
+
+  private loadUnpdf(): Promise<UnpdfModule> {
+    if (!this.unpdfPromise) {
+      this.unpdfPromise = importEsmModule('unpdf');
+    }
+    return this.unpdfPromise;
+  }
+
+  verifyMagicBytes(headerBytes: Uint8Array, fileName?: string): MagicByteCheckResult {
     // PDF: %PDF- (0x25 0x50 0x44 0x46 0x2D)
     if (
       headerBytes.length >= 5 &&
@@ -117,10 +168,11 @@ export class ZeroCostParserOcrService {
     // Plain ASCII/UTF-8 check (no NUL bytes in sample)
     const hasNull = headerBytes.slice(0, 64).some((b) => b === 0x00);
     if (!hasNull && headerBytes.length > 0) {
+      const ext = fileName ? getFileExtension(fileName) : '';
       return {
         valid: true,
-        detectedMime: 'text/plain',
-        reason: 'Plain text UTF-8 header detected.',
+        detectedMime: ext === '.md' ? 'text/markdown' : 'text/plain',
+        reason: ext === '.md' ? 'Markdown UTF-8 text detected.' : 'Plain text UTF-8 header detected.',
       };
     }
 
@@ -128,6 +180,122 @@ export class ZeroCostParserOcrService {
       valid: false,
       detectedMime: 'UNKNOWN',
       reason: 'Unsupported or malformed file signature.',
+    };
+  }
+
+  resolveAllowedMimeType(
+    fileName: string,
+    headerBytes: Uint8Array,
+    declaredMime?: string,
+  ): SupportedCvMimeType {
+    const normalizedDeclared = declaredMime?.split(';')[0]?.trim().toLowerCase();
+    if (normalizedDeclared && !ALLOWED_MIME_TYPES.has(normalizedDeclared)) {
+      throw new UnsupportedMediaTypeException(
+        `Unsupported CV MIME type "${normalizedDeclared}". Allowed: PDF, DOCX, TXT, MD.`,
+      );
+    }
+
+    const ext = getFileExtension(fileName);
+    const extMime = ext ? EXTENSION_MIME_MAP[ext] : undefined;
+    if (ext && !extMime) {
+      throw new UnsupportedMediaTypeException(
+        `Unsupported CV file extension "${ext}". Allowed: .pdf, .docx, .txt, .md.`,
+      );
+    }
+
+    const magic = this.verifyMagicBytes(headerBytes, fileName);
+    if (!magic.valid || magic.detectedMime === 'UNKNOWN') {
+      throw new UnsupportedMediaTypeException(
+        `Invalid or unsupported CV file signature (${magic.reason}).`,
+      );
+    }
+
+    if (extMime === 'application/pdf' && magic.detectedMime !== 'application/pdf') {
+      throw new BadRequestException('Corrupt or spoofed PDF file: missing %PDF- signature.');
+    }
+    if (
+      extMime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' &&
+      magic.detectedMime !== 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    ) {
+      throw new BadRequestException('Corrupt or spoofed DOCX file: missing ZIP/OOXML signature.');
+    }
+
+    if (extMime) {
+      return extMime;
+    }
+    if (normalizedDeclared && ALLOWED_MIME_TYPES.has(normalizedDeclared)) {
+      return normalizedDeclared as SupportedCvMimeType;
+    }
+    return magic.detectedMime;
+  }
+
+  async extractTextFromBuffer(
+    buffer: Buffer,
+    fileName: string,
+    declaredMime?: string,
+  ): Promise<ParsedCvDocument> {
+    const startedAt = Date.now();
+
+    if (!buffer || buffer.byteLength === 0) {
+      throw new BadRequestException('Uploaded CV file is empty.');
+    }
+    if (buffer.byteLength > LOCAL_CV_PARSER_CONFIG.maxFileSizeBytes) {
+      throw new PayloadTooLargeException(
+        `Uploaded CV exceeds maximum allowed size of ${LOCAL_CV_PARSER_CONFIG.maxFileSizeBytes} bytes (10 MB).`,
+      );
+    }
+
+    const mimeType = this.resolveAllowedMimeType(
+      fileName,
+      new Uint8Array(buffer.subarray(0, 64)),
+      declaredMime,
+    );
+
+    let extractedText = '';
+    let pageCount = 1;
+
+    if (mimeType === 'application/pdf') {
+      try {
+        const unpdf = await this.loadUnpdf();
+        const result = await unpdf.extractText(new Uint8Array(buffer), { mergePages: true });
+        extractedText = Array.isArray(result.text) ? result.text.join('\n') : result.text;
+        pageCount = Math.max(1, result.totalPages || 1);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'unreadable PDF stream';
+        throw new BadRequestException(`Failed to extract text from PDF file: ${msg}`);
+      }
+    } else if (
+      mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    ) {
+      try {
+        const result = await mammoth.extractRawText({ buffer });
+        extractedText = result.value ?? '';
+        pageCount = Math.max(1, Math.ceil(extractedText.length / 3000));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'unreadable DOCX archive';
+        throw new BadRequestException(`Failed to extract text from DOCX file: ${msg}`);
+      }
+    } else {
+      extractedText = buffer.toString('utf8');
+      pageCount = Math.max(1, Math.ceil(extractedText.length / 3000));
+    }
+
+    const ocrDecision = this.shouldTriggerLocalOcr(extractedText.trim().length, pageCount);
+    const sections = this.segmentSections(extractedText);
+
+    return {
+      fileName,
+      mimeType,
+      magicByteValid: true,
+      pageCount,
+      charsPerPage: ocrDecision.charsPerPage,
+      usedOcr: ocrDecision.trigger,
+      ocrLanguages: ocrDecision.trigger ? LOCAL_CV_PARSER_CONFIG.bakedLanguages : [],
+      rawText: extractedText,
+      sections,
+      engine: 'LOCAL_ZERO_COST',
+      marginalCostUsd: 0,
+      processingMs: Date.now() - startedAt,
     };
   }
 
@@ -188,7 +356,7 @@ export class ZeroCostParserOcrService {
   parseCv(input: ParseCvInput): ParsedCvDocument {
     const startedAt = Date.now();
     const magic = input.headerBytes
-      ? this.verifyMagicBytes(input.headerBytes)
+      ? this.verifyMagicBytes(input.headerBytes, input.fileName)
       : {
           valid: true,
           detectedMime: 'text/plain' as const,

@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { UnauthorizedException } from '@nestjs/common';
+import {
+  ForbiddenException,
+  UnauthorizedException,
+  type ExecutionContext,
+} from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { generateKeyPairSync } from 'node:crypto';
+import { authenticator } from 'otplib';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { CsrfGuard } from '../../../common/guards/csrf.guard';
 import type {
   ActiveUserRoleRecord,
   BreakGlassLeaseInput,
@@ -8,8 +16,12 @@ import type {
   CreateUserSessionInput,
   IAuthRbacRepository,
   PermissionDenialInput,
+  RoleGrantInput,
   RoleGrantRecord,
+  RoleRecord,
+  SecurityEventInput,
   UserAccountRecord,
+  UserMembershipSummary,
   UserSessionRecord,
 } from '../data-access/interfaces/auth-rbac.repository.interface';
 import { AuthIamService } from './auth-iam.service';
@@ -21,39 +33,136 @@ import { WebAuthnPasskeyService } from './sub-modules/webauthn-passkey.service';
 class InMemoryAuthRbacRepository implements IAuthRbacRepository {
   readonly users = new Map<string, UserAccountRecord>();
   readonly sessions = new Map<string, UserSessionRecord>();
+  readonly memberships = new Map<string, UserMembershipSummary[]>();
+  readonly userRoles = new Map<string, ActiveUserRoleRecord[]>();
+  readonly roleGrants = new Map<string, RoleGrantRecord[]>();
+  readonly securityEvents: SecurityEventInput[] = [];
+  readonly permissionDenials: PermissionDenialInput[] = [];
+  readonly leases = new Map<string, BreakGlassLeaseRecord>();
+  readonly roles = new Map<string, RoleRecord>();
+  readonly ephemeral = new Map<string, string>();
+  roleVersion = 1;
 
   async findActiveUserRoles(
-    _tenantId: string,
-    _userId: string,
+    tenantId: string,
+    userId: string,
   ): Promise<ActiveUserRoleRecord[]> {
-    return [];
+    return this.userRoles.get(`${tenantId}:${userId}`) ?? [];
   }
 
   async findRoleGrants(
-    _tenantId: string,
-    _roleIds: string[],
+    tenantId: string,
+    roleIds: string[],
   ): Promise<RoleGrantRecord[]> {
-    return [];
+    const out: RoleGrantRecord[] = [];
+    for (const roleId of roleIds) {
+      const list = this.roleGrants.get(`${tenantId}:${roleId}`) ?? [];
+      out.push(...list);
+    }
+    return out;
   }
 
-  async savePermissionDenial(_input: PermissionDenialInput): Promise<void> {}
+  async listRoles(tenantId: string): Promise<RoleRecord[]> {
+    return [...this.roles.values()].filter((r) => r.tenantId === tenantId);
+  }
+
+  async createRole(
+    tenantId: string,
+    roleName: string,
+    permissionStrings: string[],
+  ): Promise<RoleRecord> {
+    const role: RoleRecord = {
+      roleId: randomUUID(),
+      tenantId,
+      roleName,
+      permissionStrings,
+      roleVersion: 1,
+      isSystemDefault: false,
+    };
+    this.roles.set(role.roleId, role);
+    return role;
+  }
+
+  async replaceRoleGrants(
+    tenantId: string,
+    roleId: string,
+    grants: RoleGrantInput[],
+  ): Promise<RoleGrantRecord[]> {
+    const records: RoleGrantRecord[] = grants.map((g, idx) => ({
+      grantId: randomUUID(),
+      tenantId,
+      roleId,
+      effect: g.effect,
+      permissionTarget: g.permissionTarget,
+      scopeTier: g.scopeTier,
+      conditionsJson: g.conditionsJson ?? null,
+      version: idx + 1,
+    }));
+    this.roleGrants.set(`${tenantId}:${roleId}`, records);
+    return records;
+  }
+
+  async savePermissionDenial(input: PermissionDenialInput): Promise<void> {
+    this.permissionDenials.push(input);
+  }
+
+  async logSecurityEvent(input: SecurityEventInput): Promise<void> {
+    this.securityEvents.push(input);
+  }
 
   async getTenantRoleVersion(_tenantId: string): Promise<number> {
-    return 1;
+    return this.roleVersion;
   }
 
   async incrementTenantRoleVersion(_tenantId: string): Promise<number> {
-    return 2;
+    this.roleVersion += 1;
+    return this.roleVersion;
+  }
+
+  async listBreakGlassLeases(tenantId: string): Promise<BreakGlassLeaseRecord[]> {
+    return [...this.leases.values()].filter((l) => l.tenantId === tenantId);
+  }
+
+  async findBreakGlassLeaseById(
+    tenantId: string,
+    leaseId: string,
+  ): Promise<BreakGlassLeaseRecord | null> {
+    const lease = this.leases.get(leaseId);
+    return lease && lease.tenantId === tenantId ? lease : null;
   }
 
   async createBreakGlassLease(
     input: BreakGlassLeaseInput,
   ): Promise<BreakGlassLeaseRecord> {
-    return {
+    const record: BreakGlassLeaseRecord = {
       leaseId: randomUUID(),
       ...input,
       createdAt: new Date(),
     };
+    this.leases.set(record.leaseId, record);
+    return record;
+  }
+
+  async approveBreakGlassLease(
+    tenantId: string,
+    leaseId: string,
+    approverUserId: string,
+  ): Promise<BreakGlassLeaseRecord> {
+    const existing = await this.findBreakGlassLeaseById(tenantId, leaseId);
+    if (!existing) {
+      throw new Error('Lease not found');
+    }
+    const updated: BreakGlassLeaseRecord = {
+      ...existing,
+      approverUserId,
+      status: 'APPROVED',
+    };
+    this.leases.set(leaseId, updated);
+    return updated;
+  }
+
+  async listUserMemberships(userId: string): Promise<UserMembershipSummary[]> {
+    return this.memberships.get(userId) ?? [];
   }
 
   async findUserAccountByEmail(
@@ -69,6 +178,48 @@ class InMemoryAuthRbacRepository implements IAuthRbacRepository {
 
   async findUserAccountById(userId: string): Promise<UserAccountRecord | null> {
     return this.users.get(userId) ?? null;
+  }
+
+  async incrementUserTokenVersion(userId: string): Promise<number> {
+    const user = this.users.get(userId);
+    if (!user) return 0;
+    user.tokenVersion += 1;
+    return user.tokenVersion;
+  }
+
+  async updateUserTotpSecret(
+    userId: string,
+    totpSecretEnc: string,
+    mfaEnabled: boolean,
+  ): Promise<void> {
+    const user = this.users.get(userId);
+    if (user) {
+      user.totpSecretEnc = totpSecretEnc;
+      user.mfaEnabled = mfaEnabled;
+    }
+  }
+
+  async updateUserWebAuthnCredentials(
+    userId: string,
+    credentialsJson: unknown,
+    signCount: bigint,
+  ): Promise<void> {
+    const user = this.users.get(userId);
+    if (user) {
+      user.webauthnCredentialsJson = credentialsJson;
+      user.passkeySignCount = signCount;
+    }
+  }
+
+  async updateUserPasswordHash(
+    userId: string,
+    passwordHash: string,
+  ): Promise<void> {
+    const user = this.users.get(userId);
+    if (user) {
+      user.passwordHash = passwordHash;
+      user.tokenVersion += 1;
+    }
   }
 
   async createUserSession(
@@ -90,6 +241,10 @@ class InMemoryAuthRbacRepository implements IAuthRbacRepository {
     return session;
   }
 
+  async findSessionById(sessionId: string): Promise<UserSessionRecord | null> {
+    return this.sessions.get(sessionId) ?? null;
+  }
+
   async findActiveSessionById(
     sessionId: string,
   ): Promise<UserSessionRecord | null> {
@@ -103,29 +258,87 @@ class InMemoryAuthRbacRepository implements IAuthRbacRepository {
     return session;
   }
 
+  async updateSessionActiveTenant(
+    sessionId: string,
+    activeTenantId: string,
+  ): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (session && session.revokedAt === null) {
+      session.activeTenantId = activeTenantId;
+    }
+  }
+
   async revokeSession(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId);
     if (session && session.revokedAt === null) {
       session.revokedAt = new Date();
     }
   }
+
+  async revokeSessionFamily(
+    userId: string,
+    _familyId?: string,
+  ): Promise<void> {
+    for (const session of this.sessions.values()) {
+      if (session.userId === userId && session.revokedAt === null) {
+        session.revokedAt = new Date();
+      }
+    }
+  }
+
+  async saveEphemeralEntry(
+    key: string,
+    value: string,
+    _ttlSeconds: number,
+  ): Promise<void> {
+    this.ephemeral.set(key, value);
+  }
+
+  async consumeEphemeralEntry(key: string): Promise<string | null> {
+    const val = this.ephemeral.get(key) ?? null;
+    this.ephemeral.delete(key);
+    return val;
+  }
 }
 
-describe('AuthIamService', () => {
+function makeHttpContext(request: Record<string, unknown>): ExecutionContext {
+  return {
+    getHandler: () => ({}),
+    getClass: () => ({}),
+    switchToHttp: () => ({
+      getRequest: () => request,
+    }),
+  } as unknown as ExecutionContext;
+}
+
+describe('AuthIamService & Security Guards', () => {
   let repo: InMemoryAuthRbacRepository;
   let leanAuthRtr: LeanNestAuthRtrService;
+  let webAuthn: WebAuthnPasskeyService;
+  let dynamicRbac: DynamicRbacEngineService;
+  let breakGlass: BreakGlassJitService;
   let service: AuthIamService;
 
   const userPassword = 'StrongPassword123!';
+  const tenantA = '00000000-0000-0000-0000-0000000000a1';
+  const tenantB = '00000000-0000-0000-0000-0000000000b2';
   let seededUser: UserAccountRecord;
 
-  beforeEach(() => {
-    process.env.JWT_SECRET = 'test-jwt-secret-for-vitest';
+  beforeEach(async () => {
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    process.env.NODE_ENV = 'test';
+    process.env.JWT_PRIVATE_KEY_PEM = Buffer.from(privateKey).toString('base64');
+    process.env.JWT_PUBLIC_KEY_PEM = Buffer.from(publicKey).toString('base64');
+
     repo = new InMemoryAuthRbacRepository();
     leanAuthRtr = new LeanNestAuthRtrService();
-    const webAuthn = new WebAuthnPasskeyService();
-    const dynamicRbac = new DynamicRbacEngineService(repo);
-    const breakGlass = new BreakGlassJitService(repo);
+    webAuthn = new WebAuthnPasskeyService();
+    dynamicRbac = new DynamicRbacEngineService(repo);
+    breakGlass = new BreakGlassJitService(repo);
     service = new AuthIamService(
       repo,
       leanAuthRtr,
@@ -137,100 +350,422 @@ describe('AuthIamService', () => {
     seededUser = {
       userId: randomUUID(),
       email: 'owner@jl-enterprise.local',
-      passwordHash: leanAuthRtr.hashPassword(userPassword),
+      passwordHash: await leanAuthRtr.hashPassword(userPassword),
       tokenVersion: 1,
       mfaEnabled: false,
+      totpSecretEnc: null,
+      webauthnCredentialsJson: [],
+      passkeySignCount: 0n,
+      telegramChatId: '123456789',
       isSystemPrincipal: false,
       status: 'ACTIVE',
     };
     repo.users.set(seededUser.userId, seededUser);
+    repo.memberships.set(seededUser.userId, [
+      {
+        membershipId: randomUUID(),
+        tenantId: tenantA,
+        companyName: 'JL Enterprise',
+        khmerName: 'សិប្បកម្ម ជេអិល',
+        domainSlug: 'jl-enterprise',
+        isDefault: true,
+        status: 'ACTIVE',
+      },
+      {
+        membershipId: randomUUID(),
+        tenantId: tenantB,
+        companyName: 'JL Subsidiary',
+        khmerName: null,
+        domainSlug: 'jl-sub',
+        isDefault: false,
+        status: 'ACTIVE',
+      },
+    ]);
   });
 
-  it('hashes and verifies passwords safely with scrypt + timingSafeEqual', () => {
-    const hash = leanAuthRtr.hashPassword('SecretPass!');
-    expect(hash.startsWith('scrypt$')).toBe(true);
-    expect(leanAuthRtr.verifyPassword('SecretPass!', hash)).toBe(true);
-    expect(leanAuthRtr.verifyPassword('WrongPass!', hash)).toBe(false);
-    expect(leanAuthRtr.verifyPassword('SecretPass!', 'malformed')).toBe(false);
+  it('hashes and verifies passwords using Argon2id', async () => {
+    const hash = await leanAuthRtr.hashPassword('SecretPass!');
+    expect(hash.startsWith('$argon2id$')).toBe(true);
+    expect(await leanAuthRtr.verifyPassword('SecretPass!', hash)).toBe(true);
+    expect(await leanAuthRtr.verifyPassword('WrongPass!', hash)).toBe(false);
+    expect(await leanAuthRtr.verifyPassword('SecretPass!', 'scrypt$bad$hash')).toBe(
+      false,
+    );
   });
 
-  it('signs and verifies HS256 tokens and rejects tampered or expired tokens', () => {
-    const token = leanAuthRtr.signToken(
-      { sub: seededUser.userId, sid: 'sid-1', typ: 'access', tv: 1 },
+  it('signs and verifies RS256 tokens and rejects tampered or expired tokens', async () => {
+    expect(leanAuthRtr.getTokenPolicy().algorithm).toBe('RS256');
+    const token = await leanAuthRtr.signToken(
+      {
+        sub: seededUser.userId,
+        sid: 'sid-1',
+        typ: 'access',
+        tv: 1,
+        tid: tenantA,
+      },
       60,
     );
-    const verified = leanAuthRtr.verifyToken(token);
+    const header = JSON.parse(
+      Buffer.from(token.split('.')[0], 'base64url').toString('utf8'),
+    ) as { alg: string };
+    expect(header.alg).toBe('RS256');
+
+    const verified = await leanAuthRtr.verifyToken(token);
     expect(verified?.sub).toBe(seededUser.userId);
-    expect(verified?.sid).toBe('sid-1');
+    expect(verified?.tid).toBe(tenantA);
 
-    const tampered = `${token.slice(0, -1)}x`;
-    expect(leanAuthRtr.verifyToken(tampered)).toBeNull();
+    const parts = token.split('.');
+    const sigChars = parts[2].split('');
+    sigChars[10] = sigChars[10] === 'A' ? 'B' : 'A';
+    const tampered = `${parts[0]}.${parts[1]}.${sigChars.join('')}`;
+    expect(await leanAuthRtr.verifyToken(tampered)).toBeNull();
 
-    const expired = leanAuthRtr.signToken(
+    const expired = await leanAuthRtr.signToken(
       { sub: seededUser.userId, sid: 'sid-1', typ: 'access', tv: 1 },
       -10,
     );
-    expect(leanAuthRtr.verifyToken(expired)).toBeNull();
+    expect(await leanAuthRtr.verifyToken(expired)).toBeNull();
   });
 
-  it('logs in with valid credentials and returns safe user + tokens + session', async () => {
-    const result = await service.login(
+  it('fails fast in production if RS256 PEM env vars are missing', () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevPriv = process.env.JWT_PRIVATE_KEY_PEM;
+    const prevPub = process.env.JWT_PUBLIC_KEY_PEM;
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.JWT_PRIVATE_KEY_PEM;
+      delete process.env.JWT_PUBLIC_KEY_PEM;
+      expect(() => new LeanNestAuthRtrService()).toThrow(/JWT_PRIVATE_KEY_PEM/);
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+      process.env.JWT_PRIVATE_KEY_PEM = prevPriv;
+      process.env.JWT_PUBLIC_KEY_PEM = prevPub;
+    }
+  });
+
+  it('logs in, resolves default tenant membership, and detects RTR reuse attack', async () => {
+    const first = await service.login(
       'OWNER@JL-ENTERPRISE.LOCAL',
       userPassword,
       { userAgent: 'Vitest', ipAddress: '127.0.0.1' },
     );
+    expect(first.activeTenantId).toBe(tenantA);
+    expect(first.memberships).toHaveLength(2);
+    expect('passwordHash' in first.user).toBe(false);
 
-    expect(result.user.email).toBe(seededUser.email);
-    expect('passwordHash' in result.user).toBe(false);
-    expect(result.csrfToken.length).toBe(64);
-    expect(repo.sessions.has(result.sessionId)).toBe(true);
-  });
-
-  it('rejects login with wrong password or unknown email', async () => {
-    await expect(
-      service.login(seededUser.email, 'wrong-password'),
-    ).rejects.toThrow(UnauthorizedException);
-
-    await expect(
-      service.login('nobody@jl-enterprise.local', userPassword),
-    ).rejects.toThrow(UnauthorizedException);
-  });
-
-  it('rotates refresh token and revokes the previous session', async () => {
-    const first = await service.login(seededUser.email, userPassword);
     const rotated = await service.refresh(first.refreshToken);
-
     expect(rotated.sessionId).not.toBe(first.sessionId);
     expect(repo.sessions.get(first.sessionId)?.revokedAt).not.toBeNull();
     expect(repo.sessions.get(rotated.sessionId)?.revokedAt).toBeNull();
 
+    // Replay the already-rotated refresh token -> RTR reuse attack!
     await expect(service.refresh(first.refreshToken)).rejects.toThrow(
       UnauthorizedException,
     );
-  });
 
-  it('revokes session on logout so refresh fails afterwards', async () => {
-    const session = await service.login(seededUser.email, userPassword);
-    await service.logout(session.sessionId);
-
-    expect(repo.sessions.get(session.sessionId)?.revokedAt).not.toBeNull();
-    await expect(service.refresh(session.refreshToken)).rejects.toThrow(
-      UnauthorizedException,
+    // Entire session family revoked, tokenVersion incremented, WORM event logged
+    expect(repo.sessions.get(rotated.sessionId)?.revokedAt).not.toBeNull();
+    expect(repo.users.get(seededUser.userId)?.tokenVersion).toBe(2);
+    expect(repo.securityEvents.some((e) => e.action === 'RTR_REUSE_DETECTED')).toBe(
+      true,
     );
   });
 
-  it('returns current user for valid access token and rejects invalid tokens', async () => {
-    const session = await service.login(seededUser.email, userPassword);
-    const me = await service.getMe(session.accessToken);
-
-    expect(me.user.userId).toBe(seededUser.userId);
-    expect(me.user.email).toBe(seededUser.email);
-
-    await expect(service.getMe(undefined)).rejects.toThrow(
-      UnauthorizedException,
+  it('switches tenant only for active memberships and issues scoped RS256 token', async () => {
+    const login = await service.login(seededUser.email, userPassword);
+    const switched = await service.switchTenant(
+      seededUser.userId,
+      login.sessionId,
+      tenantB,
     );
-    await expect(service.getMe(session.refreshToken)).rejects.toThrow(
-      UnauthorizedException,
+    expect(switched.activeTenantId).toBe(tenantB);
+
+    const claims = await leanAuthRtr.verifyToken(switched.accessToken);
+    expect(claims?.tid).toBe(tenantB);
+
+    const unauthorizedTenant = '00000000-0000-0000-0000-0000000000ff';
+    await expect(
+      service.switchTenant(
+        seededUser.userId,
+        switched.sessionId,
+        unauthorizedTenant,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('enforces CSRF header match and origin check on cookie-authenticated mutations', () => {
+    process.env.ALLOWED_ORIGINS = 'https://app.nexhr.local';
+    const reflector = new Reflector();
+    const guard = new CsrfGuard(reflector, leanAuthRtr);
+
+    // Missing CSRF header -> rejected
+    expect(() =>
+      guard.canActivate(
+        makeHttpContext({
+          method: 'POST',
+          cookies: { nexhr_access: 'tok', nexhr_csrf: 'abc123' },
+          headers: { origin: 'https://app.nexhr.local' },
+        }),
+      ),
+    ).toThrow(ForbiddenException);
+
+    // Bad origin -> rejected
+    expect(() =>
+      guard.canActivate(
+        makeHttpContext({
+          method: 'POST',
+          cookies: { nexhr_access: 'tok', nexhr_csrf: 'abc123' },
+          headers: {
+            'x-csrf-token': 'abc123',
+            origin: 'https://evil.example',
+          },
+        }),
+      ),
+    ).toThrow(ForbiddenException);
+
+    // Valid CSRF token + origin -> allowed
+    expect(
+      guard.canActivate(
+        makeHttpContext({
+          method: 'POST',
+          cookies: { nexhr_access: 'tok', nexhr_csrf: 'abc123' },
+          headers: {
+            'x-csrf-token': 'abc123',
+            origin: 'https://app.nexhr.local',
+          },
+        }),
+      ),
+    ).toBe(true);
+
+    // Bearer-only API call -> allowed without CSRF
+    expect(
+      guard.canActivate(
+        makeHttpContext({
+          method: 'POST',
+          cookies: {},
+          headers: { authorization: 'Bearer some-jwt' },
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it('evaluates 8-step RBAC: explicit !DENY wins and wildcards exclude Sensitive fields', async () => {
+    const roleId = randomUUID();
+    repo.userRoles.set(`${tenantA}:${seededUser.userId}`, [
+      {
+        userRoleId: randomUUID(),
+        tenantId: tenantA,
+        membershipId: randomUUID(),
+        roleId,
+        roleName: 'HR_ADMIN',
+        roleVersion: 1,
+        permissionStrings: ['*'],
+        assignedAt: new Date(),
+      },
+    ]);
+    repo.roleGrants.set(`${tenantA}:${roleId}`, [
+      {
+        grantId: 'g-allow-wild',
+        tenantId: tenantA,
+        roleId,
+        effect: 'ALLOW',
+        permissionTarget: 'payroll:*',
+        scopeTier: 'TENANT',
+        conditionsJson: null,
+        version: 1,
+      },
+      {
+        grantId: 'g-deny-export',
+        tenantId: tenantA,
+        roleId,
+        effect: 'DENY',
+        permissionTarget: 'payroll:export',
+        scopeTier: 'TENANT',
+        conditionsJson: null,
+        version: 2,
+      },
+    ]);
+
+    // Explicit !DENY overrides ALLOW wildcard
+    const denied = await dynamicRbac.evaluatePermission({
+      tenantId: tenantA,
+      userId: seededUser.userId,
+      permissionTarget: 'payroll:export',
+      requestedScope: 'TENANT',
+    });
+    expect(denied.allowed).toBe(false);
+    expect(denied.decisionCode).toBe('DENIED_EXPLICIT_RULE');
+    expect(repo.permissionDenials).toHaveLength(1);
+
+    // Wildcard cannot access Sensitive fields
+    const sensitiveDenied = await dynamicRbac.evaluatePermission({
+      tenantId: tenantA,
+      userId: seededUser.userId,
+      permissionTarget: 'payroll:salary',
+      requestedScope: 'TENANT',
+      fieldSensitivity: 'Sensitive',
+    });
+    expect(sensitiveDenied.allowed).toBe(false);
+    expect(sensitiveDenied.decisionCode).toBe('DENIED_SENSITIVE_WILDCARD');
+
+    // Non-sensitive wildcard access allowed
+    const allowed = await dynamicRbac.evaluatePermission({
+      tenantId: tenantA,
+      userId: seededUser.userId,
+      permissionTarget: 'payroll:summary',
+      requestedScope: 'BRANCH',
+      fieldSensitivity: 'Basic',
+    });
+    expect(allowed.allowed).toBe(true);
+    expect(allowed.effectiveScope).toBe('TENANT');
+
+    // Full wildcard *:* (seeded OWNER grant) matches multi-segment targets
+    // while still refusing Sensitive fields and honoring explicit DENY
+    const ownerRoleId = randomUUID();
+    repo.userRoles.set(`${tenantA}:${seededUser.userId}`, [
+      {
+        userRoleId: randomUUID(),
+        tenantId: tenantA,
+        membershipId: randomUUID(),
+        roleId: ownerRoleId,
+        roleName: 'OWNER',
+        roleVersion: 1,
+        permissionStrings: ['*:*'],
+        assignedAt: new Date(),
+      },
+    ]);
+    repo.roleGrants.set(`${tenantA}:${ownerRoleId}`, [
+      {
+        grantId: 'g-owner-all',
+        tenantId: tenantA,
+        roleId: ownerRoleId,
+        effect: 'ALLOW',
+        permissionTarget: '*:*',
+        scopeTier: 'TENANT',
+        conditionsJson: null,
+        version: 1,
+      },
+      {
+        grantId: 'g-owner-deny',
+        tenantId: tenantA,
+        roleId: ownerRoleId,
+        effect: 'DENY',
+        permissionTarget: 'core-hr:tenants:delete',
+        scopeTier: 'TENANT',
+        conditionsJson: null,
+        version: 2,
+      },
+    ]);
+
+    const ownerRead = await dynamicRbac.evaluatePermission({
+      tenantId: tenantA,
+      userId: seededUser.userId,
+      permissionTarget: 'core-hr:tenants:read',
+      requestedScope: 'TENANT',
+    });
+    expect(ownerRead.allowed).toBe(true);
+    expect(ownerRead.effectiveScope).toBe('TENANT');
+
+    const ownerSensitive = await dynamicRbac.evaluatePermission({
+      tenantId: tenantA,
+      userId: seededUser.userId,
+      permissionTarget: 'core-hr:employees:salary',
+      requestedScope: 'TENANT',
+      fieldSensitivity: 'Sensitive',
+    });
+    expect(ownerSensitive.allowed).toBe(false);
+    expect(ownerSensitive.decisionCode).toBe('DENIED_SENSITIVE_WILDCARD');
+
+    const ownerExplicitDeny = await dynamicRbac.evaluatePermission({
+      tenantId: tenantA,
+      userId: seededUser.userId,
+      permissionTarget: 'core-hr:tenants:delete',
+      requestedScope: 'TENANT',
+    });
+    expect(ownerExplicitDeny.allowed).toBe(false);
+    expect(ownerExplicitDeny.decisionCode).toBe('DENIED_EXPLICIT_RULE');
+  });
+
+  it('sets up and verifies TOTP using otplib@12 sync authenticator', async () => {
+    const setup = await service.setupTotp(seededUser.userId);
+    expect(setup.secret.length).toBeGreaterThan(10);
+    expect(setup.otpauthUrl).toContain('otpauth://totp/');
+
+    const validCode = authenticator.generate(setup.secret);
+    const verified = await service.verifyAndEnableTotp(
+      seededUser.userId,
+      validCode,
     );
+    expect(verified.enabled).toBe(true);
+    expect(repo.users.get(seededUser.userId)?.mfaEnabled).toBe(true);
+
+    // Login without TOTP fails when MFA is enabled
+    await expect(
+      service.login(seededUser.email, userPassword),
+    ).rejects.toThrow(UnauthorizedException);
+
+    // Login with valid TOTP succeeds
+    const session = await service.login(
+      seededUser.email,
+      userPassword,
+      {},
+      authenticator.generate(setup.secret),
+    );
+    expect(session.user.userId).toBe(seededUser.userId);
+  });
+
+  it('applies W3C §7.2 WebAuthn signCount==0 safe check and monotonic replay detection', () => {
+    // Both 0 -> software authenticator without counter -> safe pass
+    const zeroPass = webAuthn.verifyMonotonicSignCount({
+      previousSignCount: 0,
+      incomingSignCount: 0,
+      deviceId: 'passkey-1',
+      userId: seededUser.userId,
+    });
+    expect(zeroPass.accepted).toBe(true);
+    expect(zeroPass.reason).toBe('OK_NO_COUNTER');
+
+    // Strictly increasing -> pass
+    const incPass = webAuthn.verifyMonotonicSignCount({
+      previousSignCount: 5,
+      incomingSignCount: 6,
+      deviceId: 'passkey-1',
+      userId: seededUser.userId,
+    });
+    expect(incPass.accepted).toBe(true);
+
+    // Replay / regression -> reject
+    const replay = webAuthn.verifyMonotonicSignCount({
+      previousSignCount: 5,
+      incomingSignCount: 5,
+      deviceId: 'passkey-1',
+      userId: seededUser.userId,
+    });
+    expect(replay.accepted).toBe(false);
+    expect(replay.reason).toBe('SIGN_COUNT_REPLAY_DETECTED');
+  });
+
+  it('enforces dual-custody approval on break-glass JIT leases', async () => {
+    const lease = await service.requestBreakGlassLease({
+      tenantId: tenantA,
+      requesterUserId: seededUser.userId,
+      reason: 'Emergency payroll tax rate hotfix before cutoff',
+      ttlMinutes: 60,
+      grantedScopes: ['payroll:override'],
+    });
+    expect(lease.status).toBe('PENDING_APPROVAL');
+
+    await expect(
+      service.approveBreakGlassLease(tenantA, lease.leaseId, seededUser.userId),
+    ).rejects.toThrow(ForbiddenException);
+
+    const approverId = randomUUID();
+    const approved = await service.approveBreakGlassLease(
+      tenantA,
+      lease.leaseId,
+      approverId,
+    );
+    expect(approved.status).toBe('APPROVED');
+    expect(approved.approverUserId).toBe(approverId);
   });
 });

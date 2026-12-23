@@ -33,8 +33,14 @@ export const NSSF_PENSION_MAX_KHR = new Decimal('1200000');
 export const NSSF_PENSION_EMPLOYEE_RATE = new Decimal('0.02');
 export const NSSF_PENSION_EMPLOYER_RATE = new Decimal('0.02');
 
+/** Default production statutory ruleset version (Sub-Decree 32 / MLVT / GDT). */
+export const STATUTORY_DEFAULT_VERSION = 'KH-MLVT-GDT-2026.1';
+
 /** Prakas 443 Seniority Indemnity parameters (UDC contracts). */
 export const PRAKAS_443_WORKING_DAYS_DIVISOR = new Decimal('156');
+export const PRAKAS_443_SEMESTER_DAYS_BASE = 156;
+export const PRAKAS_443_MID_SEMESTER_MIN_DAYS = 78;
+export const PRAKAS_443_MIN_TENURE_MONTHS = 6;
 export const PRAKAS_443_SEMESTER_DAYS = new Decimal('7.5');
 export const PRAKAS_443_MID_SEMESTER_DAYS = new Decimal('3.75');
 export const PRAKAS_443_ANNUAL_EXEMPTION_CAP_KHR = new Decimal('4000000');

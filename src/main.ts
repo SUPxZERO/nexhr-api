@@ -1,10 +1,11 @@
 import 'reflect-metadata';
-import cookieParser from 'cookie-parser';
+import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import cookieParser from 'cookie-parser';
+import helmet from 'helmet';
 import { AppModule } from './app.module';
 import { ProblemDetailsFilter } from './common/filters/problem-details.filter';
-import { IdempotencyInterceptor } from './common/interceptors/idempotency.interceptor';
 
 export function buildOpenApiConfig() {
   return new DocumentBuilder()
@@ -25,14 +26,25 @@ export function buildOpenApiConfig() {
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create(AppModule);
 
+  app.enableShutdownHooks();
   app.setGlobalPrefix('api/v1');
+  app.use(helmet());
   app.use(cookieParser());
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: false,
+      forbidNonWhitelisted: false,
+      transform: true,
+      transformOptions: { enableImplicitConversion: true },
+    }),
+  );
   app.useGlobalFilters(new ProblemDetailsFilter());
-  app.useGlobalInterceptors(new IdempotencyInterceptor());
   app.enableCors({
     origin: process.env.CORS_ORIGIN
       ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim())
-      : true,
+      : process.env.NODE_ENV === 'production'
+        ? false
+        : true,
     credentials: true,
     allowedHeaders: [
       'Content-Type',

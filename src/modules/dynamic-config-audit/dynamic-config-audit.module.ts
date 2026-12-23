@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { AuditLogsController } from './api/audit-logs.controller';
 import { DynamicConfigAuditController } from './api/dynamic-config-audit.controller';
 import { DYNAMIC_CONFIG_REPOSITORY } from './data-access/interfaces/dynamic-config.repository.interface';
 import { PrismaDynamicConfigRepository } from './data-access/prisma/prisma-dynamic-config.repository';
@@ -9,7 +10,7 @@ import { SandboxRollbackGovernanceService } from './services/sub-modules/sandbox
 import { WormAuditReportBuilderService } from './services/sub-modules/worm-audit-report-builder.service';
 
 @Module({
-  controllers: [DynamicConfigAuditController],
+  controllers: [DynamicConfigAuditController, AuditLogsController],
   providers: [
     {
       provide: DYNAMIC_CONFIG_REPOSITORY,

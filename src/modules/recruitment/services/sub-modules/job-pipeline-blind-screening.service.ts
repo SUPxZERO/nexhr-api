@@ -65,7 +65,7 @@ const VALID_STAGE_TRANSITIONS: Record<AtsStage, readonly AtsStage[]> = {
 const EMAIL_PATTERN = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
 const PHONE_PATTERN = /(?:\+855|\+?\d{1,3})?[\s.-]?\(?\d{2,3}\)?[\s.-]?\d{3}[\s.-]?\d{3,4}/g;
 const NATIONAL_ID_PATTERN = /\b(?:ID|NID|PASSPORT)\s*[:#-]?\s*[A-Z0-9]{6,15}\b/gi;
-const HONORIFIC_PATTERN = /\b(?:Mr|Mrs|Ms|Miss|Dr|Prof|លោក|លោកស្រី|កញ្ញា)\.?/gi;
+const HONORIFIC_PATTERN = /(?:\b(?:Mr|Mrs|Ms|Miss|Dr|Prof)\.?|(?:លោកស្រី|លោក|កញ្ញា))/gi;
 const AGE_HINT_PATTERN = /\b(?:age|dob|date of birth|born)\s*[:#-]?\s*[\d/\-.]{2,12}\b/gi;
 
 function escapeRegExp(literal: string): string {
@@ -93,11 +93,11 @@ export class JobPipelineBlindScreeningService {
     const emailMatches = scrubbed.match(EMAIL_PATTERN) ?? [];
     scrubbed = scrubbed.replace(EMAIL_PATTERN, '[REDACTED_EMAIL]');
 
-    const phoneMatches = scrubbed.match(PHONE_PATTERN) ?? [];
-    scrubbed = scrubbed.replace(PHONE_PATTERN, '[REDACTED_PHONE]');
-
     const nidMatches = scrubbed.match(NATIONAL_ID_PATTERN) ?? [];
     scrubbed = scrubbed.replace(NATIONAL_ID_PATTERN, '[REDACTED_ID]');
+
+    const phoneMatches = scrubbed.match(PHONE_PATTERN) ?? [];
+    scrubbed = scrubbed.replace(PHONE_PATTERN, '[REDACTED_PHONE]');
 
     const honorificMatches = scrubbed.match(HONORIFIC_PATTERN) ?? [];
     scrubbed = scrubbed.replace(HONORIFIC_PATTERN, '[REDACTED_TITLE]');
@@ -112,7 +112,10 @@ export class JobPipelineBlindScreeningService {
         .split(/\s+/)
         .filter((t) => t.length > 1);
       for (const token of tokens) {
-        const re = new RegExp(`\\b${escapeRegExp(token)}\\b`, 'gi');
+        const isAsciiWord = /^[a-zA-Z0-9_]+$/.test(token);
+        const re = isAsciiWord
+          ? new RegExp(`\\b${escapeRegExp(token)}\\b`, 'gi')
+          : new RegExp(escapeRegExp(token), 'gi');
         const hits = scrubbed.match(re) ?? [];
         nameCount += hits.length;
         scrubbed = scrubbed.replace(re, '[REDACTED_NAME]');

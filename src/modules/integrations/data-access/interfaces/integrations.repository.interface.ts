@@ -9,9 +9,19 @@ export type IntegrationDeliveryChannel =
 
 export type IntegrationDeliveryStatus =
   | 'PENDING'
+  | 'SENDING'
   | 'SENT'
   | 'FAILED'
-  | 'RETRYING';
+  | 'DEAD_LETTER';
+
+export type DeviceCommandTypeValue =
+  | 'SET_USER_INFO'
+  | 'GET_USER_INFO'
+  | 'GET_USER_LIST'
+  | 'DELETE_USER'
+  | 'GET_NEW_LOG'
+  | 'GET_ALL_LOG'
+  | 'SET_TIME';
 
 export interface BiometricDeviceRecord {
   deviceId: string;
@@ -29,6 +39,74 @@ export interface BiometricDeviceRecord {
   isActive: boolean;
 }
 
+export interface CreateBiometricDeviceInput {
+  branchId: string;
+  serialNumber: string;
+  modelName?: string | null;
+  protocol?: string;
+  syncMode?: string;
+  fieldMapProfile?: string;
+  firmwareVersion?: string | null;
+  isActive?: boolean;
+}
+
+export interface UpdateBiometricDeviceInput {
+  branchId?: string;
+  modelName?: string | null;
+  protocol?: string;
+  deviceStatus?: string;
+  syncMode?: string;
+  fieldMapProfile?: string;
+  firmwareVersion?: string | null;
+  isActive?: boolean;
+}
+
+export interface QueueDeviceCommandInput {
+  deviceId: string;
+  cmd: DeviceCommandTypeValue;
+  payloadRefJson?: Record<string, unknown> | null;
+  dedupeKey: string;
+  seqRef?: string | null;
+  syncJobId?: string | null;
+  enrollmentId?: string | null;
+}
+
+export interface DeviceCommandRecord {
+  commandId: string;
+  tenantId: string;
+  deviceId: string;
+  cmd: string;
+  payloadRefJson: Record<string, unknown> | null;
+  dedupeKey: string;
+  status: string;
+  attempts: number;
+  lastError: string | null;
+  createdAt: Date;
+}
+
+export interface BiometricRawLogRecord {
+  rawLogId: string;
+  tenantId: string;
+  deviceId: string;
+  deviceSn: string;
+  enrollId: number;
+  deviceTime: Date;
+  verifyMode: number | null;
+  inoutFlag: number | null;
+  clockSuspect: boolean;
+  mapStatus: string;
+  receivedAt: Date;
+}
+
+export interface ActiveEmployeeDeviceEnrollmentRecord {
+  enrollmentId: string;
+  tenantId: string;
+  employeeId: string;
+  deviceId: string;
+  deviceSerialNumber: string;
+  enrollId: number;
+}
+
 export interface UpsertTelegramGroupConfigInput {
   tenantId: string;
   botTokenEnc: string;
@@ -43,6 +121,25 @@ export interface TelegramGroupConfigRecord {
   botUsername: string;
   hrGroupChatId: string | null;
   isEnabled: boolean;
+  updatedAt: Date;
+}
+
+export interface TelegramGroupConfigWithSecretRecord
+  extends TelegramGroupConfigRecord {
+  botTokenEnc: string;
+}
+
+export interface TelegramOutboxRecord {
+  outboxId: string;
+  tenantId: string;
+  chatId: string;
+  messageType: string;
+  payloadJson: Record<string, unknown>;
+  dedupeKey: string;
+  status: string;
+  retryCount: number;
+  lastError: string | null;
+  createdAt: Date;
   updatedAt: Date;
 }
 
@@ -77,12 +174,58 @@ export interface CachedNbcRateRecord {
 }
 
 export interface IIntegrationsRepository {
-  findDeviceBySerial(serialNumber: string): Promise<BiometricDeviceRecord | null>;
+  listDevices(tenantId: string): Promise<BiometricDeviceRecord[]>;
+  findDeviceById(
+    tenantId: string,
+    deviceId: string,
+  ): Promise<BiometricDeviceRecord | null>;
+  findDeviceBySerial(
+    serialNumber: string,
+    tenantId?: string,
+  ): Promise<BiometricDeviceRecord | null>;
+  createDevice(
+    tenantId: string,
+    input: CreateBiometricDeviceInput,
+  ): Promise<BiometricDeviceRecord>;
+  updateDevice(
+    tenantId: string,
+    deviceId: string,
+    input: UpdateBiometricDeviceInput,
+  ): Promise<BiometricDeviceRecord | null>;
+  queueDeviceCommand(
+    tenantId: string,
+    input: QueueDeviceCommandInput,
+  ): Promise<DeviceCommandRecord>;
+  listDeviceRawLogs(
+    tenantId: string,
+    deviceId: string,
+    limit?: number,
+  ): Promise<BiometricRawLogRecord[]>;
+  listActiveEnrollmentsForEmployee(
+    tenantId: string,
+    employeeId: string,
+  ): Promise<ActiveEmployeeDeviceEnrollmentRecord[]>;
+  getTelegramGroupConfig(
+    tenantId: string,
+  ): Promise<TelegramGroupConfigWithSecretRecord | null>;
   upsertTelegramGroupConfig(
     input: UpsertTelegramGroupConfigInput,
-  ): Promise<TelegramGroupConfigRecord>;
+  ): Promise<TelegramGroupConfigWithSecretRecord>;
+  listTelegramOutbox(
+    tenantId: string,
+    limit?: number,
+  ): Promise<TelegramOutboxRecord[]>;
   logDeliveryAttempt(
     input: LogDeliveryAttemptInput,
   ): Promise<DeliveryAttemptRecord>;
-  getCachedNbcRate(effectiveDate: string): Promise<CachedNbcRateRecord | null>;
+  getCachedNbcRate(
+    tenantId: string,
+    effectiveDate: string,
+  ): Promise<CachedNbcRateRecord | null>;
+  upsertNbcRate(
+    tenantId: string,
+    effectiveDate: string,
+    usdToKhr: string,
+    source: string,
+  ): Promise<CachedNbcRateRecord>;
 }

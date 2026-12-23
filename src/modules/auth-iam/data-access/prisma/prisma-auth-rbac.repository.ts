@@ -9,9 +9,13 @@ import type {
   GrantEffectType,
   IAuthRbacRepository,
   PermissionDenialInput,
+  RoleGrantInput,
   RoleGrantRecord,
+  RoleRecord,
   ScopeTierType,
+  SecurityEventInput,
   UserAccountRecord,
+  UserMembershipSummary,
   UserSessionRecord,
 } from '../interfaces/auth-rbac.repository.interface';
 
@@ -27,6 +31,15 @@ interface PrismaUserRoleRow {
     roleVersion: number;
     permissionStrings: string[];
   };
+}
+
+interface PrismaRoleRow {
+  roleId: string;
+  tenantId: string;
+  roleName: string;
+  permissionStrings: string[];
+  roleVersion: number;
+  isSystemDefault: boolean;
 }
 
 interface PrismaRoleGrantRow {
@@ -49,6 +62,23 @@ interface PrismaRoleVersionAgg {
 interface PrismaRoleFirstRow {
   roleId: string;
   roleVersion: number;
+}
+
+interface PrismaSchedulerLeaseRow {
+  jobKey: string;
+  holderId: string;
+  leasedUntil: Date;
+  updatedAt: Date;
+}
+
+interface RawMembershipRow {
+  membership_id: string;
+  tenant_id: string;
+  company_name: string;
+  khmer_name: string | null;
+  domain_slug: string;
+  is_default: boolean;
+  status: string;
 }
 
 interface AuthRbacTxClient {
@@ -81,8 +111,34 @@ interface AuthRbacTxClient {
       };
       orderBy: { version: 'asc' | 'desc' };
     }): Promise<PrismaRoleGrantRow[]>;
+    deleteMany(args: {
+      where: { tenantId: string; roleId: string };
+    }): Promise<{ count: number }>;
+    createMany(args: {
+      data: Array<{
+        tenantId: string;
+        roleId: string;
+        effect: GrantEffectType;
+        permissionTarget: string;
+        scopeTier: ScopeTierType;
+        conditionsJson?: Record<string, unknown> | null;
+        version: number;
+      }>;
+    }): Promise<{ count: number }>;
   };
   role: {
+    findMany(args: {
+      where: { tenantId: string };
+      orderBy: { roleName: 'asc' };
+    }): Promise<PrismaRoleRow[]>;
+    create(args: {
+      data: {
+        tenantId: string;
+        roleName: string;
+        permissionStrings: string[];
+        roleVersion: number;
+      };
+    }): Promise<PrismaRoleRow>;
     aggregate(args: {
       where: { tenantId: string };
       _max: { roleVersion: true };
@@ -102,30 +158,90 @@ interface AuthRbacTxClient {
       data: {
         tenantId: string;
         actorUserId: string;
-        entityName: string;
-        entityId: string;
-        actionType: string;
-        beforeJson: Record<string, unknown> | null;
-        afterJson: Record<string, unknown>;
+        actorKind: string;
+        action: string;
+        entityType: string;
+        entityId: string | null;
+        summaryEn: string | null;
+        beforeAfterJson: Record<string, unknown>;
         prevHash: string;
-        entryHash: string;
+        rowHash: string;
       };
     }): Promise<unknown>;
   };
   schedulerLease: {
+    findMany(args: {
+      where: { jobKey: { startsWith: string } };
+      orderBy: { updatedAt: 'desc' };
+    }): Promise<PrismaSchedulerLeaseRow[]>;
+    findUnique(args: {
+      where: { jobKey: string };
+    }): Promise<PrismaSchedulerLeaseRow | null>;
     upsert(args: {
-      where: { leaseKey: string };
+      where: { jobKey: string };
       create: {
-        leaseKey: string;
-        ownerInstance: string;
-        expiresAt: Date;
+        jobKey: string;
+        holderId: string;
+        leasedUntil: Date;
       };
       update: {
-        ownerInstance: string;
-        expiresAt: Date;
+        holderId: string;
+        leasedUntil: Date;
       };
-    }): Promise<{ leaseKey: string; ownerInstance: string; expiresAt: Date }>;
+    }): Promise<PrismaSchedulerLeaseRow>;
+    deleteMany(args: {
+      where: { jobKey: string };
+    }): Promise<{ count: number }>;
   };
+}
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function toUuidOrNull(value: string | null | undefined): string | null {
+  if (!value || !UUID_REGEX.test(value)) {
+    return null;
+  }
+  return value;
+}
+
+const USER_ACCOUNT_SELECT = {
+  userId: true,
+  email: true,
+  passwordHash: true,
+  tokenVersion: true,
+  mfaEnabled: true,
+  totpSecretEnc: true,
+  webauthnCredentialsJson: true,
+  passkeySignCount: true,
+  telegramChatId: true,
+  isSystemPrincipal: true,
+  status: true,
+} as const;
+
+const USER_SESSION_SELECT = {
+  sessionId: true,
+  userId: true,
+  activeTenantId: true,
+  refreshTokenHash: true,
+  tokenVersion: true,
+  userAgent: true,
+  ipAddress: true,
+  expiresAt: true,
+  revokedAt: true,
+  createdAt: true,
+} as const;
+
+interface StoredBreakGlassPayload {
+  leaseId: string;
+  tenantId: string;
+  requesterUserId: string;
+  approverUserId: string | null;
+  reason: string;
+  ttlMinutes: number;
+  grantedScopes: string[];
+  status: 'PENDING_APPROVAL' | 'APPROVED';
+  createdAt: string;
 }
 
 @Injectable()
@@ -189,50 +305,114 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
         orderBy: { version: 'desc' },
       });
 
-      return rows.map((row) => ({
-        grantId: row.grantId,
-        tenantId: row.tenantId,
-        roleId: row.roleId,
-        effect: row.effect,
-        permissionTarget: row.permissionTarget,
-        scopeTier: row.scopeTier,
-        conditionsJson:
-          row.conditionsJson !== null &&
-          typeof row.conditionsJson === 'object' &&
-          !Array.isArray(row.conditionsJson)
-            ? (row.conditionsJson as Record<string, unknown>)
-            : null,
-        version: row.version,
-      }));
+      return rows.map((row) => this.mapRoleGrant(row));
+    }, tenantId);
+  }
+
+  async listRoles(tenantId: string): Promise<RoleRecord[]> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as AuthRbacTxClient;
+      return tx.role.findMany({
+        where: { tenantId },
+        orderBy: { roleName: 'asc' },
+      });
+    }, tenantId);
+  }
+
+  async createRole(
+    tenantId: string,
+    roleName: string,
+    permissionStrings: string[],
+  ): Promise<RoleRecord> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as AuthRbacTxClient;
+      return tx.role.create({
+        data: {
+          tenantId,
+          roleName,
+          permissionStrings,
+          roleVersion: 1,
+        },
+      });
+    }, tenantId);
+  }
+
+  async replaceRoleGrants(
+    tenantId: string,
+    roleId: string,
+    grants: RoleGrantInput[],
+  ): Promise<RoleGrantRecord[]> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as AuthRbacTxClient;
+      await tx.roleGrant.deleteMany({ where: { tenantId, roleId } });
+
+      if (grants.length > 0) {
+        await tx.roleGrant.createMany({
+          data: grants.map((g, idx) => ({
+            tenantId,
+            roleId,
+            effect: g.effect,
+            permissionTarget: g.permissionTarget,
+            scopeTier: g.scopeTier,
+            conditionsJson: g.conditionsJson ?? null,
+            version: idx + 1,
+          })),
+        });
+      }
+
+      const rows = await tx.roleGrant.findMany({
+        where: { tenantId, roleId: { in: [roleId] } },
+        orderBy: { version: 'asc' },
+      });
+      return rows.map((row) => this.mapRoleGrant(row));
     }, tenantId);
   }
 
   async savePermissionDenial(input: PermissionDenialInput): Promise<void> {
-    await this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as AuthRbacTxClient;
-      const prevHash = '0'.repeat(64);
-      const afterJson: Record<string, unknown> = {
+    await this.logSecurityEvent({
+      tenantId: input.tenantId,
+      actorUserId: input.userId,
+      action: 'RBAC_DENY',
+      entityType: 'PERMISSION_DENIAL',
+      entityId: null,
+      summaryEn: `RBAC denied ${input.permissionTarget} (${input.reason})`,
+      details: {
         permissionTarget: input.permissionTarget,
         scopeTier: input.scopeTier,
         reason: input.reason,
         matchedGrantIds: input.matchedGrantIds,
         occurredAt: input.occurredAt.toISOString(),
+      },
+    });
+  }
+
+  async logSecurityEvent(input: SecurityEventInput): Promise<void> {
+    await this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as AuthRbacTxClient;
+      const prevHash = '0'.repeat(64);
+      const beforeAfterJson: Record<string, unknown> = {
+        ...input.details,
+        action: input.action,
+        entityType: input.entityType,
       };
-      const entryHash = createHash('sha256')
-        .update(`${prevHash}|${input.tenantId}|${input.userId}|${JSON.stringify(afterJson)}`)
+      const rowHash = createHash('sha256')
+        .update(
+          `${prevHash}|${input.tenantId}|${input.actorUserId}|${input.action}|${JSON.stringify(beforeAfterJson)}`,
+        )
         .digest('hex');
 
       await tx.wormAuditLog.create({
         data: {
           tenantId: input.tenantId,
-          actorUserId: input.userId,
-          entityName: 'PERMISSION_DENIAL',
-          entityId: input.permissionTarget,
-          actionType: 'RBAC_DENY',
-          beforeJson: null,
-          afterJson,
+          actorUserId: input.actorUserId,
+          actorKind: 'HUMAN',
+          action: input.action,
+          entityType: input.entityType,
+          entityId: toUuidOrNull(input.entityId),
+          summaryEn: input.summaryEn.slice(0, 500),
+          beforeAfterJson,
           prevHash,
-          entryHash,
+          rowHash,
         },
       });
     }, input.tenantId);
@@ -272,61 +452,88 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     }, tenantId);
   }
 
+  async listBreakGlassLeases(tenantId: string): Promise<BreakGlassLeaseRecord[]> {
+    const prefix = `break-glass:${tenantId}:`;
+    const rows = await this.tenantPrisma.schedulerLease.findMany({
+      where: { jobKey: { startsWith: prefix } },
+      orderBy: { updatedAt: 'desc' },
+    });
+
+    const results: BreakGlassLeaseRecord[] = [];
+    for (const row of rows) {
+      const parsed = this.parseBreakGlassRow(row);
+      if (parsed) {
+        results.push(parsed);
+      }
+    }
+    return results;
+  }
+
+  async findBreakGlassLeaseById(
+    tenantId: string,
+    leaseId: string,
+  ): Promise<BreakGlassLeaseRecord | null> {
+    const jobKey = `break-glass:${tenantId}:${leaseId}`;
+    const row = await this.tenantPrisma.schedulerLease.findUnique({
+      where: { jobKey },
+    });
+    return row ? this.parseBreakGlassRow(row) : null;
+  }
+
   async createBreakGlassLease(
     input: BreakGlassLeaseInput,
   ): Promise<BreakGlassLeaseRecord> {
     const leaseId = randomUUID();
     const createdAt = new Date();
-    const leaseKey = `break-glass:${input.tenantId}:${leaseId}`;
-    const ownerInstance = JSON.stringify({
+    const jobKey = `break-glass:${input.tenantId}:${leaseId}`;
+    const payload: StoredBreakGlassPayload = {
+      leaseId,
+      tenantId: input.tenantId,
       requesterUserId: input.requesterUserId,
       approverUserId: input.approverUserId,
+      reason: input.reason,
+      ttlMinutes: input.ttlMinutes,
       grantedScopes: input.grantedScopes,
+      status: input.status,
+      createdAt: createdAt.toISOString(),
+    };
+    const holderId = JSON.stringify(payload).slice(0, 128);
+
+    // Note: scheduler_leases.holder_id is VARCHAR(128), so store compact JSON metadata
+    // in wormAuditLog and use jobKey/holderId/leasedUntil for lease coordination.
+    await this.tenantPrisma.schedulerLease.upsert({
+      where: { jobKey },
+      create: {
+        jobKey,
+        holderId:
+          input.approverUserId ??
+          `PENDING:${input.requesterUserId}`.slice(0, 128),
+        leasedUntil: input.expiresAt,
+      },
+      update: {
+        holderId:
+          input.approverUserId ??
+          `PENDING:${input.requesterUserId}`.slice(0, 128),
+        leasedUntil: input.expiresAt,
+      },
     });
 
-    await this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as AuthRbacTxClient;
-      await tx.schedulerLease.upsert({
-        where: { leaseKey },
-        create: {
-          leaseKey,
-          ownerInstance,
-          expiresAt: input.expiresAt,
-        },
-        update: {
-          ownerInstance,
-          expiresAt: input.expiresAt,
-        },
-      });
-
-      const prevHash = '0'.repeat(64);
-      const afterJson: Record<string, unknown> = {
-        leaseId,
-        requesterUserId: input.requesterUserId,
-        approverUserId: input.approverUserId,
-        reason: input.reason,
-        ttlMinutes: input.ttlMinutes,
-        grantedScopes: input.grantedScopes,
+    await this.logSecurityEvent({
+      tenantId: input.tenantId,
+      actorUserId: input.approverUserId ?? input.requesterUserId,
+      action:
+        input.status === 'APPROVED'
+          ? 'EMERGENCY_JIT_GRANT'
+          : 'EMERGENCY_JIT_REQUEST',
+      entityType: 'BREAK_GLASS_LEASE',
+      entityId: leaseId,
+      summaryEn: `Break-glass lease ${input.status} (${input.ttlMinutes}m)`,
+      details: {
+        ...payload,
         expiresAt: input.expiresAt.toISOString(),
-      };
-      const entryHash = createHash('sha256')
-        .update(`${prevHash}|${input.tenantId}|${leaseId}|${JSON.stringify(afterJson)}`)
-        .digest('hex');
-
-      await tx.wormAuditLog.create({
-        data: {
-          tenantId: input.tenantId,
-          actorUserId: input.approverUserId,
-          entityName: 'BREAK_GLASS_LEASE',
-          entityId: leaseId,
-          actionType: 'EMERGENCY_JIT_GRANT',
-          beforeJson: null,
-          afterJson,
-          prevHash,
-          entryHash,
-        },
-      });
-    }, input.tenantId);
+        compactHolder: holderId.slice(0, 64),
+      },
+    });
 
     return {
       leaseId,
@@ -336,9 +543,77 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
       reason: input.reason,
       ttlMinutes: input.ttlMinutes,
       grantedScopes: input.grantedScopes,
+      status: input.status,
       expiresAt: input.expiresAt,
       createdAt,
     };
+  }
+
+  async approveBreakGlassLease(
+    tenantId: string,
+    leaseId: string,
+    approverUserId: string,
+  ): Promise<BreakGlassLeaseRecord> {
+    const existing = await this.findBreakGlassLeaseById(tenantId, leaseId);
+    const jobKey = `break-glass:${tenantId}:${leaseId}`;
+    const expiresAt = existing?.expiresAt ?? new Date(Date.now() + 60 * 60_000);
+
+    await this.tenantPrisma.schedulerLease.upsert({
+      where: { jobKey },
+      create: {
+        jobKey,
+        holderId: approverUserId.slice(0, 128),
+        leasedUntil: expiresAt,
+      },
+      update: {
+        holderId: approverUserId.slice(0, 128),
+        leasedUntil: expiresAt,
+      },
+    });
+
+    await this.logSecurityEvent({
+      tenantId,
+      actorUserId: approverUserId,
+      action: 'EMERGENCY_JIT_APPROVED',
+      entityType: 'BREAK_GLASS_LEASE',
+      entityId: leaseId,
+      summaryEn: `Break-glass lease approved by ${approverUserId}`,
+      details: {
+        leaseId,
+        approverUserId,
+        requesterUserId: existing?.requesterUserId ?? null,
+        expiresAt: expiresAt.toISOString(),
+      },
+    });
+
+    return {
+      leaseId,
+      tenantId,
+      requesterUserId: existing?.requesterUserId ?? '',
+      approverUserId,
+      reason: existing?.reason ?? '',
+      ttlMinutes: existing?.ttlMinutes ?? 60,
+      grantedScopes: existing?.grantedScopes ?? [],
+      status: 'APPROVED',
+      expiresAt,
+      createdAt: existing?.createdAt ?? new Date(),
+    };
+  }
+
+  async listUserMemberships(userId: string): Promise<UserMembershipSummary[]> {
+    const rows = await this.tenantPrisma.$queryRaw<RawMembershipRow[]>`
+      SELECT * FROM list_user_memberships(${userId}::uuid)
+    `;
+
+    return rows.map((row) => ({
+      membershipId: row.membership_id,
+      tenantId: row.tenant_id,
+      companyName: row.company_name,
+      khmerName: row.khmer_name,
+      domainSlug: row.domain_slug,
+      isDefault: row.is_default,
+      status: row.status,
+    }));
   }
 
   async findUserAccountByEmail(
@@ -347,15 +622,7 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     // Global IAM table (omits FORCE RLS per AGENTS.md)
     const row = await this.tenantPrisma.userAccount.findUnique({
       where: { email: email.trim().toLowerCase() },
-      select: {
-        userId: true,
-        email: true,
-        passwordHash: true,
-        tokenVersion: true,
-        mfaEnabled: true,
-        isSystemPrincipal: true,
-        status: true,
-      },
+      select: USER_ACCOUNT_SELECT,
     });
     return row ?? null;
   }
@@ -366,17 +633,53 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     // Global IAM table (omits FORCE RLS per AGENTS.md)
     const row = await this.tenantPrisma.userAccount.findUnique({
       where: { userId },
-      select: {
-        userId: true,
-        email: true,
-        passwordHash: true,
-        tokenVersion: true,
-        mfaEnabled: true,
-        isSystemPrincipal: true,
-        status: true,
-      },
+      select: USER_ACCOUNT_SELECT,
     });
     return row ?? null;
+  }
+
+  async incrementUserTokenVersion(userId: string): Promise<number> {
+    const updated = await this.tenantPrisma.userAccount.update({
+      where: { userId },
+      data: { tokenVersion: { increment: 1 } },
+      select: { tokenVersion: true },
+    });
+    return updated.tokenVersion;
+  }
+
+  async updateUserTotpSecret(
+    userId: string,
+    totpSecretEnc: string,
+    mfaEnabled: boolean,
+  ): Promise<void> {
+    await this.tenantPrisma.userAccount.update({
+      where: { userId },
+      data: { totpSecretEnc, mfaEnabled },
+    });
+  }
+
+  async updateUserWebAuthnCredentials(
+    userId: string,
+    credentialsJson: unknown,
+    signCount: bigint,
+  ): Promise<void> {
+    await this.tenantPrisma.userAccount.update({
+      where: { userId },
+      data: {
+        webauthnCredentialsJson: credentialsJson as object,
+        passkeySignCount: signCount,
+      },
+    });
+  }
+
+  async updateUserPasswordHash(
+    userId: string,
+    passwordHash: string,
+  ): Promise<void> {
+    await this.tenantPrisma.userAccount.update({
+      where: { userId },
+      data: { passwordHash, tokenVersion: { increment: 1 } },
+    });
   }
 
   async createUserSession(
@@ -394,52 +697,136 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
         ipAddress: input.ipAddress,
         expiresAt: input.expiresAt,
       },
-      select: {
-        sessionId: true,
-        userId: true,
-        activeTenantId: true,
-        refreshTokenHash: true,
-        tokenVersion: true,
-        userAgent: true,
-        ipAddress: true,
-        expiresAt: true,
-        revokedAt: true,
-        createdAt: true,
-      },
+      select: USER_SESSION_SELECT,
     });
+  }
+
+  async findSessionById(sessionId: string): Promise<UserSessionRecord | null> {
+    // Global IAM table — intentionally does NOT filter revokedAt: null
+    // so RTR reuse detection can detect already-rotated/revoked tokens.
+    const row = await this.tenantPrisma.userSession.findUnique({
+      where: { sessionId },
+      select: USER_SESSION_SELECT,
+    });
+    return row ?? null;
   }
 
   async findActiveSessionById(
     sessionId: string,
   ): Promise<UserSessionRecord | null> {
-    // Global IAM table (omits FORCE RLS per AGENTS.md)
     const row = await this.tenantPrisma.userSession.findFirst({
       where: {
         sessionId,
         revokedAt: null,
         expiresAt: { gt: new Date() },
       },
-      select: {
-        sessionId: true,
-        userId: true,
-        activeTenantId: true,
-        refreshTokenHash: true,
-        tokenVersion: true,
-        userAgent: true,
-        ipAddress: true,
-        expiresAt: true,
-        revokedAt: true,
-        createdAt: true,
-      },
+      select: USER_SESSION_SELECT,
     });
     return row ?? null;
   }
 
+  async updateSessionActiveTenant(
+    sessionId: string,
+    activeTenantId: string,
+  ): Promise<void> {
+    await this.tenantPrisma.userSession.updateMany({
+      where: { sessionId, revokedAt: null },
+      data: { activeTenantId },
+    });
+  }
+
   async revokeSession(sessionId: string): Promise<void> {
-    // Global IAM table (omits FORCE RLS per AGENTS.md)
     await this.tenantPrisma.userSession.updateMany({
       where: { sessionId, revokedAt: null },
       data: { revokedAt: new Date() },
     });
+  }
+
+  async revokeSessionFamily(
+    userId: string,
+    _familyId?: string,
+  ): Promise<void> {
+    // UserSession schema has no familyId column; revoke all active sessions for the user.
+    await this.tenantPrisma.userSession.updateMany({
+      where: { userId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+  }
+
+  async saveEphemeralEntry(
+    key: string,
+    value: string,
+    ttlSeconds: number,
+  ): Promise<void> {
+    const leasedUntil = new Date(Date.now() + ttlSeconds * 1000);
+    await this.tenantPrisma.schedulerLease.upsert({
+      where: { jobKey: key.slice(0, 128) },
+      create: {
+        jobKey: key.slice(0, 128),
+        holderId: value.slice(0, 128),
+        leasedUntil,
+      },
+      update: {
+        holderId: value.slice(0, 128),
+        leasedUntil,
+      },
+    });
+  }
+
+  async consumeEphemeralEntry(key: string): Promise<string | null> {
+    const jobKey = key.slice(0, 128);
+    const row = await this.tenantPrisma.schedulerLease.findUnique({
+      where: { jobKey },
+    });
+    if (!row) {
+      return null;
+    }
+    await this.tenantPrisma.schedulerLease.deleteMany({ where: { jobKey } });
+    if (row.leasedUntil.getTime() <= Date.now()) {
+      return null;
+    }
+    return row.holderId;
+  }
+
+  private mapRoleGrant(row: PrismaRoleGrantRow): RoleGrantRecord {
+    return {
+      grantId: row.grantId,
+      tenantId: row.tenantId,
+      roleId: row.roleId,
+      effect: row.effect,
+      permissionTarget: row.permissionTarget,
+      scopeTier: row.scopeTier,
+      conditionsJson:
+        row.conditionsJson !== null &&
+        typeof row.conditionsJson === 'object' &&
+        !Array.isArray(row.conditionsJson)
+          ? (row.conditionsJson as Record<string, unknown>)
+          : null,
+      version: row.version,
+    };
+  }
+
+  private parseBreakGlassRow(
+    row: PrismaSchedulerLeaseRow,
+  ): BreakGlassLeaseRecord | null {
+    const parts = row.jobKey.split(':');
+    if (parts.length < 3) {
+      return null;
+    }
+    const tenantId = parts[1];
+    const leaseId = parts.slice(2).join(':');
+    const isPending = row.holderId.startsWith('PENDING:');
+    return {
+      leaseId,
+      tenantId,
+      requesterUserId: isPending ? row.holderId.slice(8) : '',
+      approverUserId: isPending ? null : row.holderId,
+      reason: '',
+      ttlMinutes: 60,
+      grantedScopes: [],
+      status: isPending ? 'PENDING_APPROVAL' : 'APPROVED',
+      expiresAt: row.leasedUntil,
+      createdAt: row.updatedAt,
+    };
   }
 }

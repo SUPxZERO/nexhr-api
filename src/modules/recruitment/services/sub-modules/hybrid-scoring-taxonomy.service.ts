@@ -55,6 +55,7 @@ export interface HybridEvaluationInput {
   educationTier?: EducationTier;
   cvEmbedding?: number[];
   jobEmbedding?: number[];
+  skillAliases?: Record<string, string[]>;
 }
 
 export interface HybridScoreBreakdown {
@@ -95,6 +96,34 @@ export const OFFLINE_MINILM_CONFIG: OfflineMiniLmConfig = {
   marginalCostUsd: 0,
 };
 
+export const DEFAULT_BILINGUAL_SKILL_ALIASES: Record<string, string[]> = {
+  'cambodia labor law': ['cambodian labour law', 'ច្បាប់ការងារកម្ពុជា', 'ច្បាប់ការងារ'],
+  nssf: ['បេឡាជាតិសន្តិសុខសង្គម', 'ប.ស.ស'],
+  'gdt tax on salary': ['tax on salary', 'ពន្ធលើប្រាក់បៀវត្ស', 'អគ្គនាយកដ្ឋានពន្ធដារ'],
+  'prakas 443': ['seniority indemnity', 'ប្រាក់បំណាច់អតីតភាពការងារ', 'ប្រកាស ៤៤៣'],
+  excel: ['microsoft excel', 'xlsx', 'តារាង excel'],
+  'khmer unicode': ['យូនីកូដខ្មែរ'],
+  payroll: ['payroll processing', 'គណនាប្រាក់បៀវត្ស'],
+  hris: ['hrms', 'ប្រព័ន្ធគ្រប់គ្រងធនធានមនុស្ស'],
+  'workshop supervision': ['workshop supervisor', 'គ្រប់គ្រងរោងជាង', 'ប្រធានរោងជាង'],
+  'safety compliance': ['ppe', 'ohs', 'សុវត្ថិភាពការងារ'],
+  'shift scheduling': ['roster', 'រៀបចំវេនការងារ'],
+  'preventive maintenance': ['ការថែទាំបង្ការ'],
+  'quality control': ['qa/qc', 'ត្រួតពិនិត្យគុណភាព'],
+  inventory: ['stock control', 'គ្រប់គ្រងស្តុក'],
+  cnc: ['machining', 'ម៉ាស៊ីន cnc'],
+  khmer: ['ភាសាខ្មែរ'],
+  typescript: ['ts'],
+  nestjs: ['nest.js'],
+  postgresql: ['postgres', 'pgvector', 'postgis'],
+  'next.js': ['nextjs', 'app router'],
+  prisma: ['prisma orm'],
+  redis: ['bullmq'],
+  docker: ['docker compose'],
+  playwright: ['e2e testing'],
+  'row-level security': ['rls', 'multi-tenant'],
+};
+
 const EDUCATION_RANK: Record<EducationTier, number> = {
   HIGH_SCHOOL: 1,
   ASSOCIATE: 2,
@@ -109,13 +138,33 @@ const DEFAULT_RECENCY: RecencyMultipliers = {
   older: 0.8,
 };
 
+const VALID_TOKEN_PATTERN = /[a-z0-9\u1780-\u17ff+#]+/i;
+
+const KM_WORD_SEGMENTER: Intl.Segmenter | null =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter('km', { granularity: 'word' })
+    : null;
+
 function clampScore(value: number): number {
   return Number(Math.max(0, Math.min(100, value)).toFixed(4));
 }
 
 function tokenize(text: string): string[] {
-  return text
-    .toLowerCase()
+  const normalized = text.toLowerCase();
+  if (KM_WORD_SEGMENTER) {
+    const tokens: string[] = [];
+    for (const part of KM_WORD_SEGMENTER.segment(normalized)) {
+      if (part.isWordLike || VALID_TOKEN_PATTERN.test(part.segment)) {
+        const trimmed = part.segment.trim();
+        if (trimmed.length > 0 && VALID_TOKEN_PATTERN.test(trimmed)) {
+          tokens.push(trimmed);
+        }
+      }
+    }
+    return tokens;
+  }
+
+  return normalized
     .split(/[^a-z0-9\u1780-\u17ff+#]+/i)
     .filter((token) => token.length > 0);
 }
@@ -170,7 +219,11 @@ export class HybridScoringTaxonomyService {
     return root;
   }
 
-  matchSkillsWithTrie(text: string, requiredSkills: string[]): SkillMatchResult {
+  matchSkillsWithTrie(
+    text: string,
+    requiredSkills: string[],
+    customAliases?: Record<string, string[]>,
+  ): SkillMatchResult {
     const uniqueRequired = Array.from(
       new Set(requiredSkills.map((s) => s.trim().toLowerCase()).filter(Boolean)),
     );
@@ -178,7 +231,30 @@ export class HybridScoringTaxonomyService {
       return { matchedSkills: [], matchCount: 0, coverageRatio: 1 };
     }
 
-    const root = this.buildAhoCorasickTrie(uniqueRequired);
+    const aliasToCanonical = new Map<string, string>();
+    const triePatterns: string[] = [];
+
+    for (const canonical of uniqueRequired) {
+      aliasToCanonical.set(canonical, canonical);
+      triePatterns.push(canonical);
+
+      const defaultAliases = DEFAULT_BILINGUAL_SKILL_ALIASES[canonical] ?? [];
+      const extraAliases =
+        customAliases?.[canonical] ??
+        customAliases?.[
+          Object.keys(customAliases ?? {}).find((k) => k.trim().toLowerCase() === canonical) ?? ''
+        ] ??
+        [];
+
+      for (const alias of [...defaultAliases, ...extraAliases]) {
+        const normalizedAlias = alias.trim().toLowerCase();
+        if (!normalizedAlias) continue;
+        aliasToCanonical.set(normalizedAlias, canonical);
+        triePatterns.push(normalizedAlias);
+      }
+    }
+
+    const root = this.buildAhoCorasickTrie(triePatterns);
     const haystack = text.toLowerCase();
     const matched = new Set<string>();
 
@@ -189,7 +265,10 @@ export class HybridScoringTaxonomyService {
       }
       node = node.children.get(ch) ?? root;
       for (const out of node.outputs) {
-        matched.add(out);
+        const canonical = aliasToCanonical.get(out);
+        if (canonical) {
+          matched.add(canonical);
+        }
       }
     }
 
@@ -221,7 +300,7 @@ export class HybridScoringTaxonomyService {
     const avgDl = Math.max(1, params.avgDocLength);
     const normFactor = 1 - params.b + params.b * (docLen / avgDl);
 
-    // Fixed single-doc IDF baseline (ln(1 + 1) ≈ 0.6931) scaled by query length for 0-100 stability
+    // Fixed single-doc IDF baseline (ln(2) ≈ 0.6931) scaled by query length for 0-100 stability
     const baseIdf = Math.log(2);
     let rawSum = 0;
 
@@ -314,7 +393,11 @@ export class HybridScoringTaxonomyService {
 
   evaluateCandidate(input: HybridEvaluationInput): HybridEvaluationResult {
     const startedAt = Date.now();
-    const skillMatch = this.matchSkillsWithTrie(input.cvText, input.requiredSkills);
+    const skillMatch = this.matchSkillsWithTrie(
+      input.cvText,
+      input.requiredSkills,
+      input.skillAliases,
+    );
 
     const knockoutList = (input.rubric.knockoutSkills ?? [])
       .map((s) => s.trim().toLowerCase())
@@ -369,9 +452,9 @@ export class HybridScoringTaxonomyService {
     const rankTier = this.assignRankTier(compositeScore, knockoutPassed);
 
     const explainLines = [
-      `Aho-Corasick matched ${skillMatch.matchCount}/${input.requiredSkills.length} required skills.`,
+      `Aho-Corasick (EN/KM) matched ${skillMatch.matchCount}/${input.requiredSkills.length} required skills.`,
       `Deterministic S_det=${detScore} (recency=${recencyMultiplier}x, education=${candidateEdu}).`,
-      `BM25+ (k1=${BM25_PLUS_DEFAULTS.k1}, b=${BM25_PLUS_DEFAULTS.b}, delta=${BM25_PLUS_DEFAULTS.delta})=${bm25Score}.`,
+      `BM25+ (k1=${BM25_PLUS_DEFAULTS.k1}, b=${BM25_PLUS_DEFAULTS.b}, delta=${BM25_PLUS_DEFAULTS.delta}, Intl.Segmenter('km'))=${bm25Score}.`,
       `Offline INT8 MiniLM-L12-v2 (384-dim, allowRemoteModels=false) semantic=${semanticScore}.`,
       knockoutPassed
         ? `Knockout filter passed -> Composite=${compositeScore} -> Tier ${rankTier}.`

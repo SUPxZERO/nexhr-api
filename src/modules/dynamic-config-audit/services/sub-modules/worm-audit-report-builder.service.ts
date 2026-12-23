@@ -4,12 +4,15 @@ import {
   type AllowedReportEntity,
   type AppendWormAuditEntryInput,
   type IDynamicConfigRepository,
+  type ListWormAuditLogsQuery,
+  type PaginatedWormAuditLogsResult,
   type ReadOnlyReportQueryInput,
   type ReadOnlyReportQueryResult,
   type WormAuditEntryRecord,
 } from '../../data-access/interfaces/dynamic-config.repository.interface';
 
 const MAX_REPORT_LIMIT = 500;
+const GENESIS_HASH = '0'.repeat(64);
 
 const ALLOWED_REPORT_FIELDS: Record<AllowedReportEntity, ReadonlySet<string>> = {
   employees: new Set([
@@ -111,8 +114,9 @@ const ALLOWED_REPORT_FIELDS: Record<AllowedReportEntity, ReadonlySet<string>> = 
 
 export interface ChainVerificationResult {
   valid: boolean;
-  checkedCount: number;
-  brokenAtAuditId: string | null;
+  entryCount: number;
+  headHash: string | null;
+  brokenAtId: string | null;
 }
 
 @Injectable()
@@ -121,6 +125,23 @@ export class WormAuditReportBuilderService {
     @Inject(DYNAMIC_CONFIG_REPOSITORY)
     private readonly repository: IDynamicConfigRepository,
   ) {}
+
+  listAuditLogs(
+    query: ListWormAuditLogsQuery,
+  ): Promise<PaginatedWormAuditLogsResult> {
+    return this.repository.listWormAuditLogs({
+      ...query,
+      page: Math.max(1, query.page),
+      limit: Math.min(Math.max(1, query.limit), MAX_REPORT_LIMIT),
+    });
+  }
+
+  async verifyTenantWormChain(
+    tenantId: string,
+  ): Promise<ChainVerificationResult> {
+    const entries = await this.repository.listAllWormAuditLogsForVerify(tenantId);
+    return this.verifyChainLinks(entries);
+  }
 
   async appendAuditEntry(
     input: AppendWormAuditEntryInput,
@@ -135,20 +156,44 @@ export class WormAuditReportBuilderService {
   }
 
   verifyChainLinks(entries: WormAuditEntryRecord[]): ChainVerificationResult {
+    if (entries.length === 0) {
+      return {
+        valid: true,
+        entryCount: 0,
+        headHash: GENESIS_HASH,
+        brokenAtId: null,
+      };
+    }
+
+    const firstPrev = entries[0].prevHash.trim();
+    if (entries[0].tenantSeq === '1' && firstPrev !== GENESIS_HASH) {
+      return {
+        valid: false,
+        entryCount: entries.length,
+        headHash: null,
+        brokenAtId: entries[0].auditId,
+      };
+    }
+
     for (let i = 1; i < entries.length; i += 1) {
-      if (entries[i].prevHash !== entries[i - 1].rowHash) {
+      const prevRowHash = entries[i - 1].rowHash.trim();
+      const currentPrevHash = entries[i].prevHash.trim();
+      if (!prevRowHash || currentPrevHash !== prevRowHash) {
         return {
           valid: false,
-          checkedCount: i + 1,
-          brokenAtAuditId: entries[i].auditId,
+          entryCount: entries.length,
+          headHash: prevRowHash || null,
+          brokenAtId: entries[i].auditId,
         };
       }
     }
 
+    const headHash = entries[entries.length - 1].rowHash.trim();
     return {
       valid: true,
-      checkedCount: entries.length,
-      brokenAtAuditId: null,
+      entryCount: entries.length,
+      headHash,
+      brokenAtId: null,
     };
   }
 

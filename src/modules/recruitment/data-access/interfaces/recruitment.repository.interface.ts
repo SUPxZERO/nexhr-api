@@ -31,6 +31,24 @@ export interface JobWithRubricRecord {
   updatedAt: Date;
 }
 
+export interface CreateJobInput {
+  departmentId: string;
+  snapshotId: string;
+  jobTitle: string;
+  requiredSkills: string[];
+  rubricWeights: RubricWeightsRecord;
+  headcount: number;
+  status?: RecruitmentJobStatus;
+}
+
+export interface UpdateJobInput {
+  jobTitle?: string;
+  requiredSkills?: string[];
+  rubricWeights?: RubricWeightsRecord;
+  headcount?: number;
+  status?: RecruitmentJobStatus;
+}
+
 export interface CandidateParsedCvInput {
   tenantId: string;
   jobId: string;
@@ -59,6 +77,10 @@ export interface SavedCandidateRecord {
   stage: string;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface CandidateWithPiiRecord extends SavedCandidateRecord {
+  candidatePiiEnc: string;
 }
 
 export interface SemanticCandidateMatch {
@@ -91,8 +113,48 @@ export interface EvaluationTraceRecord {
   executedAt: Date;
 }
 
+export interface WormAuditInput {
+  tenantId: string;
+  actorUserId: string;
+  snapshotId?: string | null;
+  action: string;
+  entityType: string;
+  entityId?: string | null;
+  summaryEn?: string | null;
+  summaryKh?: string | null;
+  beforeAfterJson: Record<string, unknown>;
+}
+
+export interface ChannelEntryRecord {
+  sourceChannel: string;
+  stage: string;
+}
+
 export interface IRecruitmentRepository {
+  listJobs(tenantId: string, status?: RecruitmentJobStatus): Promise<JobWithRubricRecord[]>;
+
+  createJob(input: CreateJobInput, tenantId: string): Promise<JobWithRubricRecord>;
+
+  updateJob(
+    jobId: string,
+    input: UpdateJobInput,
+    tenantId: string,
+  ): Promise<JobWithRubricRecord | null>;
+
   findJobWithRubric(jobId: string, tenantId?: string): Promise<JobWithRubricRecord | null>;
+
+  listCandidatesByJob(jobId: string, tenantId: string): Promise<CandidateWithPiiRecord[]>;
+
+  findCandidateById(
+    applicationId: string,
+    tenantId: string,
+  ): Promise<CandidateWithPiiRecord | null>;
+
+  updateCandidateStage(
+    applicationId: string,
+    toStage: string,
+    tenantId: string,
+  ): Promise<SavedCandidateRecord | null>;
 
   saveCandidateAndParsedCv(
     input: CandidateParsedCvInput,
@@ -116,4 +178,8 @@ export interface IRecruitmentRepository {
     trace: EvaluationTraceInput,
     tenantId?: string,
   ): Promise<EvaluationTraceRecord>;
+
+  appendWormAuditLog(entry: WormAuditInput, tenantId: string): Promise<void>;
+
+  listChannelEntries(tenantId: string, jobId?: string): Promise<ChannelEntryRecord[]>;
 }

@@ -19,6 +19,7 @@ logs/
 npm-debug.log*
 pnpm-debug.log*
 tmp/
+.local-r2/
 
 # OS & editor
 .DS_Store

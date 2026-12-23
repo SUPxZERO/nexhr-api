@@ -1,0 +1,300 @@
+import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { promises as fs } from 'node:fs';
+import * as path from 'node:path';
+
+export interface PutObjectResult {
+  readonly key: string;
+  readonly storage: 'r2' | 'local-fallback';
+  readonly size: number;
+  readonly contentType: string;
+}
+
+export interface GetObjectRangeResult {
+  readonly data: Buffer;
+  readonly contentRange?: string;
+  readonly totalLength: number;
+}
+
+interface ParsedByteRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+function sanitizeObjectKey(rawKey: string): string {
+  if (typeof rawKey !== 'string') {
+    throw new Error('Object key must be a string.');
+  }
+  if (rawKey.includes('\0')) {
+    throw new Error('Invalid object key: null byte detected.');
+  }
+
+  const normalized = rawKey.replace(/\\/g, '/').trim();
+  if (!normalized || normalized.startsWith('/')) {
+    throw new Error('Invalid object key: must be a non-empty relative path.');
+  }
+
+  const segments = normalized.split('/');
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..') {
+      throw new Error(`Invalid object key segment: "${segment}".`);
+    }
+    if (/^[a-zA-Z]:$/.test(segment)) {
+      throw new Error('Invalid object key: drive prefix is not allowed.');
+    }
+  }
+
+  return segments.join('/');
+}
+
+function parseByteRange(rangeHeader: string, totalLength: number): ParsedByteRange {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!match) {
+    throw new Error(`Invalid Range header: "${rangeHeader}".`);
+  }
+
+  const [, startStr, endStr] = match;
+  if (totalLength === 0) {
+    return { start: 0, end: -1 };
+  }
+
+  if (startStr === '' && endStr !== '') {
+    const suffixLength = Number.parseInt(endStr, 10);
+    if (!Number.isFinite(suffixLength) || suffixLength <= 0) {
+      throw new Error(`Invalid suffix Range header: "${rangeHeader}".`);
+    }
+    const start = Math.max(0, totalLength - suffixLength);
+    return { start, end: totalLength - 1 };
+  }
+
+  const start = startStr === '' ? 0 : Number.parseInt(startStr, 10);
+  const end =
+    endStr === ''
+      ? totalLength - 1
+      : Math.min(totalLength - 1, Number.parseInt(endStr, 10));
+
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalLength) {
+    throw new Error(`Range not satisfiable: "${rangeHeader}" for length ${totalLength}.`);
+  }
+
+  return { start, end };
+}
+
+/**
+ * Cloudflare R2 (S3-compatible) object storage adapter.
+ *
+ * Uses AWS SDK v3 configured for R2 compatibility:
+ * - `region: 'auto'`
+ * - `requestChecksumCalculation: 'WHEN_REQUIRED'`
+ * - `responseChecksumValidation: 'WHEN_REQUIRED'`
+ *
+ * Falls back cleanly to `.local-r2/` on local disk when `R2_ENDPOINT` or
+ * `R2_ACCESS_KEY_ID` are unset during local development/testing.
+ */
+@Injectable()
+export class R2StorageService implements OnModuleDestroy {
+  private readonly logger = new Logger(R2StorageService.name);
+  private readonly client: S3Client | null;
+  private readonly bucket: string;
+  private readonly localRootDir: string;
+  private readonly useLocalFallback: boolean;
+
+  constructor() {
+    const endpoint = process.env.R2_ENDPOINT?.trim();
+    const accessKeyId = process.env.R2_ACCESS_KEY_ID?.trim();
+    const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY?.trim();
+    this.bucket = process.env.R2_BUCKET?.trim() || 'nexhr-storage';
+    this.localRootDir = path.resolve(
+      process.env.LOCAL_R2_DIR?.trim() || path.join(process.cwd(), '.local-r2'),
+    );
+
+    if (endpoint && accessKeyId && secretAccessKey) {
+      this.client = new S3Client({
+        region: 'auto',
+        endpoint,
+        credentials: {
+          accessKeyId,
+          secretAccessKey,
+        },
+        requestChecksumCalculation: 'WHEN_REQUIRED',
+        responseChecksumValidation: 'WHEN_REQUIRED',
+      });
+      this.useLocalFallback = false;
+    } else {
+      this.client = null;
+      this.useLocalFallback = true;
+      this.logger.warn(
+        `R2 credentials unset; using local fallback storage at ${this.localRootDir}`,
+      );
+    }
+  }
+
+  onModuleDestroy(): void {
+    this.client?.destroy();
+  }
+
+  isLocalFallback(): boolean {
+    return this.useLocalFallback;
+  }
+
+  private resolveLocalPath(safeKey: string): string {
+    const target = path.resolve(this.localRootDir, safeKey);
+    const rootWithSep = this.localRootDir.endsWith(path.sep)
+      ? this.localRootDir
+      : `${this.localRootDir}${path.sep}`;
+
+    if (!target.startsWith(rootWithSep)) {
+      throw new Error(`Object key escapes local storage root: "${safeKey}".`);
+    }
+    return target;
+  }
+
+  async putObject(
+    key: string,
+    buffer: Buffer,
+    contentType: string,
+  ): Promise<PutObjectResult> {
+    const safeKey = sanitizeObjectKey(key);
+
+    if (this.useLocalFallback || !this.client) {
+      const targetPath = this.resolveLocalPath(safeKey);
+      await fs.mkdir(path.dirname(targetPath), { recursive: true });
+      await fs.writeFile(targetPath, buffer);
+      return {
+        key: safeKey,
+        storage: 'local-fallback',
+        size: buffer.byteLength,
+        contentType,
+      };
+    }
+
+    await this.client.send(
+      new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: safeKey,
+        Body: buffer,
+        ContentType: contentType,
+      }),
+    );
+
+    return {
+      key: safeKey,
+      storage: 'r2',
+      size: buffer.byteLength,
+      contentType,
+    };
+  }
+
+  async getObject(key: string): Promise<Buffer> {
+    const safeKey = sanitizeObjectKey(key);
+
+    if (this.useLocalFallback || !this.client) {
+      const targetPath = this.resolveLocalPath(safeKey);
+      return fs.readFile(targetPath);
+    }
+
+    const result = await this.client.send(
+      new GetObjectCommand({
+        Bucket: this.bucket,
+        Key: safeKey,
+      }),
+    );
+
+    if (!result.Body) {
+      throw new Error(`R2 object body missing for key: "${safeKey}".`);
+    }
+    const bytes = await result.Body.transformToByteArray();
+    return Buffer.from(bytes);
+  }
+
+  async getObjectRange(key: string, range: string): Promise<GetObjectRangeResult> {
+    const safeKey = sanitizeObjectKey(key);
+
+    if (this.useLocalFallback || !this.client) {
+      const targetPath = this.resolveLocalPath(safeKey);
+      const full = await fs.readFile(targetPath);
+      const { start, end } = parseByteRange(range, full.byteLength);
+      if (end < start) {
+        return {
+          data: Buffer.alloc(0),
+          contentRange: `bytes */${full.byteLength}`,
+          totalLength: full.byteLength,
+        };
+      }
+      const slice = full.subarray(start, end + 1);
+      return {
+        data: Buffer.from(slice),
+        contentRange: `bytes ${start}-${end}/${full.byteLength}`,
+        totalLength: full.byteLength,
+      };
+    }
+
+    const result = await this.client.send(
+      new GetObjectCommand({
+        Bucket: this.bucket,
+        Key: safeKey,
+        Range: range,
+      }),
+    );
+
+    if (!result.Body) {
+      throw new Error(`R2 object body missing for ranged key: "${safeKey}".`);
+    }
+    const bytes = await result.Body.transformToByteArray();
+    const contentRange = result.ContentRange;
+    const totalFromRange = contentRange?.split('/')[1];
+    const parsedTotal =
+      totalFromRange && totalFromRange !== '*'
+        ? Number.parseInt(totalFromRange, 10)
+        : (result.ContentLength ?? bytes.byteLength);
+
+    return {
+      data: Buffer.from(bytes),
+      contentRange,
+      totalLength: Number.isFinite(parsedTotal) ? parsedTotal : bytes.byteLength,
+    };
+  }
+
+  async deleteObject(key: string): Promise<void> {
+    const safeKey = sanitizeObjectKey(key);
+
+    if (this.useLocalFallback || !this.client) {
+      const targetPath = this.resolveLocalPath(safeKey);
+      await fs.rm(targetPath, { force: true });
+      return;
+    }
+
+    await this.client.send(
+      new DeleteObjectCommand({
+        Bucket: this.bucket,
+        Key: safeKey,
+      }),
+    );
+  }
+
+  async getPresignedDownloadUrl(key: string, ttlSeconds = 300): Promise<string> {
+    const safeKey = sanitizeObjectKey(key);
+    const boundedTtl = Math.max(1, Math.min(3600, Math.floor(ttlSeconds)));
+
+    if (this.useLocalFallback || !this.client) {
+      const expiresAt = Math.floor(Date.now() / 1000) + boundedTtl;
+      const encodedKey = safeKey
+        .split('/')
+        .map((segment) => encodeURIComponent(segment))
+        .join('/');
+      return `local-r2://${encodedKey}?expires=${expiresAt}`;
+    }
+
+    const command = new GetObjectCommand({
+      Bucket: this.bucket,
+      Key: safeKey,
+    });
+    return getSignedUrl(this.client, command, { expiresIn: boundedTtl });
+  }
+}

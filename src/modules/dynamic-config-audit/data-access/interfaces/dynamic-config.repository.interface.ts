@@ -33,6 +33,17 @@ export type ChangeRequestStatusValue =
 
 export type StageModeValue = 'SEQ' | 'PAR_ALL' | 'PAR_ANY';
 
+export type ApprovalDecisionValue =
+  | 'PENDING'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'ESCALATED'
+  | 'CANCELLED'
+  | 'REVISION_REQUESTED'
+  | 'EXPIRED'
+  | 'INVALIDATED'
+  | 'EDITED_AND_APPROVED';
+
 export interface CustomFieldValidationRules {
   required?: boolean;
   min?: number;
@@ -54,6 +65,16 @@ export interface SaveCustomFieldDefinitionInput {
   version?: number;
 }
 
+export interface UpdateCustomFieldDefinitionInput {
+  tenantId: string;
+  fieldDefId: string;
+  labelEn?: string;
+  labelKh?: string;
+  dataType?: CustomFieldDataType;
+  validationJson?: CustomFieldValidationRules | null;
+  sensitivity?: SensitivityTier;
+}
+
 export interface CustomFieldDefinitionRecord {
   fieldDefId: string;
   tenantId: string;
@@ -66,6 +87,30 @@ export interface CustomFieldDefinitionRecord {
   sensitivity: SensitivityTier;
   version: number;
   createdAt: Date;
+}
+
+export interface ApprovalStageInput {
+  stageOrder: number;
+  mode: StageModeValue;
+  quorum: number;
+  approverType: string;
+  approverRef: string;
+  slaHours?: number;
+  escalateToRef?: string | null;
+  allowInlineEdit?: boolean;
+}
+
+export interface UpsertWorkflowPolicyInput {
+  tenantId: string;
+  actionKey: string;
+  requireApproval: boolean;
+  allowTelegramTap?: boolean;
+  requireStepUpMfa?: boolean;
+  conditionsJson?: Record<string, unknown> | null;
+  priority?: number;
+  validFrom?: Date;
+  validTo?: Date | null;
+  stages: ApprovalStageInput[];
 }
 
 export interface ApprovalStageRecord {
@@ -111,6 +156,78 @@ export interface WorkflowDagRecord {
   policy: ApprovalPolicyRecord;
   stages: ApprovalStageRecord[];
   activeDelegations: ApprovalDelegationRecord[];
+}
+
+export interface ApprovalWorkflowInstanceRecord {
+  workflowId: string;
+  tenantId: string;
+  snapshotId: string | null;
+  changeRequestId: string | null;
+  requesterId: string;
+  approverId: string | null;
+  delegatedFromId: string | null;
+  targetEntityType: string;
+  targetEntityId: string;
+  targetVersion: number;
+  payloadHash: string;
+  currentStage: number;
+  totalStages: number;
+  stepsSnapshot: Record<string, unknown> | null;
+  decision: ApprovalDecisionValue;
+  dueAt: Date | null;
+  escalateAt: Date | null;
+  decidedAt: Date | null;
+  comment: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface CreateWorkflowInstanceInput {
+  tenantId: string;
+  snapshotId?: string | null;
+  changeRequestId?: string | null;
+  requesterId: string;
+  targetEntityType: string;
+  targetEntityId: string;
+  targetVersion: number;
+  payloadHash: string;
+  totalStages: number;
+  stepsSnapshot?: Record<string, unknown> | null;
+  dueAt?: Date | null;
+  escalateAt?: Date | null;
+}
+
+export interface ApprovalActionLogRecord {
+  actionLogId: string;
+  tenantId: string;
+  workflowId: string;
+  stageOrder: number;
+  actorUserId: string;
+  onBehalfOfId: string | null;
+  decision: ApprovalDecisionValue;
+  channel: string;
+  comment: string | null;
+  wormAuditId: string | null;
+  decidedAt: Date;
+}
+
+export interface RecordWorkflowDecisionInput {
+  tenantId: string;
+  workflowId: string;
+  stageOrder: number;
+  actorUserId: string;
+  onBehalfOfId?: string | null;
+  nextDecision: ApprovalDecisionValue;
+  actionDecision: ApprovalDecisionValue;
+  nextStage: number;
+  channel?: string;
+  comment?: string | null;
+  wormAuditId?: string | null;
+}
+
+export interface RecordWorkflowDecisionResult {
+  instance: ApprovalWorkflowInstanceRecord;
+  actionLog: ApprovalActionLogRecord;
 }
 
 export interface SaveSnapshotAndDiffInput {
@@ -216,6 +333,22 @@ export interface WormAuditEntryRecord {
   createdAt: Date;
 }
 
+export interface ListWormAuditLogsQuery {
+  tenantId: string;
+  entityType?: string;
+  action?: string;
+  actorUserId?: string;
+  page: number;
+  limit: number;
+}
+
+export interface PaginatedWormAuditLogsResult {
+  items: WormAuditEntryRecord[];
+  total: number;
+  page: number;
+  limit: number;
+}
+
 export type AllowedReportEntity =
   | 'employees'
   | 'attendance_punches'
@@ -245,8 +378,22 @@ export interface ReadOnlyReportQueryResult {
 }
 
 export interface IDynamicConfigRepository {
+  listCustomFieldDefinitions(
+    tenantId: string,
+    entityType?: string,
+  ): Promise<CustomFieldDefinitionRecord[]>;
+
+  findCustomFieldDefinitionById(
+    tenantId: string,
+    fieldDefId: string,
+  ): Promise<CustomFieldDefinitionRecord | null>;
+
   saveCustomFieldDefinition(
     input: SaveCustomFieldDefinitionInput,
+  ): Promise<CustomFieldDefinitionRecord>;
+
+  updateCustomFieldDefinition(
+    input: UpdateCustomFieldDefinitionInput,
   ): Promise<CustomFieldDefinitionRecord>;
 
   findWorkflowDag(
@@ -254,9 +401,54 @@ export interface IDynamicConfigRepository {
     tenantId?: string,
   ): Promise<WorkflowDagRecord | null>;
 
+  upsertWorkflowPolicy(
+    input: UpsertWorkflowPolicyInput,
+  ): Promise<WorkflowDagRecord>;
+
+  listPendingApprovals(
+    tenantId: string,
+  ): Promise<ApprovalWorkflowInstanceRecord[]>;
+
+  findWorkflowInstanceById(
+    tenantId: string,
+    workflowId: string,
+  ): Promise<ApprovalWorkflowInstanceRecord | null>;
+
+  createWorkflowInstance(
+    input: CreateWorkflowInstanceInput,
+  ): Promise<ApprovalWorkflowInstanceRecord>;
+
+  countStageApprovals(
+    tenantId: string,
+    workflowId: string,
+    stageOrder: number,
+  ): Promise<number>;
+
+  recordWorkflowDecision(
+    input: RecordWorkflowDecisionInput,
+  ): Promise<RecordWorkflowDecisionResult>;
+
+  listSnapshots(
+    tenantId: string,
+    moduleKey?: RuleModuleKeyValue,
+  ): Promise<RuleSnapshotRecord[]>;
+
+  findSnapshotById(
+    tenantId: string,
+    snapshotId: string,
+  ): Promise<RuleSnapshotRecord | null>;
+
   saveSnapshotAndDiff(
     input: SaveSnapshotAndDiffInput,
   ): Promise<SaveSnapshotAndDiffResult>;
+
+  listWormAuditLogs(
+    query: ListWormAuditLogsQuery,
+  ): Promise<PaginatedWormAuditLogsResult>;
+
+  listAllWormAuditLogsForVerify(
+    tenantId: string,
+  ): Promise<WormAuditEntryRecord[]>;
 
   appendWormAuditEntry(
     input: AppendWormAuditEntryInput,

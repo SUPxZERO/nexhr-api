@@ -1,24 +1,43 @@
+# syntax=docker/dockerfile:1
 # NEXHR API — Multi-stage Production Dockerfile (Railway 1-Image / 3-Process)
-# Targets: node dist/main.js | node dist/worker.main.js | node dist/tcp-relay.main.js
-# Includes Typst CLI + fontconfig + fonts-noto-core (Noto Sans Khmer / Battambang) for payslip PDFs (Loophole #4).
+# Targets: node dist/main.js | node dist/worker.main.js | node dist/device-gateway.main.js (or dist/tcp-relay.main.js)
+# Includes Typst CLI + fontconfig + fonts-noto-core (Noto Sans Khmer) + Battambang TTF for Khmer payslip PDFs.
 
 FROM node:22-bookworm-slim AS base
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
-RUN apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN corepack enable && corepack prepare pnpm@latest --activate
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates
+RUN corepack enable && corepack prepare pnpm@9 --activate
 WORKDIR /app
 
-FROM base AS deps
-COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml* ./
+# Build dependencies (includes devDeps + native build toolchain for argon2 if needed)
+FROM base AS build-deps
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update -y && apt-get install -y --no-install-recommends python3 make g++
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml* ./
 COPY prisma ./prisma
-RUN pnpm install --frozen-lockfile || pnpm install
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile
 
-FROM deps AS build
+FROM build-deps AS build
 COPY tsconfig.json tsconfig.build.json nest-cli.json ./
 COPY src ./src
 COPY scripts ./scripts
 RUN pnpm prisma generate && pnpm run build
+
+# Production-only dependencies (compiled argon2 native binary + generated Prisma client)
+FROM base AS prod-deps
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update -y && apt-get install -y --no-install-recommends python3 make g++
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml* ./
+COPY prisma ./prisma
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile --prod \
+    && pnpm rebuild argon2
 
 FROM node:22-bookworm-slim AS runner
 ENV NODE_ENV=production
@@ -27,15 +46,21 @@ ENV TYPST_FONT_PATH=/usr/share/fonts
 ARG TYPST_VERSION=0.13.1
 WORKDIR /app
 
-# Install runtime OpenSSL, Typst PDF engine dependencies, and Khmer/Latin Noto fonts
-RUN apt-get update -y && apt-get install -y --no-install-recommends \
+# Install runtime OpenSSL, Typst PDF engine, Noto Sans Khmer, and Battambang TTF
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update -y && apt-get install -y --no-install-recommends \
       openssl \
       ca-certificates \
       curl \
       xz-utils \
       fontconfig \
       fonts-noto-core \
-    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /usr/share/fonts/truetype/battambang \
+    && curl -fsSL "https://github.com/google/fonts/raw/main/ofl/battambang/Battambang-Regular.ttf" \
+         -o /usr/share/fonts/truetype/battambang/Battambang-Regular.ttf \
+    && curl -fsSL "https://github.com/google/fonts/raw/main/ofl/battambang/Battambang-Bold.ttf" \
+         -o /usr/share/fonts/truetype/battambang/Battambang-Bold.ttf \
     && ARCH="$(dpkg --print-architecture)" \
     && case "$ARCH" in \
          amd64) TYPST_TARGET="x86_64-unknown-linux-musl" ;; \
@@ -49,13 +74,12 @@ RUN apt-get update -y && apt-get install -y --no-install-recommends \
     && rm -rf /tmp/typst.tar.xz "/tmp/typst-${TYPST_TARGET}" \
     && fc-cache -fv
 
-COPY --from=deps /app/node_modules ./node_modules
-COPY --from=build /app/dist ./dist
-COPY --from=build /app/prisma ./prisma
-COPY --from=build /app/package.json ./package.json
+COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
+COPY --from=build --chown=node:node /app/dist ./dist
+COPY --from=build --chown=node:node /app/prisma ./prisma
+COPY --from=build --chown=node:node /app/package.json ./package.json
 
 # Non-root runtime user
-RUN chown -R node:node /app
 USER node
 
 EXPOSE 4000 7788

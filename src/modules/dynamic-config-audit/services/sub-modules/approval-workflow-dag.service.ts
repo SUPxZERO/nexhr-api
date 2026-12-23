@@ -1,8 +1,19 @@
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { KnowledgePrepService } from '../../../../core/knowledge-prep/knowledge-prep.service';
 import {
   DYNAMIC_CONFIG_REPOSITORY,
+  type ApprovalDecisionValue,
   type ApprovalStageRecord,
+  type ApprovalWorkflowInstanceRecord,
+  type CreateWorkflowInstanceInput,
   type IDynamicConfigRepository,
+  type RecordWorkflowDecisionResult,
+  type UpsertWorkflowPolicyInput,
   type WorkflowDagRecord,
 } from '../../data-access/interfaces/dynamic-config.repository.interface';
 
@@ -28,6 +39,16 @@ export interface EvaluateStageTransitionInput {
   approvalsInStage?: number;
 }
 
+export interface DecideApprovalInput {
+  tenantId: string;
+  workflowId: string;
+  actorUserId: string;
+  decision: 'APPROVE' | 'REJECT' | 'CANCEL' | 'ESCALATE';
+  actualTargetVersion: number;
+  comment?: string | null;
+  channel?: string;
+}
+
 export interface StageTransitionResult {
   allowed: boolean;
   nextState: UnifiedWorkflowState;
@@ -37,11 +58,27 @@ export interface StageTransitionResult {
   actedOnBehalfOfId: string | null;
 }
 
+export interface DecideApprovalResult {
+  transition: StageTransitionResult;
+  persisted: RecordWorkflowDecisionResult;
+}
+
+const DECISION_TO_ENUM: Record<
+  'APPROVE' | 'REJECT' | 'CANCEL' | 'ESCALATE',
+  ApprovalDecisionValue
+> = {
+  APPROVE: 'APPROVED',
+  REJECT: 'REJECTED',
+  CANCEL: 'CANCELLED',
+  ESCALATE: 'ESCALATED',
+};
+
 @Injectable()
 export class ApprovalWorkflowDagService {
   constructor(
     @Inject(DYNAMIC_CONFIG_REPOSITORY)
     private readonly repository: IDynamicConfigRepository,
+    private readonly knowledgePrep: KnowledgePrepService,
   ) {}
 
   async resolveWorkflowDag(
@@ -55,6 +92,40 @@ export class ApprovalWorkflowDagService {
 
     this.assertAcyclicStageOrder(dag.stages);
     return dag;
+  }
+
+  async upsertWorkflowPolicy(
+    input: UpsertWorkflowPolicyInput,
+  ): Promise<WorkflowDagRecord> {
+    if (input.stages.length === 0) {
+      throw new BadRequestException(
+        'Workflow policy must define at least one approval stage.',
+      );
+    }
+
+    const seen = new Set<number>();
+    for (const stage of input.stages) {
+      if (seen.has(stage.stageOrder)) {
+        throw new BadRequestException(
+          `Duplicate stageOrder ${stage.stageOrder} in workflow policy.`,
+        );
+      }
+      seen.add(stage.stageOrder);
+    }
+
+    return this.repository.upsertWorkflowPolicy(input);
+  }
+
+  listPendingApprovals(
+    tenantId: string,
+  ): Promise<ApprovalWorkflowInstanceRecord[]> {
+    return this.repository.listPendingApprovals(tenantId);
+  }
+
+  createWorkflowInstance(
+    input: CreateWorkflowInstanceInput,
+  ): Promise<ApprovalWorkflowInstanceRecord> {
+    return this.repository.createWorkflowInstance(input);
   }
 
   async evaluateStageTransition(
@@ -176,6 +247,101 @@ export class ApprovalWorkflowDagService {
       reason: `Advanced to stage ${nextStage.stageOrder}.`,
       actedOnBehalfOfId,
     };
+  }
+
+  async decideApproval(
+    input: DecideApprovalInput,
+  ): Promise<DecideApprovalResult> {
+    const instance = await this.repository.findWorkflowInstanceById(
+      input.tenantId,
+      input.workflowId,
+    );
+    if (!instance) {
+      throw new NotFoundException(
+        `Approval workflow instance "${input.workflowId}" not found.`,
+      );
+    }
+
+    if (instance.decision !== 'PENDING' && instance.decision !== 'ESCALATED') {
+      throw new BadRequestException(
+        `Workflow "${input.workflowId}" is already in terminal state "${instance.decision}".`,
+      );
+    }
+
+    const actionKey =
+      typeof instance.stepsSnapshot?.actionKey === 'string'
+        ? instance.stepsSnapshot.actionKey
+        : instance.targetEntityType;
+
+    const existingApprovals = await this.repository.countStageApprovals(
+      input.tenantId,
+      instance.workflowId,
+      instance.currentStage,
+    );
+
+    const transition = await this.evaluateStageTransition({
+      actionKey,
+      tenantId: input.tenantId,
+      requesterId: instance.requesterId,
+      actorUserId: input.actorUserId,
+      currentStageOrder: instance.currentStage,
+      currentState: instance.decision as UnifiedWorkflowState,
+      decision: input.decision,
+      expectedTargetVersion: instance.targetVersion,
+      actualTargetVersion: input.actualTargetVersion,
+      approvalsInStage: existingApprovals,
+    });
+
+    if (!transition.allowed && transition.nextState !== 'INVALIDATED') {
+      throw new BadRequestException(transition.reason);
+    }
+
+    const wormRecord = await this.knowledgePrep.appendWormRecord({
+      tenantId: input.tenantId,
+      moduleKey: 'APPROVAL_ROUTING',
+      snapshotId: instance.snapshotId ?? instance.workflowId,
+      action: `APPROVAL_${transition.nextState}`,
+      actorId: input.actorUserId,
+      beforeState: {
+        workflowId: instance.workflowId,
+        decision: instance.decision,
+        currentStage: instance.currentStage,
+        targetVersion: instance.targetVersion,
+      },
+      afterState: {
+        workflowId: instance.workflowId,
+        decision: transition.nextState,
+        nextStageOrder: transition.nextStageOrder,
+        actualTargetVersion: input.actualTargetVersion,
+        reason: transition.reason,
+      },
+    });
+
+    const nextDecision: ApprovalDecisionValue =
+      transition.nextState === 'INVALIDATED'
+        ? 'INVALIDATED'
+        : transition.nextState === 'PENDING'
+          ? 'PENDING'
+          : (transition.nextState as ApprovalDecisionValue);
+
+    const persisted = await this.repository.recordWorkflowDecision({
+      tenantId: input.tenantId,
+      workflowId: instance.workflowId,
+      stageOrder: instance.currentStage,
+      actorUserId: input.actorUserId,
+      onBehalfOfId: transition.actedOnBehalfOfId,
+      nextDecision,
+      actionDecision:
+        transition.nextState === 'INVALIDATED'
+          ? 'INVALIDATED'
+          : DECISION_TO_ENUM[input.decision],
+      nextStage: transition.nextStageOrder ?? instance.currentStage,
+      channel: input.channel ?? 'WEB',
+      comment: input.comment ?? transition.reason,
+      wormAuditId: wormRecord.entryId,
+    });
+
+    return { transition, persisted };
   }
 
   private assertAcyclicStageOrder(stages: ApprovalStageRecord[]): void {

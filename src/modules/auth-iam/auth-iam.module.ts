@@ -1,5 +1,6 @@
-import { Module } from '@nestjs/common';
+import { Global, Module } from '@nestjs/common';
 import { AuthIamController } from './api/auth-iam.controller';
+import { RbacController } from './api/rbac.controller';
 import { AUTH_RBAC_REPOSITORY } from './data-access/interfaces/auth-rbac.repository.interface';
 import { PrismaAuthRbacRepository } from './data-access/prisma/prisma-auth-rbac.repository';
 import { AuthIamService } from './services/auth-iam.service';
@@ -8,8 +9,9 @@ import { DynamicRbacEngineService } from './services/sub-modules/dynamic-rbac-en
 import { LeanNestAuthRtrService } from './services/sub-modules/lean-nest-auth-rtr.service';
 import { WebAuthnPasskeyService } from './services/sub-modules/webauthn-passkey.service';
 
+@Global()
 @Module({
-  controllers: [AuthIamController],
+  controllers: [AuthIamController, RbacController],
   providers: [
     AuthIamService,
     LeanNestAuthRtrService,

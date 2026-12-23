@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   HttpCode,
   HttpStatus,
@@ -11,19 +12,46 @@ import {
 } from '@nestjs/common';
 import {
   ApiBody,
+  ApiCreatedResponse,
+  ApiNoContentResponse,
   ApiOkResponse,
   ApiOperation,
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import type {
+  AuthenticationResponseJSON,
+  RegistrationResponseJSON,
+} from '@simplewebauthn/server';
+import {
+  CurrentUser,
+  Public,
+  type AuthenticatedUser,
+} from '../../../common/decorators';
 import { AuthIamService } from '../services/auth-iam.service';
+import { LeanNestAuthRtrService } from '../services/sub-modules/lean-nest-auth-rtr.service';
 import {
   AuthMeUserResponseDto,
   AuthSessionResponseDto,
   AuthStatusResponseDto,
   LoginRequestDto,
-  LogoutResponseDto,
+  OkResponseDto,
+  SwitchTenantRequestDto,
+  TelegramResetConfirmDto,
+  TelegramResetRequestDto,
+  TotpSetupResponseDto,
+  TotpVerifyRequestDto,
+  TotpVerifyResponseDto,
+  WebAuthnEmailRequestDto,
+  WebAuthnVerifyResponseDto,
   loginRequestSchema,
+  switchTenantSchema,
+  telegramResetConfirmSchema,
+  telegramResetRequestSchema,
+  totpVerifySchema,
+  webAuthnLoginOptionsSchema,
+  webAuthnLoginVerifySchema,
+  webAuthnRegisterVerifySchema,
 } from './dto/auth-iam.dto';
 
 const ACCESS_COOKIE_NAME = 'nexhr_access';
@@ -55,8 +83,12 @@ interface AuthResponseLike {
 @ApiTags('auth-iam')
 @Controller('auth')
 export class AuthIamController {
-  constructor(private readonly authIamService: AuthIamService) {}
+  constructor(
+    private readonly authIamService: AuthIamService,
+    private readonly leanAuthRtr: LeanNestAuthRtrService,
+  ) {}
 
+  @Public()
   @Get('status')
   @ApiOperation({ summary: 'Return Auth & IAM module status and policies' })
   @ApiOkResponse({ type: AuthStatusResponseDto })
@@ -64,12 +96,15 @@ export class AuthIamController {
     return this.authIamService.getModuleStatus();
   }
 
+  @Public()
   @Post('login')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Authenticate with email/password and set session cookies' })
+  @ApiOperation({
+    summary: 'Authenticate with email/password (and optional TOTP) and set cookies',
+  })
   @ApiBody({ type: LoginRequestDto })
   @ApiOkResponse({ type: AuthSessionResponseDto })
-  @ApiUnauthorizedResponse({ description: 'Invalid email or password' })
+  @ApiUnauthorizedResponse({ description: 'Invalid credentials or TOTP code' })
   async login(
     @Body() body: unknown,
     @Req() req: AuthRequestLike,
@@ -84,60 +119,271 @@ export class AuthIamController {
       parsed.data.email,
       parsed.data.password,
       this.extractMeta(req),
+      parsed.data.totpCode,
     );
 
-    this.setAuthCookies(res, session.accessToken, session.refreshToken, session.csrfToken);
+    this.setAuthCookies(
+      res,
+      session.accessToken,
+      session.refreshToken,
+      session.csrfToken,
+    );
     return {
       user: session.user,
       csrfToken: session.csrfToken,
+      memberships: session.memberships,
     };
   }
 
+  @Public()
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Rotate session tokens using the refresh cookie' })
+  @ApiOperation({ summary: 'Rotate session tokens using CSRF check and RTR' })
   @ApiOkResponse({ type: AuthSessionResponseDto })
-  @ApiUnauthorizedResponse({ description: 'Invalid or expired refresh token' })
+  @ApiUnauthorizedResponse({ description: 'Invalid, expired, or reused token' })
   async refresh(
     @Req() req: AuthRequestLike,
     @Res({ passthrough: true }) res: AuthResponseLike,
   ): Promise<AuthSessionResponseDto> {
+    const csrfCookie = req.cookies?.[CSRF_COOKIE_NAME];
+    const csrfHeaderRaw = req.headers?.['x-csrf-token'];
+    const csrfHeader =
+      typeof csrfHeaderRaw === 'string' ? csrfHeaderRaw : undefined;
+
+    if (
+      !csrfCookie ||
+      !csrfHeader ||
+      !this.leanAuthRtr.safeEqualString(csrfHeader, csrfCookie)
+    ) {
+      throw new ForbiddenException('Invalid or missing CSRF token.');
+    }
+
     const refreshToken = req.cookies?.[REFRESH_COOKIE_NAME];
     const session = await this.authIamService.refresh(
       refreshToken,
       this.extractMeta(req),
     );
 
-    this.setAuthCookies(res, session.accessToken, session.refreshToken, session.csrfToken);
+    this.setAuthCookies(
+      res,
+      session.accessToken,
+      session.refreshToken,
+      session.csrfToken,
+    );
     return {
       user: session.user,
       csrfToken: session.csrfToken,
+      memberships: session.memberships,
     };
   }
 
   @Post('logout')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Revoke active session and clear authentication cookies' })
-  @ApiOkResponse({ type: LogoutResponseDto })
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({
+    summary: 'Revoke active session and clear authentication cookies',
+  })
+  @ApiNoContentResponse({ description: 'Logged out successfully' })
   async logout(
     @Req() req: AuthRequestLike,
     @Res({ passthrough: true }) res: AuthResponseLike,
-  ): Promise<LogoutResponseDto> {
+  ): Promise<void> {
     const token =
       req.cookies?.[REFRESH_COOKIE_NAME] ?? req.cookies?.[ACCESS_COOKIE_NAME];
-    const sessionId = this.authIamService.extractSessionIdFromToken(token);
+    const sessionId = await this.authIamService.extractSessionIdFromToken(token);
     await this.authIamService.logout(sessionId);
     this.clearAuthCookies(res);
-    return { ok: true };
   }
 
   @Get('me')
-  @ApiOperation({ summary: 'Return current authenticated user from access cookie' })
+  @ApiOperation({
+    summary: 'Return current authenticated user and tenant memberships',
+  })
   @ApiOkResponse({ type: AuthMeUserResponseDto })
   @ApiUnauthorizedResponse({ description: 'Authentication required' })
-  async getMe(@Req() req: AuthRequestLike): Promise<AuthMeUserResponseDto> {
+  async getMe(
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: AuthRequestLike,
+  ): Promise<AuthMeUserResponseDto> {
+    if (user?.userId) {
+      return this.authIamService.getMeByUserId(user.userId, user.tokenVersion);
+    }
     const accessToken = req.cookies?.[ACCESS_COOKIE_NAME];
     return this.authIamService.getMe(accessToken);
+  }
+
+  @Post('switch-tenant')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Switch active tenant after verifying active membership',
+  })
+  @ApiBody({ type: SwitchTenantRequestDto })
+  @ApiOkResponse({ type: AuthSessionResponseDto })
+  async switchTenant(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: unknown,
+    @Req() req: AuthRequestLike,
+    @Res({ passthrough: true }) res: AuthResponseLike,
+  ): Promise<AuthSessionResponseDto> {
+    const parsed = switchTenantSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException('Invalid tenant switch payload.');
+    }
+
+    const session = await this.authIamService.switchTenant(
+      user.userId,
+      user.sessionId,
+      parsed.data.tenantId,
+      this.extractMeta(req),
+    );
+
+    this.setAuthCookies(
+      res,
+      session.accessToken,
+      session.refreshToken,
+      session.csrfToken,
+    );
+    return {
+      user: session.user,
+      csrfToken: session.csrfToken,
+      memberships: session.memberships,
+    };
+  }
+
+  // --- WebAuthn Passkeys ---
+
+  @Post('webauthn/register/options')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Generate WebAuthn registration options' })
+  @ApiOkResponse({ description: 'PublicKeyCredentialCreationOptionsJSON' })
+  async webAuthnRegisterOptions(@CurrentUser() user: AuthenticatedUser) {
+    return this.authIamService.createWebAuthnRegistrationOptions(user.userId);
+  }
+
+  @Post('webauthn/register/verify')
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({ summary: 'Verify WebAuthn registration attestation' })
+  @ApiCreatedResponse({ type: WebAuthnVerifyResponseDto })
+  async webAuthnRegisterVerify(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: unknown,
+  ): Promise<WebAuthnVerifyResponseDto> {
+    const parsed = webAuthnRegisterVerifySchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException('Invalid WebAuthn registration payload.');
+    }
+    return this.authIamService.verifyWebAuthnRegistration(
+      user.userId,
+      parsed.data.response as unknown as RegistrationResponseJSON,
+    );
+  }
+
+  @Public()
+  @Post('webauthn/login/options')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Generate WebAuthn authentication options' })
+  @ApiBody({ type: WebAuthnEmailRequestDto })
+  @ApiOkResponse({ description: 'PublicKeyCredentialRequestOptionsJSON' })
+  async webAuthnLoginOptions(@Body() body: unknown) {
+    const parsed = webAuthnLoginOptionsSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException('Invalid email payload.');
+    }
+    return this.authIamService.createWebAuthnLoginOptions(parsed.data.email);
+  }
+
+  @Public()
+  @Post('webauthn/login/verify')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Verify WebAuthn passkey assertion and start session' })
+  @ApiOkResponse({ type: AuthSessionResponseDto })
+  async webAuthnLoginVerify(
+    @Body() body: unknown,
+    @Req() req: AuthRequestLike,
+    @Res({ passthrough: true }) res: AuthResponseLike,
+  ): Promise<AuthSessionResponseDto> {
+    const parsed = webAuthnLoginVerifySchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException('Invalid WebAuthn login payload.');
+    }
+
+    const session = await this.authIamService.verifyWebAuthnLogin(
+      parsed.data.email,
+      parsed.data.response as unknown as AuthenticationResponseJSON,
+      this.extractMeta(req),
+    );
+    this.setAuthCookies(
+      res,
+      session.accessToken,
+      session.refreshToken,
+      session.csrfToken,
+    );
+    return {
+      user: session.user,
+      csrfToken: session.csrfToken,
+      memberships: session.memberships,
+    };
+  }
+
+  // --- TOTP MFA ---
+
+  @Post('totp/setup')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Generate and store encrypted TOTP secret' })
+  @ApiOkResponse({ type: TotpSetupResponseDto })
+  async totpSetup(
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<TotpSetupResponseDto> {
+    return this.authIamService.setupTotp(user.userId);
+  }
+
+  @Post('totp/verify')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Verify TOTP code and enable MFA' })
+  @ApiBody({ type: TotpVerifyRequestDto })
+  @ApiOkResponse({ type: TotpVerifyResponseDto })
+  async totpVerify(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: unknown,
+  ): Promise<TotpVerifyResponseDto> {
+    const parsed = totpVerifySchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException('Invalid TOTP code payload.');
+    }
+    return this.authIamService.verifyAndEnableTotp(user.userId, parsed.data.code);
+  }
+
+  // --- Telegram Password Reset ---
+
+  @Public()
+  @Post('password-reset/telegram/request')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Request password reset OTP via linked Telegram' })
+  @ApiBody({ type: TelegramResetRequestDto })
+  @ApiOkResponse({ type: OkResponseDto })
+  async telegramResetRequest(@Body() body: unknown): Promise<OkResponseDto> {
+    const parsed = telegramResetRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException('Invalid reset request payload.');
+    }
+    return this.authIamService.requestTelegramPasswordReset(parsed.data.email);
+  }
+
+  @Public()
+  @Post('password-reset/telegram/confirm')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Confirm Telegram OTP and reset password' })
+  @ApiBody({ type: TelegramResetConfirmDto })
+  @ApiOkResponse({ type: OkResponseDto })
+  async telegramResetConfirm(@Body() body: unknown): Promise<OkResponseDto> {
+    const parsed = telegramResetConfirmSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException('Invalid reset confirmation payload.');
+    }
+    return this.authIamService.confirmTelegramPasswordReset(
+      parsed.data.email,
+      parsed.data.otp,
+      parsed.data.newPassword,
+    );
   }
 
   private extractMeta(req: AuthRequestLike): {
@@ -151,8 +397,11 @@ export class AuthIamController {
     };
   }
 
-  private getBaseCookieOptions(): Pick<CookieOptions, 'secure' | 'sameSite' | 'domain'> {
-    const domain = process.env.COOKIE_DOMAIN || undefined;
+  private getBaseCookieOptions(): Pick<
+    CookieOptions,
+    'secure' | 'sameSite' | 'domain'
+  > {
+    const domain = process.env.COOKIE_DOMAIN?.trim() || undefined;
     return {
       secure: process.env.NODE_ENV === 'production',
       sameSite: 'lax',

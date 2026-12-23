@@ -2,6 +2,9 @@ import { Injectable } from '@nestjs/common';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import {
   CandidateParsedCvInput,
+  CandidateWithPiiRecord,
+  ChannelEntryRecord,
+  CreateJobInput,
   EvaluationTraceInput,
   EvaluationTraceRecord,
   IRecruitmentRepository,
@@ -11,6 +14,8 @@ import {
   RubricWeightsRecord,
   SavedCandidateRecord,
   SemanticCandidateMatch,
+  UpdateJobInput,
+  WormAuditInput,
 } from '../interfaces/recruitment.repository.interface';
 
 interface PrismaJobRow {
@@ -31,6 +36,7 @@ interface PrismaCandidateRow {
   applicationId: string;
   tenantId: string;
   jobId: string;
+  candidatePiiEnc: string;
   sourceChannel: string;
   cvObjectKey: string;
   detScore: { toNumber?: () => number } | number | string | null;
@@ -65,9 +71,43 @@ interface SemanticRawRow {
 
 interface RecruitmentTxClient {
   jobRequisition: {
-    findFirst: (args: { where: { jobId: string } }) => Promise<PrismaJobRow | null>;
+    findMany: (args: {
+      where: { tenantId: string; status?: RecruitmentJobStatus };
+      orderBy: { createdAt: 'desc' };
+    }) => Promise<PrismaJobRow[]>;
+    findFirst: (args: { where: { jobId: string; tenantId?: string } }) => Promise<PrismaJobRow | null>;
+    create: (args: {
+      data: {
+        tenantId: string;
+        departmentId: string;
+        snapshotId: string;
+        jobTitle: string;
+        requiredSkills: string[];
+        rubricWeights: RubricWeightsRecord;
+        headcount: number;
+        status: RecruitmentJobStatus;
+      };
+    }) => Promise<PrismaJobRow>;
+    update: (args: {
+      where: { jobId: string };
+      data: Partial<{
+        jobTitle: string;
+        requiredSkills: string[];
+        rubricWeights: RubricWeightsRecord;
+        headcount: number;
+        status: RecruitmentJobStatus;
+      }>;
+    }) => Promise<PrismaJobRow>;
   };
   candidateApplication: {
+    findMany: (args: {
+      where: { tenantId: string; jobId?: string };
+      orderBy?: Array<{ compositeScore: 'desc' } | { createdAt: 'desc' }>;
+      select?: { sourceChannel: true; stage: true };
+    }) => Promise<PrismaCandidateRow[]>;
+    findFirst: (args: {
+      where: { applicationId: string; tenantId: string };
+    }) => Promise<PrismaCandidateRow | null>;
     create: (args: {
       data: {
         tenantId: string;
@@ -82,6 +122,10 @@ interface RecruitmentTxClient {
         rankTier: RecruitmentRankTier;
         stage: string;
       };
+    }) => Promise<PrismaCandidateRow>;
+    update: (args: {
+      where: { applicationId: string };
+      data: { stage: string };
     }) => Promise<PrismaCandidateRow>;
   };
   ruleExecutionTrace: {
@@ -102,6 +146,22 @@ interface RecruitmentTxClient {
         explainJson: Record<string, unknown>;
       };
     }) => Promise<PrismaTraceRow>;
+  };
+  wormAuditLog: {
+    create: (args: {
+      data: {
+        tenantId: string;
+        actorUserId: string;
+        actorKind: 'HUMAN';
+        snapshotId?: string | null;
+        action: string;
+        entityType: string;
+        entityId?: string | null;
+        summaryEn?: string | null;
+        summaryKh?: string | null;
+        beforeAfterJson: Record<string, unknown>;
+      };
+    }) => Promise<unknown>;
   };
   $executeRaw: (query: TemplateStringsArray, ...values: unknown[]) => Promise<number>;
   $queryRaw: <T = unknown>(query: TemplateStringsArray, ...values: unknown[]) => Promise<T>;
@@ -177,9 +237,115 @@ function toJobStatus(value: string): RecruitmentJobStatus {
   return 'OPEN';
 }
 
+function mapJobRow(row: PrismaJobRow): JobWithRubricRecord {
+  return {
+    jobId: row.jobId,
+    tenantId: row.tenantId,
+    departmentId: row.departmentId,
+    snapshotId: row.snapshotId,
+    jobTitle: row.jobTitle,
+    requiredSkills: row.requiredSkills,
+    rubricWeights: toRubricWeights(row.rubricWeights),
+    headcount: row.headcount,
+    status: toJobStatus(row.status),
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function mapCandidateRow(row: PrismaCandidateRow): SavedCandidateRecord {
+  return {
+    applicationId: row.applicationId,
+    tenantId: row.tenantId,
+    jobId: row.jobId,
+    sourceChannel: row.sourceChannel,
+    cvObjectKey: row.cvObjectKey,
+    detScore: toNullableNumber(row.detScore),
+    bm25Score: toNullableNumber(row.bm25Score),
+    semanticScore: toNullableNumber(row.semanticScore),
+    compositeScore: toNullableNumber(row.compositeScore),
+    rankTier: toRankTier(row.rankTier),
+    stage: row.stage,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function mapCandidateWithPiiRow(row: PrismaCandidateRow): CandidateWithPiiRecord {
+  return {
+    ...mapCandidateRow(row),
+    candidatePiiEnc: row.candidatePiiEnc,
+  };
+}
+
 @Injectable()
 export class PrismaRecruitmentRepository implements IRecruitmentRepository {
   constructor(private readonly tenantPrisma: TenantPrismaService) {}
+
+  async listJobs(tenantId: string, status?: RecruitmentJobStatus): Promise<JobWithRubricRecord[]> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const rows = await tx.jobRequisition.findMany({
+        where: status ? { tenantId, status } : { tenantId },
+        orderBy: { createdAt: 'desc' },
+      });
+      return rows.map(mapJobRow);
+    }, tenantId);
+  }
+
+  async createJob(input: CreateJobInput, tenantId: string): Promise<JobWithRubricRecord> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const row = await tx.jobRequisition.create({
+        data: {
+          tenantId,
+          departmentId: input.departmentId,
+          snapshotId: input.snapshotId,
+          jobTitle: input.jobTitle,
+          requiredSkills: input.requiredSkills,
+          rubricWeights: input.rubricWeights,
+          headcount: input.headcount,
+          status: input.status ?? 'OPEN',
+        },
+      });
+      return mapJobRow(row);
+    }, tenantId);
+  }
+
+  async updateJob(
+    jobId: string,
+    input: UpdateJobInput,
+    tenantId: string,
+  ): Promise<JobWithRubricRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const existing = await tx.jobRequisition.findFirst({
+        where: { jobId, tenantId },
+      });
+      if (!existing) {
+        return null;
+      }
+
+      const data: Partial<{
+        jobTitle: string;
+        requiredSkills: string[];
+        rubricWeights: RubricWeightsRecord;
+        headcount: number;
+        status: RecruitmentJobStatus;
+      }> = {};
+      if (input.jobTitle !== undefined) data.jobTitle = input.jobTitle;
+      if (input.requiredSkills !== undefined) data.requiredSkills = input.requiredSkills;
+      if (input.rubricWeights !== undefined) data.rubricWeights = input.rubricWeights;
+      if (input.headcount !== undefined) data.headcount = input.headcount;
+      if (input.status !== undefined) data.status = input.status;
+
+      const updated = await tx.jobRequisition.update({
+        where: { jobId },
+        data,
+      });
+      return mapJobRow(updated);
+    }, tenantId);
+  }
 
   async findJobWithRubric(
     jobId: string,
@@ -188,26 +354,55 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       const row = await tx.jobRequisition.findFirst({
-        where: { jobId },
+        where: tenantId ? { jobId, tenantId } : { jobId },
       });
+      return row ? mapJobRow(row) : null;
+    }, tenantId);
+  }
 
-      if (!row) {
+  async listCandidatesByJob(jobId: string, tenantId: string): Promise<CandidateWithPiiRecord[]> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const rows = await tx.candidateApplication.findMany({
+        where: { tenantId, jobId },
+        orderBy: [{ compositeScore: 'desc' }, { createdAt: 'desc' }],
+      });
+      return rows.map(mapCandidateWithPiiRow);
+    }, tenantId);
+  }
+
+  async findCandidateById(
+    applicationId: string,
+    tenantId: string,
+  ): Promise<CandidateWithPiiRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const row = await tx.candidateApplication.findFirst({
+        where: { applicationId, tenantId },
+      });
+      return row ? mapCandidateWithPiiRow(row) : null;
+    }, tenantId);
+  }
+
+  async updateCandidateStage(
+    applicationId: string,
+    toStage: string,
+    tenantId: string,
+  ): Promise<SavedCandidateRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const existing = await tx.candidateApplication.findFirst({
+        where: { applicationId, tenantId },
+      });
+      if (!existing) {
         return null;
       }
 
-      return {
-        jobId: row.jobId,
-        tenantId: row.tenantId,
-        departmentId: row.departmentId,
-        snapshotId: row.snapshotId,
-        jobTitle: row.jobTitle,
-        requiredSkills: row.requiredSkills,
-        rubricWeights: toRubricWeights(row.rubricWeights),
-        headcount: row.headcount,
-        status: toJobStatus(row.status),
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      };
+      const updated = await tx.candidateApplication.update({
+        where: { applicationId },
+        data: { stage: toStage },
+      });
+      return mapCandidateRow(updated);
     }, tenantId);
   }
 
@@ -232,22 +427,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
           stage: input.stage ?? 'APPLIED',
         },
       });
-
-      return {
-        applicationId: row.applicationId,
-        tenantId: row.tenantId,
-        jobId: row.jobId,
-        sourceChannel: row.sourceChannel,
-        cvObjectKey: row.cvObjectKey,
-        detScore: toNullableNumber(row.detScore),
-        bm25Score: toNullableNumber(row.bm25Score),
-        semanticScore: toNullableNumber(row.semanticScore),
-        compositeScore: toNullableNumber(row.compositeScore),
-        rankTier: toRankTier(row.rankTier),
-        stage: row.stage,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      };
+      return mapCandidateRow(row);
     }, tenantId ?? input.tenantId);
   }
 
@@ -346,5 +526,39 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         executedAt: created.executedAt,
       };
     }, tenantId ?? trace.tenantId);
+  }
+
+  async appendWormAuditLog(entry: WormAuditInput, tenantId: string): Promise<void> {
+    await this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      await tx.wormAuditLog.create({
+        data: {
+          tenantId: entry.tenantId,
+          actorUserId: entry.actorUserId,
+          actorKind: 'HUMAN',
+          snapshotId: entry.snapshotId ?? null,
+          action: entry.action,
+          entityType: entry.entityType,
+          entityId: entry.entityId ?? null,
+          summaryEn: entry.summaryEn ?? null,
+          summaryKh: entry.summaryKh ?? null,
+          beforeAfterJson: entry.beforeAfterJson,
+        },
+      });
+    }, tenantId);
+  }
+
+  async listChannelEntries(tenantId: string, jobId?: string): Promise<ChannelEntryRecord[]> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const rows = await tx.candidateApplication.findMany({
+        where: jobId ? { tenantId, jobId } : { tenantId },
+        select: { sourceChannel: true, stage: true },
+      });
+      return rows.map((row) => ({
+        sourceChannel: row.sourceChannel,
+        stage: row.stage,
+      }));
+    }, tenantId);
   }
 }

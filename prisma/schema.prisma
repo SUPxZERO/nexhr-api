@@ -1119,7 +1119,7 @@ model IdempotencyRecord {
   @@map("idempotency_records")
 }
 
-/// Op Table 5: BiometricDevice (Tenant-scoped RLS) — HTTP ADMS (/iclock/cdata) & TCP :5005 device registry (D10)
+/// Op Table 5: BiometricDevice (Tenant-scoped RLS) — Timmy AiFace TM-AI06F dual WS/TCP device registry (D10)
 model BiometricDevice {
   deviceId        String            @id @default(dbgenerated("uuid_generate_v4()")) @map("device_id") @db.Uuid /// @sensitivity Basic
   tenantId        String            @map("tenant_id") @db.Uuid /// @sensitivity Basic
@@ -1167,7 +1167,7 @@ model BiometricDevice {
   @@map("biometric_devices")
 }
 
-/// Op Table 6: LeaveType (Tenant-scoped RLS) — Strictly separated from ShiftSchedule codes (ClickHR fix)
+/// Op Table 6: LeaveType (Tenant-scoped RLS) — Strictly separated from ShiftSchedule codes (NEXHR statutory safeguard)
 model LeaveType {
   leaveTypeId     String   @id @default(dbgenerated("uuid_generate_v4()")) @map("leave_type_id") @db.Uuid /// @sensitivity Basic
   tenantId        String   @map("tenant_id") @db.Uuid /// @sensitivity Basic

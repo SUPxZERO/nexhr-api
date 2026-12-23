@@ -1,16 +1,32 @@
-import { Inject, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
+import { createHash, randomUUID } from 'node:crypto';
+import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import {
   INTEGRATIONS_REPOSITORY,
   type BiometricDeviceRecord,
+  type BiometricRawLogRecord,
+  type CachedNbcRateRecord,
+  type CreateBiometricDeviceInput,
   type DeliveryAttemptRecord,
+  type DeviceCommandRecord,
   type IIntegrationsRepository,
   type LogDeliveryAttemptInput,
   type TelegramGroupConfigRecord,
+  type TelegramOutboxRecord,
+  type UpdateBiometricDeviceInput,
   type UpsertTelegramGroupConfigInput,
 } from '../data-access/interfaces/integrations.repository.interface';
 import {
   BLOCKED_FACTORY_WIPE_COMMANDS,
   BiometricProtocolAdapterService,
+  type BiometricTransportEndpoint,
   type CommandSafetyCheckResult,
   type TimmyFieldMapProfile,
 } from './sub-modules/biometric-protocol-adapter.service';
@@ -20,12 +36,32 @@ import {
 } from './sub-modules/resilience-egress-firewall.service';
 import {
   SmsEmailWebhookAdapterService,
-  type NbcRateFallbackResult,
+  type NbcRateResult,
 } from './sub-modules/sms-email-webhook-adapter.service';
 import { TelegramBotReportingService } from './sub-modules/telegram-bot-reporting.service';
 
+export interface MaskedTelegramGroupConfigRecord
+  extends TelegramGroupConfigRecord {
+  botTokenMasked: string;
+}
+
+export interface EmployeeOffboardedEvent {
+  tenantId: string;
+  employeeId: string;
+  terminationDate?: Date | string;
+  reason?: string;
+}
+
+export interface OffboardingDeviceQueueResult {
+  employeeId: string;
+  queuedCommands: number;
+  commands: DeviceCommandRecord[];
+}
+
 @Injectable()
 export class IntegrationsService {
+  private readonly logger = new Logger(IntegrationsService.name);
+
   constructor(
     @Inject(INTEGRATIONS_REPOSITORY)
     private readonly integrationsRepository: IIntegrationsRepository,
@@ -33,27 +69,113 @@ export class IntegrationsService {
     private readonly telegramReporting: TelegramBotReportingService,
     private readonly smsEmailWebhookAdapter: SmsEmailWebhookAdapterService,
     private readonly egressFirewall: ResilienceEgressFirewallService,
+    private readonly fieldEncryption: FieldEncryptionService,
   ) {}
 
   getModuleStatus(): {
     module: string;
-    transport: string;
+    supportedModels: readonly string[];
+    transports: readonly BiometricTransportEndpoint[];
     blockedCommands: readonly string[];
+    blockedInternalHosts: readonly string[];
     circuitBreakerWindowMs: number;
   } {
     return {
       module: 'integrations',
-      transport: 'TIMMY_AIFACE_WS_7788',
+      supportedModels: ['TM-AI06F', 'TM20'],
+      transports: this.biometricAdapter.getSupportedTransports(),
       blockedCommands: BLOCKED_FACTORY_WIPE_COMMANDS,
+      blockedInternalHosts: this.egressFirewall.getBlockedInternalHostnames(),
       circuitBreakerWindowMs:
         this.egressFirewall.getCircuitBreakerPolicy().windowMs,
     };
   }
 
+  listDevices(tenantId: string): Promise<BiometricDeviceRecord[]> {
+    return this.integrationsRepository.listDevices(tenantId);
+  }
+
+  createDevice(
+    tenantId: string,
+    input: CreateBiometricDeviceInput,
+  ): Promise<BiometricDeviceRecord> {
+    return this.integrationsRepository.createDevice(tenantId, input);
+  }
+
+  async updateDevice(
+    tenantId: string,
+    deviceId: string,
+    input: UpdateBiometricDeviceInput,
+  ): Promise<BiometricDeviceRecord> {
+    const updated = await this.integrationsRepository.updateDevice(
+      tenantId,
+      deviceId,
+      input,
+    );
+    if (!updated) {
+      throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+    return updated;
+  }
+
   findDeviceBySerial(
     serialNumber: string,
+    tenantId?: string,
   ): Promise<BiometricDeviceRecord | null> {
-    return this.integrationsRepository.findDeviceBySerial(serialNumber);
+    return this.integrationsRepository.findDeviceBySerial(
+      serialNumber,
+      tenantId,
+    );
+  }
+
+  async queueDeviceSyncCommand(
+    tenantId: string,
+    deviceId: string,
+    input: {
+      command: string;
+      payloadRefJson?: Record<string, unknown> | null;
+      dedupeKey?: string;
+    },
+  ): Promise<DeviceCommandRecord> {
+    const mappedCmd = this.biometricAdapter.resolveSafeDeviceCommandType(
+      input.command,
+    );
+    const device = await this.integrationsRepository.findDeviceById(
+      tenantId,
+      deviceId,
+    );
+    if (!device) {
+      throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+    const dedupeKey = this.toHexDedupeKey(
+      input.dedupeKey ??
+        `${tenantId}:${deviceId}:${mappedCmd}:${randomUUID()}`,
+    );
+    return this.integrationsRepository.queueDeviceCommand(tenantId, {
+      deviceId,
+      cmd: mappedCmd,
+      payloadRefJson: input.payloadRefJson ?? null,
+      dedupeKey,
+    });
+  }
+
+  async listDeviceRawLogs(
+    tenantId: string,
+    deviceId: string,
+    limit?: number,
+  ): Promise<BiometricRawLogRecord[]> {
+    const device = await this.integrationsRepository.findDeviceById(
+      tenantId,
+      deviceId,
+    );
+    if (!device) {
+      throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+    return this.integrationsRepository.listDeviceRawLogs(
+      tenantId,
+      deviceId,
+      limit,
+    );
   }
 
   getTimmyProfile(profileName?: string | null): TimmyFieldMapProfile {
@@ -64,10 +186,123 @@ export class IntegrationsService {
     return this.biometricAdapter.checkCommandSafety(command);
   }
 
-  upsertTelegramGroupConfig(
+  /**
+   * Event listener for employee offboarding: queues safe `deleteuser`
+   * commands for every active biometric device enrollment.
+   * Factory-wipe commands are strictly forbidden.
+   */
+  @OnEvent('core-hr.employee.offboarded')
+  async handleEmployeeOffboarded(
+    event: EmployeeOffboardedEvent,
+  ): Promise<OffboardingDeviceQueueResult> {
+    const enrollments =
+      await this.integrationsRepository.listActiveEnrollmentsForEmployee(
+        event.tenantId,
+        event.employeeId,
+      );
+
+    const safeCmd =
+      this.biometricAdapter.resolveSafeDeviceCommandType('deleteuser');
+    const commands: DeviceCommandRecord[] = [];
+
+    for (const enrollment of enrollments) {
+      const dedupeKey = this.toHexDedupeKey(
+        `offboard:${event.tenantId}:${event.employeeId}:${enrollment.deviceId}:${enrollment.enrollId}`,
+      );
+      const command = await this.integrationsRepository.queueDeviceCommand(
+        event.tenantId,
+        {
+          deviceId: enrollment.deviceId,
+          cmd: safeCmd,
+          enrollmentId: enrollment.enrollmentId,
+          payloadRefJson: {
+            cmd: 'deleteuser',
+            sn: enrollment.deviceSerialNumber,
+            enrollid: enrollment.enrollId,
+            backupnum: 12,
+            reason: event.reason ?? 'EMPLOYEE_OFFBOARDED',
+          },
+          dedupeKey,
+        },
+      );
+      commands.push(command);
+    }
+
+    this.logger.log(
+      `Queued ${commands.length} deleteuser command(s) for offboarded employee ${event.employeeId}`,
+    );
+
+    return {
+      employeeId: event.employeeId,
+      queuedCommands: commands.length,
+      commands,
+    };
+  }
+
+  async getTelegramGroupConfig(
+    tenantId: string,
+  ): Promise<MaskedTelegramGroupConfigRecord | null> {
+    const config =
+      await this.integrationsRepository.getTelegramGroupConfig(tenantId);
+    if (!config) {
+      return null;
+    }
+    return this.toMaskedTelegramConfig(config);
+  }
+
+  async upsertTelegramGroupConfig(
     input: UpsertTelegramGroupConfigInput,
-  ): Promise<TelegramGroupConfigRecord> {
-    return this.integrationsRepository.upsertTelegramGroupConfig(input);
+  ): Promise<MaskedTelegramGroupConfigRecord> {
+    const rawToken = input.botTokenEnc.trim();
+    if (!rawToken) {
+      throw new BadRequestException('botToken is required');
+    }
+    const encryptedToken = this.fieldEncryption.isEncrypted(rawToken)
+      ? rawToken
+      : this.fieldEncryption.encryptTelegramToken(rawToken);
+
+    const saved = await this.integrationsRepository.upsertTelegramGroupConfig({
+      ...input,
+      botTokenEnc: encryptedToken,
+    });
+    return this.toMaskedTelegramConfig(saved);
+  }
+
+  listTelegramOutbox(
+    tenantId: string,
+    limit?: number,
+  ): Promise<TelegramOutboxRecord[]> {
+    return this.integrationsRepository.listTelegramOutbox(tenantId, limit);
+  }
+
+  async queueTelegramTestMessage(
+    tenantId: string,
+    actorUserId: string | undefined,
+    chatIdOverride?: string | null,
+    message?: string,
+  ): Promise<DeliveryAttemptRecord> {
+    const config =
+      await this.integrationsRepository.getTelegramGroupConfig(tenantId);
+    const recipient = chatIdOverride?.trim() || config?.hrGroupChatId || null;
+    if (!recipient) {
+      throw new BadRequestException(
+        'No chatId provided and tenant Telegram hrGroupChatId is not configured',
+      );
+    }
+    const dedupeKey = `telegram-test:${tenantId}:${randomUUID()}`;
+    return this.integrationsRepository.logDeliveryAttempt({
+      tenantId,
+      channel: 'TELEGRAM',
+      recipient,
+      messageType: 'TEST_MESSAGE',
+      dedupeKey,
+      status: 'PENDING',
+      payload: {
+        text: message?.trim() || 'NEXHR Telegram integration test message',
+        triggeredBy: actorUserId ?? 'system',
+        queuedAt: new Date().toISOString(),
+      },
+    });
   }
 
   logDeliveryAttempt(
@@ -77,13 +312,32 @@ export class IntegrationsService {
   }
 
   async getEffectiveNbcRate(
+    tenantId: string,
     effectiveDate: string,
-  ): Promise<NbcRateFallbackResult> {
-    const cached =
-      await this.integrationsRepository.getCachedNbcRate(effectiveDate);
+  ): Promise<NbcRateResult> {
+    const cached = await this.integrationsRepository.getCachedNbcRate(
+      tenantId,
+      effectiveDate,
+    );
     return this.smsEmailWebhookAdapter.resolveEffectiveNbcRate(
       effectiveDate,
       cached,
+    );
+  }
+
+  upsertNbcRate(
+    tenantId: string,
+    effectiveDate: string,
+    usdToKhr: string | number,
+    source = 'MANUAL_PUBLISH',
+  ): Promise<CachedNbcRateRecord> {
+    const validatedRate =
+      this.smsEmailWebhookAdapter.validatePositiveRate(usdToKhr);
+    return this.integrationsRepository.upsertNbcRate(
+      tenantId,
+      effectiveDate,
+      validatedRate,
+      source,
     );
   }
 
@@ -96,5 +350,42 @@ export class IntegrationsService {
       chatId,
       migrateToChatId,
     );
+  }
+
+  private toMaskedTelegramConfig(config: {
+    configId: string;
+    tenantId: string;
+    botTokenEnc: string;
+    botUsername: string;
+    hrGroupChatId: string | null;
+    isEnabled: boolean;
+    updatedAt: Date;
+  }): MaskedTelegramGroupConfigRecord {
+    let plaintext = '';
+    try {
+      plaintext = this.fieldEncryption.decryptTelegramToken(config.botTokenEnc);
+    } catch {
+      plaintext = '';
+    }
+    return {
+      configId: config.configId,
+      tenantId: config.tenantId,
+      botUsername: config.botUsername,
+      hrGroupChatId: config.hrGroupChatId,
+      isEnabled: config.isEnabled,
+      updatedAt: config.updatedAt,
+      botTokenMasked: this.maskSecret(plaintext),
+    };
+  }
+
+  private maskSecret(value: string): string {
+    if (!value || value.length <= 8) {
+      return '****';
+    }
+    return `${value.slice(0, 4)}...${value.slice(-4)}`;
+  }
+
+  private toHexDedupeKey(seed: string): string {
+    return createHash('sha256').update(seed).digest('hex');
   }
 }

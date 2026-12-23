@@ -1,10 +1,18 @@
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import diff, { type Difference } from 'microdiff';
+import type { KnowledgeSnapshot } from '../../../../core/knowledge-prep/knowledge-prep.interfaces';
+import { KnowledgePrepService } from '../../../../core/knowledge-prep/knowledge-prep.service';
 import {
   DYNAMIC_CONFIG_REPOSITORY,
   type IDynamicConfigRepository,
   type RuleModuleKeyValue,
+  type RuleSnapshotRecord,
   type SaveSnapshotAndDiffResult,
 } from '../../data-access/interfaces/dynamic-config.repository.interface';
 
@@ -56,7 +64,15 @@ export class SandboxRollbackGovernanceService {
   constructor(
     @Inject(DYNAMIC_CONFIG_REPOSITORY)
     private readonly repository: IDynamicConfigRepository,
+    private readonly knowledgePrep: KnowledgePrepService,
   ) {}
+
+  listSnapshots(
+    tenantId: string,
+    moduleKey?: RuleModuleKeyValue,
+  ): Promise<RuleSnapshotRecord[]> {
+    return this.repository.listSnapshots(tenantId, moduleKey);
+  }
 
   computeDiff(
     before: Record<string, unknown>,
@@ -121,6 +137,45 @@ export class SandboxRollbackGovernanceService {
       frozenHash,
       persisted,
     };
+  }
+
+  async freezeSnapshotById(
+    tenantId: string,
+    snapshotId: string,
+    actorUserId: string,
+  ): Promise<KnowledgeSnapshot<Record<string, unknown>>> {
+    const source = await this.repository.findSnapshotById(tenantId, snapshotId);
+    if (!source) {
+      throw new NotFoundException(`Snapshot "${snapshotId}" not found.`);
+    }
+
+    const frozen = await this.knowledgePrep.freezeSnapshot<Record<string, unknown>>({
+      tenantId,
+      moduleKey: source.moduleKey,
+      payload: source.rulePayload,
+      validFrom: source.validFrom,
+      validTo: source.validTo,
+      createdBy: actorUserId,
+    });
+
+    await this.knowledgePrep.appendWormRecord({
+      tenantId,
+      moduleKey: source.moduleKey,
+      snapshotId: frozen.snapshotId,
+      action: 'SNAPSHOT_FROZEN',
+      actorId: actorUserId,
+      beforeState: {
+        sourceSnapshotId: source.snapshotId,
+        sourceStatus: source.status,
+      },
+      afterState: {
+        frozenSnapshotId: frozen.snapshotId,
+        frozenHash: frozen.frozenHash,
+        version: frozen.version,
+      },
+    });
+
+    return frozen;
   }
 
   async prepareRollbackSnapshot(

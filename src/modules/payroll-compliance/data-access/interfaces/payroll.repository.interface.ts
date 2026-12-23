@@ -18,6 +18,8 @@ export interface PayrollEmployeeFact {
   employeeCode: string;
   fullNameEn: string;
   fullNameKh: string;
+  departmentName?: string;
+  positionTitle?: string;
   contractType: 'UDC' | 'FDC';
   residencyStatus: 'RESIDENT' | 'NON_RESIDENT';
   dependentsCount: number;
@@ -26,6 +28,7 @@ export interface PayrollEmployeeFact {
   baseSalaryAmount: string;
   salaryCurrency: 'USD' | 'KHR';
   workedDaysInSemester: number;
+  tenureMonths?: number;
   opening6mWageHistoryKhr: string[];
   priorFdcGrossWagesTotalKhr: string;
   currentFdcGrossWagesTotalKhr: string;
@@ -37,6 +40,7 @@ export interface PayrollEmployeeFact {
   bonusKhr: string;
   bankCode: string | null;
   bankAccountMasked: string | null;
+  nssfId?: string | null;
 }
 
 export interface PayslipPersistRecord {
@@ -56,6 +60,21 @@ export interface PayslipPersistRecord {
   netPayRoundedKhr: string;
   snapshotSetHash: string;
   status: string;
+}
+
+export interface PayslipLineItemPersistRecord {
+  payslipSeq: number;
+  lineSeq: number;
+  componentCode: string;
+  componentVer: number;
+  phase: 'EARNING' | 'STATUTORY' | 'DEDUCTION' | 'EMPLOYER_CONTRIB';
+  qty: string;
+  rate: string;
+  currency: string;
+  amountNative: string;
+  amountKhr: string;
+  fxRate: string;
+  explainText: string | null;
 }
 
 export interface RuleTracePersistRecord {
@@ -80,6 +99,7 @@ export interface SavePayrollRunInput {
   preparerId: string;
   approverId?: string | null;
   payslips: PayslipPersistRecord[];
+  lineItems?: PayslipLineItemPersistRecord[];
   traces: RuleTracePersistRecord[];
 }
 
@@ -107,6 +127,160 @@ export interface BankExportArtifactInput {
   createdByUserId: string;
 }
 
+export interface PayGroupRecord {
+  payGroupId: string;
+  tenantId: string;
+  code: string;
+  nameEn: string;
+  nameKh: string;
+  cycleType: string;
+  divisorMode: string;
+  defaultCurrency: string;
+  mtdTaxTrueUp: boolean;
+  minNetPayKhr: string;
+  version: number;
+  createdAt: Date;
+}
+
+export interface CreatePayGroupInput {
+  tenantId: string;
+  code: string;
+  nameEn: string;
+  nameKh: string;
+  cycleType?: string;
+  divisorMode?: string;
+  defaultCurrency?: string;
+  mtdTaxTrueUp?: boolean;
+  minNetPayKhr?: string;
+}
+
+export interface PayrollComponentRecord {
+  componentId: string;
+  tenantId: string;
+  code: string;
+  nameEn: string;
+  nameKh: string;
+  phase: string;
+  calcMode: string;
+  formulaAst: string | null;
+  dependsOnCodes: string[];
+  currency: string;
+  taxTreatment: string;
+  nssfIncludable: boolean;
+  seniorityBaseIncludable: boolean;
+  shortfallPolicy: string;
+  priorityOrder: number;
+  isSystemLocked: boolean;
+  isEnabled: boolean;
+  visibleOnPayslip: boolean;
+  version: number;
+  status: string;
+  createdAt: Date;
+}
+
+export interface CreatePayrollComponentInput {
+  tenantId: string;
+  code: string;
+  nameEn: string;
+  nameKh: string;
+  phase: 'EARNING' | 'STATUTORY' | 'DEDUCTION' | 'EMPLOYER_CONTRIB';
+  calcMode:
+    | 'FIXED'
+    | 'RATE_X_METRIC'
+    | 'PERCENT_OF'
+    | 'TIERED_BRACKET'
+    | 'FORMULA_AST'
+    | 'STATUTORY_NSSF'
+    | 'STATUTORY_TOS'
+    | 'STATUTORY_PRAKAS443'
+    | 'STATUTORY_FDC';
+  formulaAst?: string | null;
+  dependsOnCodes?: string[];
+  currency?: string;
+  taxTreatment?: 'TAXABLE_TOS' | 'FRINGE_BENEFIT_20PCT' | 'TAX_EXEMPT';
+  nssfIncludable?: boolean;
+  seniorityBaseIncludable?: boolean;
+  shortfallPolicy?: 'CARRY_FORWARD' | 'PARTIAL' | 'WRITE_OFF_APPROVAL' | 'BLOCK';
+  priorityOrder?: number;
+  visibleOnPayslip?: boolean;
+}
+
+export interface PayrollCycleSummary {
+  cycleId: string;
+  tenantId: string;
+  branchId: string | null;
+  payGroupId: string | null;
+  snapshotId: string;
+  periodMonth: string;
+  cycleCode: string;
+  cycleType: string;
+  payCycleDays: number;
+  serviceStartDate: Date;
+  serviceEndDate: Date;
+  nbcUsdKhrRate: string;
+  cycleStatus: string;
+  totalDisbursement: string;
+  preparerId: string;
+  approverId: string | null;
+  glExportBatchId: string | null;
+  lockedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+  payslipCount?: number;
+}
+
+export interface PayslipDetailRecord {
+  payslipId: string;
+  cycleId: string;
+  payslipSeq: number;
+  tenantId: string;
+  employeeId: string;
+  employeeCode: string;
+  fullNameEn: string;
+  fullNameKh: string;
+  nssfId: string | null;
+  bankCode: string | null;
+  bankAccountMasked: string | null;
+  periodMonth: string;
+  nbcUsdKhrRate: string;
+  currency: string;
+  grossPayKhr: string;
+  nssfContributions: Record<string, unknown>;
+  gdtTosTax: string;
+  fbtEmployerTax: string;
+  seniorityIndemnity: string;
+  fdcSeverance: string;
+  loanDeduction: string;
+  advanceDeduction: string;
+  netPay: string;
+  netPayRoundedKhr: string;
+  snapshotSetHash: string | null;
+  status: string;
+  pdfObjectKey: string | null;
+  isReversed: boolean;
+  createdAt: Date;
+  lineItems: PayslipLineItemPersistRecord[];
+}
+
+export interface RuleTraceRecord {
+  snapshotId: string;
+  traceSeq: number;
+  targetRecordId: string;
+  factsSummary: Record<string, unknown>;
+  filterVerdict: string;
+  rankPosition: number | null;
+  explainJson: Record<string, unknown>;
+  executedAt: Date;
+}
+
+export interface ApproveCyclePersistInput {
+  tenantId: string;
+  cycleId: string;
+  approverId: string;
+  preparerId: string;
+  summaryEn: string;
+}
+
 export interface IPayrollRepository {
   findStatutorySnapshot(
     tenantId: string,
@@ -121,7 +295,7 @@ export interface IPayrollRepository {
 
   savePayrollRunAndTraces(
     input: SavePayrollRunInput,
-  ): Promise<{ cycleId: string; savedPayslipCount: number; savedTraceCount: number }>;
+  ): Promise<{ cycleId: string; savedPayslipCount: number; savedTraceCount: number; savedLineItemCount: number }>;
 
   findPreviousCycleTotals(
     tenantId: string,
@@ -131,4 +305,30 @@ export interface IPayrollRepository {
   recordBankExportArtifact(
     input: BankExportArtifactInput,
   ): Promise<{ artifactId: string; batchId: string }>;
+
+  listPayGroups(tenantId: string): Promise<PayGroupRecord[]>;
+
+  createPayGroup(input: CreatePayGroupInput): Promise<PayGroupRecord>;
+
+  listComponents(tenantId: string): Promise<PayrollComponentRecord[]>;
+
+  createComponent(input: CreatePayrollComponentInput): Promise<PayrollComponentRecord>;
+
+  listCycles(tenantId: string): Promise<PayrollCycleSummary[]>;
+
+  findCycleById(tenantId: string, cycleId: string): Promise<PayrollCycleSummary | null>;
+
+  approveCycleAndAudit(
+    input: ApproveCyclePersistInput,
+  ): Promise<{ cycleId: string; cycleStatus: 'LOCKED'; approverId: string; lockedAt: Date; auditId: string }>;
+
+  listPayslipsForCycle(tenantId: string, cycleId: string): Promise<PayslipDetailRecord[]>;
+
+  listPayslipsForUser(tenantId: string, userId: string): Promise<PayslipDetailRecord[]>;
+
+  findPayslipDetail(tenantId: string, cycleId: string, payslipSeq: number): Promise<PayslipDetailRecord | null>;
+
+  findPayslipTrace(tenantId: string, snapshotId: string | null, employeeId: string): Promise<RuleTraceRecord | null>;
+
+  updatePayslipPdfKey(tenantId: string, cycleId: string, payslipSeq: number, pdfObjectKey: string): Promise<void>;
 }

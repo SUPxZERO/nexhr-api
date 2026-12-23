@@ -1,1481 +1,2838 @@
 openapi: 3.1.0
-jsonSchemaDialect: https://spec.openapis.org/oas/3.1/dialect/base
-info:
-  title: NEXHR Enterprise HRIS API — Release 1A (Pilot Slice)
-  version: 1.0.0-r1a
-  summary: Contract-first OpenAPI 3.1 specification for NEXHR Sprints 1–4 (R1A).
-  description: |
-    Canonical contract shared between `nexhr-api` (NestJS Modular Monolith) and
-    `nexhr-web` (Next.js 15 App Router PWA via Orval / openapi-typescript).
-    Enforces Lean Self-Hosted NestJS Auth (Argon2id + RS256/EdDSA JWT + UserSession/token_version
-    + WebAuthn + TOTP + Telegram OTP recovery) via direct HttpOnly; SameSite=Lax; Domain=.nexhr.io
-    cookies + X-CSRF-Token header, PostgreSQL `idempotency_records` replay protection,
-    cursor pagination, and RFC 9457 ProblemDetails.
-  contact:
-    name: NEXHR Engineering Team
-    email: eng@nexhr.io
-servers:
-  - url: https://api.nexhr.io
-    description: Production API (Caddy TLS -> nexhr-api:4000)
-  - url: http://localhost:4000
-    description: Local Development API
-security:
-  - cookieAuth: []
-    csrfHeader: []
-  - bearerAuth: []
-tags:
-  - name: Auth
-    description: Lean Self-Hosted NestJS Auth (Argon2id, RS256/EdDSA, UserSession RTR, WebAuthn, TOTP & Telegram OTP)
-  - name: Tenants
-    description: Multi-tenant provisioning, TenantMembership switcher & RLS isolation (Sprint 1)
-  - name: Branches
-    description: Branch management & PostGIS spatial geofences (Sprints 1–3)
-  - name: Departments
-    description: Organizational department hierarchy (PEO-02, Sprint 1)
-  - name: RBAC
-    description: Roles, RoleGrants CRUD & 8-step AuthRbac Rule Engine evaluation (Sprints 1–2)
-  - name: Employees
-    description: Canonical employees, bi-temporal contracts, Day-1 opening balances & offboarding (Sprint 2)
-  - name: Schedules
-    description: ShiftSchedule templates & immutable SavedDailySchedule snapshots (Sprint 3)
-  - name: Attendance
-    description: HTTP ADMS (/iclock/cdata), TCP :5005, PWA/QR/Telegram punches with 120s debounce & exception queue (Sprints 3–4)
-  - name: Leave
-    description: Leave types, balances, GiST-protected requests & Cambodia holidays (Sprint 3)
-  - name: Audit
-    description: WORM SHA-256 hash-chain audit log queries (SEC-05)
-  - name: Payroll
-    description: Payroll GL journal summary export for hyper-POS accounting integration (D8)
-
 paths:
+  /api/v1/health:
+    get:
+      operationId: HealthController_getHealth
+      parameters: []
+      responses:
+        '200':
+          description: Health status payload
+      summary: Service liveness and dependency health check
+      tags:
+        - health
+  /api/v1/auth/status:
+    get:
+      operationId: AuthIamController_getStatus
+      parameters: []
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthStatusResponseDto'
+      summary: Return Auth & IAM module status and policies
+      tags:
+        - auth-iam
   /api/v1/auth/login:
     post:
-      tags: [Auth]
-      operationId: loginAuth
-      security: []
-      summary: Authenticate global UserAccount with email/password (Argon2id) and issue HttpOnly cookie + CSRF token
+      operationId: AuthIamController_login
+      parameters: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              required: [email, password]
-              properties:
-                email: { type: string, format: email }
-                password: { type: string, minLength: 8 }
-                totpCode: { type: ["string", "null"], maxLength: 6 }
+              $ref: '#/components/schemas/LoginRequestDto'
       responses:
-        "200":
-          description: Authenticated session established
+        '200':
+          description: ''
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AuthSessionResponse"
-        "401":
-          $ref: "#/components/responses/UnauthorizedProblem"
-
-  /api/v1/auth/switch-tenant:
-    post:
-      tags: [Auth]
-      operationId: switchActiveTenant
-      summary: Switch active tenant inside global UserSession (multi-company JL/Thea Sreyneath/KD switcher)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [tenantId]
-              properties:
-                tenantId: { type: string, format: uuid }
-      responses:
-        "200":
-          description: Active tenant switched and cookies rotated
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AuthSessionResponse"
-        "403":
-          $ref: "#/components/responses/ForbiddenProblem"
-
-  /api/v1/auth/webauthn/register-options:
-    post:
-      tags: [Auth]
-      operationId: getWebAuthnRegisterOptions
-      summary: Generate @simplewebauthn/server registration challenge (supports synced Apple/Google passkeys)
-      responses:
-        "200":
-          description: PublicKeyCredentialCreationOptions JSON
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
-
-  /api/v1/auth/webauthn/verify:
-    post:
-      tags: [Auth]
-      operationId: verifyWebAuthnCredential
-      summary: Verify WebAuthn registration or assertion (W3C §7.2 signCount==0 synced passkey safe)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      responses:
-        "200":
-          description: Verification result
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [verified]
-                properties:
-                  verified: { type: boolean }
-
-  /api/v1/auth/totp/setup:
-    post:
-      tags: [Auth]
-      operationId: setupTotpMfa
-      summary: Provision otplib TOTP secret (encrypted at rest) and return otpauth URI
-      responses:
-        "200":
-          description: TOTP provisioning URI
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [otpauthUri]
-                properties:
-                  otpauthUri: { type: string }
-
-  /api/v1/auth/telegram/deep-link:
-    post:
-      tags: [Auth]
-      operationId: createTelegramDeepLink
-      summary: Issue one-time deep-link token for zero-cost Telegram bot staff onboarding & DM delivery
-      responses:
-        "200":
-          description: Deep-link URL
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [deepLinkUrl, expiresAt]
-                properties:
-                  deepLinkUrl: { type: string, format: uri }
-                  expiresAt: { type: string, format: date-time }
-
-  /api/v1/auth/password-reset/telegram:
-    post:
-      tags: [Auth]
-      operationId: requestTelegramPasswordReset
-      security: []
-      summary: Send one-time password reset OTP via Telegram Bot Outbox ($0 SMS/SMTP alternative)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [email]
-              properties:
-                email: { type: string, format: email }
-      responses:
-        "202":
-          description: Accepted (response is constant-time to avoid user enumeration)
-
-  /api/v1/auth/session:
-    get:
-      tags: [Auth]
-      operationId: getAuthSession
-      summary: Resolve authenticated principal, active tenant, and compiled RBAC bitset
-      responses:
-        "200":
-          description: Verified session context
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AuthSessionResponse"
-        "401":
-          $ref: "#/components/responses/UnauthorizedProblem"
-
+                $ref: '#/components/schemas/AuthSessionResponseDto'
+        '401':
+          description: Invalid credentials or TOTP code
+      summary: Authenticate with email/password (and optional TOTP) and set cookies
+      tags:
+        - auth-iam
   /api/v1/auth/refresh:
     post:
-      tags: [Auth]
-      operationId: refreshAuthSession
-      summary: Rotate 30-day sliding Refresh Token Rotation (RTR) SameSite=Lax cookie
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
+      operationId: AuthIamController_refresh
+      parameters: []
       responses:
-        "200":
-          description: Session rotated successfully
+        '200':
+          description: ''
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AuthSessionResponse"
-        "401":
-          $ref: "#/components/responses/UnauthorizedProblem"
-
+                $ref: '#/components/schemas/AuthSessionResponseDto'
+        '401':
+          description: Invalid, expired, or reused token
+      summary: Rotate session tokens using CSRF check and RTR
+      tags:
+        - auth-iam
   /api/v1/auth/logout:
     post:
-      tags: [Auth]
-      operationId: logoutAuthSession
-      summary: Revoke active Keycloak RTR session family and clear cookies
+      operationId: AuthIamController_logout
+      parameters: []
       responses:
-        "204":
-          description: Logged out cleanly
-        "401":
-          $ref: "#/components/responses/UnauthorizedProblem"
-
-  /api/v1/tenants:
+        '204':
+          description: Logged out successfully
+      summary: Revoke active session and clear authentication cookies
+      tags:
+        - auth-iam
+  /api/v1/auth/me:
     get:
-      tags: [Tenants]
-      operationId: listTenants
-      summary: List tenants accessible to the authenticated identity (PLT-01, PLT-09)
-      parameters:
-        - $ref: "#/components/parameters/CursorParam"
-        - $ref: "#/components/parameters/LimitParam"
+      operationId: AuthIamController_getMe
+      parameters: []
       responses:
-        "200":
-          description: Paginated tenant list
+        '200':
+          description: ''
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/TenantCursorPage"
-        "403":
-          $ref: "#/components/responses/ForbiddenProblem"
+                $ref: '#/components/schemas/AuthMeUserResponseDto'
+        '401':
+          description: Authentication required
+      summary: Return current authenticated user and tenant memberships
+      tags:
+        - auth-iam
+  /api/v1/auth/switch-tenant:
     post:
-      tags: [Tenants]
-      operationId: createTenant
-      summary: Provision a new isolated company tenant and invite owner (PLT-01)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
+      operationId: AuthIamController_switchTenant
+      parameters: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CreateTenantRequest"
+              $ref: '#/components/schemas/SwitchTenantRequestDto'
       responses:
-        "201":
-          description: Tenant provisioned
+        '200':
+          description: ''
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/TenantDto"
-        "400":
-          $ref: "#/components/responses/ValidationProblem"
-        "409":
-          $ref: "#/components/responses/ConflictProblem"
-
-  /api/v1/tenants/{tenantId}:
-    get:
-      tags: [Tenants]
-      operationId: getTenantById
-      summary: Get tenant metadata (RLS-enforced)
-      parameters:
-        - $ref: "#/components/parameters/TenantIdPath"
-      responses:
-        "200":
-          description: Tenant metadata
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/TenantDto"
-        "404":
-          $ref: "#/components/responses/NotFoundProblem"
-
-  /api/v1/branches:
-    get:
-      tags: [Branches]
-      operationId: listBranches
-      summary: List branches in active tenant with PostGIS geofence summaries (PLT-02)
-      parameters:
-        - $ref: "#/components/parameters/CursorParam"
-        - $ref: "#/components/parameters/LimitParam"
-      responses:
-        "200":
-          description: Paginated branch list
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/BranchCursorPage"
-        "401":
-          $ref: "#/components/responses/UnauthorizedProblem"
+                $ref: '#/components/schemas/AuthSessionResponseDto'
+      summary: Switch active tenant after verifying active membership
+      tags:
+        - auth-iam
+  /api/v1/auth/webauthn/register/options:
     post:
-      tags: [Branches]
-      operationId: createBranch
-      summary: Create branch with coordinates, radius, and device IP allow-list (PLT-02, CHK-02)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/CreateBranchRequest"
+      operationId: AuthIamController_webAuthnRegisterOptions
+      parameters: []
       responses:
-        "201":
-          description: Branch created
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/BranchDto"
-        "400":
-          $ref: "#/components/responses/ValidationProblem"
-
-  /api/v1/branches/{branchId}:
-    get:
-      tags: [Branches]
-      operationId: getBranchById
-      summary: Retrieve single branch details
-      parameters:
-        - $ref: "#/components/parameters/BranchIdPath"
-      responses:
-        "200":
-          description: Branch record
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/BranchDto"
-        "404":
-          $ref: "#/components/responses/NotFoundProblem"
-    patch:
-      tags: [Branches]
-      operationId: updateBranch
-      summary: Update branch metadata or PostGIS geofence radius/polygon (CHK-02)
-      parameters:
-        - $ref: "#/components/parameters/BranchIdPath"
-        - $ref: "#/components/parameters/IdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/UpdateBranchRequest"
-      responses:
-        "200":
-          description: Branch updated
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/BranchDto"
-        "400":
-          $ref: "#/components/responses/ValidationProblem"
-        "404":
-          $ref: "#/components/responses/NotFoundProblem"
-
-  /api/v1/rbac/evaluate:
+        '200':
+          description: PublicKeyCredentialCreationOptionsJSON
+      summary: Generate WebAuthn registration options
+      tags:
+        - auth-iam
+  /api/v1/auth/webauthn/register/verify:
     post:
-      tags: [RBAC]
-      operationId: evaluateRbacPermission
-      summary: Execute 8-step AuthRbac Rule Engine with Explain trace (PRM-01..PRM-14)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/RbacEvaluateRequest"
+      operationId: AuthIamController_webAuthnRegisterVerify
+      parameters: []
       responses:
-        "200":
-          description: Deterministic RBAC decision and Explain payload
+        '201':
+          description: ''
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RbacEvaluateResponse"
-        "400":
-          $ref: "#/components/responses/ValidationProblem"
-        "403":
-          $ref: "#/components/responses/ForbiddenProblem"
-
-  /api/v1/employees:
-    get:
-      tags: [Employees]
-      operationId: listEmployees
-      summary: List employees with server-side RBAC field projection (PEO-01, PRM-11)
-      parameters:
-        - $ref: "#/components/parameters/CursorParam"
-        - $ref: "#/components/parameters/LimitParam"
-        - name: branchId
-          in: query
-          schema:
-            type: string
-            format: uuid
-        - name: status
-          in: query
-          schema:
-            type: string
-            enum: [ACTIVE, ON_LEAVE, TERMINATED]
-      responses:
-        "200":
-          description: Paginated employee records (unauthorized Tier 3 fields omitted)
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/EmployeeCursorPage"
-        "401":
-          $ref: "#/components/responses/UnauthorizedProblem"
+                $ref: '#/components/schemas/WebAuthnVerifyResponseDto'
+      summary: Verify WebAuthn registration attestation
+      tags:
+        - auth-iam
+  /api/v1/auth/webauthn/login/options:
     post:
-      tags: [Employees]
-      operationId: createEmployee
-      summary: Create canonical employee with immutable UUID and editable code (PEO-01, PEO-09)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
+      operationId: AuthIamController_webAuthnLoginOptions
+      parameters: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CreateEmployeeRequest"
+              $ref: '#/components/schemas/WebAuthnEmailRequestDto'
       responses:
-        "201":
-          description: Employee created
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/EmployeeDto"
-        "400":
-          $ref: "#/components/responses/ValidationProblem"
-        "409":
-          $ref: "#/components/responses/ConflictProblem"
-
-  /api/v1/employees/{employeeId}:
-    get:
-      tags: [Employees]
-      operationId: getEmployeeById
-      summary: Get single employee profile projected by RBAC tier
-      parameters:
-        - $ref: "#/components/parameters/EmployeeIdPath"
-      responses:
-        "200":
-          description: Employee record
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/EmployeeDto"
-        "404":
-          $ref: "#/components/responses/NotFoundProblem"
-    patch:
-      tags: [Employees]
-      operationId: updateEmployee
-      summary: Update employee fields permitted by active RoleGrants (PRM-03)
-      parameters:
-        - $ref: "#/components/parameters/EmployeeIdPath"
-        - $ref: "#/components/parameters/IdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/UpdateEmployeeRequest"
-      responses:
-        "200":
-          description: Updated employee record
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/EmployeeDto"
-        "403":
-          $ref: "#/components/responses/ForbiddenProblem"
-        "404":
-          $ref: "#/components/responses/NotFoundProblem"
-
-  /api/v1/employees/import-opening-balances:
+        '200':
+          description: PublicKeyCredentialRequestOptionsJSON
+      summary: Generate WebAuthn authentication options
+      tags:
+        - auth-iam
+  /api/v1/auth/webauthn/login/verify:
     post:
-      tags: [Employees]
-      operationId: importEmployeesWithOpeningBalances
-      summary: Atomic Day-1 migration import with FDC prior months, 6m wage history, and leave balances (PEO-05, ADR-0012)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/EmployeeOpeningImportRequest"
+      operationId: AuthIamController_webAuthnLoginVerify
+      parameters: []
       responses:
-        "200":
-          description: Atomic import committed
+        '200':
+          description: ''
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/EmployeeOpeningImportResult"
-        "422":
-          $ref: "#/components/responses/ValidationProblem"
-
-  /api/v1/employees/{employeeId}/offboard:
+                $ref: '#/components/schemas/AuthSessionResponseDto'
+      summary: Verify WebAuthn passkey assertion and start session
+      tags:
+        - auth-iam
+  /api/v1/auth/totp/setup:
     post:
-      tags: [Employees]
-      operationId: offboardEmployee
-      summary: Single-action atomic termination & access kill switch (PEO-10, EMP-20)
-      parameters:
-        - $ref: "#/components/parameters/EmployeeIdPath"
-        - $ref: "#/components/parameters/IdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/OffboardEmployeeRequest"
+      operationId: AuthIamController_totpSetup
+      parameters: []
       responses:
-        "200":
-          description: Employee offboarded and sessions/devices revoked
+        '200':
+          description: ''
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/EmployeeDto"
-        "404":
-          $ref: "#/components/responses/NotFoundProblem"
-
-  /api/v1/schedules/daily:
-    get:
-      tags: [Schedules]
-      operationId: listSavedDailySchedules
-      summary: Query immutable SavedDailySchedule snapshots for an employee or branch (WTM-10)
-      parameters:
-        - $ref: "#/components/parameters/CursorParam"
-        - $ref: "#/components/parameters/LimitParam"
-        - name: employeeId
-          in: query
-          schema:
-            type: string
-            format: uuid
-        - name: fromDate
-          in: query
-          required: true
-          schema:
-            type: string
-            format: date
-        - name: toDate
-          in: query
-          required: true
-          schema:
-            type: string
-            format: date
-      responses:
-        "200":
-          description: Paginated daily schedule snapshots
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/SavedDailyScheduleCursorPage"
-        "400":
-          $ref: "#/components/responses/ValidationProblem"
-
-  /api/v1/schedules/daily/materialize:
+                $ref: '#/components/schemas/TotpSetupResponseDto'
+      summary: Generate and store encrypted TOTP secret
+      tags:
+        - auth-iam
+  /api/v1/auth/totp/verify:
     post:
-      tags: [Schedules]
-      operationId: materializeSavedDailySchedules
-      summary: Materialize and lock SavedDailySchedule snapshots for a date range (WTM-01, WTM-10)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
+      operationId: AuthIamController_totpVerify
+      parameters: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/MaterializeDailyScheduleRequest"
+              $ref: '#/components/schemas/TotpVerifyRequestDto'
       responses:
-        "201":
-          description: Snapshots materialized
+        '200':
+          description: ''
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MaterializeDailyScheduleResponse"
-        "400":
-          $ref: "#/components/responses/ValidationProblem"
-
-  /api/v1/attendance/punches:
-    get:
-      tags: [Attendance]
-      operationId: listAttendancePunches
-      summary: List attendance punches with PostGIS geofence verdict and server/client timestamps (CHK-03, CHK-17)
-      parameters:
-        - $ref: "#/components/parameters/CursorParam"
-        - $ref: "#/components/parameters/LimitParam"
-        - name: branchId
-          in: query
-          schema:
-            type: string
-            format: uuid
-        - name: employeeId
-          in: query
-          schema:
-            type: string
-            format: uuid
-        - name: workDate
-          in: query
-          schema:
-            type: string
-            format: date
-      responses:
-        "200":
-          description: Paginated punches
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AttendancePunchCursorPage"
+                $ref: '#/components/schemas/TotpVerifyResponseDto'
+      summary: Verify TOTP code and enable MFA
+      tags:
+        - auth-iam
+  /api/v1/auth/password-reset/telegram/request:
     post:
-      tags: [Attendance]
-      operationId: submitAttendancePunch
-      summary: Record PWA, biometric TCP relay, or QR attendance punch with 120s debounce & PostGIS check (CHK-01, DEV-02)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
+      operationId: AuthIamController_telegramResetRequest
+      parameters: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/SubmitPunchRequest"
+              $ref: '#/components/schemas/TelegramResetRequestDto'
       responses:
-        "201":
-          description: Punch accepted or debounced deterministically
+        '200':
+          description: ''
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AttendancePunchDto"
-        "400":
-          $ref: "#/components/responses/ValidationProblem"
-        "409":
-          $ref: "#/components/responses/ConflictProblem"
-
-  /api/v1/leave/requests:
-    get:
-      tags: [Leave]
-      operationId: listLeaveRequests
-      summary: List leave requests for employee or branch scope (LVH-03, LVH-05)
-      parameters:
-        - $ref: "#/components/parameters/CursorParam"
-        - $ref: "#/components/parameters/LimitParam"
-        - name: employeeId
-          in: query
-          schema:
-            type: string
-            format: uuid
-        - name: status
-          in: query
-          schema:
-            type: string
-            enum: [DRAFT, PENDING, APPROVED, REJECTED, CANCELLED]
-      responses:
-        "200":
-          description: Paginated leave requests
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/LeaveRequestCursorPage"
+                $ref: '#/components/schemas/OkResponseDto'
+      summary: Request password reset OTP via linked Telegram
+      tags:
+        - auth-iam
+  /api/v1/auth/password-reset/telegram/confirm:
     post:
-      tags: [Leave]
-      operationId: createLeaveRequest
-      summary: Submit leave request guarded by PostgreSQL EXCLUDE USING gist overlap constraint (LVH-03)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
+      operationId: AuthIamController_telegramResetConfirm
+      parameters: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CreateLeaveRequest"
+              $ref: '#/components/schemas/TelegramResetConfirmDto'
       responses:
-        "201":
-          description: Leave request created
+        '200':
+          description: ''
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/LeaveRequestDto"
-        "409":
-          $ref: "#/components/responses/ConflictProblem"
-        "422":
-          $ref: "#/components/responses/ValidationProblem"
-
-  /api/v1/leave/requests/{leaveId}/decision:
-    post:
-      tags: [Leave]
-      operationId: decideLeaveRequest
-      summary: Approve or reject leave request enforcing requester != approver SoD (LVH-04)
-      parameters:
-        - name: leaveId
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-        - $ref: "#/components/parameters/IdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/LeaveDecisionRequest"
-      responses:
-        "200":
-          description: Decision recorded
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/LeaveRequestDto"
-        "403":
-          $ref: "#/components/responses/ForbiddenProblem"
-        "404":
-          $ref: "#/components/responses/NotFoundProblem"
-
-  /api/v1/departments:
-    get:
-      tags: [Departments]
-      operationId: listDepartments
-      summary: List organizational departments (PEO-02)
-      parameters:
-        - $ref: "#/components/parameters/CursorParam"
-        - $ref: "#/components/parameters/LimitParam"
-      responses:
-        "200":
-          description: Department list
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  items: { type: array, items: { type: object, additionalProperties: true } }
-                  page: { $ref: "#/components/schemas/CursorPageMeta" }
-    post:
-      tags: [Departments]
-      operationId: createDepartment
-      summary: Create department node
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [deptName]
-              properties:
-                deptName: { type: string }
-                branchId: { type: ["string", "null"], format: uuid }
-                parentDeptId: { type: ["string", "null"], format: uuid }
-                costCenterCode: { type: ["string", "null"] }
-      responses:
-        "201":
-          description: Department created
-
+                $ref: '#/components/schemas/OkResponseDto'
+      summary: Confirm Telegram OTP and reset password
+      tags:
+        - auth-iam
   /api/v1/roles:
     get:
-      tags: [RBAC]
-      operationId: listRoles
-      summary: List tenant roles with roleVersion (PRM-01..06)
+      operationId: RbacController_listRoles
+      parameters: []
       responses:
-        "200":
-          description: Role list
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RoleResponseDto'
+      summary: List all roles in the active tenant
+      tags:
+        - rbac
     post:
-      tags: [RBAC]
-      operationId: createRole
-      summary: Create role in active tenant
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
+      operationId: RbacController_createRole
+      parameters: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              required: [roleName]
-              properties:
-                roleName: { type: string }
+              $ref: '#/components/schemas/CreateRoleRequestDto'
       responses:
-        "201":
-          description: Role created
-
-  /api/v1/roles/{roleId}/grants:
-    get:
-      tags: [RBAC]
-      operationId: listRoleGrants
-      summary: List ALLOW / !DENY grants for a role
+        '201':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleResponseDto'
+      summary: Create a role in the active tenant
+      tags:
+        - rbac
+  /api/v1/roles/{id}/grants:
+    put:
+      operationId: RbacController_replaceRoleGrants
       parameters:
-        - name: roleId
-          in: path
+        - name: id
           required: true
-          schema: { type: string, format: uuid }
-      responses:
-        "200":
-          description: Role grants
-    post:
-      tags: [RBAC]
-      operationId: upsertRoleGrant
-      summary: Create or update ALLOW / !DENY RoleGrant and bump role_version
-      parameters:
-        - name: roleId
           in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplaceRoleGrantsRequestDto'
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RoleGrantResponseDto'
+      summary: Replace all grants on a role and bump role_ver
+      tags:
+        - rbac
+  /api/v1/rbac/evaluate:
+    post:
+      operationId: RbacController_evaluate
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RbacEvaluateRequestDto'
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RbacEvaluateResponseDto'
+      summary: Evaluate an RBAC permission decision with explanation
+      tags:
+        - rbac
+  /api/v1/rbac/break-glass:
+    get:
+      operationId: RbacController_listBreakGlass
+      parameters: []
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/BreakGlassLeaseResponseDto'
+      summary: List break-glass JIT leases in the active tenant
+      tags:
+        - rbac
+    post:
+      operationId: RbacController_requestBreakGlass
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBreakGlassRequestDto'
+      responses:
+        '201':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BreakGlassLeaseResponseDto'
+      summary: Request an emergency break-glass JIT lease
+      tags:
+        - rbac
+  /api/v1/rbac/break-glass/{id}/approve:
+    post:
+      operationId: RbacController_approveBreakGlass
+      parameters:
+        - name: id
           required: true
-          schema: { type: string, format: uuid }
-        - $ref: "#/components/parameters/IdempotencyKey"
+          in: path
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BreakGlassLeaseResponseDto'
+      summary: Approve a pending break-glass lease (dual-custody)
+      tags:
+        - rbac
+  /api/v1/tenants/current:
+    get:
+      operationId: TenantsController_getCurrentTenant
+      parameters: []
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantResponseDto'
+      summary: Get active tenant organization profile
+      tags:
+        - tenants
+    patch:
+      operationId: TenantsController_updateCurrentTenant
+      parameters: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              required: [effect, permissionTarget, scopeTier]
-              properties:
-                effect: { type: string, enum: [ALLOW, DENY] }
-                permissionTarget: { type: string }
-                scopeTier: { type: string, enum: [SELF, GROUP, BRANCH, TENANT] }
-                conditionsJson: { type: ["object", "null"], additionalProperties: true }
+              $ref: '#/components/schemas/UpdateTenantDto'
       responses:
-        "201":
-          description: Grant saved
-
-  /api/v1/contracts:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantResponseDto'
+      summary: Update active tenant organization profile
+      tags:
+        - tenants
+  /api/v1/tenants/current/summary:
     get:
-      tags: [Employees]
-      operationId: listContracts
-      summary: List bi-temporal employment contracts (UDC/FDC, 24m cap tracking)
+      operationId: TenantsController_getCurrentTenantSummary
+      parameters: []
       responses:
-        "200":
-          description: Contract list
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantSummaryResponseDto'
+      summary: Get live dashboard KPI summary for the active tenant
+      tags:
+        - tenants
+  /api/v1/branches:
+    get:
+      operationId: BranchesController_listBranches
+      parameters: []
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/BranchResponseDto'
+      summary: List all branches in the active tenant
+      tags:
+        - branches
     post:
-      tags: [Employees]
-      operationId: createContract
-      summary: Create UDC or FDC employment contract (PEO-03, routes through ChangeRequest if approval required)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
+      operationId: BranchesController_createBranch
+      parameters: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              required: [employeeId, contractType, payBasis, baseSalary, salaryCurrency, validFrom]
-              properties:
-                employeeId: { type: string, format: uuid }
-                contractType: { type: string, enum: [UDC, FDC] }
-                payBasis: { type: string, enum: [MONTHLY_FIXED, DAILY_RATE, HOURLY_RATE, PIECE_UNIT_RATE, COMMISSION_KPI, HYBRID] }
-                baseSalary: { type: number, minimum: 0 }
-                salaryCurrency: { type: string, enum: [USD, KHR] }
-                validFrom: { type: string, format: date }
-                validTo: { type: ["string", "null"], format: date }
+              $ref: '#/components/schemas/CreateBranchDto'
       responses:
-        "201":
-          description: Contract created or ChangeRequest opened
-
-  /api/v1/shift-schedules:
-    get:
-      tags: [Schedules]
-      operationId: listShiftSchedules
-      summary: List shift templates (WTM-01)
-      responses:
-        "200":
-          description: Shift template list
-    post:
-      tags: [Schedules]
-      operationId: createShiftSchedule
-      summary: Create shift template with 22:00-05:00 night metadata
+        '201':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BranchResponseDto'
+      summary: Create a branch in the active tenant
+      tags:
+        - branches
+  /api/v1/branches/{id}:
+    patch:
+      operationId: BranchesController_updateBranch
       parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
-      responses:
-        "201":
-          description: Shift schedule created
-
-  /api/v1/holidays:
-    get:
-      tags: [Leave]
-      operationId: listHolidays
-      summary: List Cambodia public holidays & 7-case clash rules (LVH-06)
-      responses:
-        "200":
-          description: Holiday calendar entries
-
-  /api/v1/leave-types:
-    get:
-      tags: [Leave]
-      operationId: listLeaveTypes
-      summary: List leave types (strictly separated from shift codes, LVH-01)
-      responses:
-        "200":
-          description: Leave types
-
-  /api/v1/leave-balances:
-    get:
-      tags: [Leave]
-      operationId: listLeaveBalances
-      summary: List employee leave balances (LVH-05)
-      responses:
-        "200":
-          description: Leave balances
-
-  /api/v1/biometric-devices:
-    get:
-      tags: [Attendance]
-      operationId: listBiometricDevices
-      summary: List registered HTTP ADMS & TCP :5005 biometric devices (DEV-01..08)
-      responses:
-        "200":
-          description: Biometric device list
-    post:
-      tags: [Attendance]
-      operationId: registerBiometricDevice
-      summary: Register ZKTeco HTTP ADMS or TCP :5005 device
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              required: [branchId, serialNumber, protocol]
-              properties:
-                branchId: { type: string, format: uuid }
-                serialNumber: { type: string }
-                modelName: { type: ["string", "null"] }
-                protocol: { type: string, enum: [TIMMY_AIFACE_WS, TIMMY_AIFACE_HTTP, ZKTECO_ADMS, TCP_RAW] }
+              $ref: '#/components/schemas/UpdateBranchDto'
       responses:
-        "201":
-          description: Device registered
-
-  /iclock/cdata:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BranchResponseDto'
+      summary: Update a branch in the active tenant
+      tags:
+        - branches
+  /api/v1/departments:
+    get:
+      operationId: DepartmentsController_listDepartments
+      parameters: []
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DepartmentResponseDto'
+      summary: List all departments in the active tenant
+      tags:
+        - departments
     post:
-      tags: [Attendance]
-      operationId: ingestAdmsPunch
-      security: []
-      summary: Secondary optional ZKTeco HTTP ADMS plugin (NOT used by TM-AI06F; TM-AI06F uses Timmy AiFace WS :7788)
+      operationId: DepartmentsController_createDepartment
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDepartmentDto'
+      responses:
+        '201':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DepartmentResponseDto'
+      summary: Create a department in the active tenant
+      tags:
+        - departments
+  /api/v1/departments/{id}:
+    patch:
+      operationId: DepartmentsController_updateDepartment
       parameters:
-        - name: SN
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateDepartmentDto'
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DepartmentResponseDto'
+      summary: Update a department in the active tenant
+      tags:
+        - departments
+  /api/v1/employees:
+    get:
+      operationId: EmployeesController_listEmployees
+      parameters:
+        - name: search
+          required: false
           in: query
-          required: true
-          schema: { type: string }
+          schema:
+            type: string
+        - name: status
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: departmentId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            type: string
       responses:
-        "200":
-          description: OK (plain text ADMS ACK)
-
-  /api/v1/biometric-devices/{deviceId}/approve:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/EmployeePublicResponseDto'
+      summary: List employees in the active tenant
+      tags:
+        - employees
     post:
-      tags: [Attendance]
-      operationId: approveBiometricDevice
-      summary: Approve PENDING_APPROVAL TM-AI06F device and pin hwFingerprint (Decision D12)
-      parameters:
-        - name: deviceId
-          in: path
-          required: true
-          schema: { type: string, format: uuid }
-        - $ref: "#/components/parameters/IdempotencyKey"
-      responses:
-        "200": { description: Device activated and fingerprint pinned }
-
-  /api/v1/biometric-devices/{deviceId}/commands:
-    post:
-      tags: [Attendance]
-      operationId: enqueueDeviceCommand
-      summary: Queue WHITELISTED TM-AI06F command (blocks initsys/cleanadmin/cleanuser/cleanlog/reboot)
-      parameters:
-        - name: deviceId
-          in: path
-          required: true
-          schema: { type: string, format: uuid }
-        - $ref: "#/components/parameters/IdempotencyKey"
+      operationId: EmployeesController_createEmployee
+      parameters: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              required: [cmd]
-              properties:
-                cmd:
-                  type: string
-                  enum: [SET_USER_INFO, GET_USER_INFO, GET_USER_LIST, DELETE_USER, GET_NEW_LOG, GET_ALL_LOG, SET_TIME]
-                enrollId:
-                  type: integer
-                  minimum: 1
-                  maximum: 999999999
-                backupNum:
-                  type: integer
-                  enum: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 50, 51]
-                payloadRefJson:
-                  type: ["object", "null"]
-                  additionalProperties: true
+              $ref: '#/components/schemas/CreateEmployeeDto'
       responses:
-        "202": { description: Whitelisted command queued }
-
-  /api/v1/device-number-ranges:
+        '201':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmployeePublicResponseDto'
+      summary: Create an employee canonical profile (PII encrypted server-side)
+      tags:
+        - employees
+  /api/v1/employees/capabilities/extended:
     get:
-      tags: [Attendance]
-      operationId: listDeviceNumberRanges
-      summary: List independent per-branch integer enrollId number ranges (D21)
+      operationId: EmployeesController_listExtendedCapabilities
+      parameters: []
       responses:
-        "200": { description: Number ranges }
+        '200':
+          description: ''
+      summary: List extended HR/asset module capabilities
+      tags:
+        - employees
+  /api/v1/employees/import-opening-balances:
     post:
-      tags: [Attendance]
-      operationId: createDeviceNumberRange
-      summary: Create non-overlapping branch/device integer enrollId pool
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
+      operationId: EmployeesController_importOpeningBalances
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportOpeningBalancesDto'
       responses:
-        "201": { description: Range created }
-
-  /api/v1/device-sync-groups:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportOpeningBalancesResponseDto'
+      summary: Batch import Day-1 migration opening balances for employees
+      tags:
+        - employees
+  /api/v1/employees/{id}:
     get:
-      tags: [Attendance]
-      operationId: listDeviceSyncGroups
-      summary: List named selective device sync groups (D25)
-      responses:
-        "200": { description: Sync groups }
-
-  /api/v1/device-sync-rules:
-    get:
-      tags: [Attendance]
-      operationId: listDeviceSyncRules
-      summary: List INCLUDE / EXCLUDE device sync targeting rules (EXCLUDE always wins)
-      responses:
-        "200": { description: Sync rules }
-
-  /api/v1/device-sync-jobs/plan:
-    post:
-      tags: [Attendance]
-      operationId: buildDryRunSyncPlan
-      summary: Compute Dry-Run SyncPlanDiff (+Add/~Update/-Delete/Collisions/Capacity + planHash)
+      operationId: EmployeesController_getEmployeeById
       parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
-      responses:
-        "201": { description: Dry-run sync plan generated }
-
-  /api/v1/device-sync-jobs/{jobId}/execute:
-    post:
-      tags: [Attendance]
-      operationId: executeDryRunSyncPlan
-      summary: Execute confirmed sync plan matching planHash & fresh inventory (no stale overwrite)
-      parameters:
-        - name: jobId
-          in: path
+        - name: id
           required: true
-          schema: { type: string, format: uuid }
-        - $ref: "#/components/parameters/IdempotencyKey"
-      responses:
-        "202": { description: Commands enqueued }
-
-  /api/v1/biometric-devices/{deviceId}/inventory/pull:
-    post:
-      tags: [Attendance]
-      operationId: pullDeviceInventory
-      summary: Trigger paginated getuserlist (100/page) into DeviceUserInventory (D22)
-      parameters:
-        - name: deviceId
           in: path
-          required: true
-          schema: { type: string, format: uuid }
-        - $ref: "#/components/parameters/IdempotencyKey"
+          schema:
+            type: string
       responses:
-        "202": { description: Inventory pull queued }
-
-  /api/v1/biometric-devices/{deviceId}/clone:
-    post:
-      tags: [Attendance]
-      operationId: cloneDeviceFromVault
-      summary: Clone active sync group master credentials from EmployeeBiometricCredential onto replacement device (D24)
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmployeePublicResponseDto'
+      summary: Get employee detail with masked PII, active contract, and FDC tenure alert
+      tags:
+        - employees
+    patch:
+      operationId: EmployeesController_updateEmployee
       parameters:
-        - name: deviceId
-          in: path
+        - name: id
           required: true
-          schema: { type: string, format: uuid }
-        - $ref: "#/components/parameters/IdempotencyKey"
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateEmployeeDto'
       responses:
-        "202": { description: Clone job queued }
-
-  /api/v1/employees/{employeeId}/biometric-credentials:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmployeePublicResponseDto'
+      summary: Update an employee canonical profile (PII encrypted server-side)
+      tags:
+        - employees
+  /api/v1/employees/{id}/fdc-tenure:
     get:
-      tags: [Employees]
-      operationId: listEmployeeBiometricCredentials
-      summary: List metadata (slot, type, consent, vendorFormat — never raw secret) of vaulted credentials
+      operationId: EmployeesController_evaluateFdcTenure
       parameters:
-        - $ref: "#/components/parameters/EmployeeIdPath"
-      responses:
-        "200": { description: Credential slot metadata }
-
-  /api/v1/biometric-devices/raw-logs:
-    get:
-      tags: [Attendance]
-      operationId: listBiometricRawLogs
-      summary: Inspect append-only TM-AI06F raw logs incl. UNMAPPED_ENROLL_ID ghost punches
-      responses:
-        "200": { description: Raw log page }
-
-  /api/v1/biometric-devices/unmapped/link:
-    post:
-      tags: [Attendance]
-      operationId: linkUnmappedEnrollId
-      summary: Link unmapped enrollid to Employee via ChangeRequest & replay raw logs (D13)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
-      responses:
-        "200": { description: Linked and replay queued }
-
-  /api/v1/change-requests:
-    post:
-      tags: [RBAC]
-      operationId: createChangeRequest
-      summary: Create Draft ChangeRequest with microdiff before/after + Dry-Run Impact preview (D17–D19)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
-      responses:
-        "201": { description: Draft ChangeRequest created }
-
-  /api/v1/change-requests/{changeRequestId}/submit:
-    post:
-      tags: [RBAC]
-      operationId: submitChangeRequest
-      summary: Submit ChangeRequest into Universal Approval Engine (locks stepsSnapshot & baseVersion)
-      parameters:
-        - name: changeRequestId
-          in: path
+        - name: id
           required: true
-          schema: { type: string, format: uuid }
-        - $ref: "#/components/parameters/IfMatch"
-        - $ref: "#/components/parameters/IdempotencyKey"
-      responses:
-        "200": { description: Approval workflow started }
-
-  /api/v1/change-requests/{changeRequestId}/rollback:
-    post:
-      tags: [RBAC]
-      operationId: rollbackChangeRequest
-      summary: Create forward-only superseding rollback version (never mutates history — D19)
-      parameters:
-        - name: changeRequestId
           in: path
-          required: true
-          schema: { type: string, format: uuid }
-        - $ref: "#/components/parameters/IdempotencyKey"
+          schema:
+            type: string
       responses:
-        "201": { description: Rollback ChangeRequest created }
-
-  /api/v1/approvals/policies:
-    get:
-      tags: [RBAC]
-      operationId: listApprovalPolicies
-      summary: List configurable approval routing policies & requireApproval toggles
-      responses:
-        "200": { description: Policies }
-
-  /api/v1/approvals/instances/{workflowId}/decide:
-    post:
-      tags: [RBAC]
-      operationId: decideApprovalInstance
-      summary: Approve/Reject/RequestRevision with Strict Four-Eyes SoD & targetVersion staleness check (D18/D19)
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FdcTenureEvaluationResponseDto'
+      summary: Evaluate cumulative FDC tenure against the 24-month statutory cap
+      tags:
+        - employees
+  /api/v1/employees/{id}/opening-balances:
+    put:
+      operationId: EmployeesController_saveOpeningBalances
       parameters:
-        - name: workflowId
-          in: path
+        - name: id
           required: true
-          schema: { type: string, format: uuid }
-        - $ref: "#/components/parameters/IfMatch"
-        - $ref: "#/components/parameters/IdempotencyKey"
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaveOpeningBalancesDto'
       responses:
-        "200": { description: Decision recorded }
-        "409": { description: Stale targetVersion — auto-INVALIDATED }
-
-  /api/v1/approvals/delegations:
+        '200':
+          description: ''
+      summary: Save Day-1 migration opening balances
+      tags:
+        - employees
+  /api/v1/employees/{id}/offboard:
+    post:
+      operationId: EmployeesController_executeOffboardingBundle
+      parameters:
+        - name: id
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecuteOffboardingBundleDto'
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OffboardingBundleResponseDto'
+      summary: Execute single-action atomic offboarding kill switch with WORM audit log (EMP-20)
+      tags:
+        - employees
+  /api/v1/employees/{employeeId}/contracts:
     get:
-      tags: [RBAC]
-      operationId: listApprovalDelegations
-      summary: List explicit & leave-triggered delegations
+      operationId: ContractsController_listContracts
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
       responses:
-        "200": { description: Delegations }
-
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ContractResponseDto'
+      summary: List bi-temporal UDC/FDC contracts for an employee
+      tags:
+        - contracts
+    post:
+      operationId: ContractsController_createContract
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateContractDto'
+      responses:
+        '201':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractResponseDto'
+      summary: Create a bi-temporal UDC/FDC contract (salary encrypted server-side)
+      tags:
+        - contracts
+  /api/v1/employees/{employeeId}/contracts/{contractId}:
+    patch:
+      operationId: ContractsController_updateContract
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          schema:
+            type: string
+        - name: contractId
+          required: true
+          in: path
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateContractDto'
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractResponseDto'
+      summary: Update a bi-temporal UDC/FDC contract
+      tags:
+        - contracts
+  /api/v1/attendance/modes:
+    get:
+      operationId: AttendanceController_listModes
+      parameters: []
+      responses:
+        '200':
+          description: Registered flexible attendance modes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AttendanceModeResponseDto'
+      summary: List all 8 registered flexible attendance modes and R1 flags
+      tags:
+        - attendance
+  /api/v1/attendance/punches:
+    get:
+      operationId: AttendanceController_listPunches
+      parameters:
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: fromDate
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: toDate
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
+      responses:
+        '200':
+          description: List of attendance punches
+      summary: List attendance punches for the active tenant
+      tags:
+        - attendance
+    post:
+      operationId: AttendanceController_ingestPunch
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IngestPunchDto'
+      responses:
+        '201':
+          description: Punch ingested or deduplicated
+      summary: Ingest attendance punch with tenant-scoped idempotency and optional PostGIS geofence check
+      tags:
+        - attendance
+  /api/v1/attendance/punches/sync:
+    post:
+      operationId: AttendanceController_syncOfflinePunches
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OfflinePunchSyncBatchDto'
+      responses:
+        '201':
+          description: Batch sync results per clientRequestId
+      summary: Batch sync 72h offline Dexie punch queue with clientRequestId idempotency
+      tags:
+        - attendance
+  /api/v1/attendance/qr-token:
+    get:
+      operationId: AttendanceController_getQrToken
+      parameters:
+        - name: branchId
+          required: true
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 15s rotating TOTP QR token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QrTokenResponseDto'
+      summary: Generate 15-second rotating TOTP QR check-in token for a branch
+      tags:
+        - attendance
+  /api/v1/attendance/ot/split-preview:
+    post:
+      operationId: AttendanceController_previewSplitOt
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SplitOtPreviewDto'
+      responses:
+        '200':
+          description: Split shift and Art. 144 night OT breakdown
+      summary: Preview cross-midnight split and Art. 144 (22:00-05:00) night OT minutes
+      tags:
+        - attendance
   /api/v1/attendance/summaries:
     get:
-      tags: [Attendance]
-      operationId: listDailyAttendanceSummaries
-      summary: Query versioned DailyAttendanceSummary records (zero-multiplier payroll bridge)
-      responses:
-        "200": { description: Daily summaries }
-
-  /api/v1/attendance/adjustments:
-    post:
-      tags: [Attendance]
-      operationId: createAttendanceAdjustment
-      summary: Submit approval-gated attendance adjustment creating new summary version
+      operationId: AttendanceController_listSummaries
       parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: fromDate
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: toDate
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: status
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
       responses:
-        "201": { description: Adjustment submitted }
-
-  /api/v1/payroll/pay-groups:
-    get:
-      tags: [Payroll]
-      operationId: listPayGroups
-      summary: List PayGroups (divisorMode, cycleType, minNetPayKhr — D16)
-      responses:
-        "200": { description: Pay groups }
-
-  /api/v1/payroll/metrics:
-    get:
-      tags: [Payroll]
-      operationId: listCountableMetrics
-      summary: List unlimited CountableMetricDefinition items (attendance + custom countables)
-      responses:
-        "200": { description: Metric definitions }
-
-  /api/v1/payroll/metric-entries:
-    post:
-      tags: [Payroll]
-      operationId: submitMetricEntry
-      summary: Record countable metric entry (manual/CSV/webhook — threshold-gated by Approval Engine)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
-      responses:
-        "201": { description: Metric entry recorded }
-
-  /api/v1/payroll/components:
-    get:
-      tags: [Payroll]
-      operationId: listPayrollComponents
-      summary: List versioned dynamic PayrollComponentDefinition catalog
-      responses:
-        "200": { description: Payroll components }
-
-  /api/v1/payroll/adjustments:
-    post:
-      tags: [Payroll]
-      operationId: createPayrollAdjustment
-      summary: Submit forward-only retro delta adjustment for closed payroll periods (D19)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
-      responses:
-        "201": { description: Adjustment submitted }
-
-  /api/v1/payroll/gl-batches:
-    post:
-      tags: [Payroll]
-      operationId: createGlExportBatch
-      summary: Mint idempotent GlExportBatch (prevents double-import in hyper-POS; supports reversals)
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
-      responses:
-        "201": { description: GL batch exported }
-
+        '200':
+          description: List of daily attendance summaries
+      summary: List canonical daily attendance summaries (zero-multiplier bridge)
+      tags:
+        - attendance
   /api/v1/attendance/exceptions:
     get:
-      tags: [Attendance]
-      operationId: listAttendanceExceptions
-      summary: List clock-skew, missing checkout, low-GPS, and debounced exceptions (OTR-03/05)
+      operationId: AttendanceController_listExceptions
+      parameters:
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: status
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: exceptionType
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
       responses:
-        "200":
-          description: Exception queue items
-
+        '200':
+          description: List of attendance exceptions
+      summary: List unified attendance exception queue for the active tenant
+      tags:
+        - attendance
+  /api/v1/schedules/templates:
+    get:
+      operationId: SchedulesController_listTemplates
+      parameters:
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: List of shift schedule templates
+      summary: List shift schedule templates for the active tenant
+      tags:
+        - schedules
+    post:
+      operationId: SchedulesController_createTemplate
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateShiftTemplateDto'
+      responses:
+        '201':
+          description: Shift schedule template created
+      summary: Create a shift schedule template for the active tenant
+      tags:
+        - schedules
+  /api/v1/schedules/daily:
+    get:
+      operationId: SchedulesController_listDailySchedules
+      parameters:
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: fromDate
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: toDate
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
+      responses:
+        '200':
+          description: List of daily schedule snapshots
+      summary: List materialized daily schedule snapshots
+      tags:
+        - schedules
+    post:
+      operationId: SchedulesController_upsertDailySchedule
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertDailyScheduleDto'
+      responses:
+        '201':
+          description: Daily schedule snapshot upserted
+      summary: Upsert a materialized SavedDailySchedule snapshot
+      tags:
+        - schedules
+  /api/v1/holidays:
+    get:
+      operationId: LeaveController_getHolidayCalendar
+      parameters:
+        - name: year
+          required: false
+          in: query
+          schema:
+            type: number
+      responses:
+        '200':
+          description: Tenant holiday calendar entries
+      summary: Get tenant holiday calendar for a given year
+      tags:
+        - leave-holidays
+  /api/v1/leave/types:
+    get:
+      operationId: LeaveController_listLeaveTypes
+      parameters: []
+      responses:
+        '200':
+          description: List of leave types
+      summary: List tenant leave types catalog
+      tags:
+        - leave-holidays
+  /api/v1/leave/balances:
+    get:
+      operationId: LeaveController_listLeaveBalances
+      parameters:
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: leaveTypeId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: year
+          required: false
+          in: query
+          schema:
+            type: number
+      responses:
+        '200':
+          description: List of leave balance ledgers
+      summary: List leave balances with computed remainingDays (opening + accrued + carried - used)
+      tags:
+        - leave-holidays
+  /api/v1/leave/requests:
+    get:
+      operationId: LeaveController_listLeaveRequests
+      parameters:
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: status
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
+      responses:
+        '200':
+          description: List of leave requests
+      summary: List leave requests for the active tenant
+      tags:
+        - leave-holidays
+    post:
+      operationId: LeaveController_createLeaveRequest
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateLeaveRequestDto'
+      responses:
+        '201':
+          description: Leave request submitted (PENDING)
+      summary: Submit a new leave request with GiST overlap pre-check
+      tags:
+        - leave-holidays
+  /api/v1/leave/requests/{id}/approve:
+    post:
+      operationId: LeaveController_approveLeaveRequest
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Leave request UUID
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeaveDecisionDto'
+      responses:
+        '200':
+          description: Leave request approved atomically
+      summary: Approve a leave request (Four-Eyes SoD + GiST overlap + atomic balance deduction + WORM audit)
+      tags:
+        - leave-holidays
+  /api/v1/leave/requests/{id}/reject:
+    post:
+      operationId: LeaveController_rejectLeaveRequest
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Leave request UUID
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeaveDecisionDto'
+      responses:
+        '200':
+          description: Leave request rejected
+      summary: Reject a PENDING leave request with WORM audit entry
+      tags:
+        - leave-holidays
+  /api/v1/leave/check-overlap:
+    post:
+      operationId: LeaveController_checkLeaveOverlap
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeaveOverlapCheckDto'
+      responses:
+        '200':
+          description: List of overlapping PENDING/APPROVED leave requests
+      summary: Check overlapping leave requests using PostgreSQL GiST range ('[]' inclusive)
+      tags:
+        - leave-holidays
+  /api/v1/leave/entitlement:
+    get:
+      operationId: LeaveController_estimateLeaveEntitlement
+      parameters:
+        - name: yearsOfService
+          required: false
+          in: query
+          schema:
+            type: number
+      responses:
+        '200':
+          description: Annual leave entitlement estimate
+      summary: Estimate Cambodia statutory annual leave entitlement by tenure
+      tags:
+        - leave-holidays
+  /api/v1/payroll/statutory-parameters:
+    get:
+      operationId: PayrollComplianceController_getStatutoryParameters
+      parameters: []
+      responses:
+        '200':
+          description: Active statutory ruleset parameters (KH-MLVT-GDT-2026.1)
+      summary: Get active Cambodian statutory payroll constants (decimal.js)
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/pay-groups:
+    get:
+      operationId: PayrollComplianceController_listPayGroups
+      parameters: []
+      responses:
+        '200':
+          description: List of configured pay groups
+      summary: List tenant pay groups
+      tags:
+        - payroll-compliance
+    post:
+      operationId: PayrollComplianceController_createPayGroup
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePayGroupDto'
+      responses:
+        '201':
+          description: Created pay group
+      summary: Create a pay group for the current tenant
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/components:
+    get:
+      operationId: PayrollComplianceController_listComponents
+      parameters: []
+      responses:
+        '200':
+          description: List of dynamic payroll components
+      summary: List tenant payroll component definitions
+      tags:
+        - payroll-compliance
+    post:
+      operationId: PayrollComplianceController_createComponent
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePayrollComponentDto'
+      responses:
+        '201':
+          description: Created payroll component
+        '422':
+          description: Invalid formula AST
+      summary: Create a dynamic payroll component definition
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/formula/validate:
+    post:
+      operationId: PayrollComplianceController_validateFormula
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ValidateFormulaAstDto'
+      responses:
+        '200':
+          description: Validation verdict with depth, node count, and variables
+      summary: Validate a pure decimal.js AST formula DAG (depth<=8, nodes<=64, zero eval)
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/cycles:
+    get:
+      operationId: PayrollComplianceController_listCycles
+      parameters: []
+      responses:
+        '200':
+          description: Payroll cycles ordered by periodMonth descending
+      summary: List payroll cycles for the current tenant
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/cycles/{id}:
+    get:
+      operationId: PayrollComplianceController_getCycleById
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Payroll cycle UUID
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Payroll cycle summary
+        '404':
+          description: Payroll cycle not found
+      summary: Get a single payroll cycle by ID
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/preview:
+    post:
+      operationId: PayrollComplianceController_previewCalculation
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StatutoryPreviewDto'
+      responses:
+        '201':
+          description: Statutory payroll preview explanation
+      summary: Preview NSSF, GDT ToS/FBT, Prakas 443, and FDC 5% calculation
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/cycles/calculate:
+    post:
+      operationId: PayrollComplianceController_calculateCycle
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CalculatePayrollCycleDto'
+      responses:
+        '201':
+          description: Payroll calculation completed
+        '422':
+          description: Missing or non-positive NBC USD/KHR FX rate
+      summary: Execute Two-Phase Draft payroll calculation persisting Payslip, PayslipLineItem, and RuleExecutionTrace
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/cycles/{id}/approve:
+    post:
+      operationId: PayrollComplianceController_approveCycle
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Payroll cycle UUID
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApprovePayrollCycleDto'
+      responses:
+        '201':
+          description: Cycle approved and locked
+        '403':
+          description: Four-Eyes Segregation of Duties violation
+        '404':
+          description: Payroll cycle not found
+      summary: Approve and LOCK payroll cycle enforcing Four-Eyes SoD, WORM audit, and PDF queue dispatch
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/cycles/{id}/payslips:
+    get:
+      operationId: PayrollComplianceController_listCyclePayslips
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Payroll cycle UUID
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Payslips belonging to the specified cycle
+      summary: List all payslips for a payroll cycle
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/payslips/me:
+    get:
+      operationId: PayrollComplianceController_listMyPayslips
+      parameters: []
+      responses:
+        '200':
+          description: Authenticated employee payslips
+      summary: List payslips belonging to the authenticated employee
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/payslips/{id}/pdf:
+    get:
+      operationId: PayrollComplianceController_getPayslipPdf
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Composite payslip id "<cycleId>:<payslipSeq>"
+          schema:
+            type: string
+      responses:
+        '200':
+          description: application/pdf binary stream
+        '404':
+          description: Payslip not found
+      summary: Render and stream Khmer-ready Typst payslip PDF
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/payslips/{id}/explain:
+    get:
+      operationId: PayrollComplianceController_getPayslipExplain
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Composite payslip id "<cycleId>:<payslipSeq>"
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Explainability trace and line items
+        '404':
+          description: Payslip not found
+      summary: Get RuleExecutionTrace explanation and dynamic line items for a payslip
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/cycles/{id}/exports/bank-csv:
+    post:
+      operationId: PayrollComplianceController_exportBankFile
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Payroll cycle UUID
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportBankFileDto'
+      responses:
+        '201':
+          description: Bank CSV export artifact
+      summary: Generate bank transfer CSV artifact (ABA/ACLEDA/etc.) with SHA-256 checksum
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/cycles/{id}/exports/gl-journal:
+    post:
+      operationId: PayrollComplianceController_exportGlJournal
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Payroll cycle UUID
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportGlJournalDto'
+      responses:
+        '201':
+          description: GL journal JSON export artifact
+      summary: Generate balanced GL accounting journal export batch
+      tags:
+        - payroll-compliance
+  /api/v1/recruitment/jobs:
+    get:
+      operationId: RecruitmentController_listJobs
+      parameters:
+        - name: status
+          required: false
+          in: query
+          schema:
+            enum:
+              - DRAFT
+              - OPEN
+              - CLOSED
+            type: string
+      responses:
+        '200':
+          description: List of tenant job requisitions.
+      security:
+        - bearer: []
+      summary: List job requisitions for the active tenant
+      tags:
+        - recruitment
+    post:
+      operationId: RecruitmentController_createJob
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateJobDto'
+      responses:
+        '201':
+          description: Job requisition created and WORM-audited.
+      security:
+        - bearer: []
+      summary: Create a new job requisition with hybrid scoring rubric
+      tags:
+        - recruitment
+  /api/v1/recruitment/jobs/{jobId}:
+    get:
+      operationId: RecruitmentController_getJobWithRubric
+      parameters:
+        - name: jobId
+          required: true
+          in: path
+          schema:
+            format: uuid
+            type: string
+      responses:
+        '200':
+          description: Job requisition and scoring rubric.
+        '404':
+          description: Job requisition not found.
+      security:
+        - bearer: []
+      summary: Get job requisition and hybrid scoring rubric (RCT-01)
+      tags:
+        - recruitment
+    patch:
+      operationId: RecruitmentController_updateJob
+      parameters:
+        - name: jobId
+          required: true
+          in: path
+          schema:
+            format: uuid
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateJobDto'
+      responses:
+        '200':
+          description: Job requisition updated and WORM-audited.
+        '404':
+          description: Job requisition not found.
+      security:
+        - bearer: []
+      summary: Update job requisition details or scoring rubric
+      tags:
+        - recruitment
+  /api/v1/recruitment/jobs/{jobId}/candidates:
+    get:
+      operationId: RecruitmentController_listCandidatesForJob
+      parameters:
+        - name: jobId
+          required: true
+          in: path
+          schema:
+            format: uuid
+            type: string
+        - name: blindMode
+          required: false
+          in: query
+          description: When true (default), scrubs candidate PII from response (BR-22)
+          schema:
+            default: true
+            type: boolean
+      responses:
+        '200':
+          description: Scored candidate shortlist.
+      security:
+        - bearer: []
+      summary: List scored candidate shortlist for a job requisition (supports BR-22 blindMode)
+      tags:
+        - recruitment
+  /api/v1/recruitment/jobs/{jobId}/candidates/upload:
+    post:
+      operationId: RecruitmentController_uploadCandidateCv
+      parameters:
+        - name: jobId
+          required: true
+          in: path
+          schema:
+            format: uuid
+            type: string
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UploadCandidateBase64Dto'
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadCandidateBase64Dto'
+      responses:
+        '201':
+          description: CV uploaded, parsed, scored, and persisted.
+        '400':
+          description: Corrupt file or missing payload.
+        '413':
+          description: File exceeds 10 MB size cap.
+        '415':
+          description: Unsupported MIME type or file signature.
+      security:
+        - bearer: []
+      summary: >-
+        Upload CV (multipart or base64 JSON), store in R2, extract text via unpdf/mammoth, score locally ($0.00),
+        encrypt PII, and persist vector + trace
+      tags:
+        - recruitment
+  /api/v1/recruitment/candidates/evaluate:
+    post:
+      operationId: RecruitmentController_evaluateCandidate
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvaluateCandidateDto'
+      responses:
+        '201':
+          description: Candidate evaluated and persisted.
+      security:
+        - bearer: []
+      summary: Run 100% local zero-cost CV pipeline (OCR + blind screen + hybrid scoring + pgvector)
+      tags:
+        - recruitment
+  /api/v1/recruitment/candidates/blind-screen:
+    post:
+      operationId: RecruitmentController_previewBlindScreen
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BlindScreenPreviewDto'
+      responses:
+        '200':
+          description: PII-scrubbed text and redaction counts.
+      security:
+        - bearer: []
+      summary: Preview PII-scrubbed blind-screening output (BR-22)
+      tags:
+        - recruitment
+  /api/v1/recruitment/candidates/{applicationId}/stage:
+    patch:
+      operationId: RecruitmentController_transitionStage
+      parameters:
+        - name: applicationId
+          required: true
+          in: path
+          schema:
+            format: uuid
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StageTransitionDto'
+      responses:
+        '200':
+          description: Stage transition persisted and WORM-audited.
+        '400':
+          description: Invalid ATS stage transition.
+        '404':
+          description: Candidate application not found.
+        '409':
+          description: Optimistic stage mismatch.
+      security:
+        - bearer: []
+      summary: Validate and persist ATS candidate stage transition with WORM audit entry (RCT-02)
+      tags:
+        - recruitment
+  /api/v1/recruitment/jobs/{jobId}/semantic-search:
+    post:
+      operationId: RecruitmentController_semanticSearch
+      parameters:
+        - name: jobId
+          required: true
+          in: path
+          schema:
+            format: uuid
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SemanticSearchDto'
+      responses:
+        '200':
+          description: Top-K semantic candidate matches.
+      security:
+        - bearer: []
+      summary: Query semantic top-K candidates via pgvector(384) HNSW
+      tags:
+        - recruitment
+  /api/v1/recruitment/analytics/channels:
+    get:
+      operationId: RecruitmentController_channelAnalytics
+      parameters:
+        - name: jobId
+          required: false
+          in: query
+          description: Optional job requisition filter
+          schema:
+            format: uuid
+            type: string
+      responses:
+        '200':
+          description: Aggregated channel conversion analytics.
+      security:
+        - bearer: []
+      summary: Compute recruitment source channel analytics from tenant pipeline (RCT-04)
+      tags:
+        - recruitment
+  /api/v1/integrations/status:
+    get:
+      operationId: IntegrationsController_getStatus
+      parameters: []
+      responses:
+        '200':
+          description: Module status and active policies
+      summary: Get integrations module status and policies
+      tags:
+        - integrations
+  /api/v1/integrations/devices:
+    get:
+      operationId: IntegrationsController_listDevices
+      parameters: []
+      responses:
+        '200':
+          description: List of tenant biometric devices
+      summary: List biometric devices for active tenant
+      tags:
+        - integrations
+    post:
+      operationId: IntegrationsController_createDevice
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBiometricDeviceDto'
+      responses:
+        '201':
+          description: Biometric device created
+      summary: Register a new biometric device for active tenant
+      tags:
+        - integrations
+  /api/v1/integrations/devices/command-safety-check:
+    post:
+      operationId: IntegrationsController_checkCommandSafety
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckBiometricCommandDto'
+      responses:
+        '201':
+          description: Command safety check result
+      summary: Verify a Timmy AiFace WS command against the factory-wipe blocklist
+      tags:
+        - integrations
+  /api/v1/integrations/devices/{id}:
+    patch:
+      operationId: IntegrationsController_updateDevice
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Biometric device UUID
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateBiometricDeviceDto'
+      responses:
+        '200':
+          description: Biometric device updated
+        '404':
+          description: Biometric device not found
+      summary: Update a biometric device configuration
+      tags:
+        - integrations
+  /api/v1/integrations/devices/{id}/sync-command:
+    post:
+      operationId: IntegrationsController_queueSyncCommand
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Biometric device UUID
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QueueDeviceSyncCommandDto'
+      responses:
+        '201':
+          description: Command queued
+        '403':
+          description: Command blocked by safety policy
+        '404':
+          description: Biometric device not found
+      summary: Queue a whitelisted biometric sync command (enforces factory-wipe blocklist)
+      tags:
+        - integrations
+  /api/v1/integrations/devices/{id}/raw-logs:
+    get:
+      operationId: IntegrationsController_listDeviceRawLogs
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Biometric device UUID
+          schema:
+            type: string
+        - name: limit
+          required: false
+          in: query
+          description: Max records (1-200)
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Raw biometric logs
+        '404':
+          description: Biometric device not found
+      summary: List raw biometric logs for a device
+      tags:
+        - integrations
+  /api/v1/integrations/devices/{serialNumber}:
+    get:
+      operationId: IntegrationsController_getDeviceBySerial
+      parameters:
+        - name: serialNumber
+          required: true
+          in: path
+          description: Device serial number
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Biometric device and Timmy profile
+        '404':
+          description: Biometric device not found
+      summary: Lookup biometric device by serial number
+      tags:
+        - integrations
+  /api/v1/integrations/telegram/config:
+    get:
+      operationId: IntegrationsController_getTelegramConfig
+      parameters: []
+      responses:
+        '200':
+          description: Masked Telegram configuration or null
+      summary: Get active tenant Telegram bot config (token masked)
+      tags:
+        - integrations
+    put:
+      operationId: IntegrationsController_upsertTelegramConfig
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertTelegramGroupConfigDto'
+      responses:
+        '200':
+          description: Saved config with masked token
+      summary: Create or update tenant Telegram bot group config
+      tags:
+        - integrations
+  /api/v1/integrations/telegram/outbox:
+    get:
+      operationId: IntegrationsController_listTelegramOutbox
+      parameters:
+        - name: limit
+          required: false
+          in: query
+          description: Max records (1-200)
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Telegram outbox entries
+      summary: List Telegram outbox delivery records for active tenant
+      tags:
+        - integrations
+  /api/v1/integrations/telegram/test:
+    post:
+      operationId: IntegrationsController_sendTelegramTest
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendTelegramTestMessageDto'
+      responses:
+        '201':
+          description: Test message queued
+        '400':
+          description: Missing chat ID configuration
+      summary: Queue a test message in telegram_outbox
+      tags:
+        - integrations
+  /api/v1/integrations/fx/nbc:
+    get:
+      operationId: IntegrationsController_getNbcRate
+      parameters:
+        - name: date
+          required: false
+          in: query
+          description: Effective date (YYYY-MM-DD)
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Published NBC FX rate
+        '422':
+          description: Missing or invalid NBC FX rate
+      summary: Get published NBC USD/KHR official rate (fails closed with 422 if missing)
+      tags:
+        - integrations
+    put:
+      operationId: IntegrationsController_upsertNbcRate
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertNbcFxRateDto'
+      responses:
+        '200':
+          description: Persisted NBC FX rate
+        '422':
+          description: Rate must be a positive finite number
+      summary: Persist a validated positive NBC USD/KHR official rate
+      tags:
+        - integrations
+  /api/v1/integrations/egress/validate:
+    post:
+      operationId: IntegrationsController_validateEgress
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ValidateWebhookTargetDto'
+      responses:
+        '201':
+          description: Egress URL validation result
+      summary: Validate outbound webhook URL against Rule 8 SSRF policy
+      tags:
+        - integrations
+  /api/v1/config/custom-fields:
+    get:
+      operationId: DynamicConfigAuditController_listCustomFields
+      parameters:
+        - name: entityType
+          required: false
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Custom field definitions list
+      security:
+        - bearer: []
+      summary: List tenant custom field definitions
+      tags:
+        - dynamic-config-audit
+    post:
+      operationId: DynamicConfigAuditController_registerCustomField
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterCustomFieldDto'
+      responses:
+        '201':
+          description: Custom field definition saved
+      security:
+        - bearer: []
+      summary: Register or update a dynamic JSONB custom field definition
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/custom-fields/{id}:
+    patch:
+      operationId: DynamicConfigAuditController_updateCustomField
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Custom field definition UUID
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCustomFieldDto'
+      responses:
+        '200':
+          description: Custom field definition updated
+      security:
+        - bearer: []
+      summary: Update an existing dynamic JSONB custom field definition
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/custom-fields/validate:
+    post:
+      operationId: DynamicConfigAuditController_validateCustomFieldPayload
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ValidateCustomFieldPayloadDto'
+      responses:
+        '200':
+          description: Payload validation result
+      security:
+        - bearer: []
+      summary: Validate a JSONB payload against compiled Zod custom field schemas
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/workflows/{actionKey}:
+    get:
+      operationId: DynamicConfigAuditController_getWorkflowDag
+      parameters:
+        - name: actionKey
+          required: true
+          in: path
+          schema:
+            example: LEAVE_APPROVAL
+            type: string
+      responses:
+        '200':
+          description: Resolved workflow DAG
+        '404':
+          description: Workflow DAG not found
+      security:
+        - bearer: []
+      summary: Resolve the active multi-stage approval workflow DAG for an actionKey
+      tags:
+        - dynamic-config-audit
+    put:
+      operationId: DynamicConfigAuditController_upsertWorkflowPolicy
+      parameters:
+        - name: actionKey
+          required: true
+          in: path
+          schema:
+            example: LEAVE_APPROVAL
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertWorkflowPolicyDto'
+      responses:
+        '200':
+          description: Updated workflow DAG
+      security:
+        - bearer: []
+      summary: Create or replace an approval workflow policy and its stages
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/workflows/evaluate:
+    post:
+      operationId: DynamicConfigAuditController_evaluateWorkflow
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvaluateWorkflowDto'
+      responses:
+        '200':
+          description: Stage transition evaluation result
+      security:
+        - bearer: []
+      summary: Evaluate an approval stage transition with Four-Eyes SoD and targetVersion checks
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/approvals/pending:
+    get:
+      operationId: DynamicConfigAuditController_listPendingApprovals
+      parameters: []
+      responses:
+        '200':
+          description: Pending approval workflow instances
+      security:
+        - bearer: []
+      summary: List pending approval workflow instances for the current tenant
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/approvals/{id}/decide:
+    post:
+      operationId: DynamicConfigAuditController_decideApproval
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Approval workflow instance UUID
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecideApprovalDto'
+      responses:
+        '200':
+          description: Persisted decision and action log
+      security:
+        - bearer: []
+      summary: Record a persisted approval decision enforcing Four-Eyes SoD and targetVersion checks
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/snapshots:
+    get:
+      operationId: DynamicConfigAuditController_listSnapshots
+      parameters:
+        - name: moduleKey
+          required: false
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Rule snapshots list
+      security:
+        - bearer: []
+      summary: List knowledge rule snapshots for the current tenant
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/snapshots/sandbox:
+    post:
+      operationId: DynamicConfigAuditController_runSandbox
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunSandboxDraftDto'
+      responses:
+        '201':
+          description: Sandbox diff and draft snapshot persisted
+      security:
+        - bearer: []
+      summary: Run microdiff Dry-Run Sandbox and persist ChangeRequest + KnowledgeRuleSnapshot
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/snapshots/{id}/freeze:
+    post:
+      operationId: DynamicConfigAuditController_freezeSnapshot
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Source snapshot UUID
+          schema:
+            type: string
+      responses:
+        '201':
+          description: Immutable frozen snapshot minted
+      security:
+        - bearer: []
+      summary: Freeze a snapshot with immutable canonical SHA-256 via KnowledgePrepService
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/snapshots/rollback:
+    post:
+      operationId: DynamicConfigAuditController_prepareRollback
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrepareRollbackDto'
+      responses:
+        '201':
+          description: Forward-only rollback snapshot created
+      security:
+        - bearer: []
+      summary: Prepare a forward-only rollback snapshot referencing an earlier snapshot ID
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/reports/query:
+    post:
+      operationId: DynamicConfigAuditController_runReportQuery
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReadOnlyReportQueryDto'
+      responses:
+        '200':
+          description: Allowlisted report rows
+      security:
+        - bearer: []
+      summary: Execute an allowlisted RLS-scoped read-only dynamic report query
+      tags:
+        - dynamic-config-audit
   /api/v1/audit-logs:
     get:
-      tags: [Audit]
-      operationId: listWormAuditLogs
-      summary: Query append-only WORM SHA-256 audit log entries (SEC-05)
+      operationId: AuditLogsController_listAuditLogs
       parameters:
-        - $ref: "#/components/parameters/CursorParam"
-        - $ref: "#/components/parameters/LimitParam"
+        - name: limit
+          required: false
+          in: query
+          schema:
+            example: 50
+        - name: page
+          required: false
+          in: query
+          schema:
+            example: 1
+        - name: actorUserId
+          required: false
+          in: query
+          schema: {}
+        - name: action
+          required: false
+          in: query
+          schema: {}
+        - name: entityType
+          required: false
+          in: query
+          schema: {}
       responses:
-        "200":
-          description: Paginated WORM audit log
-
-  /api/v1/payroll/gl-export:
+        '200':
+          description: Paginated WORM audit log entries
+      security:
+        - bearer: []
+      summary: List paginated WORM audit logs for the current tenant
+      tags:
+        - audit-logs
+    post:
+      operationId: AuditLogsController_appendWormAudit
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppendWormAuditDto'
+      responses:
+        '201':
+          description: WORM audit entry appended
+      security:
+        - bearer: []
+      summary: Append an immutable SHA-256-chained WORM audit entry
+      tags:
+        - audit-logs
+  /api/v1/audit-logs/verify:
     get:
-      tags: [Payroll]
-      operationId: exportPayrollGlJournal
-      summary: Export locked payroll cycle summary GL journal (CSV/JSON) for hyper-POS accounting (D8)
-      parameters:
-        - name: cycleId
-          in: query
-          required: true
-          schema: { type: string, format: uuid }
-        - name: format
-          in: query
-          schema: { type: string, enum: [json, csv], default: json }
+      operationId: AuditLogsController_verifyWormChain
+      parameters: []
       responses:
-        "200":
-          description: Balanced GL journal summary batch
-
+        '200':
+          description: Chain verification result
+      security:
+        - bearer: []
+      summary: Verify tenant SHA-256 WORM audit hash chain from genesis to head
+      tags:
+        - audit-logs
+info:
+  title: NEXHR API
+  description: Multi-tenant HRIS REST API (OpenAPI 3.1) following the 5-layer modular monolith architecture on Railway.
+  version: 1.0.0
+  contact: {}
+tags: []
+servers:
+  - url: http://localhost:4000
+    description: Local development server
+  - url: https://api.nexhr.io
+    description: Production API server
 components:
   securitySchemes:
-    cookieAuth:
-      type: apiKey
-      in: cookie
-      name: nexhr_session
-      description: Direct HttpOnly; Secure; SameSite=Lax; Domain=.nexhr.io session cookie issued by api.nexhr.io
-    csrfHeader:
-      type: apiKey
-      in: header
-      name: X-CSRF-Token
-      description: Double-submit CSRF token required on mutating requests with cookieAuth
-    bearerAuth:
-      type: http
+    bearer:
       scheme: bearer
       bearerFormat: JWT
-      description: Optional RS256/EdDSA JWT for CLI, device relay, or webhook clients
-
-  parameters:
-    IfMatch:
-      name: If-Match
+      type: http
+    idempotency-key:
+      type: apiKey
       in: header
-      required: false
-      description: Optimistic concurrency version token (`"v<N>"`) guarding against stale edits/approvals (Decision D19)
-      schema:
-        type: string
-    IdempotencyKey:
       name: Idempotency-Key
-      in: header
-      required: true
-      description: Client-generated UUIDv7 key persisted in PostgreSQL `idempotency_records` (tenant-scoped unique)
-      schema:
-        type: string
-        format: uuid
-    CursorParam:
-      name: cursor
-      in: query
-      required: false
-      description: Opaque base64url cursor from previous page
-      schema:
-        type: string
-    LimitParam:
-      name: limit
-      in: query
-      required: false
-      description: Page size (1–100)
-      schema:
-        type: integer
-        minimum: 1
-        maximum: 100
-        default: 25
-    TenantIdPath:
-      name: tenantId
-      in: path
-      required: true
-      schema:
-        type: string
-        format: uuid
-    BranchIdPath:
-      name: branchId
-      in: path
-      required: true
-      schema:
-        type: string
-        format: uuid
-    EmployeeIdPath:
-      name: employeeId
-      in: path
-      required: true
-      schema:
-        type: string
-        format: uuid
-
-  responses:
-    ValidationProblem:
-      description: Validation or schema error (RFC 9457)
-      content:
-        application/problem+json:
-          schema:
-            $ref: "#/components/schemas/ProblemDetails"
-    UnauthorizedProblem:
-      description: Missing, expired, or invalid RS256 token / RTR session (RFC 9457)
-      content:
-        application/problem+json:
-          schema:
-            $ref: "#/components/schemas/ProblemDetails"
-    ForbiddenProblem:
-      description: Denied by AuthRbac Rule Engine or tenant RLS boundary (RFC 9457)
-      content:
-        application/problem+json:
-          schema:
-            $ref: "#/components/schemas/ProblemDetails"
-    NotFoundProblem:
-      description: Resource not found or isolated by tenant RLS (RFC 9457)
-      content:
-        application/problem+json:
-          schema:
-            $ref: "#/components/schemas/ProblemDetails"
-    ConflictProblem:
-      description: Duplicate idempotency key mismatch, overlapping GiST leave range, or unique key conflict (RFC 9457)
-      content:
-        application/problem+json:
-          schema:
-            $ref: "#/components/schemas/ProblemDetails"
-
   schemas:
-    ProblemDetails:
+    AuthStatusResponseDto:
       type: object
-      required: [type, title, status]
       properties:
-        type:
+        module:
           type: string
-          format: uri
-          examples: ["https://api.nexhr.io/problems/leave-overlap"]
-        title:
-          type: string
+          example: auth-iam
         status:
-          type: integer
-        detail:
-          type: ["string", "null"]
-        instance:
-          type: ["string", "null"]
-        traceId:
-          type: ["string", "null"]
-        errors:
+          type: string
+          example: ok
+        subModules:
+          example:
+            - lean-nest-auth-rtr
+            - webauthn-passkey
+            - dynamic-rbac-engine
+            - break-glass-jit
           type: array
           items:
-            type: object
-            required: [field, code, message]
-            properties:
-              field:
-                type: string
-              code:
-                type: string
-              message:
-                type: string
-
-    CursorPageMeta:
+            type: string
+        tokenAlgorithm:
+          type: string
+          example: RS256
+          enum:
+            - RS256
+        refreshTtlDays:
+          type: number
+          example: 30
+        maxBreakGlassTtlMinutes:
+          type: number
+          example: 240
+      required:
+        - module
+        - status
+        - subModules
+        - tokenAlgorithm
+        - refreshTtlDays
+        - maxBreakGlassTtlMinutes
+    LoginRequestDto:
       type: object
-      required: [limit, hasMore, nextCursor]
       properties:
-        limit:
-          type: integer
-        hasMore:
-          type: boolean
-        nextCursor:
-          type: ["string", "null"]
-
-    AuthSessionResponse:
+        email:
+          type: string
+          example: owner@jl-enterprise.local
+        password:
+          type: string
+          example: ChangeMe123!
+        totpCode:
+          type: string
+          example: '123456'
+      required:
+        - email
+        - password
+    AuthUserDto:
       type: object
-      required: [userId, activeTenantId, memberships, roleIds, tokenVersion, permissions]
       properties:
         userId:
           type: string
-          format: uuid
-        activeTenantId:
+          example: 00000000-0000-0000-0000-000000000001
+        email:
           type: string
-          format: uuid
+          example: owner@jl-enterprise.local
+        mfaEnabled:
+          type: boolean
+          example: false
+        isSystemPrincipal:
+          type: boolean
+          example: false
+        status:
+          type: string
+          example: ACTIVE
+      required:
+        - userId
+        - email
+        - mfaEnabled
+        - isSystemPrincipal
+        - status
+    MembershipSummaryDto:
+      type: object
+      properties:
+        membershipId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000010
+        tenantId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000001
+        companyName:
+          type: string
+          example: JL Enterprise
+        khmerName:
+          type: object
+          nullable: true
+          example: សិប្បកម្ម ជេអិល
+        domainSlug:
+          type: string
+          example: jl-enterprise
+        isDefault:
+          type: boolean
+          example: true
+        status:
+          type: string
+          example: ACTIVE
+      required:
+        - membershipId
+        - tenantId
+        - companyName
+        - domainSlug
+        - isDefault
+        - status
+    AuthSessionResponseDto:
+      type: object
+      properties:
+        user:
+          $ref: '#/components/schemas/AuthUserDto'
+        csrfToken:
+          type: string
+          example: a1b2c3d4...
         memberships:
           type: array
           items:
-            type: object
-            required: [tenantId, companyName, isDefault]
-            properties:
-              tenantId: { type: string, format: uuid }
-              companyName: { type: string }
-              isDefault: { type: boolean }
-        roleIds:
-          type: array
-          items:
-            type: string
-            format: uuid
-        tokenVersion:
-          type: integer
-        permissions:
-          type: array
-          items:
-            type: string
-
-    TenantDto:
+            $ref: '#/components/schemas/MembershipSummaryDto'
+      required:
+        - user
+        - csrfToken
+        - memberships
+    AuthMeUserResponseDto:
       type: object
-      required: [tenantId, companyName, khmerName, domainSlug, status, defaultCurrency, createdAt]
+      properties:
+        user:
+          $ref: '#/components/schemas/AuthUserDto'
+        memberships:
+          type: array
+          items:
+            $ref: '#/components/schemas/MembershipSummaryDto'
+      required:
+        - user
+        - memberships
+    SwitchTenantRequestDto:
+      type: object
+      properties:
+        tenantId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000001
+      required:
+        - tenantId
+    WebAuthnVerifyResponseDto:
+      type: object
+      properties:
+        verified:
+          type: boolean
+          example: true
+        credentialId:
+          type: string
+          example: cred-id-base64url
+      required:
+        - verified
+    WebAuthnEmailRequestDto:
+      type: object
+      properties:
+        email:
+          type: string
+          example: owner@jl-enterprise.local
+      required:
+        - email
+    TotpSetupResponseDto:
+      type: object
+      properties:
+        secret:
+          type: string
+          example: JBSWY3DPEHPK3PXP
+        otpauthUrl:
+          type: string
+          example: otpauth://totp/NEXHR:owner@jl-enterprise.local?secret=...
+      required:
+        - secret
+        - otpauthUrl
+    TotpVerifyRequestDto:
+      type: object
+      properties:
+        code:
+          type: string
+          example: '123456'
+      required:
+        - code
+    TotpVerifyResponseDto:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          example: true
+      required:
+        - enabled
+    TelegramResetRequestDto:
+      type: object
+      properties:
+        email:
+          type: string
+          example: owner@jl-enterprise.local
+      required:
+        - email
+    OkResponseDto:
+      type: object
+      properties:
+        ok:
+          type: boolean
+          example: true
+      required:
+        - ok
+    TelegramResetConfirmDto:
+      type: object
+      properties:
+        email:
+          type: string
+          example: owner@jl-enterprise.local
+        otp:
+          type: string
+          example: '123456'
+        newPassword:
+          type: string
+          example: NewStrongPassword123!
+      required:
+        - email
+        - otp
+        - newPassword
+    RoleResponseDto:
+      type: object
+      properties:
+        roleId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000001
+        tenantId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000001
+        roleName:
+          type: string
+          example: HR_ADMIN
+        permissionStrings:
+          example:
+            - employee:read
+          type: array
+          items:
+            type: string
+        roleVersion:
+          type: number
+          example: 1
+        isSystemDefault:
+          type: boolean
+          example: false
+      required:
+        - roleId
+        - tenantId
+        - roleName
+        - permissionStrings
+        - roleVersion
+        - isSystemDefault
+    CreateRoleRequestDto:
+      type: object
+      properties:
+        roleName:
+          type: string
+          example: HR_MANAGER
+        permissionStrings:
+          example:
+            - employee:read
+            - leave:approve
+          type: array
+          items:
+            type: string
+      required:
+        - roleName
+        - permissionStrings
+    RoleGrantItemDto:
+      type: object
+      properties:
+        effect:
+          type: string
+          enum:
+            - ALLOW
+            - DENY
+          example: ALLOW
+        permissionTarget:
+          type: string
+          example: payroll:read
+        scopeTier:
+          type: string
+          enum:
+            - SELF
+            - GROUP
+            - BRANCH
+            - TENANT
+          example: BRANCH
+        conditionsJson:
+          type: object
+          nullable: true
+      required:
+        - effect
+        - permissionTarget
+        - scopeTier
+    ReplaceRoleGrantsRequestDto:
+      type: object
+      properties:
+        grants:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoleGrantItemDto'
+      required:
+        - grants
+    RoleGrantResponseDto:
+      type: object
+      properties:
+        effect:
+          type: string
+          enum:
+            - ALLOW
+            - DENY
+          example: ALLOW
+        permissionTarget:
+          type: string
+          example: payroll:read
+        scopeTier:
+          type: string
+          enum:
+            - SELF
+            - GROUP
+            - BRANCH
+            - TENANT
+          example: BRANCH
+        conditionsJson:
+          type: object
+          nullable: true
+        grantId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000001
+        tenantId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000001
+        roleId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000001
+        version:
+          type: number
+          example: 1
+      required:
+        - effect
+        - permissionTarget
+        - scopeTier
+        - grantId
+        - tenantId
+        - roleId
+        - version
+    RbacEvaluateRequestDto:
+      type: object
+      properties:
+        userId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000001
+        permissionTarget:
+          type: string
+          example: employee:read
+        requestedScope:
+          type: string
+          enum:
+            - SELF
+            - GROUP
+            - BRANCH
+            - TENANT
+          example: TENANT
+        fieldSensitivity:
+          type: string
+          enum:
+            - Basic
+            - Personal
+            - Sensitive
+          example: Personal
+      required:
+        - permissionTarget
+    RbacEvaluateResponseDto:
+      type: object
+      properties:
+        allowed:
+          type: boolean
+          example: true
+        effectiveScope:
+          type: string
+          nullable: true
+          enum:
+            - SELF
+            - GROUP
+            - BRANCH
+            - TENANT
+        roleVersion:
+          type: number
+          example: 1
+        decisionCode:
+          type: string
+          example: ALLOWED
+        matchedAllowGrantIds:
+          type: array
+          items:
+            type: string
+        matchedDenyGrantIds:
+          type: array
+          items:
+            type: string
+        evaluatedRoles:
+          type: array
+          items:
+            type: string
+      required:
+        - allowed
+        - roleVersion
+        - decisionCode
+        - matchedAllowGrantIds
+        - matchedDenyGrantIds
+        - evaluatedRoles
+    BreakGlassLeaseResponseDto:
+      type: object
+      properties:
+        leaseId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000001
+        tenantId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000001
+        requesterUserId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000002
+        approverUserId:
+          type: object
+          nullable: true
+        reason:
+          type: string
+          example: Emergency payroll correction
+        ttlMinutes:
+          type: number
+          example: 60
+        grantedScopes:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+          enum:
+            - PENDING_APPROVAL
+            - APPROVED
+        expiresAt:
+          type: string
+          example: '2026-12-24T00:00:00.000Z'
+        createdAt:
+          type: string
+          example: '2026-12-23T23:00:00.000Z'
+      required:
+        - leaseId
+        - tenantId
+        - requesterUserId
+        - reason
+        - ttlMinutes
+        - grantedScopes
+        - status
+        - expiresAt
+        - createdAt
+    CreateBreakGlassRequestDto:
+      type: object
+      properties:
+        reason:
+          type: string
+          example: Emergency payroll correction for period close.
+        ttlMinutes:
+          type: number
+          example: 60
+        grantedScopes:
+          example:
+            - payroll:override
+          type: array
+          items:
+            type: string
+      required:
+        - reason
+        - ttlMinutes
+        - grantedScopes
+    TenantResponseDto:
+      type: object
       properties:
         tenantId:
           type: string
@@ -1484,53 +2841,128 @@ components:
           type: string
         khmerName:
           type: string
+        taxId:
+          type: object
+          nullable: true
         domainSlug:
           type: string
         status:
           type: string
-          enum: [ACTIVE, SUSPENDED, ARCHIVED]
         defaultCurrency:
           type: string
-          enum: [USD, KHR]
+        retentionPolicyJson:
+          type: object
+          additionalProperties: true
+          nullable: true
         createdAt:
-          type: string
           format: date-time
-
-    CreateTenantRequest:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+      required:
+        - tenantId
+        - companyName
+        - khmerName
+        - domainSlug
+        - status
+        - defaultCurrency
+        - createdAt
+        - updatedAt
+    UpdateTenantDto:
       type: object
-      required: [companyName, khmerName, domainSlug, ownerEmail]
       properties:
         companyName:
           type: string
-          minLength: 2
+          example: JL Enterprise Co., Ltd.
         khmerName:
           type: string
-          minLength: 2
-        domainSlug:
-          type: string
-          pattern: "^[a-z0-9-]+$"
-        ownerEmail:
-          type: string
-          format: email
+          example: សិប្បកម្ម ជេអិល
+        taxId:
+          type: object
+          example: K001-901234567
         defaultCurrency:
           type: string
-          enum: [USD, KHR]
-          default: USD
-
-    TenantCursorPage:
+          example: USD
+        retentionPolicyJson:
+          type: object
+          additionalProperties: true
+    AuditEntrySummaryDto:
       type: object
-      required: [items, page]
       properties:
-        items:
+        auditId:
+          type: string
+          format: uuid
+        action:
+          type: string
+        entityType:
+          type: string
+        entityId:
+          type: object
+          format: uuid
+          nullable: true
+        actorUserId:
+          type: string
+          format: uuid
+        summaryEn:
+          type: object
+          nullable: true
+        summaryKh:
+          type: object
+          nullable: true
+        createdAt:
+          format: date-time
+          type: string
+      required:
+        - auditId
+        - action
+        - entityType
+        - actorUserId
+        - createdAt
+    TenantSummaryResponseDto:
+      type: object
+      properties:
+        tenantId:
+          type: string
+          format: uuid
+        totalEmployees:
+          type: number
+        activeEmployees:
+          type: number
+        branchCount:
+          type: number
+        departmentCount:
+          type: number
+        pendingLeaveRequests:
+          type: number
+        latestPayrollPeriod:
+          type: object
+          nullable: true
+          example: 2026-12
+        latestPayrollNetKhr:
+          type: number
+          example: 42500000
+        activeJobsCount:
+          type: number
+        activeCandidatesCount:
+          type: number
+        recentAuditEntries:
           type: array
           items:
-            $ref: "#/components/schemas/TenantDto"
-        page:
-          $ref: "#/components/schemas/CursorPageMeta"
-
-    BranchDto:
+            $ref: '#/components/schemas/AuditEntrySummaryDto'
+      required:
+        - tenantId
+        - totalEmployees
+        - activeEmployees
+        - branchCount
+        - departmentCount
+        - pendingLeaveRequests
+        - latestPayrollNetKhr
+        - activeJobsCount
+        - activeCandidatesCount
+        - recentAuditEntries
+    BranchResponseDto:
       type: object
-      required: [branchId, tenantId, branchName, isPilot, radiusMeters, deviceIps]
       properties:
         branchId:
           type: string
@@ -1542,130 +2974,133 @@ components:
           type: string
         isPilot:
           type: boolean
-        latitude:
-          type: ["number", "null"]
-        longitude:
-          type: ["number", "null"]
         radiusMeters:
-          type: integer
-        geofencePolygon:
-          type: ["object", "null"]
-          description: Optional GeoJSON Polygon geometry (SRID 4326)
-          additionalProperties: true
+          type: number
         deviceIps:
           type: array
           items:
             type: string
-
-    CreateBranchRequest:
+        createdAt:
+          format: date-time
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+      required:
+        - branchId
+        - tenantId
+        - branchName
+        - isPilot
+        - radiusMeters
+        - deviceIps
+        - createdAt
+        - updatedAt
+    CreateBranchDto:
       type: object
-      required: [branchName, latitude, longitude, radiusMeters]
       properties:
         branchName:
           type: string
+          example: Phnom Penh HQ
         isPilot:
           type: boolean
           default: false
-        latitude:
-          type: number
-          minimum: -90
-          maximum: 90
-        longitude:
-          type: number
-          minimum: -180
-          maximum: 180
         radiusMeters:
-          type: integer
-          minimum: 15
-          maximum: 5000
-        geofencePolygon:
-          type: ["object", "null"]
-          additionalProperties: true
+          type: number
+          default: 150
         deviceIps:
           type: array
           items:
             type: string
-
-    UpdateBranchRequest:
+      required:
+        - branchName
+    UpdateBranchDto:
       type: object
       properties:
         branchName:
           type: string
-        latitude:
-          type: number
-          minimum: -90
-          maximum: 90
-        longitude:
-          type: number
-          minimum: -180
-          maximum: 180
+          example: Phnom Penh HQ - Main
+        isPilot:
+          type: boolean
         radiusMeters:
-          type: integer
-          minimum: 15
-          maximum: 5000
-        geofencePolygon:
-          type: ["object", "null"]
-          additionalProperties: true
+          type: number
         deviceIps:
           type: array
           items:
             type: string
-
-    BranchCursorPage:
+    DepartmentResponseDto:
       type: object
-      required: [items, page]
       properties:
-        items:
-          type: array
-          items:
-            $ref: "#/components/schemas/BranchDto"
-        page:
-          $ref: "#/components/schemas/CursorPageMeta"
-
-    RbacEvaluateRequest:
-      type: object
-      required: [actorUserId, permissionTarget]
-      properties:
-        actorUserId:
+        departmentId:
           type: string
           format: uuid
-        permissionTarget:
+        tenantId:
           type: string
-          examples: ["employees:edit:national_id"]
-        targetBranchId:
-          type: ["string", "null"]
           format: uuid
-        targetRecordOwnerId:
-          type: ["string", "null"]
-          format: uuid
-        recordStatus:
-          type: ["string", "null"]
-        creatorUserId:
-          type: ["string", "null"]
-          format: uuid
-
-    RbacEvaluateResponse:
-      type: object
-      required: [allowed, matchedScope, deniedByExplicitDeny, allowedFields, explainTrace]
-      properties:
-        allowed:
-          type: boolean
-        matchedScope:
-          type: ["string", "null"]
-          enum: [SELF, GROUP, BRANCH, TENANT, null]
-        deniedByExplicitDeny:
-          type: boolean
-        allowedFields:
-          type: array
-          items:
-            type: string
-        explainTrace:
+        branchId:
           type: object
-          additionalProperties: true
-
-    EmployeeDto:
+          format: uuid
+          nullable: true
+        parentDeptId:
+          type: object
+          format: uuid
+          nullable: true
+        deptName:
+          type: string
+        costCenterCode:
+          type: object
+          nullable: true
+        createdAt:
+          format: date-time
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+      required:
+        - departmentId
+        - tenantId
+        - deptName
+        - createdAt
+        - updatedAt
+    CreateDepartmentDto:
       type: object
-      required: [employeeId, tenantId, branchId, departmentId, employeeCode, fullNameEn, fullNameKh, status, hireDate]
+      properties:
+        branchId:
+          type: object
+          format: uuid
+          nullable: true
+        parentDeptId:
+          type: object
+          format: uuid
+          nullable: true
+        deptName:
+          type: string
+          example: Production Operations
+        costCenterCode:
+          type: object
+          example: CC-PROD-01
+          nullable: true
+      required:
+        - deptName
+    UpdateDepartmentDto:
+      type: object
+      properties:
+        branchId:
+          type: object
+          format: uuid
+          nullable: true
+        parentDeptId:
+          type: object
+          format: uuid
+          nullable: true
+        deptName:
+          type: string
+          example: Production & QA
+        costCenterCode:
+          type: object
+          example: CC-PROD-02
+          nullable: true
+    EmployeePublicResponseDto:
+      type: object
       properties:
         employeeId:
           type: string
@@ -1679,189 +3114,424 @@ components:
         departmentId:
           type: string
           format: uuid
+        managerId:
+          type: object
+          format: uuid
+          nullable: true
+        userId:
+          type: object
+          format: uuid
+          nullable: true
         employeeCode:
           type: string
         fullNameEn:
           type: string
         fullNameKh:
           type: string
+        nationalIdMasked:
+          type: object
+          nullable: true
+          example: '*****6789'
+        nssfId:
+          type: object
+          nullable: true
+        bankCode:
+          type: object
+          nullable: true
+        bankAccountMasked:
+          type: object
+          nullable: true
+          example: '*****4321'
         dependentsCount:
-          type: integer
+          type: number
+        residencyStatus:
+          type: string
+        enableSalaryTax:
+          type: boolean
+        enableSeniority:
+          type: boolean
+        payGroupId:
+          type: object
+          format: uuid
+          nullable: true
+        devicePin:
+          type: object
+          nullable: true
+        version:
+          type: number
+        hireDate:
+          format: date-time
+          type: string
+        terminationDate:
+          type: object
+          nullable: true
+        departureReason:
+          type: string
+          enum:
+            - RESIGNATION
+            - TERMINATION_CAUSE
+            - TERMINATION_NO_CAUSE
+            - FDC_EXPIRY
+            - RETIREMENT
+            - MUTUAL_AGREEMENT
+            - PROBATION_FAIL
+          nullable: true
         status:
           type: string
-        hireDate:
+        openingWorkedDaysInSemester:
+          type: number
+        createdAt:
+          format: date-time
           type: string
-          format: date
-        terminationDate:
-          type: ["string", "null"]
-          format: date
-
-    CreateEmployeeRequest:
-      type: object
-      required: [branchId, departmentId, employeeCode, fullNameEn, fullNameKh, hireDate]
-      properties:
-        branchId:
+        updatedAt:
+          format: date-time
           type: string
-          format: uuid
-        departmentId:
-          type: string
-          format: uuid
-        employeeCode:
-          type: string
-        fullNameEn:
-          type: string
-        fullNameKh:
-          type: string
-        nationalId:
-          type: ["string", "null"]
-        dependentsCount:
-          type: integer
-          minimum: 0
-          default: 0
-        hireDate:
-          type: string
-          format: date
-
-    UpdateEmployeeRequest:
+      required:
+        - employeeId
+        - tenantId
+        - branchId
+        - departmentId
+        - employeeCode
+        - fullNameEn
+        - fullNameKh
+        - dependentsCount
+        - residencyStatus
+        - enableSalaryTax
+        - enableSeniority
+        - version
+        - hireDate
+        - status
+        - openingWorkedDaysInSemester
+        - createdAt
+        - updatedAt
+    ImportOpeningBalanceItemDto:
       type: object
       properties:
-        branchId:
-          type: string
-          format: uuid
-        departmentId:
-          type: string
-          format: uuid
-        employeeCode:
-          type: string
-        fullNameEn:
-          type: string
-        fullNameKh:
-          type: string
-        dependentsCount:
-          type: integer
+        opening6mWageHistory:
+          type: array
+          items:
+            type: object
+        openingWorkedDaysInSemester:
+          type: number
+          example: 156
           minimum: 0
-
-    EmployeeCursorPage:
+          maximum: 156
+        openingLeaveBalances:
+          type: array
+          items:
+            type: object
+        priorCumulativeFdcMonths:
+          type: number
+          example: 6
+        priorFdcStartDate:
+          type: object
+          example: '2025-07-01'
+          nullable: true
+        priorFdcGrossWagesTotal:
+          type: number
+          example: 1800
+        employeeId:
+          type: string
+          format: uuid
+      required:
+        - opening6mWageHistory
+        - openingWorkedDaysInSemester
+        - openingLeaveBalances
+        - employeeId
+    ImportOpeningBalancesDto:
       type: object
-      required: [items, page]
       properties:
         items:
           type: array
           items:
-            $ref: "#/components/schemas/EmployeeDto"
-        page:
-          $ref: "#/components/schemas/CursorPageMeta"
-
-    EmployeeOpeningImportRow:
+            $ref: '#/components/schemas/ImportOpeningBalanceItemDto'
+      required:
+        - items
+    ImportOpeningBalancesResponseDto:
       type: object
-      required: [employeeCode, fullNameEn, fullNameKh, branchId, departmentId, hireDate, contractType, baseSalary, salaryCurrency]
       properties:
-        employeeCode:
-          type: string
-        fullNameEn:
-          type: string
-        fullNameKh:
-          type: string
+        total:
+          type: number
+        succeeded:
+          type: number
+        failed:
+          type: number
+        results:
+          type: array
+          items:
+            type: object
+      required:
+        - total
+        - succeeded
+        - failed
+        - results
+    CreateEmployeeDto:
+      type: object
+      properties:
         branchId:
           type: string
           format: uuid
         departmentId:
           type: string
           format: uuid
-        hireDate:
+        managerId:
+          type: object
+          format: uuid
+          nullable: true
+        userId:
+          type: object
+          format: uuid
+          nullable: true
+        employeeCode:
           type: string
-          format: date
-        contractType:
+          example: EMP-0001
+        fullNameEn:
           type: string
-          enum: [UDC, FDC]
-        baseSalary:
+          example: Sok Dara
+        fullNameKh:
+          type: string
+          example: សុខ ដារ៉ា
+        nationalId:
+          type: object
+          description: Plaintext national ID (encrypted server-side via AES-256-GCM)
+        nationalIdEnc:
+          type: object
+          description: Legacy alias for nationalId (encrypted server-side if plaintext)
+        nssfId:
+          type: object
+        bankCode:
+          type: object
+          example: ABA
+        bankAccount:
+          type: object
+          description: Plaintext bank account number (encrypted server-side via AES-256-GCM)
+        bankAccountEnc:
+          type: object
+          description: Legacy alias for bankAccount (encrypted server-side if plaintext)
+        dependentsCount:
           type: number
-          minimum: 0
-        salaryCurrency:
+          default: 0
+        residencyStatus:
           type: string
-          enum: [USD, KHR]
+          default: RESIDENT
         enableSalaryTax:
           type: boolean
           default: true
         enableSeniority:
           type: boolean
           default: true
-        priorCumulativeFdcMonths:
-          type: number
-          minimum: 0
-          default: 0
-        priorFdcStartDate:
-          type: ["string", "null"]
-          format: date
-        priorFdcGrossWagesTotal:
-          type: number
-          minimum: 0
-          default: 0
-        opening6mWageHistory:
-          type: array
-          maxItems: 6
-          items:
-            type: number
-        openingWorkedDaysInSemester:
-          type: integer
-          minimum: 0
-          maximum: 186
-          default: 0
-        openingLeaveBalances:
+        payGroupId:
           type: object
-          additionalProperties:
-            type: number
-
-    EmployeeOpeningImportRequest:
+          format: uuid
+          nullable: true
+        devicePin:
+          type: object
+        hireDate:
+          type: string
+          example: '2026-01-01'
+        status:
+          type: string
+          default: ACTIVE
+        customFields:
+          type: object
+          additionalProperties: true
+          nullable: true
+      required:
+        - branchId
+        - departmentId
+        - employeeCode
+        - fullNameEn
+        - fullNameKh
+        - hireDate
+    UpdateEmployeeDto:
       type: object
-      required: [rows]
       properties:
-        rows:
-          type: array
-          minItems: 1
-          items:
-            $ref: "#/components/schemas/EmployeeOpeningImportRow"
-
-    EmployeeOpeningImportResult:
+        branchId:
+          type: string
+          format: uuid
+        departmentId:
+          type: string
+          format: uuid
+        managerId:
+          type: object
+          format: uuid
+          nullable: true
+        userId:
+          type: object
+          format: uuid
+          nullable: true
+        fullNameEn:
+          type: string
+        fullNameKh:
+          type: string
+        nationalId:
+          type: object
+        nationalIdEnc:
+          type: object
+        nssfId:
+          type: object
+        bankCode:
+          type: object
+        bankAccount:
+          type: object
+        bankAccountEnc:
+          type: object
+        dependentsCount:
+          type: number
+        residencyStatus:
+          type: string
+        enableSalaryTax:
+          type: boolean
+        enableSeniority:
+          type: boolean
+        payGroupId:
+          type: object
+          format: uuid
+          nullable: true
+        devicePin:
+          type: object
+        status:
+          type: string
+        customFields:
+          type: object
+          additionalProperties: true
+          nullable: true
+    FdcTenureEvaluationResponseDto:
       type: object
-      required: [importedCount, failedCount, errors]
       properties:
-        importedCount:
-          type: integer
-        failedCount:
-          type: integer
-        errors:
+        employeeId:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        totalCumulativeFdcMonths:
+          type: number
+        maxAllowedMonths:
+          type: number
+          example: 24
+        remainingMonths:
+          type: number
+        tacitUdcConversionPending:
+          type: boolean
+        fdcCapAlert:
+          type: string
+          enum:
+            - WARN_90D_CAP
+            - TACIT_UDC_CONVERSION_PENDING
+          nullable: true
+        probationCapMonths:
+          type: number
+          example: 3
+        alertThresholdDays:
+          type: object
+          nullable: true
+      required:
+        - employeeId
+        - tenantId
+        - totalCumulativeFdcMonths
+        - maxAllowedMonths
+        - remainingMonths
+        - tacitUdcConversionPending
+        - probationCapMonths
+    SaveOpeningBalancesDto:
+      type: object
+      properties:
+        opening6mWageHistory:
           type: array
           items:
             type: object
-            required: [rowIndex, employeeCode, message]
-            properties:
-              rowIndex:
-                type: integer
-              employeeCode:
-                type: string
-              message:
-                type: string
-
-    OffboardEmployeeRequest:
+        openingWorkedDaysInSemester:
+          type: number
+          example: 156
+          minimum: 0
+          maximum: 156
+        openingLeaveBalances:
+          type: array
+          items:
+            type: object
+        priorCumulativeFdcMonths:
+          type: number
+          example: 6
+        priorFdcStartDate:
+          type: object
+          example: '2025-07-01'
+          nullable: true
+        priorFdcGrossWagesTotal:
+          type: number
+          example: 1800
+      required:
+        - opening6mWageHistory
+        - openingWorkedDaysInSemester
+        - openingLeaveBalances
+    ExecuteOffboardingBundleDto:
       type: object
-      required: [terminationDate, reason]
       properties:
         terminationDate:
           type: string
-          format: date
-        reason:
+          example: '2026-12-31'
+        departureReason:
           type: string
-          enum: [RESIGNATION, TERMINATION_CAUSE, TERMINATION_NO_CAUSE, FDC_EXPIRY, RETIREMENT, MUTUAL_AGREEMENT, PROBATION_FAIL]
-        revokeDevicesImmediately:
-          type: boolean
-          default: true
-
-    SavedDailyScheduleDto:
+          enum:
+            - RESIGNATION
+            - TERMINATION_CAUSE
+            - TERMINATION_NO_CAUSE
+            - FDC_EXPIRY
+            - RETIREMENT
+            - MUTUAL_AGREEMENT
+            - PROBATION_FAIL
+        reasonNote:
+          type: string
+      required:
+        - terminationDate
+        - departureReason
+    OffboardingBundleResponseDto:
       type: object
-      required: [dailySchedId, tenantId, employeeId, shiftId, workDate, isNight2205, isLocked, resolvedShiftSnap]
       properties:
-        dailySchedId:
+        employeeId:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        status:
+          type: string
+        terminationDate:
+          format: date-time
+          type: string
+        departureReason:
+          type: string
+          enum:
+            - RESIGNATION
+            - TERMINATION_CAUSE
+            - TERMINATION_NO_CAUSE
+            - FDC_EXPIRY
+            - RETIREMENT
+            - MUTUAL_AGREEMENT
+            - PROBATION_FAIL
+        contractsClosedCount:
+          type: number
+        userAccountDeactivated:
+          type: boolean
+        biometricWipeQueued:
+          type: boolean
+        auditId:
+          type: string
+          format: uuid
+      required:
+        - employeeId
+        - tenantId
+        - status
+        - terminationDate
+        - departureReason
+        - contractsClosedCount
+        - userAccountDeactivated
+        - biometricWipeQueued
+        - auditId
+    ContractResponseDto:
+      type: object
+      properties:
+        contractId:
           type: string
           format: uuid
         tenantId:
@@ -1870,199 +3540,1572 @@ components:
         employeeId:
           type: string
           format: uuid
+        contractType:
+          type: string
+          enum:
+            - UDC
+            - FDC
+        payBasis:
+          type: string
+          enum:
+            - MONTHLY_FIXED
+            - DAILY_RATE
+            - HOURLY_RATE
+            - PIECE_UNIT_RATE
+            - COMMISSION_KPI
+            - HYBRID
+        baseSalary:
+          type: string
+          example: '450.00'
+        salaryCurrency:
+          type: string
+        validFrom:
+          format: date-time
+          type: string
+        validTo:
+          type: object
+          nullable: true
+        version:
+          type: number
+        cumulativeFdcMonths:
+          type: number
+        priorCumulativeFdcMonths:
+          type: number
+        probationMonths:
+          type: number
+        tacitUdcConversionPending:
+          type: boolean
+        status:
+          type: string
+      required:
+        - contractId
+        - tenantId
+        - employeeId
+        - contractType
+        - payBasis
+        - baseSalary
+        - salaryCurrency
+        - validFrom
+        - version
+        - cumulativeFdcMonths
+        - priorCumulativeFdcMonths
+        - probationMonths
+        - tacitUdcConversionPending
+        - status
+    CreateContractDto:
+      type: object
+      properties:
+        contractType:
+          type: string
+          enum:
+            - UDC
+            - FDC
+        payBasis:
+          type: string
+          enum:
+            - MONTHLY_FIXED
+            - DAILY_RATE
+            - HOURLY_RATE
+            - PIECE_UNIT_RATE
+            - COMMISSION_KPI
+            - HYBRID
+          default: MONTHLY_FIXED
+        baseSalary:
+          type: string
+          example: '450.00'
+          description: Encrypted server-side with AES-256-GCM
+        salaryCurrency:
+          type: string
+          default: USD
+        validFrom:
+          type: string
+          example: '2026-01-01'
+        validTo:
+          type: object
+          example: '2026-12-31'
+          nullable: true
+        supersedesContractId:
+          type: object
+          format: uuid
+          nullable: true
+        cumulativeFdcMonths:
+          type: number
+          example: 12
+        priorCumulativeFdcMonths:
+          type: number
+          example: 0
+        priorFdcStartDate:
+          type: object
+          nullable: true
+        priorFdcGrossWagesTotal:
+          type: number
+          example: 0
+        probationMonths:
+          type: number
+          default: 3
+        status:
+          type: string
+          default: RUNNING
+      required:
+        - contractType
+        - payBasis
+        - baseSalary
+        - validFrom
+    UpdateContractDto:
+      type: object
+      properties:
+        contractType:
+          type: string
+          enum:
+            - UDC
+            - FDC
+        payBasis:
+          type: string
+          enum:
+            - MONTHLY_FIXED
+            - DAILY_RATE
+            - HOURLY_RATE
+            - PIECE_UNIT_RATE
+            - COMMISSION_KPI
+            - HYBRID
+        baseSalary:
+          type: string
+          example: '500.00'
+        salaryCurrency:
+          type: string
+        validFrom:
+          type: string
+        validTo:
+          type: object
+          nullable: true
+        cumulativeFdcMonths:
+          type: number
+        priorCumulativeFdcMonths:
+          type: number
+        priorFdcStartDate:
+          type: object
+          nullable: true
+        priorFdcGrossWagesTotal:
+          type: number
+        probationMonths:
+          type: number
+        tacitUdcConversionPending:
+          type: boolean
+        status:
+          type: string
+    AttendanceModeResponseDto:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum:
+            - FIXED_SHIFT
+            - MULTI_SEGMENT_SPLIT
+            - CROSS_DAY_CONTINUOUS
+            - OPEN_FLEX_HOURS
+            - SINGLE_SCAN_PRESENCE
+            - N_SCAN_PRESENCE
+            - AUTO_MATCH_SHIFT_POOL
+            - EXEMPT_AUTO_PRESENT
+        enabledInR1:
+          type: boolean
+        description:
+          type: string
+      required:
+        - mode
+        - enabledInR1
+        - description
+    IngestPunchDto:
+      type: object
+      properties:
+        employeeId:
+          type: string
+          format: uuid
+        branchId:
+          type: string
+          format: uuid
+        punchedAt:
+          type: string
+          example: '2026-12-24T01:00:00.000Z'
+        source:
+          type: string
+          enum:
+            - DEVICE_WS
+            - ADMS
+            - TCP
+            - PWA
+            - QR
+            - TELEGRAM
+            - MANUAL_ADJUSTED
+        idempotencyKey:
+          type: string
+          example: 01941234-abcd-7000-8000-000000000001
         shiftId:
+          type: string
+          format: uuid
+        dailySchedId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+          format: uuid
+        clientRequestId:
+          type: string
+          example: cli-req-001
+        latitude:
+          type: number
+          example: 11.5564
+        longitude:
+          type: number
+          example: 104.9282
+        accuracyMeters:
+          type: number
+        clockSkewSeconds:
+          type: number
+      required:
+        - employeeId
+        - branchId
+        - punchedAt
+        - source
+        - idempotencyKey
+    OfflinePunchSyncItemDto:
+      type: object
+      properties:
+        employeeId:
+          type: string
+          format: uuid
+        branchId:
+          type: string
+          format: uuid
+        punchedAt:
+          type: string
+          example: '2026-12-24T01:00:00.000Z'
+        source:
+          type: string
+          enum:
+            - DEVICE_WS
+            - ADMS
+            - TCP
+            - PWA
+            - QR
+            - TELEGRAM
+            - MANUAL_ADJUSTED
+        clientRequestId:
+          type: string
+          example: dexie-01941234-abcd-7000-8000-000000000001
+        shiftId:
+          type: string
+          format: uuid
+        dailySchedId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+          format: uuid
+        latitude:
+          type: number
+          example: 11.5564
+        longitude:
+          type: number
+          example: 104.9282
+        accuracyMeters:
+          type: number
+        clockSkewSeconds:
+          type: number
+      required:
+        - employeeId
+        - branchId
+        - punchedAt
+        - source
+        - clientRequestId
+    OfflinePunchSyncBatchDto:
+      type: object
+      properties:
+        punches:
+          type: array
+          items:
+            $ref: '#/components/schemas/OfflinePunchSyncItemDto'
+      required:
+        - punches
+    QrTokenResponseDto:
+      type: object
+      properties:
+        branchId:
+          type: string
+          format: uuid
+        token:
+          type: string
+          example: '482913'
+        rotationSeconds:
+          type: number
+          example: 15
+        periodStart:
+          type: string
+        expiresAt:
+          type: string
+        remainingSeconds:
+          type: number
+          example: 11
+      required:
+        - branchId
+        - token
+        - rotationSeconds
+        - periodStart
+        - expiresAt
+        - remainingSeconds
+    SplitOtPreviewDto:
+      type: object
+      properties:
+        shiftStartAt:
+          type: string
+          example: '2026-12-23T15:00:00.000Z'
+        shiftEndAt:
+          type: string
+          example: '2026-12-23T23:00:00.000Z'
+        scheduledMinutes:
+          type: number
+          example: 480
+        isRestDay:
+          type: boolean
+          default: false
+        isPublicHoliday:
+          type: boolean
+          default: false
+        timezoneOffsetMinutes:
+          type: number
+          example: 420
+      required:
+        - shiftStartAt
+        - shiftEndAt
+        - scheduledMinutes
+    CreateShiftTemplateDto:
+      type: object
+      properties:
+        branchId:
+          type: string
+          format: uuid
+        shiftName:
+          type: string
+          example: Morning Shift
+        startTime:
+          type: string
+          example: '08:00'
+        endTime:
+          type: string
+          example: '17:00'
+        endDayOffset:
+          type: number
+          default: 0
+        durationMinutes:
+          type: number
+          example: 480
+        crossesMidnight:
+          type: boolean
+          default: false
+        breakMinutes:
+          type: number
+          default: 60
+        breakPaid:
+          type: boolean
+          default: false
+        graceMinutes:
+          type: number
+          default: 15
+        roundingMinutes:
+          type: number
+          default: 5
+        priority:
+          type: number
+          default: 100
+        weeklyPatternJson:
+          type: object
+          example:
+            mon: true
+            tue: true
+            wed: true
+            thu: true
+            fri: true
+            sat: true
+            sun: false
+      required:
+        - shiftName
+        - weeklyPatternJson
+    UpsertDailyScheduleDto:
+      type: object
+      properties:
+        employeeId:
           type: string
           format: uuid
         workDate:
           type: string
-          format: date
-        isNight2205:
-          type: boolean
-        isLocked:
-          type: boolean
+          example: '2026-12-24'
+        shiftId:
+          type: string
+          format: uuid
+        holidayId:
+          type: string
+          format: uuid
+        dutyInstanceId:
+          type: string
+          format: uuid
+        attendanceMode:
+          type: string
+          enum:
+            - FIXED_SHIFT
+            - MULTI_SEGMENT_SPLIT
+            - CROSS_DAY_CONTINUOUS
+            - OPEN_FLEX_HOURS
+            - SINGLE_SCAN_PRESENCE
+            - N_SCAN_PRESENCE
+            - AUTO_MATCH_SHIFT_POOL
+            - EXEMPT_AUTO_PRESENT
         resolvedShiftSnap:
           type: object
-          additionalProperties: true
-
-    SavedDailyScheduleCursorPage:
-      type: object
-      required: [items, page]
-      properties:
-        items:
-          type: array
-          items:
-            $ref: "#/components/schemas/SavedDailyScheduleDto"
-        page:
-          $ref: "#/components/schemas/CursorPageMeta"
-
-    MaterializeDailyScheduleRequest:
-      type: object
-      required: [fromDate, toDate]
-      properties:
-        branchId:
-          type: ["string", "null"]
-          format: uuid
-        fromDate:
-          type: string
-          format: date
-        toDate:
-          type: string
-          format: date
-        lockPastDates:
+          example:
+            startTime: '08:00'
+            endTime: '17:00'
+        isNight2205:
           type: boolean
-          default: true
-
-    MaterializeDailyScheduleResponse:
+          default: false
+      required:
+        - employeeId
+        - workDate
+        - attendanceMode
+        - resolvedShiftSnap
+        - isNight2205
+    CreateLeaveRequestDto:
       type: object
-      required: [materializedCount, lockedCount]
-      properties:
-        materializedCount:
-          type: integer
-        lockedCount:
-          type: integer
-
-    SubmitPunchRequest:
-      type: object
-      required: [employeeId, branchId, punchedAt, source]
       properties:
         employeeId:
           type: string
           format: uuid
-        branchId:
-          type: string
-          format: uuid
-        punchedAt:
-          type: string
-          format: date-time
-        source:
-          type: string
-          enum: [DEVICE_WS, ADMS, TCP, PWA, QR, TELEGRAM, MANUAL_ADJUSTED]
-        latitude:
-          type: ["number", "null"]
-        longitude:
-          type: ["number", "null"]
-        accuracyMeters:
-          type: ["number", "null"]
-        qrToken:
-          type: ["string", "null"]
-        selfieObjectKey:
-          type: ["string", "null"]
-        webauthnAssertion:
-          type: ["object", "null"]
-          additionalProperties: true
-        clientRequestId:
-          type: ["string", "null"]
-
-    AttendancePunchDto:
-      type: object
-      required: [punchId, tenantId, employeeId, branchId, punchedAt, serverReceivedAt, clockSkewSeconds, source, fsmState, geofenceValid, debounced]
-      properties:
-        punchId:
-          type: string
-          format: uuid
-        tenantId:
-          type: string
-          format: uuid
-        employeeId:
-          type: string
-          format: uuid
-        branchId:
-          type: string
-          format: uuid
-        punchedAt:
-          type: string
-          format: date-time
-        serverReceivedAt:
-          type: string
-          format: date-time
-        clockSkewSeconds:
-          type: integer
-        source:
-          type: string
-          enum: [DEVICE_WS, ADMS, TCP, PWA, QR, TELEGRAM, MANUAL_ADJUSTED]
-        fsmState:
-          type: string
-          enum: [CHECKED_IN, MEAL_BREAK_OUT, MEAL_BREAK_IN, CHECKED_OUT, OVERTIME_OUT]
-        geofenceValid:
-          type: boolean
-        debounced:
-          type: boolean
-
-    AttendancePunchCursorPage:
-      type: object
-      required: [items, page]
-      properties:
-        items:
-          type: array
-          items:
-            $ref: "#/components/schemas/AttendancePunchDto"
-        page:
-          $ref: "#/components/schemas/CursorPageMeta"
-
-    CreateLeaveRequest:
-      type: object
-      required: [employeeId, leaveType, startDate, endDate]
-      properties:
-        employeeId:
+        leaveTypeId:
           type: string
           format: uuid
         leaveType:
           type: string
+          example: AL
         startDate:
           type: string
-          format: date-time
+          example: '2026-12-25T00:00:00.000Z'
         endDate:
           type: string
-          format: date-time
+          example: '2026-12-26T23:59:59.000Z'
+        totalDays:
+          type: string
+          example: '2.00'
+        sickMonthTier:
+          type: number
+          example: 1
+          description: 3-tier sick leave month tier (1=100%, 2-3=60%, 4+=0%)
         reason:
-          type: ["string", "null"]
-
-    LeaveDecisionRequest:
+          type: string
+          example: Family visit
+      required:
+        - employeeId
+        - leaveType
+        - startDate
+        - endDate
+        - totalDays
+    LeaveDecisionDto:
       type: object
-      required: [decision]
+      properties:
+        comment:
+          type: string
+          example: Approved per team coverage plan
+    LeaveOverlapCheckDto:
+      type: object
+      properties:
+        employeeId:
+          type: string
+          format: uuid
+        startDate:
+          type: string
+          example: '2026-12-25T00:00:00.000Z'
+        endDate:
+          type: string
+          example: '2026-12-27T00:00:00.000Z'
+        excludeLeaveId:
+          type: string
+          format: uuid
+      required:
+        - employeeId
+        - startDate
+        - endDate
+    CreatePayGroupDto:
+      type: object
+      properties:
+        code:
+          type: string
+          example: HQ-MONTHLY
+        nameEn:
+          type: string
+          example: Headquarters Monthly Staff
+        nameKh:
+          type: string
+          example: បុគ្គលិកប្រចាំខែទីស្នាក់ការកណ្តាល
+        cycleType:
+          type: string
+          enum:
+            - MONTHLY
+            - BIMONTHLY_15D
+            - WEEKLY
+            - TEN_DAY
+            - OFF_CYCLE
+            - CUSTOM
+          default: MONTHLY
+        divisorMode:
+          type: string
+          enum:
+            - FIXED_26
+            - CALENDAR_DAYS
+            - SCHEDULED_WORKING_DAYS
+          default: FIXED_26
+        defaultCurrency:
+          type: string
+          example: USD
+          default: USD
+        mtdTaxTrueUp:
+          type: boolean
+          default: true
+        minNetPayKhr:
+          type: string
+          example: '0'
+          default: '0'
+      required:
+        - code
+        - nameEn
+        - nameKh
+    CreatePayrollComponentDto:
+      type: object
+      properties:
+        code:
+          type: string
+          example: ATTENDANCE_BONUS
+        nameEn:
+          type: string
+          example: Attendance Bonus
+        nameKh:
+          type: string
+          example: ប្រាក់រង្វាន់វត្តមាន
+        phase:
+          type: string
+          enum:
+            - EARNING
+            - STATUTORY
+            - DEDUCTION
+            - EMPLOYER_CONTRIB
+        calcMode:
+          type: string
+          enum:
+            - FIXED
+            - RATE_X_METRIC
+            - PERCENT_OF
+            - TIERED_BRACKET
+            - FORMULA_AST
+            - STATUTORY_NSSF
+            - STATUTORY_TOS
+            - STATUTORY_PRAKAS443
+            - STATUTORY_FDC
+        formulaAst:
+          type: object
+          description: Safe decimal.js AST DAG node (max depth 8, max nodes 64; zero eval)
+          example:
+            op: MUL
+            args:
+              - op: VAR
+                name: BASE_SALARY
+              - op: CONST
+                value: '0.05'
+        dependsOnCodes:
+          default: []
+          type: array
+          items:
+            type: string
+        currency:
+          type: string
+          example: KHR
+          default: KHR
+        taxTreatment:
+          type: string
+          enum:
+            - TAXABLE_TOS
+            - FRINGE_BENEFIT_20PCT
+            - TAX_EXEMPT
+          default: TAXABLE_TOS
+        nssfIncludable:
+          type: boolean
+          default: false
+        seniorityBaseIncludable:
+          type: boolean
+          default: false
+        shortfallPolicy:
+          type: string
+          enum:
+            - CARRY_FORWARD
+            - PARTIAL
+            - WRITE_OFF_APPROVAL
+            - BLOCK
+          default: CARRY_FORWARD
+        priorityOrder:
+          type: number
+          example: 100
+          default: 100
+        visibleOnPayslip:
+          type: boolean
+          default: true
+      required:
+        - code
+        - nameEn
+        - nameKh
+        - phase
+        - calcMode
+    ValidateFormulaAstDto:
+      type: object
+      properties:
+        ast:
+          type: object
+          description: Pure decimal.js AST DAG root node (depth <= 8, nodes <= 64)
+          example:
+            op: MIN
+            args:
+              - op: MAX
+                args:
+                  - op: VAR
+                    name: GROSS
+                  - op: CONST
+                    value: '400000'
+              - op: CONST
+                value: '1200000'
+      required:
+        - ast
+    StatutoryPreviewDto:
+      type: object
+      properties:
+        baseSalaryKhr:
+          type: string
+          example: '1200000'
+          description: Base salary in KHR (decimal string)
+        allowancesKhr:
+          type: string
+          example: '200000'
+        overtimePayKhr:
+          type: string
+          example: '0'
+        bonusKhr:
+          type: string
+          example: '0'
+        fringeBenefitAmountKhr:
+          type: string
+          example: '0'
+        dependentsCount:
+          type: number
+          example: 1
+        residencyStatus:
+          type: string
+          enum:
+            - RESIDENT
+            - NON_RESIDENT
+          default: RESIDENT
+        contractType:
+          type: string
+          enum:
+            - UDC
+            - FDC
+          default: UDC
+        enableSalaryTax:
+          type: boolean
+          default: true
+        enableSeniority:
+          type: boolean
+          default: true
+        workedDaysInSemester:
+          type: number
+          example: 156
+        tenureMonths:
+          type: number
+          example: 12
+        opening6mWageHistoryKhr:
+          example:
+            - '1200000'
+            - '1200000'
+            - '1200000'
+            - '1200000'
+            - '1200000'
+            - '1200000'
+          type: array
+          items:
+            type: string
+        isSeniorityPayoutMonth:
+          type: boolean
+          default: false
+        priorFdcGrossWagesTotalKhr:
+          type: string
+          example: '0'
+        currentFdcGrossWagesTotalKhr:
+          type: string
+          example: '0'
+        isFdcFinalSettlement:
+          type: boolean
+          default: false
+        loanDeductionKhr:
+          type: string
+          example: '0'
+        advanceDeductionKhr:
+          type: string
+          example: '0'
+      required:
+        - baseSalaryKhr
+    CalculatePayrollCycleDto:
+      type: object
+      properties:
+        cycleId:
+          type: string
+          example: 00000000-0000-0000-0000-000000000010
+        periodMonth:
+          type: string
+          example: 2026-12
+        cycleCode:
+          type: string
+          example: MAIN
+        nbcUsdKhrRate:
+          type: string
+          example: '4050.00'
+          description: Official NBC USD/KHR exchange rate (must be strictly > 0; missing/invalid returns 422)
+        isSeniorityPayoutMonth:
+          type: boolean
+          default: false
+        isFdcFinalSettlement:
+          type: boolean
+          default: false
+      required:
+        - cycleId
+        - periodMonth
+        - cycleCode
+        - nbcUsdKhrRate
+    ApprovePayrollCycleDto:
+      type: object
+      properties:
+        blockingErrors:
+          default: []
+          description: Any blocking reconciliation errors (must be empty to lock cycle)
+          type: array
+          items:
+            type: string
+    ExportBankFileDto:
+      type: object
+      properties:
+        periodMonth:
+          type: string
+          example: 2026-12
+        bankCode:
+          type: string
+          enum:
+            - ABA
+            - ACLEDA
+            - CANADIA
+            - WING
+            - SATHAPANA
+      required:
+        - bankCode
+    ExportGlJournalDto:
+      type: object
+      properties:
+        periodMonth:
+          type: string
+          example: 2026-12
+    RecencyMultipliersDto:
+      type: object
+      properties:
+        current:
+          type: number
+          example: 1.2
+        recent:
+          type: number
+          example: 1
+        older:
+          type: number
+          example: 0.8
+      required:
+        - current
+        - recent
+        - older
+    RubricWeightsDto:
+      type: object
+      properties:
+        detWeight:
+          type: number
+          example: 0.45
+        bm25Weight:
+          type: number
+          example: 0.3
+        semanticWeight:
+          type: number
+          example: 0.25
+        knockoutSkills:
+          example:
+            - NSSF
+            - Cambodia Labor Law
+          type: array
+          items:
+            type: string
+        preferredEducationTier:
+          type: string
+          enum:
+            - HIGH_SCHOOL
+            - ASSOCIATE
+            - BACHELOR
+            - MASTER
+            - PHD
+          example: BACHELOR
+        recencyMultipliers:
+          $ref: '#/components/schemas/RecencyMultipliersDto'
+      required:
+        - detWeight
+        - bm25Weight
+        - semanticWeight
+    CreateJobDto:
+      type: object
+      properties:
+        departmentId:
+          type: string
+          format: uuid
+        snapshotId:
+          type: string
+          format: uuid
+        jobTitle:
+          type: string
+          example: HR & Payroll Officer
+        requiredSkills:
+          example:
+            - Cambodia Labor Law
+            - NSSF
+            - GDT Tax on Salary
+          type: array
+          items:
+            type: string
+        rubricWeights:
+          $ref: '#/components/schemas/RubricWeightsDto'
+        headcount:
+          type: number
+          example: 1
+          minimum: 1
+        status:
+          type: string
+          enum:
+            - DRAFT
+            - OPEN
+            - CLOSED
+          example: OPEN
+      required:
+        - departmentId
+        - snapshotId
+        - jobTitle
+        - requiredSkills
+        - rubricWeights
+        - headcount
+    UpdateJobDto:
+      type: object
+      properties:
+        jobTitle:
+          type: string
+          example: Senior HR & Payroll Officer
+        requiredSkills:
+          example:
+            - Cambodia Labor Law
+            - NSSF
+            - Prakas 443
+          type: array
+          items:
+            type: string
+        rubricWeights:
+          $ref: '#/components/schemas/RubricWeightsDto'
+        headcount:
+          type: number
+          example: 2
+          minimum: 1
+        status:
+          type: string
+          enum:
+            - DRAFT
+            - OPEN
+            - CLOSED
+          example: OPEN
+    UploadCandidateBase64Dto:
+      type: object
+      properties:
+        fileName:
+          type: string
+          example: candidate-cv.pdf
+          description: Required for base64 JSON uploads
+        mimeType:
+          type: string
+          example: application/pdf
+          description: >-
+            Allowed: application/pdf, application/vnd.openxmlformats-officedocument.wordprocessingml.document,
+            text/plain, text/markdown
+        fileBase64:
+          type: string
+          description: Base64-encoded CV file content (max 10 MB decoded). Omit when using multipart/form-data.
+        candidateName:
+          type: string
+          description: Candidate full name (encrypted at rest; scrubbed in blind mode)
+        candidateEmail:
+          type: string
+          description: Candidate email address (encrypted at rest; scrubbed in blind mode)
+        candidatePhone:
+          type: string
+          description: Candidate phone number (encrypted at rest; scrubbed in blind mode)
+        sourceChannel:
+          type: string
+          example: TELEGRAM
+        jobDescriptionText:
+          type: string
+          description: Optional job description text for BM25+ / semantic scoring
+        yearsSinceRelevantExperience:
+          type: number
+          example: 1
+        educationTier:
+          type: string
+          enum:
+            - HIGH_SCHOOL
+            - ASSOCIATE
+            - BACHELOR
+            - MASTER
+            - PHD
+          example: BACHELOR
+    EvaluateCandidateDto:
+      type: object
+      properties:
+        jobId:
+          type: string
+          format: uuid
+        candidateName:
+          type: string
+          description: Optional candidate name to scrub for BR-22 blind review
+        candidateEmail:
+          type: string
+          description: Optional candidate email (encrypted at rest)
+        candidatePhone:
+          type: string
+          description: Optional candidate phone (encrypted at rest)
+        candidatePiiEnc:
+          type: string
+          description: Optional envelope-encrypted candidate PII payload
+        sourceChannel:
+          type: string
+          example: DIRECT
+        cvObjectKey:
+          type: string
+          example: tenants/jl/cvs/app-001.pdf
+        fileName:
+          type: string
+          example: candidate-cv.pdf
+        extractedText:
+          type: string
+          description: Locally extracted CV text content
+        pageCount:
+          type: number
+          example: 2
+        jobDescriptionText:
+          type: string
+          description: Optional job description text for BM25+ / semantic scoring
+        yearsSinceRelevantExperience:
+          type: number
+          example: 1
+        educationTier:
+          type: string
+          enum:
+            - HIGH_SCHOOL
+            - ASSOCIATE
+            - BACHELOR
+            - MASTER
+            - PHD
+          example: BACHELOR
+      required:
+        - jobId
+        - cvObjectKey
+        - fileName
+        - extractedText
+    BlindScreenPreviewDto:
+      type: object
+      properties:
+        rawText:
+          type: string
+          description: Raw CV text to scrub for PII (BR-22)
+        candidateName:
+          type: string
+          description: Optional candidate name to redact
+      required:
+        - rawText
+    StageTransitionDto:
+      type: object
+      properties:
+        fromStage:
+          type: string
+          enum:
+            - APPLIED
+            - SCREENING
+            - INTERVIEW
+            - OFFER
+            - HIRED
+            - REJECTED
+            - WITHDRAWN
+          description: Optional optimistic-concurrency check against persisted current stage
+        toStage:
+          type: string
+          enum:
+            - APPLIED
+            - SCREENING
+            - INTERVIEW
+            - OFFER
+            - HIRED
+            - REJECTED
+            - WITHDRAWN
+        reason:
+          type: string
+          description: Optional reason recorded in WORM audit log
+      required:
+        - toStage
+    SemanticSearchDto:
+      type: object
+      properties:
+        queryEmbedding:
+          description: 384-dim offline INT8 MiniLM query embedding
+          type: array
+          items:
+            type: number
+        topK:
+          type: number
+          example: 10
+          minimum: 1
+          maximum: 100
+      required:
+        - queryEmbedding
+    CreateBiometricDeviceDto:
+      type: object
+      properties:
+        branchId:
+          type: string
+          description: Branch UUID where the device is installed
+        serialNumber:
+          type: string
+          description: Unique hardware serial number
+          example: TM-AI06F-0001
+        modelName:
+          type: string
+          description: Device hardware model
+          example: TM-AI06F
+          enum:
+            - TM-AI06F
+            - TM20
+          default: TM-AI06F
+        protocol:
+          type: string
+          description: Biometric transport protocol
+          example: TIMMY_AIFACE_WS
+          default: TIMMY_AIFACE_WS
+        syncMode:
+          type: string
+          description: Device sync mode
+          example: MANUAL_ON_DEMAND
+          enum:
+            - AUTO_SYNC
+            - MANUAL_ON_DEMAND
+            - READ_ONLY_PULL
+          default: MANUAL_ON_DEMAND
+        fieldMapProfile:
+          type: string
+          description: Timmy JSON field map profile
+          example: TIMMY_V1
+          enum:
+            - TIMMY_V1
+            - TIMMY_ALT
+          default: TIMMY_V1
+        firmwareVersion:
+          type: object
+          nullable: true
+          description: Firmware version
+        isActive:
+          type: boolean
+          default: true
+      required:
+        - branchId
+        - serialNumber
+    CheckBiometricCommandDto:
+      type: object
+      properties:
+        command:
+          type: string
+          description: Timmy AiFace WebSocket command name to validate
+          example: setuserinfo
+      required:
+        - command
+    UpdateBiometricDeviceDto:
+      type: object
+      properties:
+        branchId:
+          type: string
+          description: Branch UUID
+        modelName:
+          type: object
+          nullable: true
+          description: Device hardware model
+        protocol:
+          type: string
+          description: Biometric transport protocol
+        deviceStatus:
+          type: string
+          description: Device lifecycle status
+          enum:
+            - PENDING_APPROVAL
+            - ACTIVE
+            - QUARANTINED
+            - DECOMMISSIONED
+        syncMode:
+          type: string
+          description: Device sync mode
+          enum:
+            - AUTO_SYNC
+            - MANUAL_ON_DEMAND
+            - READ_ONLY_PULL
+        fieldMapProfile:
+          type: string
+          description: Timmy JSON field map profile
+          enum:
+            - TIMMY_V1
+            - TIMMY_ALT
+        firmwareVersion:
+          type: object
+          nullable: true
+          description: Firmware version
+        isActive:
+          type: boolean
+          description: Active flag
+    QueueDeviceSyncCommandDto:
+      type: object
+      properties:
+        command:
+          type: string
+          description: Whitelisted Timmy AiFace command name
+          example: getnewlog
+        payloadRefJson:
+          type: object
+          nullable: true
+          description: Optional command reference payload
+        dedupeKey:
+          type: string
+          description: Optional idempotency dedupe key
+      required:
+        - command
+    UpsertTelegramGroupConfigDto:
+      type: object
+      properties:
+        botToken:
+          type: string
+          description: Telegram bot token (plaintext input is AES-256-GCM encrypted at rest via FieldEncryptionService)
+        botUsername:
+          type: string
+          description: Bot username without leading @
+        hrGroupChatId:
+          type: object
+          nullable: true
+          description: HR group chat ID
+        isEnabled:
+          type: boolean
+          default: true
+      required:
+        - botToken
+        - botUsername
+    SendTelegramTestMessageDto:
+      type: object
+      properties:
+        chatId:
+          type: object
+          nullable: true
+          description: Optional target chat ID (defaults to tenant hrGroupChatId)
+        message:
+          type: string
+          description: Optional test message body
+          example: NEXHR Telegram connectivity check
+    UpsertNbcFxRateDto:
+      type: object
+      properties:
+        effectiveDate:
+          type: string
+          description: Effective date in YYYY-MM-DD format
+          example: '2026-12-23'
+        usdToKhr:
+          type: string
+          description: Positive NBC official USD to KHR exchange rate
+          example: '4085'
+        source:
+          type: string
+          description: Rate source label
+          example: NBC_DAILY_FX
+          default: MANUAL_PUBLISH
+      required:
+        - effectiveDate
+        - usdToKhr
+    ValidateWebhookTargetDto:
+      type: object
+      properties:
+        url:
+          type: string
+          description: Outbound webhook URL to check against egress SSRF policy
+          example: https://hooks.example.com/nexhr
+      required:
+        - url
+    RegisterCustomFieldDto:
+      type: object
+      properties:
+        entityType:
+          type: string
+          example: employee
+        fieldKey:
+          type: string
+          example: shirt_size
+        labelEn:
+          type: string
+          example: Shirt Size
+        labelKh:
+          type: string
+          example: ទំហំអាវ
+        dataType:
+          type: string
+          enum:
+            - STRING
+            - NUMBER
+            - BOOLEAN
+            - DATE
+            - ENUM
+            - ARRAY
+        validationJson:
+          type: object
+          additionalProperties: true
+        sensitivity:
+          type: string
+          enum:
+            - Basic
+            - Personal
+            - Sensitive
+        version:
+          type: number
+          example: 1
+      required:
+        - entityType
+        - fieldKey
+        - labelEn
+        - labelKh
+        - dataType
+        - sensitivity
+    UpdateCustomFieldDto:
+      type: object
+      properties:
+        labelEn:
+          type: string
+        labelKh:
+          type: string
+        dataType:
+          type: string
+          enum:
+            - STRING
+            - NUMBER
+            - BOOLEAN
+            - DATE
+            - ENUM
+            - ARRAY
+        validationJson:
+          type: object
+          additionalProperties: true
+        sensitivity:
+          type: string
+          enum:
+            - Basic
+            - Personal
+            - Sensitive
+    ValidateCustomFieldPayloadDto:
+      type: object
+      properties:
+        definitions:
+          type: array
+          items:
+            type: object
+        payload:
+          type: object
+          additionalProperties: true
+        cacheKey:
+          type: string
+      required:
+        - definitions
+        - payload
+    UpsertWorkflowPolicyDto:
+      type: object
+      properties:
+        requireApproval:
+          type: boolean
+        allowTelegramTap:
+          type: boolean
+        requireStepUpMfa:
+          type: boolean
+        conditionsJson:
+          type: object
+          additionalProperties: true
+        priority:
+          type: number
+          default: 100
+        validFrom:
+          type: string
+        validTo:
+          type: object
+        stages:
+          type: array
+          items:
+            type: object
+      required:
+        - requireApproval
+        - stages
+    EvaluateWorkflowDto:
+      type: object
+      properties:
+        actionKey:
+          type: string
+        requesterId:
+          type: string
+        currentStageOrder:
+          type: number
+        currentState:
+          type: string
+          enum:
+            - DRAFT
+            - PENDING
+            - APPROVED
+            - REJECTED
+            - ESCALATED
+            - CANCELLED
+            - INVALIDATED
+        decision:
+          type: string
+          enum:
+            - APPROVE
+            - REJECT
+            - CANCEL
+            - ESCALATE
+        expectedTargetVersion:
+          type: number
+        actualTargetVersion:
+          type: number
+        approvalsInStage:
+          type: number
+        workflowId:
+          type: string
+        comment:
+          type: object
+      required:
+        - actionKey
+        - requesterId
+        - currentStageOrder
+        - currentState
+        - decision
+        - expectedTargetVersion
+        - actualTargetVersion
+    DecideApprovalDto:
+      type: object
       properties:
         decision:
           type: string
-          enum: [APPROVED, REJECTED]
-        comment:
-          type: ["string", "null"]
-
-    LeaveRequestDto:
-      type: object
-      required: [leaveId, tenantId, employeeId, leaveType, startDate, endDate, totalDays, status]
-      properties:
-        leaveId:
-          type: string
-          format: uuid
-        tenantId:
-          type: string
-          format: uuid
-        employeeId:
-          type: string
-          format: uuid
-        leaveType:
-          type: string
-        startDate:
-          type: string
-          format: date-time
-        endDate:
-          type: string
-          format: date-time
-        totalDays:
+          enum:
+            - APPROVE
+            - REJECT
+            - CANCEL
+            - ESCALATE
+        actualTargetVersion:
           type: number
-        status:
+          example: 1
+        comment:
+          type: object
+        channel:
           type: string
-          enum: [DRAFT, PENDING, APPROVED, REJECTED, CANCELLED]
-        reason:
-          type: ["string", "null"]
-
-    LeaveRequestCursorPage:
+          enum:
+            - WEB
+            - TELEGRAM
+            - MOBILE
+            - API
+          default: WEB
+      required:
+        - decision
+        - actualTargetVersion
+    RunSandboxDraftDto:
       type: object
-      required: [items, page]
       properties:
-        items:
+        moduleKey:
+          type: string
+          enum:
+            - AUTH_RBAC
+            - ATTENDANCE_LEAVE
+            - PAYROLL
+            - PAY_COMPONENTS
+            - RECRUITMENT
+            - APPROVAL_ROUTING
+            - SCHEDULING
+            - LEAVE_POLICY
+            - CUSTOM_FIELDS
+        entityType:
+          type: string
+        entityId:
+          type: object
+        versionTag:
+          type: string
+        baseVersion:
+          type: number
+        currentPayload:
+          type: object
+          additionalProperties: true
+        proposedPayload:
+          type: object
+          additionalProperties: true
+        impactJson:
+          type: object
+          additionalProperties: true
+        summaryEn:
+          type: string
+        summaryKh:
+          type: string
+        validFrom:
+          type: string
+        validTo:
+          type: object
+        isStatutoryOverride:
+          type: boolean
+        overrideJustification:
+          type: object
+        supersedesId:
+          type: object
+      required:
+        - moduleKey
+        - entityType
+        - versionTag
+        - baseVersion
+        - currentPayload
+        - proposedPayload
+        - summaryEn
+        - summaryKh
+        - validFrom
+        - isStatutoryOverride
+    PrepareRollbackDto:
+      type: object
+      properties:
+        moduleKey:
+          type: string
+          enum:
+            - AUTH_RBAC
+            - ATTENDANCE_LEAVE
+            - PAYROLL
+            - PAY_COMPONENTS
+            - RECRUITMENT
+            - APPROVAL_ROUTING
+            - SCHEDULING
+            - LEAVE_POLICY
+            - CUSTOM_FIELDS
+        entityType:
+          type: string
+        entityId:
+          type: object
+        targetSnapshotId:
+          type: string
+        newVersionTag:
+          type: string
+        baseVersion:
+          type: number
+        currentPayload:
+          type: object
+          additionalProperties: true
+        rollbackTargetPayload:
+          type: object
+          additionalProperties: true
+        summaryEn:
+          type: string
+        summaryKh:
+          type: string
+        validFrom:
+          type: string
+      required:
+        - moduleKey
+        - entityType
+        - targetSnapshotId
+        - newVersionTag
+        - baseVersion
+        - currentPayload
+        - rollbackTargetPayload
+        - summaryEn
+        - summaryKh
+        - validFrom
+    ReadOnlyReportQueryDto:
+      type: object
+      properties:
+        entity:
+          type: string
+          enum:
+            - employees
+            - attendance_punches
+            - daily_attendance_summaries
+            - leave_requests
+            - payroll_cycles
+            - worm_audit_logs
+            - change_requests
+            - custom_field_definitions
+        selectFields:
           type: array
           items:
-            $ref: "#/components/schemas/LeaveRequestDto"
-        page:
-          $ref: "#/components/schemas/CursorPageMeta"
+            type: string
+        filters:
+          type: object
+          additionalProperties: true
+        orderBy:
+          type: object
+          additionalProperties: true
+        limit:
+          type: number
+          default: 50
+          maximum: 500
+        offset:
+          type: number
+          default: 0
+          minimum: 0
+      required:
+        - entity
+        - selectFields
+    AppendWormAuditDto:
+      type: object
+      properties:
+        actorKind:
+          type: string
+          enum:
+            - HUMAN
+            - SYSTEM
+            - BOT
+        snapshotId:
+          type: object
+        changeRequestId:
+          type: object
+        workflowId:
+          type: object
+        action:
+          type: string
+        entityType:
+          type: string
+        entityId:
+          type: object
+        isStatutoryOverride:
+          type: boolean
+        summaryEn:
+          type: object
+        summaryKh:
+          type: object
+        beforeAfterJson:
+          type: object
+          additionalProperties: true
+      required:
+        - action
+        - entityType
+        - beforeAfterJson

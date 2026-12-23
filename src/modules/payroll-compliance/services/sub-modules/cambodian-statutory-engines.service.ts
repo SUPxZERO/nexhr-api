@@ -1,13 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import Decimal from 'decimal.js';
 import {
-  FDC_SEVERANCE_RATE,
   GDT_TOS_BRACKETS_KHR,
   NSSF_HEALTH_EMPLOYER_CAP_KHR,
-  NSSF_HEALTH_EMPLOYER_RATE,
-  NSSF_RISK_EMPLOYER_RATE,
-  PRAKAS_443_MID_SEMESTER_DAYS,
-  PRAKAS_443_SEMESTER_DAYS,
   clampDecimal,
   roundToNearest100Khr,
 } from '../constants/cambodian-statutory.constants';
@@ -56,11 +51,13 @@ export interface EmployeePayrollInput {
   loanDeductionKhr: Decimal;
   advanceDeductionKhr: Decimal;
   workedDaysInSemester: number;
+  tenureMonths?: number;
   opening6mWageHistoryKhr: Decimal[];
   priorFdcGrossWagesTotalKhr: Decimal;
   currentFdcGrossWagesTotalKhr: Decimal;
   isSeniorityPayoutMonth: boolean;
   isFdcFinalSettlement: boolean;
+  roundNetTo100Khr?: boolean;
 }
 
 export interface EmployeePayrollCalculation {
@@ -93,10 +90,10 @@ export class CambodianStatutoryEnginesService {
     );
 
     const riskEmployerKhr = riskHealthBaseKhr
-      .mul(NSSF_RISK_EMPLOYER_RATE)
+      .mul(policy.nssfRiskEmployerRate)
       .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
     const rawHealthEmployer = riskHealthBaseKhr
-      .mul(NSSF_HEALTH_EMPLOYER_RATE)
+      .mul(policy.nssfHealthEmployerRate)
       .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
     const healthEmployerKhr = Decimal.min(rawHealthEmployer, NSSF_HEALTH_EMPLOYER_CAP_KHR);
     const healthEmployeeKhr = new Decimal('0');
@@ -160,7 +157,9 @@ export class CambodianStatutoryEnginesService {
     const dependentReliefKhr = policy.gdtDependentReliefKhr.mul(Math.max(0, dependentsCount));
     const taxableIncomeKhr = Decimal.max(
       new Decimal('0'),
-      taxableGrossKhr.minus(nssfEmployeeKhr).minus(dependentReliefKhr),
+      policy.deductNssfFromTaxableSalary
+        ? taxableGrossKhr.minus(nssfEmployeeKhr).minus(dependentReliefKhr)
+        : taxableGrossKhr.minus(dependentReliefKhr),
     );
 
     let matchedBracket = GDT_TOS_BRACKETS_KHR[0];
@@ -198,9 +197,16 @@ export class CambodianStatutoryEnginesService {
     workedDaysInSemester: number,
     opening6mWageHistoryKhr: Decimal[],
     policy: EffectiveStatutoryPolicy,
+    tenureMonths?: number,
   ): Prakas443Result {
     const zero = new Decimal('0');
-    if (contractType !== 'UDC' || !enableSeniority || !isPayoutMonth || workedDaysInSemester <= 0) {
+    if (
+      contractType !== 'UDC' ||
+      !enableSeniority ||
+      !isPayoutMonth ||
+      workedDaysInSemester < policy.prakas443MidSemesterMinDays ||
+      (tenureMonths !== undefined && tenureMonths < policy.prakas443MinTenureMonths)
+    ) {
       return {
         averageDailyWageKhr: zero,
         entitledDays: zero,
@@ -213,7 +219,9 @@ export class CambodianStatutoryEnginesService {
     const total6mWages = opening6mWageHistoryKhr.reduce((acc, w) => acc.plus(w), zero);
     const averageDailyWageKhr = total6mWages.div(policy.prakas443Divisor);
     const entitledDays =
-      workedDaysInSemester >= 120 ? PRAKAS_443_SEMESTER_DAYS : PRAKAS_443_MID_SEMESTER_DAYS;
+      workedDaysInSemester >= policy.prakas443SemesterDaysBase
+        ? policy.prakas443FullSemesterDays
+        : policy.prakas443MidSemesterDays;
 
     const grossIndemnityKhr = averageDailyWageKhr
       .mul(entitledDays)
@@ -221,7 +229,9 @@ export class CambodianStatutoryEnginesService {
 
     // Circular 003 MEF exemption cap (4,000,000 KHR/year -> 2,000,000 KHR/semester).
     const semesterCapKhr = policy.prakas443AnnualExemptionCapKhr.div(2);
-    const taxExemptKhr = Decimal.min(grossIndemnityKhr, semesterCapKhr);
+    const taxExemptKhr = policy.prakas443TaxExemptAll
+      ? grossIndemnityKhr
+      : Decimal.min(grossIndemnityKhr, semesterCapKhr);
     const taxablePortionKhr = Decimal.max(zero, grossIndemnityKhr.minus(taxExemptKhr));
 
     return {
@@ -238,13 +248,15 @@ export class CambodianStatutoryEnginesService {
     isFinalSettlement: boolean,
     priorFdcGrossWagesTotalKhr: Decimal,
     currentFdcGrossWagesTotalKhr: Decimal,
+    policy?: EffectiveStatutoryPolicy,
   ): Decimal {
     if (contractType !== 'FDC' || !isFinalSettlement) {
       return new Decimal('0');
     }
+    const rate = policy?.fdcSeveranceRate ?? new Decimal('0.05');
     return priorFdcGrossWagesTotalKhr
       .plus(currentFdcGrossWagesTotalKhr)
-      .mul(FDC_SEVERANCE_RATE)
+      .mul(rate)
       .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
   }
 
@@ -265,12 +277,14 @@ export class CambodianStatutoryEnginesService {
       input.workedDaysInSemester,
       input.opening6mWageHistoryKhr,
       policy,
+      input.tenureMonths,
     );
     const fdcSeveranceKhr = this.calculateFdcSeverance(
       input.contractType,
       input.isFdcFinalSettlement,
       input.priorFdcGrossWagesTotalKhr,
       input.currentFdcGrossWagesTotalKhr,
+      policy,
     );
 
     const taxableGrossKhr = grossSalaryKhr.plus(prakas443.taxablePortionKhr);
@@ -294,7 +308,10 @@ export class CambodianStatutoryEnginesService {
         .minus(input.loanDeductionKhr)
         .minus(input.advanceDeductionKhr),
     );
-    const netPayRoundedKhr = roundToNearest100Khr(netPayExactKhr);
+    const netPayRoundedKhr =
+      input.roundNetTo100Khr === false
+        ? netPayExactKhr.toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN)
+        : roundToNearest100Khr(netPayExactKhr);
 
     return {
       grossSalaryKhr,

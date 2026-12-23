@@ -1,5 +1,7 @@
 import { Module } from '@nestjs/common';
-import { AttendanceLeaveController } from './api/attendance-leave.controller';
+import { AttendanceController } from './api/attendance.controller';
+import { LeaveController } from './api/leave.controller';
+import { SchedulesController } from './api/schedules.controller';
 import { ATTENDANCE_REPOSITORY } from './data-access/interfaces/attendance.repository.interface';
 import { PrismaAttendanceRepository } from './data-access/prisma/prisma-attendance.repository';
 import { AttendanceLeaveService } from './services/attendance-leave.service';
@@ -12,7 +14,7 @@ import { PolicyInheritanceScheduleService } from './services/sub-modules/policy-
 import { StatutoryLeaveGistService } from './services/sub-modules/statutory-leave-gist.service';
 
 @Module({
-  controllers: [AttendanceLeaveController],
+  controllers: [AttendanceController, SchedulesController, LeaveController],
   providers: [
     {
       provide: ATTENDANCE_REPOSITORY,

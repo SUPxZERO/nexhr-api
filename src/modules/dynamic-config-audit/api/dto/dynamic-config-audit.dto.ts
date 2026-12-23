@@ -35,26 +35,35 @@ export const allowedReportEntitySchema = z.enum([
   'custom_field_definitions',
 ]);
 
+const validationRulesSchema = z
+  .object({
+    required: z.boolean().optional(),
+    min: z.number().optional(),
+    max: z.number().optional(),
+    pattern: z.string().max(200).optional(),
+    enumValues: z.array(z.string()).optional(),
+    defaultValue: z.unknown().optional(),
+  })
+  .nullable()
+  .optional();
+
 export const registerCustomFieldSchema = z.object({
-  tenantId: z.string().uuid(),
   entityType: z.string().min(1).max(64),
   fieldKey: z.string().regex(/^[a-z][a-z0-9_]{1,63}$/),
   labelEn: z.string().min(1).max(128),
   labelKh: z.string().min(1).max(128),
   dataType: customFieldDataTypeSchema,
-  validationJson: z
-    .object({
-      required: z.boolean().optional(),
-      min: z.number().optional(),
-      max: z.number().optional(),
-      pattern: z.string().optional(),
-      enumValues: z.array(z.string()).optional(),
-      defaultValue: z.unknown().optional(),
-    })
-    .nullable()
-    .optional(),
+  validationJson: validationRulesSchema,
   sensitivity: sensitivityTierSchema,
   version: z.number().int().min(1).optional(),
+});
+
+export const updateCustomFieldSchema = z.object({
+  labelEn: z.string().min(1).max(128).optional(),
+  labelKh: z.string().min(1).max(128).optional(),
+  dataType: customFieldDataTypeSchema.optional(),
+  validationJson: validationRulesSchema,
+  sensitivity: sensitivityTierSchema.optional(),
 });
 
 export const validateCustomFieldPayloadSchema = z.object({
@@ -72,7 +81,7 @@ export const validateCustomFieldPayloadSchema = z.object({
           required: z.boolean().optional(),
           min: z.number().optional(),
           max: z.number().optional(),
-          pattern: z.string().optional(),
+          pattern: z.string().max(200).optional(),
           enumValues: z.array(z.string()).optional(),
           defaultValue: z.unknown().optional(),
         })
@@ -86,11 +95,33 @@ export const validateCustomFieldPayloadSchema = z.object({
   cacheKey: z.string().optional(),
 });
 
+export const upsertWorkflowPolicySchema = z.object({
+  requireApproval: z.boolean(),
+  allowTelegramTap: z.boolean().optional(),
+  requireStepUpMfa: z.boolean().optional(),
+  conditionsJson: z.record(z.string(), z.unknown()).nullable().optional(),
+  priority: z.number().int().min(1).max(10000).optional(),
+  validFrom: z.coerce.date().optional(),
+  validTo: z.coerce.date().nullable().optional(),
+  stages: z
+    .array(
+      z.object({
+        stageOrder: z.number().int().min(1),
+        mode: z.enum(['SEQ', 'PAR_ALL', 'PAR_ANY']),
+        quorum: z.number().int().min(1),
+        approverType: z.string().min(1).max(32),
+        approverRef: z.string().min(1).max(128),
+        slaHours: z.number().int().min(1).max(720).optional(),
+        escalateToRef: z.string().max(128).nullable().optional(),
+        allowInlineEdit: z.boolean().optional(),
+      }),
+    )
+    .min(1),
+});
+
 export const evaluateWorkflowSchema = z.object({
   actionKey: z.string().min(1).max(64),
-  tenantId: z.string().uuid().optional(),
   requesterId: z.string().uuid(),
-  actorUserId: z.string().uuid(),
   currentStageOrder: z.number().int().min(1),
   currentState: z.enum([
     'DRAFT',
@@ -105,10 +136,18 @@ export const evaluateWorkflowSchema = z.object({
   expectedTargetVersion: z.number().int().min(1),
   actualTargetVersion: z.number().int().min(1),
   approvalsInStage: z.number().int().min(0).optional(),
+  workflowId: z.string().uuid().optional(),
+  comment: z.string().max(1000).nullable().optional(),
+});
+
+export const decideApprovalSchema = z.object({
+  decision: z.enum(['APPROVE', 'REJECT', 'CANCEL', 'ESCALATE']),
+  actualTargetVersion: z.number().int().min(1),
+  comment: z.string().max(1000).nullable().optional(),
+  channel: z.enum(['WEB', 'TELEGRAM', 'MOBILE', 'API']).optional(),
 });
 
 export const runSandboxDraftSchema = z.object({
-  tenantId: z.string().uuid(),
   moduleKey: ruleModuleKeySchema,
   entityType: z.string().min(1).max(64),
   entityId: z.string().max(128).nullable().optional(),
@@ -124,11 +163,9 @@ export const runSandboxDraftSchema = z.object({
   isStatutoryOverride: z.boolean(),
   overrideJustification: z.string().max(1000).nullable().optional(),
   supersedesId: z.string().uuid().nullable().optional(),
-  requestedById: z.string().uuid(),
 });
 
 export const prepareRollbackSchema = z.object({
-  tenantId: z.string().uuid(),
   moduleKey: ruleModuleKeySchema,
   entityType: z.string().min(1).max(64),
   entityId: z.string().max(128).nullable().optional(),
@@ -140,12 +177,9 @@ export const prepareRollbackSchema = z.object({
   summaryEn: z.string().min(1).max(500),
   summaryKh: z.string().min(1).max(500),
   validFrom: z.coerce.date(),
-  requestedById: z.string().uuid(),
 });
 
 export const appendWormAuditSchema = z.object({
-  tenantId: z.string().uuid(),
-  actorUserId: z.string().uuid(),
   actorKind: z.enum(['HUMAN', 'SYSTEM', 'BOT']).optional(),
   snapshotId: z.string().uuid().nullable().optional(),
   changeRequestId: z.string().uuid().nullable().optional(),
@@ -159,8 +193,15 @@ export const appendWormAuditSchema = z.object({
   beforeAfterJson: z.record(z.string(), z.unknown()),
 });
 
+export const listWormAuditLogsQuerySchema = z.object({
+  entityType: z.string().min(1).max(64).optional(),
+  action: z.string().min(1).max(128).optional(),
+  actorUserId: z.string().uuid().optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(500).default(50),
+});
+
 export const readOnlyReportQuerySchema = z.object({
-  tenantId: z.string().uuid(),
   entity: allowedReportEntitySchema,
   selectFields: z.array(z.string().min(1)).min(1),
   filters: z
@@ -180,18 +221,28 @@ export const readOnlyReportQuerySchema = z.object({
 });
 
 export class RegisterCustomFieldDto {
-  @ApiProperty() tenantId!: string;
-  @ApiProperty() entityType!: string;
-  @ApiProperty() fieldKey!: string;
-  @ApiProperty() labelEn!: string;
-  @ApiProperty() labelKh!: string;
+  @ApiProperty({ example: 'employee' }) entityType!: string;
+  @ApiProperty({ example: 'shirt_size' }) fieldKey!: string;
+  @ApiProperty({ example: 'Shirt Size' }) labelEn!: string;
+  @ApiProperty({ example: 'ទំហំអាវ' }) labelKh!: string;
   @ApiProperty({ enum: ['STRING', 'NUMBER', 'BOOLEAN', 'DATE', 'ENUM', 'ARRAY'] })
   dataType!: string;
   @ApiPropertyOptional({ type: 'object', additionalProperties: true })
   validationJson?: Record<string, unknown> | null;
   @ApiProperty({ enum: ['Basic', 'Personal', 'Sensitive'] })
   sensitivity!: string;
-  @ApiPropertyOptional() version?: number;
+  @ApiPropertyOptional({ example: 1 }) version?: number;
+}
+
+export class UpdateCustomFieldDto {
+  @ApiPropertyOptional() labelEn?: string;
+  @ApiPropertyOptional() labelKh?: string;
+  @ApiPropertyOptional({ enum: ['STRING', 'NUMBER', 'BOOLEAN', 'DATE', 'ENUM', 'ARRAY'] })
+  dataType?: string;
+  @ApiPropertyOptional({ type: 'object', additionalProperties: true })
+  validationJson?: Record<string, unknown> | null;
+  @ApiPropertyOptional({ enum: ['Basic', 'Personal', 'Sensitive'] })
+  sensitivity?: string;
 }
 
 export class ValidateCustomFieldPayloadDto {
@@ -202,11 +253,22 @@ export class ValidateCustomFieldPayloadDto {
   @ApiPropertyOptional() cacheKey?: string;
 }
 
+export class UpsertWorkflowPolicyDto {
+  @ApiProperty() requireApproval!: boolean;
+  @ApiPropertyOptional() allowTelegramTap?: boolean;
+  @ApiPropertyOptional() requireStepUpMfa?: boolean;
+  @ApiPropertyOptional({ type: 'object', additionalProperties: true })
+  conditionsJson?: Record<string, unknown> | null;
+  @ApiPropertyOptional({ default: 100 }) priority?: number;
+  @ApiPropertyOptional() validFrom?: string;
+  @ApiPropertyOptional() validTo?: string | null;
+  @ApiProperty({ type: 'array', items: { type: 'object' } })
+  stages!: Record<string, unknown>[];
+}
+
 export class EvaluateWorkflowDto {
   @ApiProperty() actionKey!: string;
-  @ApiPropertyOptional() tenantId?: string;
   @ApiProperty() requesterId!: string;
-  @ApiProperty() actorUserId!: string;
   @ApiProperty() currentStageOrder!: number;
   @ApiProperty({
     enum: ['DRAFT', 'PENDING', 'APPROVED', 'REJECTED', 'ESCALATED', 'CANCELLED', 'INVALIDATED'],
@@ -217,11 +279,35 @@ export class EvaluateWorkflowDto {
   @ApiProperty() expectedTargetVersion!: number;
   @ApiProperty() actualTargetVersion!: number;
   @ApiPropertyOptional() approvalsInStage?: number;
+  @ApiPropertyOptional() workflowId?: string;
+  @ApiPropertyOptional() comment?: string | null;
+}
+
+export class DecideApprovalDto {
+  @ApiProperty({ enum: ['APPROVE', 'REJECT', 'CANCEL', 'ESCALATE'] })
+  decision!: string;
+  @ApiProperty({ example: 1 })
+  actualTargetVersion!: number;
+  @ApiPropertyOptional() comment?: string | null;
+  @ApiPropertyOptional({ enum: ['WEB', 'TELEGRAM', 'MOBILE', 'API'], default: 'WEB' })
+  channel?: string;
 }
 
 export class RunSandboxDraftDto {
-  @ApiProperty() tenantId!: string;
-  @ApiProperty() moduleKey!: string;
+  @ApiProperty({
+    enum: [
+      'AUTH_RBAC',
+      'ATTENDANCE_LEAVE',
+      'PAYROLL',
+      'PAY_COMPONENTS',
+      'RECRUITMENT',
+      'APPROVAL_ROUTING',
+      'SCHEDULING',
+      'LEAVE_POLICY',
+      'CUSTOM_FIELDS',
+    ],
+  })
+  moduleKey!: string;
   @ApiProperty() entityType!: string;
   @ApiPropertyOptional() entityId?: string | null;
   @ApiProperty() versionTag!: string;
@@ -239,12 +325,23 @@ export class RunSandboxDraftDto {
   @ApiProperty() isStatutoryOverride!: boolean;
   @ApiPropertyOptional() overrideJustification?: string | null;
   @ApiPropertyOptional() supersedesId?: string | null;
-  @ApiProperty() requestedById!: string;
 }
 
 export class PrepareRollbackDto {
-  @ApiProperty() tenantId!: string;
-  @ApiProperty() moduleKey!: string;
+  @ApiProperty({
+    enum: [
+      'AUTH_RBAC',
+      'ATTENDANCE_LEAVE',
+      'PAYROLL',
+      'PAY_COMPONENTS',
+      'RECRUITMENT',
+      'APPROVAL_ROUTING',
+      'SCHEDULING',
+      'LEAVE_POLICY',
+      'CUSTOM_FIELDS',
+    ],
+  })
+  moduleKey!: string;
   @ApiProperty() entityType!: string;
   @ApiPropertyOptional() entityId?: string | null;
   @ApiProperty() targetSnapshotId!: string;
@@ -257,12 +354,9 @@ export class PrepareRollbackDto {
   @ApiProperty() summaryEn!: string;
   @ApiProperty() summaryKh!: string;
   @ApiProperty() validFrom!: string;
-  @ApiProperty() requestedById!: string;
 }
 
 export class AppendWormAuditDto {
-  @ApiProperty() tenantId!: string;
-  @ApiProperty() actorUserId!: string;
   @ApiPropertyOptional({ enum: ['HUMAN', 'SYSTEM', 'BOT'] })
   actorKind?: string;
   @ApiPropertyOptional() snapshotId?: string | null;
@@ -279,7 +373,6 @@ export class AppendWormAuditDto {
 }
 
 export class ReadOnlyReportQueryDto {
-  @ApiProperty() tenantId!: string;
   @ApiProperty({
     enum: [
       'employees',

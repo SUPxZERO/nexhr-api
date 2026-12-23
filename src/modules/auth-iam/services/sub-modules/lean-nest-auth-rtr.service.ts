@@ -1,14 +1,21 @@
 import {
   createHash,
-  createHmac,
   randomBytes,
-  scryptSync,
   timingSafeEqual,
 } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
+import * as argon2 from 'argon2';
+import {
+  SignJWT,
+  generateKeyPair,
+  importPKCS8,
+  importSPKI,
+  jwtVerify,
+  type CryptoKey,
+} from 'jose';
 
 export interface RtrCookiePolicy {
-  httpOnly: true;
+  httpOnly: boolean;
   secure: boolean;
   sameSite: 'lax';
   domain?: string;
@@ -23,7 +30,7 @@ export interface CsrfCheckInput {
 }
 
 export interface TokenRotationDescriptor {
-  algorithm: 'RS256' | 'EdDSA' | 'HS256';
+  algorithm: 'RS256';
   accessTtlSeconds: number;
   refreshTtlDays: number;
   sessionRotationEnabled: boolean;
@@ -36,22 +43,103 @@ export interface AuthTokenPayload {
   tv: number;
   email?: string;
   tid?: string | null;
+  fid?: string;
   iat?: number;
   exp?: number;
 }
 
-const SCRYPT_KEY_LENGTH = 64;
 const ACCESS_TTL_SECONDS = 900; // 15 minutes
 const REFRESH_TTL_DAYS = 30;
+const JWT_ISSUER = 'nexhr-api';
+
+function decodePemFromEnv(rawValue: string | undefined): string | null {
+  if (!rawValue) {
+    return null;
+  }
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed.includes('-----BEGIN ')) {
+    return trimmed.replace(/\\n/g, '\n');
+  }
+  // Support base64-encoded PEM
+  try {
+    const decoded = Buffer.from(trimmed, 'base64').toString('utf8').trim();
+    if (decoded.includes('-----BEGIN ')) {
+      return decoded;
+    }
+  } catch {
+    // Fall through
+  }
+  return null;
+}
+
+interface KeyPairHolder {
+  privateKey: CryptoKey;
+  publicKey: CryptoKey;
+}
 
 @Injectable()
 export class LeanNestAuthRtrService {
-  private getJwtSecret(): string {
-    return process.env.JWT_SECRET ?? 'dev-insecure-secret-change-me';
+  private keyPairPromise: Promise<KeyPairHolder> | null = null;
+  private cachedPrivEnv: string | undefined;
+  private cachedPubEnv: string | undefined;
+
+  constructor() {
+    if (process.env.NODE_ENV === 'production') {
+      const priv = decodePemFromEnv(process.env.JWT_PRIVATE_KEY_PEM);
+      const pub = decodePemFromEnv(process.env.JWT_PUBLIC_KEY_PEM);
+      if (!priv || !pub) {
+        throw new Error(
+          'FATAL: JWT_PRIVATE_KEY_PEM and JWT_PUBLIC_KEY_PEM are required in production (raw PEM with \\n or base64-encoded PEM).',
+        );
+      }
+    }
+  }
+
+  private async getKeys(): Promise<KeyPairHolder> {
+    const rawPriv = process.env.JWT_PRIVATE_KEY_PEM;
+    const rawPub = process.env.JWT_PUBLIC_KEY_PEM;
+
+    if (
+      this.keyPairPromise &&
+      this.cachedPrivEnv === rawPriv &&
+      this.cachedPubEnv === rawPub
+    ) {
+      return this.keyPairPromise;
+    }
+
+    this.cachedPrivEnv = rawPriv;
+    this.cachedPubEnv = rawPub;
+
+    const privPem = decodePemFromEnv(rawPriv);
+    const pubPem = decodePemFromEnv(rawPub);
+
+    if (privPem && pubPem) {
+      this.keyPairPromise = Promise.all([
+        importPKCS8(privPem, 'RS256'),
+        importSPKI(pubPem, 'RS256'),
+      ]).then(([privateKey, publicKey]) => ({ privateKey, publicKey }));
+      return this.keyPairPromise;
+    }
+
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error(
+        'FATAL: JWT_PRIVATE_KEY_PEM and JWT_PUBLIC_KEY_PEM are required in production.',
+      );
+    }
+
+    // Non-production ephemeral RS256 keypair (generated once per process)
+    this.keyPairPromise = generateKeyPair('RS256', {
+      modulusLength: 2048,
+      extractable: true,
+    });
+    return this.keyPairPromise;
   }
 
   getCookiePolicy(isProduction: boolean, domain?: string): RtrCookiePolicy {
-    const resolvedDomain = domain || undefined;
+    const resolvedDomain = domain?.trim() || undefined;
     return {
       httpOnly: true,
       secure: isProduction,
@@ -64,120 +152,89 @@ export class LeanNestAuthRtrService {
 
   getTokenPolicy(): TokenRotationDescriptor {
     return {
-      algorithm: 'HS256',
+      algorithm: 'RS256',
       accessTtlSeconds: ACCESS_TTL_SECONDS,
       refreshTtlDays: REFRESH_TTL_DAYS,
       sessionRotationEnabled: true,
     };
   }
 
-  hashPassword(password: string): string {
-    const salt = randomBytes(16).toString('hex');
-    const derived = scryptSync(password, salt, SCRYPT_KEY_LENGTH).toString(
-      'hex',
-    );
-    return `scrypt$${salt}$${derived}`;
+  async hashPassword(password: string): Promise<string> {
+    return argon2.hash(password, {
+      type: argon2.argon2id,
+      memoryCost: 65536,
+      timeCost: 3,
+      parallelism: 1,
+    });
   }
 
-  verifyPassword(password: string, storedHash: string): boolean {
-    const parts = storedHash.split('$');
-    if (parts.length !== 3 || parts[0] !== 'scrypt') {
+  async verifyPassword(password: string, storedHash: string): Promise<boolean> {
+    if (!storedHash || !storedHash.startsWith('$argon2id$')) {
       return false;
     }
-
-    const [, salt, expectedHex] = parts;
-    if (!salt || !expectedHex) {
-      return false;
-    }
-
     try {
-      const expected = Buffer.from(expectedHex, 'hex');
-      const actual = scryptSync(password, salt, expected.length);
-      if (actual.length !== expected.length) {
-        return false;
-      }
-      return timingSafeEqual(actual, expected);
+      return await argon2.verify(storedHash, password);
     } catch {
       return false;
     }
   }
 
-  signToken(
+  async signToken(
     payload: Omit<AuthTokenPayload, 'iat' | 'exp'>,
     expiresInSeconds: number,
-  ): string {
+  ): Promise<string> {
+    const { privateKey } = await this.getKeys();
     const nowSec = Math.floor(Date.now() / 1000);
-    const fullPayload: AuthTokenPayload = {
-      ...payload,
-      iat: nowSec,
-      exp: nowSec + expiresInSeconds,
-    };
-
-    const headerB64 = Buffer.from(
-      JSON.stringify({ alg: 'HS256', typ: 'JWT' }),
-    ).toString('base64url');
-    const payloadB64 = Buffer.from(JSON.stringify(fullPayload)).toString(
-      'base64url',
-    );
-    const signingInput = `${headerB64}.${payloadB64}`;
-    const signatureB64 = createHmac('sha256', this.getJwtSecret())
-      .update(signingInput)
-      .digest('base64url');
-
-    return `${signingInput}.${signatureB64}`;
+    return new SignJWT({
+      sid: payload.sid,
+      typ: payload.typ,
+      tv: payload.tv,
+      ...(payload.email !== undefined ? { email: payload.email } : {}),
+      ...(payload.tid !== undefined ? { tid: payload.tid } : {}),
+      ...(payload.fid !== undefined ? { fid: payload.fid } : {}),
+    })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT' })
+      .setIssuer(JWT_ISSUER)
+      .setSubject(payload.sub)
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + expiresInSeconds)
+      .sign(privateKey);
   }
 
-  verifyToken(token: string): AuthTokenPayload | null {
-    const parts = token.split('.');
-    if (parts.length !== 3) {
+  async verifyToken(token: string): Promise<AuthTokenPayload | null> {
+    if (!token || typeof token !== 'string') {
       return null;
     }
-
-    const [headerB64, payloadB64, sigB64] = parts;
-    if (!headerB64 || !payloadB64 || !sigB64) {
-      return null;
-    }
-
     try {
-      const header = JSON.parse(
-        Buffer.from(headerB64, 'base64url').toString('utf8'),
-      ) as { alg?: unknown };
-      if (header.alg !== 'HS256') {
-        return null;
-      }
-
-      const signingInput = `${headerB64}.${payloadB64}`;
-      const expectedSig = createHmac('sha256', this.getJwtSecret())
-        .update(signingInput)
-        .digest();
-      const actualSig = Buffer.from(sigB64, 'base64url');
-      if (
-        actualSig.length !== expectedSig.length ||
-        !timingSafeEqual(actualSig, expectedSig)
-      ) {
-        return null;
-      }
-
-      const payload = JSON.parse(
-        Buffer.from(payloadB64, 'base64url').toString('utf8'),
-      ) as AuthTokenPayload;
+      const { publicKey } = await this.getKeys();
+      const { payload } = await jwtVerify(token, publicKey, {
+        algorithms: ['RS256'],
+        issuer: JWT_ISSUER,
+      });
 
       if (
         typeof payload.sub !== 'string' ||
         typeof payload.sid !== 'string' ||
         (payload.typ !== 'access' && payload.typ !== 'refresh') ||
-        typeof payload.tv !== 'number' ||
-        typeof payload.exp !== 'number'
+        typeof payload.tv !== 'number'
       ) {
         return null;
       }
 
-      const nowSec = Math.floor(Date.now() / 1000);
-      if (payload.exp <= nowSec) {
-        return null;
-      }
-
-      return payload;
+      return {
+        sub: payload.sub,
+        sid: payload.sid,
+        typ: payload.typ,
+        tv: payload.tv,
+        email: typeof payload.email === 'string' ? payload.email : undefined,
+        tid:
+          typeof payload.tid === 'string' || payload.tid === null
+            ? payload.tid
+            : undefined,
+        fid: typeof payload.fid === 'string' ? payload.fid : undefined,
+        iat: typeof payload.iat === 'number' ? payload.iat : undefined,
+        exp: typeof payload.exp === 'number' ? payload.exp : undefined,
+      };
     } catch {
       return null;
     }
@@ -185,6 +242,10 @@ export class LeanNestAuthRtrService {
 
   generateCsrfToken(): string {
     return randomBytes(32).toString('hex');
+  }
+
+  generateOpaqueToken(bytes = 32): string {
+    return randomBytes(bytes).toString('base64url');
   }
 
   hashOpaqueToken(rawToken: string): string {
@@ -202,6 +263,15 @@ export class LeanNestAuthRtrService {
     } catch {
       return false;
     }
+  }
+
+  safeEqualString(left: string, right: string): boolean {
+    const leftBuf = Buffer.from(left, 'utf8');
+    const rightBuf = Buffer.from(right, 'utf8');
+    if (leftBuf.length !== rightBuf.length) {
+      return false;
+    }
+    return timingSafeEqual(leftBuf, rightBuf);
   }
 
   validateCsrfOrigin(input: CsrfCheckInput): boolean {

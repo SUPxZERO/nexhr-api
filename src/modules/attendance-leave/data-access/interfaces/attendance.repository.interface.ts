@@ -67,11 +67,55 @@ export interface SavedDailyScheduleRecord {
   dailySchedId: string;
   tenantId: string;
   employeeId: string;
+  shiftId: string | null;
   workDate: Date;
   attendanceMode: AttendanceModeKey;
   resolvedShiftSnap: Record<string, unknown>;
   isNight2205: boolean;
   isLocked: boolean;
+}
+
+export interface DailyScheduleListQuery {
+  tenantId: string;
+  employeeId?: string;
+  fromDate?: Date;
+  toDate?: Date;
+  limit?: number;
+}
+
+export interface ShiftScheduleTemplateRecord {
+  shiftId: string;
+  tenantId: string;
+  branchId: string | null;
+  shiftName: string;
+  startTime: string | null;
+  endTime: string | null;
+  endDayOffset: number;
+  durationMinutes: number | null;
+  crossesMidnight: boolean;
+  breakMinutes: number;
+  breakPaid: boolean;
+  graceMinutes: number;
+  roundingMinutes: number;
+  priority: number;
+  weeklyPatternJson: Record<string, unknown>;
+}
+
+export interface CreateShiftScheduleTemplateInput {
+  tenantId: string;
+  branchId?: string | null;
+  shiftName: string;
+  startTime?: string | null;
+  endTime?: string | null;
+  endDayOffset?: number;
+  durationMinutes?: number | null;
+  crossesMidnight?: boolean;
+  breakMinutes?: number;
+  breakPaid?: boolean;
+  graceMinutes?: number;
+  roundingMinutes?: number;
+  priority?: number;
+  weeklyPatternJson: Record<string, unknown>;
 }
 
 export interface AppendPunchInput {
@@ -110,12 +154,174 @@ export interface AttendancePunchRecord {
   overtimeMinutes: number;
   nightMinutes2205: number;
   riskScore: number;
+  clientRequestId: string | null;
   idempotencyKey: string;
+}
+
+export interface PunchListQuery {
+  tenantId: string;
+  employeeId?: string;
+  branchId?: string;
+  fromDate?: Date;
+  toDate?: Date;
+  limit?: number;
 }
 
 export interface AppendPunchResult {
   punch: AttendancePunchRecord;
   deduplicated: boolean;
+}
+
+export interface BranchGeofencePostgisQuery {
+  tenantId: string;
+  branchId: string;
+  latitude: number;
+  longitude: number;
+  radiusOverrideMeters?: number;
+}
+
+export interface BranchGeofencePostgisResult {
+  branchId: string;
+  withinGeofence: boolean;
+  distanceMeters: number;
+  radiusMeters: number;
+}
+
+export interface DailyAttendanceSummaryRecord {
+  summaryId: string;
+  tenantId: string;
+  employeeId: string;
+  workDate: Date;
+  version: number;
+  status: string;
+  attendanceMode: AttendanceModeKey;
+  scanCount: number;
+  presentDayFraction: string;
+  halfDayFlag: boolean;
+  absentDayFraction: string;
+  leaveDayFraction: string;
+  workedMinutes: number | null;
+  dayNormalMinutes: number;
+  night2205NormalMinutes: number;
+  dayOtMinutes: number;
+  nightOt2205Minutes: number;
+  lateMinutes: number;
+  earlyLeaveMinutes: number;
+}
+
+export interface SummaryListQuery {
+  tenantId: string;
+  employeeId?: string;
+  fromDate?: Date;
+  toDate?: Date;
+  status?: string;
+  limit?: number;
+}
+
+export interface AttendanceExceptionRecord {
+  exceptionId: string;
+  tenantId: string;
+  employeeId: string | null;
+  rawLogId: string | null;
+  workDate: Date;
+  exceptionType: string;
+  detailsJson: Record<string, unknown>;
+  status: string;
+  createdAt: Date;
+}
+
+export interface ExceptionListQuery {
+  tenantId: string;
+  employeeId?: string;
+  status?: string;
+  exceptionType?: string;
+  limit?: number;
+}
+
+export interface LeaveTypeRecord {
+  leaveTypeId: string;
+  tenantId: string;
+  code: string;
+  nameEn: string;
+  nameKh: string;
+  isPaid: boolean;
+  annualQuotaDays: string;
+  requiresDoc: boolean;
+  isStatutory: boolean;
+}
+
+export interface LeaveBalanceRecord {
+  balanceId: string;
+  tenantId: string;
+  employeeId: string;
+  leaveTypeId: string;
+  year: number;
+  openingDays: string;
+  accruedDays: string;
+  usedDays: string;
+  carriedDays: string;
+  remainingDays: string;
+}
+
+export interface LeaveBalanceListQuery {
+  tenantId: string;
+  employeeId?: string;
+  leaveTypeId?: string;
+  year?: number;
+}
+
+export interface LeaveRequestRecord {
+  leaveId: string;
+  tenantId: string;
+  employeeId: string;
+  leaveTypeId: string | null;
+  leaveType: string;
+  startDate: Date;
+  endDate: Date;
+  totalDays: string;
+  sickMonthTier: number | null;
+  status: LeaveStatusKey;
+  reason: string | null;
+  createdAt: Date;
+}
+
+export interface LeaveRequestListQuery {
+  tenantId: string;
+  employeeId?: string;
+  status?: LeaveStatusKey;
+  limit?: number;
+}
+
+export interface CreateLeaveRequestInput {
+  tenantId: string;
+  employeeId: string;
+  leaveTypeId?: string | null;
+  leaveType: string;
+  startDate: Date;
+  endDate: Date;
+  totalDays: string;
+  sickMonthTier?: number | null;
+  reason?: string | null;
+}
+
+export interface ApproveLeaveRequestInput {
+  tenantId: string;
+  leaveId: string;
+  approverUserId: string;
+  comment?: string;
+}
+
+export interface ApproveLeaveRequestResult {
+  leave: LeaveRequestRecord;
+  deductedRemainingDays: string | null;
+  auditAction: string;
+}
+
+export interface RejectLeaveRequestInput {
+  tenantId: string;
+  leaveId: string;
+  approverUserId: string;
+  comment?: string;
 }
 
 export interface LeaveOverlapQuery {
@@ -175,9 +381,36 @@ export interface IAttendanceRepository {
     input: SavedDailyScheduleInput,
   ): Promise<SavedDailyScheduleRecord>;
 
+  listDailySchedules(
+    query: DailyScheduleListQuery,
+  ): Promise<SavedDailyScheduleRecord[]>;
+
+  listShiftTemplates(
+    tenantId: string,
+    branchId?: string,
+  ): Promise<ShiftScheduleTemplateRecord[]>;
+
+  createShiftTemplate(
+    input: CreateShiftScheduleTemplateInput,
+  ): Promise<ShiftScheduleTemplateRecord>;
+
   appendPunchWithIdempotency(
     input: AppendPunchInput,
   ): Promise<AppendPunchResult>;
+
+  listPunches(query: PunchListQuery): Promise<AttendancePunchRecord[]>;
+
+  checkBranchGeofencePostgis(
+    query: BranchGeofencePostgisQuery,
+  ): Promise<BranchGeofencePostgisResult | null>;
+
+  listSummaries(
+    query: SummaryListQuery,
+  ): Promise<DailyAttendanceSummaryRecord[]>;
+
+  listExceptions(
+    query: ExceptionListQuery,
+  ): Promise<AttendanceExceptionRecord[]>;
 
   findOverlappingLeaveGiST(
     query: LeaveOverlapQuery,
@@ -186,6 +419,28 @@ export interface IAttendanceRepository {
   deductLeaveBalanceAtomic(
     input: DeductLeaveBalanceInput,
   ): Promise<LeaveBalanceDeductionResult>;
+
+  listLeaveTypes(tenantId: string): Promise<LeaveTypeRecord[]>;
+
+  listLeaveBalances(
+    query: LeaveBalanceListQuery,
+  ): Promise<LeaveBalanceRecord[]>;
+
+  listLeaveRequests(
+    query: LeaveRequestListQuery,
+  ): Promise<LeaveRequestRecord[]>;
+
+  createLeaveRequest(
+    input: CreateLeaveRequestInput,
+  ): Promise<LeaveRequestRecord>;
+
+  approveLeaveRequestAtomic(
+    input: ApproveLeaveRequestInput,
+  ): Promise<ApproveLeaveRequestResult>;
+
+  rejectLeaveRequestAtomic(
+    input: RejectLeaveRequestInput,
+  ): Promise<LeaveRequestRecord>;
 
   findHolidayCalendar(
     tenantId: string,

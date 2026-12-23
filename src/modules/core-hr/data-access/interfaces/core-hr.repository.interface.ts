@@ -32,6 +32,39 @@ export interface TenantRecord {
   updatedAt: Date;
 }
 
+export interface UpdateTenantInput {
+  companyName?: string;
+  khmerName?: string;
+  taxId?: string | null;
+  defaultCurrency?: string;
+  retentionPolicyJson?: Record<string, unknown> | null;
+}
+
+export interface AuditEntrySummary {
+  auditId: string;
+  action: string;
+  entityType: string;
+  entityId: string | null;
+  actorUserId: string;
+  summaryEn: string | null;
+  summaryKh: string | null;
+  createdAt: Date;
+}
+
+export interface TenantSummaryRecord {
+  tenantId: string;
+  totalEmployees: number;
+  activeEmployees: number;
+  branchCount: number;
+  departmentCount: number;
+  pendingLeaveRequests: number;
+  latestPayrollPeriod: string | null;
+  latestPayrollNetKhr: number;
+  activeJobsCount: number;
+  activeCandidatesCount: number;
+  recentAuditEntries: AuditEntrySummary[];
+}
+
 export interface BranchRecord {
   branchId: string;
   tenantId: string;
@@ -43,6 +76,21 @@ export interface BranchRecord {
   updatedAt: Date;
 }
 
+export interface CreateBranchInput {
+  tenantId: string;
+  branchName: string;
+  isPilot?: boolean;
+  radiusMeters?: number;
+  deviceIps?: string[];
+}
+
+export interface UpdateBranchInput {
+  branchName?: string;
+  isPilot?: boolean;
+  radiusMeters?: number;
+  deviceIps?: string[];
+}
+
 export interface UpsertBranchInput {
   branchId?: string;
   tenantId: string;
@@ -50,6 +98,32 @@ export interface UpsertBranchInput {
   isPilot?: boolean;
   radiusMeters?: number;
   deviceIps?: string[];
+}
+
+export interface DepartmentRecord {
+  departmentId: string;
+  tenantId: string;
+  branchId: string | null;
+  parentDeptId: string | null;
+  deptName: string;
+  costCenterCode: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface CreateDepartmentInput {
+  tenantId: string;
+  branchId?: string | null;
+  parentDeptId?: string | null;
+  deptName: string;
+  costCenterCode?: string | null;
+}
+
+export interface UpdateDepartmentInput {
+  branchId?: string | null;
+  parentDeptId?: string | null;
+  deptName?: string;
+  costCenterCode?: string | null;
 }
 
 export interface EmployeeRecord {
@@ -62,8 +136,10 @@ export interface EmployeeRecord {
   employeeCode: string;
   fullNameEn: string;
   fullNameKh: string;
+  nationalIdEnc?: string | null;
   nssfId: string | null;
   bankCode: string | null;
+  bankAccountEnc?: string | null;
   dependentsCount: number;
   residencyStatus: string;
   enableSalaryTax: boolean;
@@ -81,6 +157,13 @@ export interface EmployeeRecord {
   customFields: unknown | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface ListEmployeesQuery {
+  branchId?: string;
+  departmentId?: string;
+  status?: string;
+  search?: string;
 }
 
 export interface UpsertEmployeeInput {
@@ -108,12 +191,34 @@ export interface UpsertEmployeeInput {
   customFields?: Record<string, unknown> | null;
 }
 
+export interface UpdateEmployeeInput {
+  branchId?: string;
+  departmentId?: string;
+  managerId?: string | null;
+  userId?: string | null;
+  fullNameEn?: string;
+  fullNameKh?: string;
+  nationalIdEnc?: string | null;
+  nssfId?: string | null;
+  bankCode?: string | null;
+  bankAccountEnc?: string | null;
+  dependentsCount?: number;
+  residencyStatus?: string;
+  enableSalaryTax?: boolean;
+  enableSeniority?: boolean;
+  payGroupId?: string | null;
+  devicePin?: string | null;
+  status?: string;
+  customFields?: Record<string, unknown> | null;
+}
+
 export interface ContractWithPriorTenureRecord {
   contractId: string;
   tenantId: string;
   employeeId: string;
   contractType: ContractTypeValue;
   payBasis: PayBasisValue;
+  baseSalaryEnc: string;
   salaryCurrency: string;
   validFrom: Date;
   validTo: Date | null;
@@ -129,6 +234,41 @@ export interface ContractWithPriorTenureRecord {
   status: string;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface CreateContractInput {
+  tenantId: string;
+  employeeId: string;
+  contractType: ContractTypeValue;
+  payBasis: PayBasisValue;
+  baseSalaryEnc: string;
+  salaryCurrency?: string;
+  validFrom: Date;
+  validTo?: Date | null;
+  supersedesContractId?: string | null;
+  cumulativeFdcMonths?: number;
+  priorCumulativeFdcMonths?: number;
+  priorFdcStartDate?: Date | null;
+  priorFdcGrossWagesTotal?: number;
+  probationMonths?: number;
+  tacitUdcConversionPending?: boolean;
+  status?: string;
+}
+
+export interface UpdateContractInput {
+  contractType?: ContractTypeValue;
+  payBasis?: PayBasisValue;
+  baseSalaryEnc?: string;
+  salaryCurrency?: string;
+  validFrom?: Date;
+  validTo?: Date | null;
+  cumulativeFdcMonths?: number;
+  priorCumulativeFdcMonths?: number;
+  priorFdcStartDate?: Date | null;
+  priorFdcGrossWagesTotal?: number;
+  probationMonths?: number;
+  tacitUdcConversionPending?: boolean;
+  status?: string;
 }
 
 export interface OpeningWageHistoryEntry {
@@ -160,7 +300,7 @@ export interface OffboardingBundleInput {
   employeeId: string;
   terminationDate: Date;
   departureReason: DepartureReasonValue;
-  actorUserId?: string;
+  actorUserId: string;
   reasonNote?: string;
 }
 
@@ -173,16 +313,77 @@ export interface OffboardingBundleResult {
   contractsClosedCount: number;
   userAccountDeactivated: boolean;
   biometricWipeQueued: boolean;
+  auditId: string;
 }
 
 export interface ICoreHrRepository {
   findTenantById(tenantId: string): Promise<TenantRecord | null>;
+  updateTenant(
+    tenantId: string,
+    input: UpdateTenantInput,
+  ): Promise<TenantRecord>;
+  getTenantSummary(tenantId: string): Promise<TenantSummaryRecord>;
+
+  listBranches(tenantId: string): Promise<BranchRecord[]>;
+  findBranchById(
+    tenantId: string,
+    branchId: string,
+  ): Promise<BranchRecord | null>;
+  createBranch(input: CreateBranchInput): Promise<BranchRecord>;
+  updateBranch(
+    tenantId: string,
+    branchId: string,
+    input: UpdateBranchInput,
+  ): Promise<BranchRecord>;
   upsertBranch(input: UpsertBranchInput): Promise<BranchRecord>;
+
+  listDepartments(tenantId: string): Promise<DepartmentRecord[]>;
+  findDepartmentById(
+    tenantId: string,
+    departmentId: string,
+  ): Promise<DepartmentRecord | null>;
+  createDepartment(input: CreateDepartmentInput): Promise<DepartmentRecord>;
+  updateDepartment(
+    tenantId: string,
+    departmentId: string,
+    input: UpdateDepartmentInput,
+  ): Promise<DepartmentRecord>;
+
+  listEmployees(
+    tenantId: string,
+    query: ListEmployeesQuery,
+  ): Promise<EmployeeRecord[]>;
+  findEmployeeById(
+    tenantId: string,
+    employeeId: string,
+  ): Promise<EmployeeRecord | null>;
+  createEmployee(input: UpsertEmployeeInput): Promise<EmployeeRecord>;
+  updateEmployee(
+    tenantId: string,
+    employeeId: string,
+    input: UpdateEmployeeInput,
+  ): Promise<EmployeeRecord>;
   upsertEmployee(input: UpsertEmployeeInput): Promise<EmployeeRecord>;
+
   findContractsWithPriorTenure(
     tenantId: string,
     employeeId: string,
   ): Promise<ContractWithPriorTenureRecord[]>;
+  findContractById(
+    tenantId: string,
+    employeeId: string,
+    contractId: string,
+  ): Promise<ContractWithPriorTenureRecord | null>;
+  createContract(
+    input: CreateContractInput,
+  ): Promise<ContractWithPriorTenureRecord>;
+  updateContract(
+    tenantId: string,
+    employeeId: string,
+    contractId: string,
+    input: UpdateContractInput,
+  ): Promise<ContractWithPriorTenureRecord>;
+
   saveOpeningBalances(input: SaveOpeningBalancesInput): Promise<EmployeeRecord>;
   executeOffboardingBundle(
     input: OffboardingBundleInput,
