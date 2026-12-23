@@ -1,0 +1,328 @@
+import { Injectable } from '@nestjs/common';
+import Decimal from 'decimal.js';
+import {
+  FDC_SEVERANCE_RATE,
+  GDT_TOS_BRACKETS_KHR,
+  NSSF_HEALTH_EMPLOYER_CAP_KHR,
+  NSSF_HEALTH_EMPLOYER_RATE,
+  NSSF_RISK_EMPLOYER_RATE,
+  PRAKAS_443_MID_SEMESTER_DAYS,
+  PRAKAS_443_SEMESTER_DAYS,
+  clampDecimal,
+  roundToNearest100Khr,
+} from '../constants/cambodian-statutory.constants';
+import type { EffectiveStatutoryPolicy } from './statutory-inheritance-formula.service';
+
+export interface NssfResult {
+  riskHealthBaseKhr: Decimal;
+  pensionBaseKhr: Decimal;
+  riskEmployerKhr: Decimal;
+  healthEmployerKhr: Decimal;
+  healthEmployeeKhr: Decimal;
+  pensionEmployeeKhr: Decimal;
+  pensionEmployerKhr: Decimal;
+  totalEmployeeKhr: Decimal;
+  totalEmployerKhr: Decimal;
+}
+
+export interface GdtTosResult {
+  taxableIncomeKhr: Decimal;
+  dependentReliefKhr: Decimal;
+  taxOnSalaryKhr: Decimal;
+  fbtEmployerTaxKhr: Decimal;
+  appliedBracketRate: Decimal;
+}
+
+export interface Prakas443Result {
+  averageDailyWageKhr: Decimal;
+  entitledDays: Decimal;
+  grossIndemnityKhr: Decimal;
+  taxExemptKhr: Decimal;
+  taxablePortionKhr: Decimal;
+}
+
+export interface EmployeePayrollInput {
+  employeeId: string;
+  contractType: 'UDC' | 'FDC';
+  residencyStatus: 'RESIDENT' | 'NON_RESIDENT';
+  dependentsCount: number;
+  enableSalaryTax: boolean;
+  enableSeniority: boolean;
+  baseSalaryKhr: Decimal;
+  allowancesKhr: Decimal;
+  overtimePayKhr: Decimal;
+  bonusKhr: Decimal;
+  fringeBenefitAmountKhr: Decimal;
+  loanDeductionKhr: Decimal;
+  advanceDeductionKhr: Decimal;
+  workedDaysInSemester: number;
+  opening6mWageHistoryKhr: Decimal[];
+  priorFdcGrossWagesTotalKhr: Decimal;
+  currentFdcGrossWagesTotalKhr: Decimal;
+  isSeniorityPayoutMonth: boolean;
+  isFdcFinalSettlement: boolean;
+}
+
+export interface EmployeePayrollCalculation {
+  grossSalaryKhr: Decimal;
+  nssf: NssfResult;
+  gdtTos: GdtTosResult;
+  prakas443: Prakas443Result;
+  fdcSeveranceKhr: Decimal;
+  netPayExactKhr: Decimal;
+  netPayRoundedKhr: Decimal;
+  explain: Record<string, string | number | boolean>;
+}
+
+/**
+ * Cambodian Statutory Engines (Rule Engine Module #3: PayrollCompliance).
+ * All calculations use `decimal.js` arbitrary precision (ZERO IEEE-754 float math).
+ */
+@Injectable()
+export class CambodianStatutoryEnginesService {
+  calculateNssf(grossWageKhr: Decimal, policy: EffectiveStatutoryPolicy): NssfResult {
+    const riskHealthBaseKhr = clampDecimal(
+      grossWageKhr,
+      policy.nssfRiskHealthMinKhr,
+      policy.nssfRiskHealthMaxKhr,
+    );
+    const pensionBaseKhr = clampDecimal(
+      grossWageKhr,
+      policy.nssfPensionMinKhr,
+      policy.nssfPensionMaxKhr,
+    );
+
+    const riskEmployerKhr = riskHealthBaseKhr
+      .mul(NSSF_RISK_EMPLOYER_RATE)
+      .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
+    const rawHealthEmployer = riskHealthBaseKhr
+      .mul(NSSF_HEALTH_EMPLOYER_RATE)
+      .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
+    const healthEmployerKhr = Decimal.min(rawHealthEmployer, NSSF_HEALTH_EMPLOYER_CAP_KHR);
+    const healthEmployeeKhr = new Decimal('0');
+
+    const pensionEmployeeKhr = pensionBaseKhr
+      .mul(policy.nssfPensionEmployeeRate)
+      .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
+    const pensionEmployerKhr = pensionBaseKhr
+      .mul(policy.nssfPensionEmployerRate)
+      .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
+
+    return {
+      riskHealthBaseKhr,
+      pensionBaseKhr,
+      riskEmployerKhr,
+      healthEmployerKhr,
+      healthEmployeeKhr,
+      pensionEmployeeKhr,
+      pensionEmployerKhr,
+      totalEmployeeKhr: healthEmployeeKhr.plus(pensionEmployeeKhr),
+      totalEmployerKhr: riskEmployerKhr.plus(healthEmployerKhr).plus(pensionEmployerKhr),
+    };
+  }
+
+  calculateGdtTosAndFbt(
+    taxableGrossKhr: Decimal,
+    nssfEmployeeKhr: Decimal,
+    dependentsCount: number,
+    residencyStatus: 'RESIDENT' | 'NON_RESIDENT',
+    fringeBenefitAmountKhr: Decimal,
+    enableSalaryTax: boolean,
+    policy: EffectiveStatutoryPolicy,
+  ): GdtTosResult {
+    const fbtEmployerTaxKhr = fringeBenefitAmountKhr
+      .mul(policy.gdtFbtRate)
+      .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
+
+    if (!enableSalaryTax) {
+      return {
+        taxableIncomeKhr: new Decimal('0'),
+        dependentReliefKhr: new Decimal('0'),
+        taxOnSalaryKhr: new Decimal('0'),
+        fbtEmployerTaxKhr,
+        appliedBracketRate: new Decimal('0'),
+      };
+    }
+
+    if (residencyStatus === 'NON_RESIDENT') {
+      const tax = taxableGrossKhr
+        .mul(policy.gdtNonResidentRate)
+        .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
+      return {
+        taxableIncomeKhr: taxableGrossKhr,
+        dependentReliefKhr: new Decimal('0'),
+        taxOnSalaryKhr: tax,
+        fbtEmployerTaxKhr,
+        appliedBracketRate: policy.gdtNonResidentRate,
+      };
+    }
+
+    const dependentReliefKhr = policy.gdtDependentReliefKhr.mul(Math.max(0, dependentsCount));
+    const taxableIncomeKhr = Decimal.max(
+      new Decimal('0'),
+      taxableGrossKhr.minus(nssfEmployeeKhr).minus(dependentReliefKhr),
+    );
+
+    let matchedBracket = GDT_TOS_BRACKETS_KHR[0];
+    for (const bracket of GDT_TOS_BRACKETS_KHR) {
+      if (
+        taxableIncomeKhr.gte(bracket.minInclusiveKhr) &&
+        (bracket.maxInclusiveKhr === null || taxableIncomeKhr.lte(bracket.maxInclusiveKhr))
+      ) {
+        matchedBracket = bracket;
+        break;
+      }
+    }
+
+    const taxOnSalaryKhr = Decimal.max(
+      new Decimal('0'),
+      taxableIncomeKhr
+        .mul(matchedBracket.rate)
+        .minus(matchedBracket.deductionKhr)
+        .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN),
+    );
+
+    return {
+      taxableIncomeKhr,
+      dependentReliefKhr,
+      taxOnSalaryKhr,
+      fbtEmployerTaxKhr,
+      appliedBracketRate: matchedBracket.rate,
+    };
+  }
+
+  calculatePrakas443Seniority(
+    contractType: 'UDC' | 'FDC',
+    enableSeniority: boolean,
+    isPayoutMonth: boolean,
+    workedDaysInSemester: number,
+    opening6mWageHistoryKhr: Decimal[],
+    policy: EffectiveStatutoryPolicy,
+  ): Prakas443Result {
+    const zero = new Decimal('0');
+    if (contractType !== 'UDC' || !enableSeniority || !isPayoutMonth || workedDaysInSemester <= 0) {
+      return {
+        averageDailyWageKhr: zero,
+        entitledDays: zero,
+        grossIndemnityKhr: zero,
+        taxExemptKhr: zero,
+        taxablePortionKhr: zero,
+      };
+    }
+
+    const total6mWages = opening6mWageHistoryKhr.reduce((acc, w) => acc.plus(w), zero);
+    const averageDailyWageKhr = total6mWages.div(policy.prakas443Divisor);
+    const entitledDays =
+      workedDaysInSemester >= 120 ? PRAKAS_443_SEMESTER_DAYS : PRAKAS_443_MID_SEMESTER_DAYS;
+
+    const grossIndemnityKhr = averageDailyWageKhr
+      .mul(entitledDays)
+      .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
+
+    // Circular 003 MEF exemption cap (4,000,000 KHR/year -> 2,000,000 KHR/semester).
+    const semesterCapKhr = policy.prakas443AnnualExemptionCapKhr.div(2);
+    const taxExemptKhr = Decimal.min(grossIndemnityKhr, semesterCapKhr);
+    const taxablePortionKhr = Decimal.max(zero, grossIndemnityKhr.minus(taxExemptKhr));
+
+    return {
+      averageDailyWageKhr: averageDailyWageKhr.toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN),
+      entitledDays,
+      grossIndemnityKhr,
+      taxExemptKhr,
+      taxablePortionKhr,
+    };
+  }
+
+  calculateFdcSeverance(
+    contractType: 'UDC' | 'FDC',
+    isFinalSettlement: boolean,
+    priorFdcGrossWagesTotalKhr: Decimal,
+    currentFdcGrossWagesTotalKhr: Decimal,
+  ): Decimal {
+    if (contractType !== 'FDC' || !isFinalSettlement) {
+      return new Decimal('0');
+    }
+    return priorFdcGrossWagesTotalKhr
+      .plus(currentFdcGrossWagesTotalKhr)
+      .mul(FDC_SEVERANCE_RATE)
+      .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
+  }
+
+  computeEmployeePayroll(
+    input: EmployeePayrollInput,
+    policy: EffectiveStatutoryPolicy,
+  ): EmployeePayrollCalculation {
+    const grossSalaryKhr = input.baseSalaryKhr
+      .plus(input.allowancesKhr)
+      .plus(input.overtimePayKhr)
+      .plus(input.bonusKhr);
+
+    const nssf = this.calculateNssf(grossSalaryKhr, policy);
+    const prakas443 = this.calculatePrakas443Seniority(
+      input.contractType,
+      input.enableSeniority,
+      input.isSeniorityPayoutMonth,
+      input.workedDaysInSemester,
+      input.opening6mWageHistoryKhr,
+      policy,
+    );
+    const fdcSeveranceKhr = this.calculateFdcSeverance(
+      input.contractType,
+      input.isFdcFinalSettlement,
+      input.priorFdcGrossWagesTotalKhr,
+      input.currentFdcGrossWagesTotalKhr,
+    );
+
+    const taxableGrossKhr = grossSalaryKhr.plus(prakas443.taxablePortionKhr);
+    const gdtTos = this.calculateGdtTosAndFbt(
+      taxableGrossKhr,
+      nssf.totalEmployeeKhr,
+      input.dependentsCount,
+      input.residencyStatus,
+      input.fringeBenefitAmountKhr,
+      input.enableSalaryTax,
+      policy,
+    );
+
+    const netPayExactKhr = Decimal.max(
+      new Decimal('0'),
+      grossSalaryKhr
+        .plus(prakas443.grossIndemnityKhr)
+        .plus(fdcSeveranceKhr)
+        .minus(nssf.totalEmployeeKhr)
+        .minus(gdtTos.taxOnSalaryKhr)
+        .minus(input.loanDeductionKhr)
+        .minus(input.advanceDeductionKhr),
+    );
+    const netPayRoundedKhr = roundToNearest100Khr(netPayExactKhr);
+
+    return {
+      grossSalaryKhr,
+      nssf,
+      gdtTos,
+      prakas443,
+      fdcSeveranceKhr,
+      netPayExactKhr,
+      netPayRoundedKhr,
+      explain: {
+        snapshotVersion: policy.versionTag,
+        isStatutoryOverride: policy.isStatutoryOverride,
+        contractType: input.contractType,
+        grossSalaryKhr: grossSalaryKhr.toFixed(0),
+        nssfRiskHealthBaseKhr: nssf.riskHealthBaseKhr.toFixed(0),
+        nssfPensionBaseKhr: nssf.pensionBaseKhr.toFixed(0),
+        nssfEmployeeKhr: nssf.totalEmployeeKhr.toFixed(0),
+        gdtBracketRate: gdtTos.appliedBracketRate.toFixed(2),
+        gdtDependentReliefKhr: gdtTos.dependentReliefKhr.toFixed(0),
+        gdtTosTaxKhr: gdtTos.taxOnSalaryKhr.toFixed(0),
+        fbtEmployerTaxKhr: gdtTos.fbtEmployerTaxKhr.toFixed(0),
+        prakas443EntitledDays: prakas443.entitledDays.toFixed(2),
+        prakas443GrossKhr: prakas443.grossIndemnityKhr.toFixed(0),
+        prakas443TaxExemptKhr: prakas443.taxExemptKhr.toFixed(0),
+        fdcSeveranceKhr: fdcSeveranceKhr.toFixed(0),
+        netPayExactKhr: netPayExactKhr.toFixed(0),
+        netPayRoundedKhr: netPayRoundedKhr.toFixed(0),
+      },
+    };
+  }
+}

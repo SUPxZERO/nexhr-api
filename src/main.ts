@@ -1,0 +1,50 @@
+import 'reflect-metadata';
+import { NestFactory } from '@nestjs/core';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import { AppModule } from './app.module';
+import { ProblemDetailsFilter } from './common/filters/problem-details.filter';
+import { IdempotencyInterceptor } from './common/interceptors/idempotency.interceptor';
+
+export function buildOpenApiConfig() {
+  return new DocumentBuilder()
+    .setTitle('NEXHR Enterprise HRIS API')
+    .setDescription(
+      'Multi-tenant HRIS REST API (OpenAPI 3.1) following the 5-layer modular monolith architecture on Railway.',
+    )
+    .setVersion('0.1.0')
+    .setOpenAPIVersion('3.1.0')
+    .addBearerAuth()
+    .addApiKey(
+      { type: 'apiKey', name: 'Idempotency-Key', in: 'header' },
+      'idempotency-key',
+    )
+    .build();
+}
+
+async function bootstrap(): Promise<void> {
+  const app = await NestFactory.create(AppModule);
+
+  app.setGlobalPrefix('api/v1');
+  app.useGlobalFilters(new ProblemDetailsFilter());
+  app.useGlobalInterceptors(new IdempotencyInterceptor());
+  app.enableCors({
+    origin: process.env.CORS_ORIGIN
+      ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim())
+      : true,
+    credentials: true,
+  });
+
+  const document = SwaggerModule.createDocument(app, buildOpenApiConfig());
+  SwaggerModule.setup('api/docs', app, document);
+
+  const port = Number(process.env.PORT ?? 4000);
+  await app.listen(port, '0.0.0.0');
+  console.log(`nexhr-api listening on http://0.0.0.0:${port} (prefix /api/v1)`);
+}
+
+if (require.main === module) {
+  bootstrap().catch((err) => {
+    console.error('Fatal startup error:', err);
+    process.exit(1);
+  });
+}

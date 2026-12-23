@@ -1,0 +1,56 @@
+{
+  "name": "nexhr-api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "NEXHR Enterprise Multi-Tenant HRIS API — 5-Layer Modular Monolith (NestJS 11 + Prisma 6 + BullMQ)",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "nest build",
+    "start": "nest start",
+    "start:dev": "nest start --watch",
+    "start:prod": "node dist/main.js",
+    "start:worker": "node dist/worker.main.js",
+    "start:tcp-relay": "node dist/tcp-relay.main.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint \"src/**/*.ts\"",
+    "check:layers": "node scripts/check-layer-boundaries.mjs",
+    "openapi:export": "tsx scripts/export-openapi.ts",
+    "prisma:generate": "prisma generate",
+    "test": "vitest run",
+    "format": "prettier --write \"src/**/*.ts\""
+  },
+  "dependencies": {
+    "@nestjs/common": "^11.0.0",
+    "@nestjs/config": "^4.0.0",
+    "@nestjs/core": "^11.0.0",
+    "@nestjs/event-emitter": "^3.0.0",
+    "@nestjs/platform-express": "^11.0.0",
+    "@nestjs/swagger": "^11.0.0",
+    "@prisma/client": "^6.6.0",
+    "bullmq": "^5.40.0",
+    "decimal.js": "^10.5.0",
+    "ioredis": "^5.6.0",
+    "microdiff": "^1.5.0",
+    "nestjs-cls": "^5.4.0",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.1",
+    "swagger-ui-express": "^5.0.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.22.0",
+    "@nestjs/cli": "^11.0.0",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.13.0",
+    "eslint": "^9.22.0",
+    "prettier": "^3.5.3",
+    "prisma": "^6.6.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.26.0",
+    "vitest": "^3.0.9"
+  }
+}

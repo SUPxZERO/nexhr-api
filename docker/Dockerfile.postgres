@@ -1,0 +1,11 @@
+# NEXHR Custom PostgreSQL 16 + PostGIS + pgvector for Railway (Loophole #2)
+# Deploy as a dedicated Railway service with a persistent Railway Volume mounted at /var/lib/postgresql/data.
+# Guarantees uuid-ossp, btree_gist, postgis, pgvector, and least-privilege `nexhr_app` role on Day 1.
+FROM postgis/postgis:16-3.4
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-16-pgvector \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY initdb/01_create_roles.sh /docker-entrypoint-initdb.d/01_create_roles.sh
+RUN chmod +x /docker-entrypoint-initdb.d/01_create_roles.sh

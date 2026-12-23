@@ -1,0 +1,191 @@
+import { Injectable } from '@nestjs/common';
+
+export type AtsStage =
+  | 'APPLIED'
+  | 'SCREENING'
+  | 'INTERVIEW'
+  | 'OFFER'
+  | 'HIRED'
+  | 'REJECTED'
+  | 'WITHDRAWN';
+
+export interface StageTransitionResult {
+  allowed: boolean;
+  fromStage: AtsStage;
+  toStage: AtsStage;
+  reason: string;
+}
+
+export interface BlindScreenResult {
+  scrubbedText: string;
+  redactedCounts: {
+    emails: number;
+    phones: number;
+    nationalIds: number;
+    names: number;
+    honorifics: number;
+    ageHints: number;
+  };
+  policyTag: 'BR-22';
+}
+
+export interface CandidateConversionHandoff {
+  applicationId: string;
+  jobId: string;
+  departmentId: string;
+  proposedStartDate: string;
+  targetModule: 'CORE_HR';
+  action: 'RCT-03_CONVERT_CANDIDATE';
+}
+
+export interface ChannelApplicationEntry {
+  sourceChannel: string;
+  stage: AtsStage;
+}
+
+export interface ChannelAnalyticsSummary {
+  channel: string;
+  totalApplications: number;
+  interviewedCount: number;
+  hiredCount: number;
+  rejectedCount: number;
+  conversionRatePct: number;
+}
+
+const VALID_STAGE_TRANSITIONS: Record<AtsStage, readonly AtsStage[]> = {
+  APPLIED: ['SCREENING', 'REJECTED', 'WITHDRAWN'],
+  SCREENING: ['INTERVIEW', 'REJECTED', 'WITHDRAWN'],
+  INTERVIEW: ['OFFER', 'REJECTED', 'WITHDRAWN'],
+  OFFER: ['HIRED', 'REJECTED', 'WITHDRAWN'],
+  HIRED: [],
+  REJECTED: [],
+  WITHDRAWN: [],
+};
+
+const EMAIL_PATTERN = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+const PHONE_PATTERN = /(?:\+855|\+?\d{1,3})?[\s.-]?\(?\d{2,3}\)?[\s.-]?\d{3}[\s.-]?\d{3,4}/g;
+const NATIONAL_ID_PATTERN = /\b(?:ID|NID|PASSPORT)\s*[:#-]?\s*[A-Z0-9]{6,15}\b/gi;
+const HONORIFIC_PATTERN = /\b(?:Mr|Mrs|Ms|Miss|Dr|Prof|លោក|លោកស្រី|កញ្ញា)\.?/gi;
+const AGE_HINT_PATTERN = /\b(?:age|dob|date of birth|born)\s*[:#-]?\s*[\d/\-.]{2,12}\b/gi;
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+@Injectable()
+export class JobPipelineBlindScreeningService {
+  validateStageTransition(fromStage: AtsStage, toStage: AtsStage): StageTransitionResult {
+    const allowedTargets = VALID_STAGE_TRANSITIONS[fromStage] ?? [];
+    const allowed = allowedTargets.includes(toStage);
+    return {
+      allowed,
+      fromStage,
+      toStage,
+      reason: allowed
+        ? `Transition ${fromStage} -> ${toStage} permitted by ATS workflow (RCT-02).`
+        : `Transition ${fromStage} -> ${toStage} is not allowed from ${fromStage}.`,
+    };
+  }
+
+  scrubCandidatePii(rawText: string, candidateName?: string): BlindScreenResult {
+    let scrubbed = rawText;
+
+    const emailMatches = scrubbed.match(EMAIL_PATTERN) ?? [];
+    scrubbed = scrubbed.replace(EMAIL_PATTERN, '[REDACTED_EMAIL]');
+
+    const phoneMatches = scrubbed.match(PHONE_PATTERN) ?? [];
+    scrubbed = scrubbed.replace(PHONE_PATTERN, '[REDACTED_PHONE]');
+
+    const nidMatches = scrubbed.match(NATIONAL_ID_PATTERN) ?? [];
+    scrubbed = scrubbed.replace(NATIONAL_ID_PATTERN, '[REDACTED_ID]');
+
+    const honorificMatches = scrubbed.match(HONORIFIC_PATTERN) ?? [];
+    scrubbed = scrubbed.replace(HONORIFIC_PATTERN, '[REDACTED_TITLE]');
+
+    const ageMatches = scrubbed.match(AGE_HINT_PATTERN) ?? [];
+    scrubbed = scrubbed.replace(AGE_HINT_PATTERN, '[REDACTED_AGE]');
+
+    let nameCount = 0;
+    if (candidateName && candidateName.trim().length > 1) {
+      const tokens = candidateName
+        .trim()
+        .split(/\s+/)
+        .filter((t) => t.length > 1);
+      for (const token of tokens) {
+        const re = new RegExp(`\\b${escapeRegExp(token)}\\b`, 'gi');
+        const hits = scrubbed.match(re) ?? [];
+        nameCount += hits.length;
+        scrubbed = scrubbed.replace(re, '[REDACTED_NAME]');
+      }
+    }
+
+    return {
+      scrubbedText: scrubbed,
+      redactedCounts: {
+        emails: emailMatches.length,
+        phones: phoneMatches.length,
+        nationalIds: nidMatches.length,
+        names: nameCount,
+        honorifics: honorificMatches.length,
+        ageHints: ageMatches.length,
+      },
+      policyTag: 'BR-22',
+    };
+  }
+
+  buildConversionHandoff(
+    applicationId: string,
+    jobId: string,
+    departmentId: string,
+    proposedStartDate: string,
+  ): CandidateConversionHandoff {
+    return {
+      applicationId,
+      jobId,
+      departmentId,
+      proposedStartDate,
+      targetModule: 'CORE_HR',
+      action: 'RCT-03_CONVERT_CANDIDATE',
+    };
+  }
+
+  summarizeChannelAnalytics(entries: ChannelApplicationEntry[]): ChannelAnalyticsSummary[] {
+    const byChannel = new Map<
+      string,
+      { total: number; interviewed: number; hired: number; rejected: number }
+    >();
+
+    for (const entry of entries) {
+      const key = entry.sourceChannel || 'DIRECT';
+      const bucket = byChannel.get(key) ?? {
+        total: 0,
+        interviewed: 0,
+        hired: 0,
+        rejected: 0,
+      };
+      bucket.total += 1;
+      if (entry.stage === 'INTERVIEW' || entry.stage === 'OFFER' || entry.stage === 'HIRED') {
+        bucket.interviewed += 1;
+      }
+      if (entry.stage === 'HIRED') {
+        bucket.hired += 1;
+      }
+      if (entry.stage === 'REJECTED') {
+        bucket.rejected += 1;
+      }
+      byChannel.set(key, bucket);
+    }
+
+    return Array.from(byChannel.entries())
+      .map(([channel, stats]) => ({
+        channel,
+        totalApplications: stats.total,
+        interviewedCount: stats.interviewed,
+        hiredCount: stats.hired,
+        rejectedCount: stats.rejected,
+        conversionRatePct:
+          stats.total === 0 ? 0 : Number(((stats.hired / stats.total) * 100).toFixed(2)),
+      }))
+      .sort((a, b) => b.totalApplications - a.totalApplications);
+  }
+}

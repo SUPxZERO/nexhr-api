@@ -1,0 +1,33 @@
+import { Module } from '@nestjs/common';
+import { IntegrationsController } from './api/integrations.controller';
+import { INTEGRATIONS_REPOSITORY } from './data-access/interfaces/integrations.repository.interface';
+import { PrismaIntegrationsRepository } from './data-access/prisma/prisma-integrations.repository';
+import { IntegrationsService } from './services/integrations.service';
+import { BiometricProtocolAdapterService } from './services/sub-modules/biometric-protocol-adapter.service';
+import { ResilienceEgressFirewallService } from './services/sub-modules/resilience-egress-firewall.service';
+import { SmsEmailWebhookAdapterService } from './services/sub-modules/sms-email-webhook-adapter.service';
+import { TelegramBotReportingService } from './services/sub-modules/telegram-bot-reporting.service';
+
+@Module({
+  controllers: [IntegrationsController],
+  providers: [
+    IntegrationsService,
+    BiometricProtocolAdapterService,
+    TelegramBotReportingService,
+    SmsEmailWebhookAdapterService,
+    ResilienceEgressFirewallService,
+    {
+      provide: INTEGRATIONS_REPOSITORY,
+      useClass: PrismaIntegrationsRepository,
+    },
+  ],
+  exports: [
+    IntegrationsService,
+    BiometricProtocolAdapterService,
+    TelegramBotReportingService,
+    SmsEmailWebhookAdapterService,
+    ResilienceEgressFirewallService,
+    INTEGRATIONS_REPOSITORY,
+  ],
+})
+export class IntegrationsModule {}

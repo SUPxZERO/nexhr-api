@@ -1,0 +1,33 @@
+import { Module } from '@nestjs/common';
+import { AuthIamController } from './api/auth-iam.controller';
+import { AUTH_RBAC_REPOSITORY } from './data-access/interfaces/auth-rbac.repository.interface';
+import { PrismaAuthRbacRepository } from './data-access/prisma/prisma-auth-rbac.repository';
+import { AuthIamService } from './services/auth-iam.service';
+import { BreakGlassJitService } from './services/sub-modules/break-glass-jit.service';
+import { DynamicRbacEngineService } from './services/sub-modules/dynamic-rbac-engine.service';
+import { LeanNestAuthRtrService } from './services/sub-modules/lean-nest-auth-rtr.service';
+import { WebAuthnPasskeyService } from './services/sub-modules/webauthn-passkey.service';
+
+@Module({
+  controllers: [AuthIamController],
+  providers: [
+    AuthIamService,
+    LeanNestAuthRtrService,
+    WebAuthnPasskeyService,
+    DynamicRbacEngineService,
+    BreakGlassJitService,
+    {
+      provide: AUTH_RBAC_REPOSITORY,
+      useClass: PrismaAuthRbacRepository,
+    },
+  ],
+  exports: [
+    AuthIamService,
+    LeanNestAuthRtrService,
+    WebAuthnPasskeyService,
+    DynamicRbacEngineService,
+    BreakGlassJitService,
+    AUTH_RBAC_REPOSITORY,
+  ],
+})
+export class AuthIamModule {}

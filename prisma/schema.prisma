@@ -1,0 +1,1959 @@
+// NEXHR Unified Multi-Tenant Prisma Schema (PostgreSQL 16)
+// Conceptual ERD: 22 Peter Chen entities (annotated #1..#22) — see thesis/DATA_DICTIONARY_AND_DFD_BALANCE.md
+// Physical Operational Tables: see thesis/repo_kickoff/ERD_TO_PHYSICAL_MAPPING.md (Decision D9)
+// Enforces multi-tenant isolation via FORCE ROW LEVEL SECURITY on tenant-scoped tables +
+// TenantPrismaService.runInTenantTransaction(). Global IAM/lookup tables intentionally omit FORCE RLS.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  directUrl  = env("DIRECT_URL")
+  extensions = [uuid_ossp(map: "uuid-ossp"), btree_gist, postgis, vector]
+}
+
+// ---------------------------------------------------------------------------
+// Enums (Canonical Shared Vocabularies — FND-03, BR-01..BR-40, D1–D11)
+// ---------------------------------------------------------------------------
+
+enum GrantEffect {
+  ALLOW
+  DENY
+}
+
+enum ScopeTier {
+  SELF
+  GROUP
+  BRANCH
+  TENANT
+}
+
+enum ContractType {
+  UDC
+  FDC
+}
+
+enum PolicyLayerScope {
+  COMPANY
+  BRANCH
+  DEPT
+  EMPLOYEE
+}
+
+enum PunchSource {
+  DEVICE_WS
+  ADMS
+  TCP
+  PWA
+  QR
+  TELEGRAM
+  MANUAL_ADJUSTED
+}
+
+enum BiometricProtocol {
+  TIMMY_AIFACE_WS
+  TIMMY_AIFACE_HTTP
+  ZKTECO_ADMS
+  TCP_RAW
+}
+
+enum AttendanceMode {
+  FIXED_SHIFT
+  MULTI_SEGMENT_SPLIT
+  CROSS_DAY_CONTINUOUS
+  OPEN_FLEX_HOURS
+  SINGLE_SCAN_PRESENCE
+  N_SCAN_PRESENCE
+  AUTO_MATCH_SHIFT_POOL
+  EXEMPT_AUTO_PRESENT
+}
+
+enum PayBasis {
+  MONTHLY_FIXED
+  DAILY_RATE
+  HOURLY_RATE
+  PIECE_UNIT_RATE
+  COMMISSION_KPI
+  HYBRID
+}
+
+enum DivisorMode {
+  FIXED_26
+  CALENDAR_DAYS
+  SCHEDULED_WORKING_DAYS
+}
+
+enum MetricAggregation {
+  SUM
+  AVG
+  MAX
+  COUNT
+  LAST
+}
+
+enum MetricSource {
+  ATTENDANCE_ENGINE
+  MANUAL_ENTRY
+  CSV_IMPORT
+  WEBHOOK_API
+}
+
+enum ComponentPhase {
+  EARNING
+  STATUTORY
+  DEDUCTION
+  EMPLOYER_CONTRIB
+}
+
+enum ComponentCalcMode {
+  FIXED
+  RATE_X_METRIC
+  PERCENT_OF
+  TIERED_BRACKET
+  FORMULA_AST
+  STATUTORY_NSSF
+  STATUTORY_TOS
+  STATUTORY_PRAKAS443
+  STATUTORY_FDC
+}
+
+enum TaxTreatment {
+  TAXABLE_TOS
+  FRINGE_BENEFIT_20PCT
+  TAX_EXEMPT
+}
+
+enum ShortfallPolicy {
+  CARRY_FORWARD
+  PARTIAL
+  WRITE_OFF_APPROVAL
+  BLOCK
+}
+
+enum StageMode {
+  SEQ
+  PAR_ALL
+  PAR_ANY
+}
+
+enum ChangeRequestStatus {
+  DRAFT
+  SANDBOXED
+  PENDING_APPROVAL
+  APPROVED
+  PUBLISHED
+  REJECTED
+  INVALIDATED
+  CANCELLED
+}
+
+enum DeviceSyncMode {
+  AUTO_SYNC
+  MANUAL_ON_DEMAND
+  READ_ONLY_PULL
+}
+
+enum DeviceStatus {
+  PENDING_APPROVAL
+  ACTIVE
+  QUARANTINED
+  DECOMMISSIONED
+}
+
+enum DeviceCommandType {
+  SET_USER_INFO
+  GET_USER_INFO
+  GET_USER_LIST
+  DELETE_USER
+  GET_NEW_LOG
+  GET_ALL_LOG
+  SET_TIME
+}
+
+enum DeviceDisplayNameMode {
+  EN_ONLY
+  KH_EN
+}
+
+enum EnrollRangeScope {
+  BRANCH
+  DEVICE
+  TENANT
+}
+
+enum EnrollRecyclePolicy {
+  NEVER
+  COOLDOWN
+}
+
+enum EnrollLedgerKind {
+  ASSIGNED
+  LEGACY_FOREIGN
+  RESERVED
+}
+
+enum BiometricCredentialType {
+  FP
+  PIN
+  CARD
+  FACE_PHOTO
+  FACE_TEMPLATE
+  PALM
+}
+
+enum SyncRuleEffect {
+  INCLUDE
+  EXCLUDE
+}
+
+enum SyncJobStatus {
+  DRAFT_PLAN
+  PENDING_APPROVAL
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum EnrollmentSyncState {
+  PENDING_PUSH
+  IN_SYNC
+  PENDING_DELETE
+  DELETED
+  COLLISION
+  FAILED
+}
+
+enum RawLogMapStatus {
+  PENDING
+  MAPPED
+  UNMAPPED_ENROLL_ID
+  POST_TERMINATION
+  DUPLICATE
+}
+
+enum FsmState {
+  CHECKED_IN
+  MEAL_BREAK_OUT
+  MEAL_BREAK_IN
+  CHECKED_OUT
+  OVERTIME_OUT
+}
+
+enum LeaveStatus {
+  DRAFT
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum ApprovalDecision {
+  PENDING
+  APPROVED
+  REJECTED
+  ESCALATED
+  CANCELLED
+  REVISION_REQUESTED
+  EXPIRED
+  INVALIDATED
+  EDITED_AND_APPROVED
+}
+
+enum PayrollCycleType {
+  MONTHLY
+  BIMONTHLY_15D
+  WEEKLY
+  TEN_DAY
+  OFF_CYCLE
+  CUSTOM
+}
+
+enum PayrollCycleStatus {
+  DRAFT
+  CALCULATED
+  RECONCILED
+  APPROVED
+  LOCKED
+  PAID
+  VOIDED
+}
+
+enum DepartureReason {
+  RESIGNATION
+  TERMINATION_CAUSE
+  TERMINATION_NO_CAUSE
+  FDC_EXPIRY
+  RETIREMENT
+  MUTUAL_AGREEMENT
+  PROBATION_FAIL
+}
+
+enum JobStatus {
+  DRAFT
+  OPEN
+  CLOSED
+}
+
+enum RankTier {
+  A
+  B
+  C
+  D
+}
+
+enum RuleModuleKey {
+  AUTH_RBAC
+  ATTENDANCE_LEAVE
+  PAYROLL
+  PAY_COMPONENTS
+  RECRUITMENT
+  APPROVAL_ROUTING
+  SCHEDULING
+  LEAVE_POLICY
+  CUSTOM_FIELDS
+}
+
+enum OutboxStatus {
+  PENDING
+  SENDING
+  SENT
+  FAILED
+  DEAD_LETTER
+}
+
+enum AdvanceStatus {
+  ACTIVE
+  PAID_OFF
+  CANCELLED
+}
+
+// ---------------------------------------------------------------------------
+// 1–6: Organization, IAM & Dynamic RBAC (Conceptual Entities #1..#6)
+// ---------------------------------------------------------------------------
+
+/// Conceptual ERD Entity #1: Tenant (Strong) — Tier 1 Basic (Global lookup table; no FORCE RLS)
+/// Separate Tenant per legal entity/tax ID (JL Enterprise, Thea Sreyneath, KD) per Decision D8.
+model Tenant {
+  tenantId            String   @id @default(dbgenerated("uuid_generate_v4()")) @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  companyName         String   @map("company_name") @db.VarChar(200) /// @sensitivity Basic
+  khmerName           String   @map("khmer_name") @db.VarChar(200) /// @sensitivity Basic
+  taxId               String?  @unique @map("tax_id") @db.VarChar(64) /// @sensitivity Basic
+  domainSlug          String   @unique @map("domain_slug") @db.VarChar(100) /// @sensitivity Basic
+  status              String   @default("ACTIVE") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  defaultCurrency     String   @default("USD") @map("default_currency") @db.VarChar(8) /// @sensitivity Basic
+  retentionPolicyJson Json?    @map("retention_policy_json") /// @sensitivity Basic
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  memberships           TenantMembership[]
+  userRoles             UserRole[]
+  branches              Branch[]
+  departments           Department[]
+  roles                 Role[]
+  roleGrants            RoleGrant[]
+  employees             Employee[]
+  employmentContracts   EmploymentContract[]
+  shiftSchedules        ShiftSchedule[]
+  savedDailySchedules   SavedDailySchedule[]
+  holidayCalendars      HolidayCalendar[]
+  policyOverrides       PolicyOverride[]
+  biometricDevices      BiometricDevice[]
+  attendancePunches     AttendancePunch[]
+  leaveTypes            LeaveType[]
+  leaveBalances         LeaveBalance[]
+  leaveRequests         LeaveRequest[]
+  approvalWorkflows     ApprovalWorkflowInstance[]
+  payrollCycles         PayrollCycle[]
+  payslips              Payslip[]
+  staffAdvances         StaffAdvance[]
+  staffAdvanceDeductions StaffAdvanceDeduction[]
+  jobRequisitions       JobRequisition[]
+  candidateApplications CandidateApplication[]
+  knowledgeRuleSnapshots KnowledgeRuleSnapshot[]
+  ruleExecutionTraces   RuleExecutionTrace[]
+  wormAuditLogs         WormAuditLog[]
+  idempotencyRecords    IdempotencyRecord[]
+  telegramBotConfig     TelegramBotConfig?
+  telegramOutbox        TelegramOutbox[]
+  webPushSubscriptions  WebPushSubscription[]
+  featureFlags          FeatureFlag[]
+
+  @@index([status])
+  @@map("tenants")
+}
+
+/// Conceptual ERD Entity #2: Branch (Strong) — Tier 1 Basic (PostGIS spatial geofencing)
+model Branch {
+  branchId        String                                    @id @default(dbgenerated("uuid_generate_v4()")) @map("branch_id") @db.Uuid /// @sensitivity Basic
+  tenantId        String                                    @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  branchName      String                                    @map("branch_name") @db.VarChar(200) /// @sensitivity Basic
+  isPilot         Boolean                                   @default(false) @map("is_pilot") /// @sensitivity Basic
+  geofencePolygon Unsupported("geometry(Polygon, 4326)")?   @map("geofence_polygon") /// @sensitivity Basic
+  centerPoint     Unsupported("geography(Point, 4326)")?    @map("center_point") /// @sensitivity Basic
+  radiusMeters    Int                                       @default(150) @map("radius_meters") /// @sensitivity Basic
+  deviceIps       String[]                                  @default([]) @map("device_ips") /// @sensitivity Basic
+  createdAt       DateTime                                  @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt       DateTime                                  @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant            Tenant             @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  departments       Department[]
+  employees         Employee[]
+  shiftSchedules    ShiftSchedule[]
+  policyOverrides   PolicyOverride[]
+  biometricDevices  BiometricDevice[]
+  attendancePunches AttendancePunch[]
+  payrollCycles     PayrollCycle[]
+
+  @@index([tenantId])
+  @@index([tenantId, isPilot])
+  @@map("branches")
+}
+
+/// Conceptual ERD Entity #3: Department (Strong) — Tier 1 Basic (Self-referencing hierarchy)
+model Department {
+  departmentId   String   @id @default(dbgenerated("uuid_generate_v4()")) @map("department_id") @db.Uuid /// @sensitivity Basic
+  tenantId       String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  branchId       String?  @map("branch_id") @db.Uuid /// @sensitivity Basic
+  parentDeptId   String?  @map("parent_dept_id") @db.Uuid /// @sensitivity Basic
+  deptName       String   @map("dept_name") @db.VarChar(200) /// @sensitivity Basic
+  costCenterCode String?  @map("cost_center_code") @db.VarChar(64) /// @sensitivity Basic
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant          Tenant           @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  branch          Branch?          @relation(fields: [branchId], references: [branchId], onDelete: SetNull)
+  parentDept      Department?      @relation("DepartmentHierarchy", fields: [parentDeptId], references: [departmentId], onDelete: SetNull)
+  childDepts      Department[]     @relation("DepartmentHierarchy")
+  employees       Employee[]
+  policyOverrides PolicyOverride[]
+  jobRequisitions JobRequisition[]
+
+  @@index([tenantId])
+  @@index([tenantId, branchId])
+  @@index([tenantId, parentDeptId])
+  @@map("departments")
+}
+
+/// Conceptual ERD Entity #4: UserAccount (Strong) — Tier 2 Personal (Global Identity per Decision D2 & D8)
+/// Lean Self-Hosted NestJS Auth: Argon2id + RS256/EdDSA JWT + UserSession/token_version + WebAuthn + TOTP + Telegram recovery.
+/// Intentionally omits FORCE RLS so login and cross-tenant switching work before tenant context is bound.
+model UserAccount {
+  userId                  String   @id @default(dbgenerated("uuid_generate_v4()")) @map("user_id") @db.Uuid /// @sensitivity Personal
+  email                   String   @unique @map("email") @db.VarChar(255) /// @sensitivity Personal
+  passwordHash            String   @map("password_hash") @db.Text /// @sensitivity Sensitive
+  tokenVersion            Int      @default(1) @map("token_version") /// @sensitivity Basic
+  mfaEnabled              Boolean  @default(false) @map("mfa_enabled") /// @sensitivity Basic
+  totpSecretEnc           String?  @map("totp_secret_enc") @db.Text /// @sensitivity Sensitive
+  webauthnCredentialsJson Json?    @map("webauthn_credentials_json") /// @sensitivity Sensitive
+  passkeySignCount        BigInt   @default(0) @map("passkey_sign_count") /// @sensitivity Personal
+  telegramChatId          String?  @unique @map("telegram_chat_id") @db.VarChar(64) /// @sensitivity Personal
+  telegramLinkTokenHash   String?  @map("telegram_link_token_hash") @db.Char(64) /// @sensitivity Sensitive
+  isSystemPrincipal       Boolean  @default(false) @map("is_system_principal") /// @sensitivity Basic
+  status                  String   @default("ACTIVE") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt               DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  memberships          TenantMembership[]
+  sessions             UserSession[]
+  employees            Employee[]
+  approvals            ApprovalWorkflowInstance[] @relation("ApproverUser")
+  wormAuditLogs        WormAuditLog[]
+  webPushSubscriptions WebPushSubscription[]
+
+  @@index([status])
+  @@index([telegramChatId])
+  @@map("user_accounts")
+}
+
+/// Conceptual ERD Entity #5: Role (Strong) — Tier 2 Personal (Redis role_ver cached)
+model Role {
+  roleId            String   @id @default(dbgenerated("uuid_generate_v4()")) @map("role_id") @db.Uuid /// @sensitivity Basic
+  tenantId          String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  roleName          String   @map("role_name") @db.VarChar(128) /// @sensitivity Basic
+  permissionStrings String[] @default([]) @map("permission_strings") /// @sensitivity Personal
+  roleVersion       Int      @default(1) @map("role_version") /// @sensitivity Basic
+  isSystemDefault   Boolean  @default(false) @map("is_system_default") /// @sensitivity Basic
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant     Tenant      @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  roleGrants RoleGrant[]
+  userRoles  UserRole[]
+
+  @@unique([tenantId, roleName])
+  @@index([tenantId])
+  @@map("roles")
+}
+
+/// Conceptual ERD Entity #6: RoleGrant (Strong) — Tier 2/3 (8-Step AuthRbac Rule Engine with !Deny precedence)
+model RoleGrant {
+  grantId          String      @id @default(dbgenerated("uuid_generate_v4()")) @map("grant_id") @db.Uuid /// @sensitivity Basic
+  tenantId         String      @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  roleId           String      @map("role_id") @db.Uuid /// @sensitivity Basic
+  effect           GrantEffect @default(ALLOW) @map("effect") /// @sensitivity Personal
+  permissionTarget String      @map("permission_target") @db.VarChar(255) /// @sensitivity Personal
+  scopeTier        ScopeTier   @default(SELF) @map("scope_tier") /// @sensitivity Personal
+  conditionsJson   Json?       @map("conditions_json") /// @sensitivity Personal
+  version          Int         @default(1) @map("version") /// @sensitivity Basic
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt        DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  role   Role   @relation(fields: [roleId], references: [roleId], onDelete: Cascade)
+
+  @@index([tenantId, roleId])
+  @@index([tenantId, permissionTarget])
+  @@map("role_grants")
+}
+
+// ---------------------------------------------------------------------------
+// 7–8: CoreHR & Bi-Temporal Contracts + Day-1 Opening Balances (Entities #7..#8)
+// ---------------------------------------------------------------------------
+
+/// Conceptual ERD Entity #7: Employee (Strong) — Tier 1/2/3 (AES-256-GCM PII + Day-1 Opening Balances)
+model Employee {
+  employeeId                  String           @id @default(dbgenerated("uuid_generate_v4()")) @map("employee_id") @db.Uuid /// @sensitivity Basic
+  tenantId                    String           @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  branchId                    String           @map("branch_id") @db.Uuid /// @sensitivity Basic
+  departmentId                String           @map("department_id") @db.Uuid /// @sensitivity Basic
+  managerId                   String?          @map("manager_id") @db.Uuid /// @sensitivity Basic
+  userId                      String?          @map("user_id") @db.Uuid /// @sensitivity Personal
+  employeeCode                String           @map("employee_code") @db.VarChar(64) /// @sensitivity Basic
+  fullNameEn                  String           @map("full_name_en") @db.VarChar(200) /// @sensitivity Personal
+  fullNameKh                  String           @map("full_name_kh") @db.VarChar(200) /// @sensitivity Personal
+  nationalIdEnc               String?          @map("national_id_enc") @db.Text /// @sensitivity Sensitive
+  nssfId                      String?          @map("nssf_id") @db.VarChar(64) /// @sensitivity Personal
+  bankCode                    String?          @map("bank_code") @db.VarChar(32) /// @sensitivity Personal
+  bankAccountEnc              String?          @map("bank_account_enc") @db.Text /// @sensitivity Sensitive
+  dependentsCount             Int              @default(0) @map("dependents_count") /// @sensitivity Personal
+  residencyStatus             String           @default("RESIDENT") @map("residency_status") @db.VarChar(32) /// @sensitivity Personal
+  enableSalaryTax             Boolean          @default(true) @map("enable_salary_tax") /// @sensitivity Basic
+  enableSeniority             Boolean          @default(true) @map("enable_seniority") /// @sensitivity Basic
+  payGroupId                  String?          @map("pay_group_id") @db.Uuid /// @sensitivity Basic
+  devicePin                   String?          @map("device_pin") @db.VarChar(32) /// @sensitivity Personal
+  version                     Int              @default(1) @map("version") /// @sensitivity Basic
+  hireDate                    DateTime         @map("hire_date") @db.Date /// @sensitivity Personal
+  terminationDate             DateTime?        @map("termination_date") @db.Date /// @sensitivity Personal
+  departureReason             DepartureReason? @map("departure_reason") /// @sensitivity Personal
+  status                      String           @default("ACTIVE") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  opening6mWageHistory        Json?            @map("opening_6m_wage_history") /// @sensitivity Sensitive
+  openingWorkedDaysInSemester Int              @default(0) @map("opening_worked_days_in_semester") /// @sensitivity Personal
+  openingLeaveBalances        Json?            @map("opening_leave_balances") /// @sensitivity Personal
+  customFields                Json?            @map("custom_fields") /// @sensitivity Personal
+  createdAt                   DateTime         @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt                   DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant              Tenant                @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  branch              Branch                @relation(fields: [branchId], references: [branchId], onDelete: Restrict)
+  department          Department            @relation(fields: [departmentId], references: [departmentId], onDelete: Restrict)
+  manager             Employee?             @relation("EmployeeManager", fields: [managerId], references: [employeeId], onDelete: SetNull)
+  directReports       Employee[]            @relation("EmployeeManager")
+  userAccount         UserAccount?          @relation(fields: [userId], references: [userId], onDelete: SetNull)
+  contracts           EmploymentContract[]
+  savedDailySchedules SavedDailySchedule[]
+  policyOverrides     PolicyOverride[]
+  attendancePunches   AttendancePunch[]
+  leaveBalances       LeaveBalance[]
+  leaveRequests       LeaveRequest[]
+  payslips            Payslip[]
+  staffAdvances       StaffAdvance[]
+
+  @@unique([tenantId, employeeCode])
+  @@index([tenantId, branchId])
+  @@index([tenantId, departmentId])
+  @@index([tenantId, managerId])
+  @@index([tenantId, status])
+  @@map("employees")
+}
+
+/// Conceptual ERD Entity #8: EmploymentContract (Strong) — Tier 3 Sensitive (24-month FDC cap + Day-1 prior FDC tenure)
+model EmploymentContract {
+  contractId                String       @id @default(dbgenerated("uuid_generate_v4()")) @map("contract_id") @db.Uuid /// @sensitivity Basic
+  tenantId                  String       @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId                String       @map("employee_id") @db.Uuid /// @sensitivity Basic
+  contractType              ContractType @map("contract_type") /// @sensitivity Personal
+  payBasis                  PayBasis     @default(MONTHLY_FIXED) @map("pay_basis") /// @sensitivity Personal
+  baseSalaryEnc             String       @map("base_salary_enc") @db.Text /// @sensitivity Sensitive
+  salaryCurrency            String       @default("USD") @map("salary_currency") @db.VarChar(8) /// @sensitivity Sensitive
+  validFrom                 DateTime     @map("valid_from") @db.Date /// @sensitivity Personal
+  validTo                   DateTime?    @map("valid_to") @db.Date /// @sensitivity Personal
+  systemValidFrom           DateTime     @default(now()) @map("system_valid_from") @db.Timestamptz(6) /// @sensitivity Basic
+  supersedesContractId      String?      @map("supersedes_contract_id") @db.Uuid /// @sensitivity Basic
+  version                   Int          @default(1) @map("version") /// @sensitivity Basic
+  cumulativeFdcMonths       Decimal      @default(0) @map("cumulative_fdc_months") @db.Decimal(6, 2) /// @sensitivity Personal
+  priorCumulativeFdcMonths  Decimal      @default(0) @map("prior_cumulative_fdc_months") @db.Decimal(6, 2) /// @sensitivity Personal
+  priorFdcStartDate         DateTime?    @map("prior_fdc_start_date") @db.Date /// @sensitivity Personal
+  priorFdcGrossWagesTotal   Decimal      @default(0) @map("prior_fdc_gross_wages_total") @db.Decimal(14, 2) /// @sensitivity Sensitive
+  probationMonths           Int          @default(3) @map("probation_months") /// @sensitivity Basic
+  tacitUdcConversionPending Boolean      @default(false) @map("tacit_udc_conversion_pending") /// @sensitivity Personal
+  status                    String       @default("RUNNING") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  createdAt                 DateTime     @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt                 DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  employee Employee @relation(fields: [employeeId], references: [employeeId], onDelete: Cascade)
+
+  @@index([tenantId, employeeId])
+  @@index([tenantId, contractType, status])
+  @@map("employment_contracts")
+}
+
+// ---------------------------------------------------------------------------
+// 9–15: Attendance, Shifts, Holiday Clashes, Leave GiST & Approvals (Entities #9..#15)
+// ---------------------------------------------------------------------------
+
+/// Conceptual ERD Entity #9: ShiftSchedule (Strong) — Tier 1 Basic
+model ShiftSchedule {
+  shiftId           String   @id @default(dbgenerated("uuid_generate_v4()")) @map("shift_id") @db.Uuid /// @sensitivity Basic
+  tenantId          String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  branchId          String?  @map("branch_id") @db.Uuid /// @sensitivity Basic
+  shiftName         String   @map("shift_name") @db.VarChar(128) /// @sensitivity Basic
+  startTime         String?   @map("start_time") @db.VarChar(8) /// @sensitivity Basic
+  endTime           String?   @map("end_time") @db.VarChar(8) /// @sensitivity Basic
+  segmentsJson      Json?     @map("segments_json") /// @sensitivity Basic
+  endDayOffset      Int       @default(0) @map("end_day_offset") /// @sensitivity Basic
+  durationMinutes   Int?      @map("duration_minutes") /// @sensitivity Basic
+  crossesMidnight   Boolean   @default(false) @map("crosses_midnight") /// @sensitivity Basic
+  breakMinutes      Int       @default(60) @map("break_minutes") /// @sensitivity Basic
+  breakPaid         Boolean   @default(false) @map("break_paid") /// @sensitivity Basic
+  validFrom         DateTime  @default(now()) @map("valid_from") @db.Timestamptz(6) /// @sensitivity Basic
+  validTo           DateTime? @map("valid_to") @db.Timestamptz(6) /// @sensitivity Basic
+  version           Int       @default(1) @map("version") /// @sensitivity Basic
+  graceMinutes      Int      @default(15) @map("grace_minutes") /// @sensitivity Basic
+  roundingMinutes   Int      @default(5) @map("rounding_minutes") /// @sensitivity Basic
+  priority          Int      @default(100) @map("priority") /// @sensitivity Basic
+  weeklyPatternJson Json     @map("weekly_pattern_json") /// @sensitivity Basic
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant              Tenant               @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  branch              Branch?              @relation(fields: [branchId], references: [branchId], onDelete: SetNull)
+  savedDailySchedules SavedDailySchedule[]
+  attendancePunches   AttendancePunch[]
+
+  @@index([tenantId, branchId])
+  @@map("shift_schedules")
+}
+
+/// Conceptual ERD Entity #10: SavedDailySchedule (Strong) — Tier 1/2 (Immutable daily schedule snapshot)
+model SavedDailySchedule {
+  dailySchedId      String   @id @default(dbgenerated("uuid_generate_v4()")) @map("daily_sched_id") @db.Uuid /// @sensitivity Basic
+  tenantId          String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  shiftId           String?        @map("shift_id") @db.Uuid /// @sensitivity Basic
+  holidayId         String?        @map("holiday_id") @db.Uuid /// @sensitivity Basic
+  employeeId        String         @map("employee_id") @db.Uuid /// @sensitivity Basic
+  dutyInstanceId    String?        @map("duty_instance_id") @db.Uuid /// @sensitivity Basic
+  attendanceMode    AttendanceMode @default(FIXED_SHIFT) @map("attendance_mode") /// @sensitivity Basic
+  workDate          DateTime       @map("work_date") @db.Date /// @sensitivity Basic
+  resolvedShiftSnap Json           @map("resolved_shift_snap") /// @sensitivity Basic
+  isNight2205       Boolean        @default(false) @map("is_night_22_05") /// @sensitivity Basic
+  isLocked          Boolean        @default(false) @map("is_locked") /// @sensitivity Basic
+  lockedByUserId    String?        @map("locked_by_user_id") @db.Uuid /// @sensitivity Personal
+  lockedAt          DateTime?      @map("locked_at") @db.Timestamptz(6) /// @sensitivity Basic
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant            Tenant            @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  shiftSchedule     ShiftSchedule?    @relation(fields: [shiftId], references: [shiftId], onDelete: SetNull)
+  holidayCalendar   HolidayCalendar?  @relation(fields: [holidayId], references: [holidayId], onDelete: SetNull)
+  employee          Employee          @relation(fields: [employeeId], references: [employeeId], onDelete: Cascade)
+  attendancePunches AttendancePunch[]
+
+  @@unique([tenantId, employeeId, workDate])
+  @@index([tenantId, workDate])
+  @@map("saved_daily_schedules")
+}
+
+/// Conceptual ERD Entity #11: HolidayCalendar (Strong) — Tier 1 Basic (7-Case Weekend Clash Rules)
+model HolidayCalendar {
+  holidayId      String   @id @default(dbgenerated("uuid_generate_v4()")) @map("holiday_id") @db.Uuid /// @sensitivity Basic
+  tenantId       String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  officialKhDate DateTime @map("official_kh_date") @db.Date /// @sensitivity Basic
+  observedDate   DateTime @map("observed_date") @db.Date /// @sensitivity Basic
+  holidayNameKh  String   @map("holiday_name_kh") @db.VarChar(200) /// @sensitivity Basic
+  holidayNameEn  String   @map("holiday_name_en") @db.VarChar(200) /// @sensitivity Basic
+  calendarMode   String   @default("FOLLOW") @map("calendar_mode") @db.VarChar(16) /// @sensitivity Basic
+  clashRules     Json     @map("clash_rules") /// @sensitivity Basic
+  year           Int      @map("year") /// @sensitivity Basic
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant              Tenant               @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  savedDailySchedules SavedDailySchedule[]
+
+  @@index([tenantId, year])
+  @@index([tenantId, observedDate])
+  @@map("holiday_calendars")
+}
+
+/// Conceptual ERD Entity #12: PolicyOverride (Strong) — Tier 2 Personal (4-Layer Inheritance: Company->Branch->Dept->Employee)
+model PolicyOverride {
+  overrideId        String           @id @default(dbgenerated("uuid_generate_v4()")) @map("override_id") @db.Uuid /// @sensitivity Basic
+  tenantId          String           @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  snapshotId        String           @map("snapshot_id") @db.Uuid /// @sensitivity Basic
+  branchId          String?          @map("branch_id") @db.Uuid /// @sensitivity Basic
+  departmentId      String?          @map("department_id") @db.Uuid /// @sensitivity Basic
+  employeeId        String?          @map("employee_id") @db.Uuid /// @sensitivity Basic
+  layerScope        PolicyLayerScope @map("layer_scope") /// @sensitivity Basic
+  overrideRulesJson Json             @map("override_rules_json") /// @sensitivity Personal
+  effectivePolicy   Json?            @map("effective_policy") /// @sensitivity Personal
+  validFrom          DateTime         @map("valid_from") @db.Timestamptz(6) /// @sensitivity Basic
+  validTo            DateTime?        @map("valid_to") @db.Timestamptz(6) /// @sensitivity Basic
+  status             String           @default("PUBLISHED") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  approvalWorkflowId String?          @map("approval_workflow_id") @db.Uuid /// @sensitivity Basic
+  changeRequestId    String?          @map("change_request_id") @db.Uuid /// @sensitivity Basic
+  supersedesId       String?          @map("supersedes_id") @db.Uuid /// @sensitivity Basic
+  version            Int              @default(1) @map("version") /// @sensitivity Basic
+  createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant                Tenant                @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  knowledgeRuleSnapshot KnowledgeRuleSnapshot? @relation(fields: [snapshotId], references: [snapshotId], onDelete: Restrict)
+  branch                Branch?               @relation(fields: [branchId], references: [branchId], onDelete: Cascade)
+  department            Department?           @relation(fields: [departmentId], references: [departmentId], onDelete: Cascade)
+  employee              Employee?             @relation(fields: [employeeId], references: [employeeId], onDelete: Cascade)
+
+  @@index([tenantId, layerScope])
+  @@index([tenantId, validFrom, validTo])
+  @@map("policy_overrides")
+}
+
+/// Conceptual ERD Entity #13: AttendancePunch (Strong) — Tier 2 Personal (120s debounce, tenant-scoped idempotency, PostGIS, 22:00–05:00 Split OT)
+model AttendancePunch {
+  punchId          String                                 @id @default(dbgenerated("uuid_generate_v4()")) @map("punch_id") @db.Uuid /// @sensitivity Basic
+  tenantId         String                                 @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId       String                                 @map("employee_id") @db.Uuid /// @sensitivity Basic
+  shiftId          String?                                @map("shift_id") @db.Uuid /// @sensitivity Basic
+  dailySchedId     String?                                @map("daily_sched_id") @db.Uuid /// @sensitivity Basic
+  branchId         String                                 @map("branch_id") @db.Uuid /// @sensitivity Basic
+  deviceId         String?                                @map("device_id") @db.Uuid /// @sensitivity Basic
+  rawLogId         String?                                @map("raw_log_id") @db.Uuid /// @sensitivity Basic
+  punchedAt        DateTime                               @map("punched_at") @db.Timestamptz(6) /// @sensitivity Personal
+  serverReceivedAt DateTime                               @default(now()) @map("server_received_at") @db.Timestamptz(6) /// @sensitivity Personal
+  clockSkewSeconds Int                                    @default(0) @map("clock_skew_seconds") /// @sensitivity Basic
+  source           PunchSource                            @map("source") /// @sensitivity Basic
+  geoPoint         Unsupported("geography(Point, 4326)")? @map("geo_point") /// @sensitivity Personal
+  geofenceValid    Boolean                                @default(true) @map("geofence_valid") /// @sensitivity Basic
+  debounced        Boolean                                @default(false) @map("debounced") /// @sensitivity Basic
+  accuracyMeters   Decimal?                               @map("accuracy_meters") @db.Decimal(8, 2) /// @sensitivity Basic
+  fsmState         FsmState?                              @map("fsm_state") /// @sensitivity Personal
+  overtimeMinutes  Int                                    @default(0) @map("overtime_minutes") /// @sensitivity Personal
+  nightMinutes2205 Int                                    @default(0) @map("night_minutes_22_05") /// @sensitivity Personal
+  riskScore        Int                                    @default(0) @map("risk_score") /// @sensitivity Personal
+  selfieObjectKey  String?                                @map("selfie_object_key") @db.VarChar(512) /// @sensitivity Sensitive
+  clientRequestId  String?                                @map("client_request_id") @db.VarChar(64) /// @sensitivity Basic
+  idempotencyKey   String                                 @map("idempotency_key") @db.VarChar(64) /// @sensitivity Basic
+  createdAt        DateTime                               @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant             Tenant              @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  employee           Employee            @relation(fields: [employeeId], references: [employeeId], onDelete: Restrict)
+  shiftSchedule      ShiftSchedule?      @relation(fields: [shiftId], references: [shiftId], onDelete: SetNull)
+  savedDailySchedule SavedDailySchedule? @relation(fields: [dailySchedId], references: [dailySchedId], onDelete: SetNull)
+  branch             Branch              @relation(fields: [branchId], references: [branchId], onDelete: Restrict)
+  biometricDevice    BiometricDevice?    @relation(fields: [deviceId], references: [deviceId], onDelete: Restrict)
+
+  @@unique([tenantId, idempotencyKey])
+  @@unique([tenantId, rawLogId])
+  @@index([tenantId, employeeId, punchedAt])
+  @@index([tenantId, branchId, punchedAt])
+  @@map("attendance_punches")
+}
+
+/// Conceptual ERD Entity #14: LeaveRequest (Strong) — Tier 2 Personal (PostgreSQL EXCLUDE USING gist on generated tstzrange)
+model LeaveRequest {
+  leaveId       String                     @id @default(dbgenerated("uuid_generate_v4()")) @map("leave_id") @db.Uuid /// @sensitivity Basic
+  tenantId      String                     @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId    String                     @map("employee_id") @db.Uuid /// @sensitivity Basic
+  leaveTypeId   String?                    @map("leave_type_id") @db.Uuid /// @sensitivity Basic
+  leaveType     String                     @map("leave_type") @db.VarChar(64) /// @sensitivity Personal
+  startDate     DateTime                   @map("start_date") @db.Timestamptz(6) /// @sensitivity Personal
+  endDate       DateTime                   @map("end_date") @db.Timestamptz(6) /// @sensitivity Personal
+  leaveRange    Unsupported("tstzrange")?  @map("leave_range") /// @sensitivity Personal
+  totalDays     Decimal                    @map("total_days") @db.Decimal(5, 2) /// @sensitivity Personal
+  sickMonthTier Int?                       @map("sick_month_tier") /// @sensitivity Personal
+  status        LeaveStatus                @default(PENDING) @map("status") /// @sensitivity Basic
+  reason        String?                    @map("reason") @db.Text /// @sensitivity Personal
+  createdAt     DateTime                   @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt     DateTime                   @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant        Tenant     @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  employee      Employee   @relation(fields: [employeeId], references: [employeeId], onDelete: Cascade)
+  leaveTypeRef  LeaveType? @relation(fields: [leaveTypeId], references: [leaveTypeId], onDelete: SetNull)
+
+  @@index([tenantId, employeeId, status])
+  @@map("leave_requests")
+}
+
+/// Conceptual ERD Entity #15: ApprovalWorkflowInstance (Strong) — Tier 2 Personal (Four-Eyes SoD: requesterId != approverId)
+model ApprovalWorkflowInstance {
+  workflowId       String           @id @default(dbgenerated("uuid_generate_v4()")) @map("workflow_id") @db.Uuid /// @sensitivity Basic
+  tenantId         String           @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  snapshotId       String?          @map("snapshot_id") @db.Uuid /// @sensitivity Basic
+  changeRequestId  String?          @map("change_request_id") @db.Uuid /// @sensitivity Basic
+  requesterId      String           @map("requester_id") @db.Uuid /// @sensitivity Personal
+  approverId       String?          @map("approver_id") @db.Uuid /// @sensitivity Personal
+  delegatedFromId  String?          @map("delegated_from_id") @db.Uuid /// @sensitivity Personal
+  targetEntityType String           @map("target_entity_type") @db.VarChar(64) /// @sensitivity Basic
+  targetEntityId   String           @map("target_entity_id") @db.VarChar(128) /// @sensitivity Basic
+  targetVersion    Int              @default(1) @map("target_version") /// @sensitivity Basic
+  payloadHash      String           @default("") @map("payload_hash") @db.Char(64) /// @sensitivity Basic
+  currentStage     Int              @default(1) @map("current_stage") /// @sensitivity Basic
+  totalStages      Int              @default(1) @map("total_stages") /// @sensitivity Basic
+  stepsSnapshot    Json?            @map("steps_snapshot") /// @sensitivity Personal
+  decision         ApprovalDecision @default(PENDING) @map("decision") /// @sensitivity Basic
+  dueAt            DateTime?        @map("due_at") @db.Timestamptz(6) /// @sensitivity Basic
+  escalateAt       DateTime?        @map("escalate_at") @db.Timestamptz(6) /// @sensitivity Basic
+  decidedAt        DateTime?        @map("decided_at") @db.Timestamptz(6) /// @sensitivity Basic
+  comment          String?          @map("comment") @db.Text /// @sensitivity Personal
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt        DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant                Tenant                @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  knowledgeRuleSnapshot KnowledgeRuleSnapshot? @relation(fields: [snapshotId], references: [snapshotId], onDelete: Restrict)
+  approverUser          UserAccount?          @relation("ApproverUser", fields: [approverId], references: [userId], onDelete: SetNull)
+
+  @@index([tenantId, targetEntityType, targetEntityId])
+  @@index([tenantId, approverId, decision])
+  @@map("approval_workflow_instances")
+}
+
+// ---------------------------------------------------------------------------
+// 16–17: Payroll & Weak Entity Payslip (Entities #16..#17)
+// ---------------------------------------------------------------------------
+
+/// Conceptual ERD Entity #16: PayrollCycle (Strong) — Tier 3 Sensitive (Supports monthly, 15-day & off-cycle runs per D8)
+model PayrollCycle {
+  cycleId           String             @id @default(dbgenerated("uuid_generate_v4()")) @map("cycle_id") @db.Uuid /// @sensitivity Basic
+  tenantId          String             @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  branchId          String?            @map("branch_id") @db.Uuid /// @sensitivity Basic
+  payGroupId        String?            @map("pay_group_id") @db.Uuid /// @sensitivity Basic
+  snapshotId        String             @map("snapshot_id") @db.Uuid /// @sensitivity Basic
+  periodMonth       String             @map("period_month") @db.VarChar(7) /// @sensitivity Basic
+  cycleCode         String             @default("MAIN") @map("cycle_code") @db.VarChar(32) /// @sensitivity Basic
+  cycleType         PayrollCycleType   @default(MONTHLY) @map("cycle_type") /// @sensitivity Basic
+  payCycleDays      Int                @default(30) @map("pay_cycle_days") /// @sensitivity Basic
+  serviceStartDate  DateTime           @map("service_start_date") @db.Date /// @sensitivity Basic
+  serviceEndDate    DateTime           @map("service_end_date") @db.Date /// @sensitivity Basic
+  nbcUsdKhrRate     Decimal            @map("nbc_usd_khr_rate") @db.Decimal(10, 2) /// @sensitivity Basic
+  cycleStatus       PayrollCycleStatus @default(DRAFT) @map("cycle_status") /// @sensitivity Basic
+  totalDisbursement Decimal            @default(0) @map("total_disbursement") @db.Decimal(16, 2) /// @sensitivity Sensitive
+  preparerId        String             @map("preparer_id") @db.Uuid /// @sensitivity Personal
+  approverId        String?            @map("approver_id") @db.Uuid /// @sensitivity Personal
+  glExportBatchId   String?            @unique @map("gl_export_batch_id") @db.VarChar(64) /// @sensitivity Basic
+  lockedAt          DateTime?          @map("locked_at") @db.Timestamptz(6) /// @sensitivity Basic
+  createdAt         DateTime           @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt         DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant                Tenant                  @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  branch                Branch?                 @relation(fields: [branchId], references: [branchId], onDelete: SetNull)
+  knowledgeRuleSnapshot KnowledgeRuleSnapshot   @relation(fields: [snapshotId], references: [snapshotId], onDelete: Restrict)
+  payslips              Payslip[]
+  advanceDeductions     StaffAdvanceDeduction[]
+
+  @@unique([tenantId, periodMonth, cycleCode])
+  @@index([tenantId, cycleStatus])
+  @@index([tenantId, branchId])
+  @@map("payroll_cycles")
+}
+
+/// Conceptual ERD Entity #17: Payslip (Weak Entity of PayrollCycle) — Tier 3 Sensitive (Composite PK)
+model Payslip {
+  cycleId            String   @map("cycle_id") @db.Uuid /// @sensitivity Basic
+  payslipSeq         Int      @map("payslip_seq") /// @sensitivity Basic
+  tenantId           String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId         String   @map("employee_id") @db.Uuid /// @sensitivity Basic
+  currency           String   @default("USD") @map("currency") @db.VarChar(8) /// @sensitivity Basic
+  grossPayEnc        String   @map("gross_pay_enc") @db.Text /// @sensitivity Sensitive
+  nssfContributions  Json     @map("nssf_contributions") /// @sensitivity Sensitive
+  gdtTosTax          Decimal  @map("gdt_tos_tax") @db.Decimal(14, 2) /// @sensitivity Sensitive
+  fbtEmployerTax     Decimal  @default(0) @map("fbt_employer_tax") @db.Decimal(14, 2) /// @sensitivity Sensitive
+  seniorityIndemnity Decimal  @default(0) @map("seniority_indemnity") @db.Decimal(14, 2) /// @sensitivity Sensitive
+  fdcSeverance       Decimal  @default(0) @map("fdc_severance") @db.Decimal(14, 2) /// @sensitivity Sensitive
+  loanDeduction      Decimal  @default(0) @map("loan_deduction") @db.Decimal(14, 2) /// @sensitivity Sensitive
+  advanceDeduction   Decimal  @default(0) @map("advance_deduction") @db.Decimal(14, 2) /// @sensitivity Sensitive
+  netPay             Decimal  @map("net_pay") @db.Decimal(14, 2) /// @sensitivity Sensitive
+  netPayEnc          String?  @map("net_pay_enc") @db.Text /// @sensitivity Sensitive
+  netPayRoundedKhr   Decimal  @default(0) @map("net_pay_rounded_khr") @db.Decimal(14, 0) /// @sensitivity Sensitive
+  snapshotSetHash    String?  @map("snapshot_set_hash") @db.Char(64) /// @sensitivity Basic
+  status             String   @default("CALCULATED") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  pdfObjectKey       String?  @map("pdf_object_key") @db.VarChar(512) /// @sensitivity Sensitive
+  pngObjectKey       String?  @map("png_object_key") @db.VarChar(512) /// @sensitivity Sensitive
+  isReversed         Boolean  @default(false) @map("is_reversed") /// @sensitivity Basic
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  payrollCycle PayrollCycle @relation(fields: [cycleId], references: [cycleId], onDelete: Cascade)
+  tenant       Tenant       @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  employee     Employee     @relation(fields: [employeeId], references: [employeeId], onDelete: Restrict)
+
+  @@id([cycleId, payslipSeq])
+  @@index([tenantId, employeeId])
+  @@map("payslips")
+}
+
+// ---------------------------------------------------------------------------
+// 18–19: Recruitment & Zero-Cost CV Vectors (Entities #18..#19)
+// ---------------------------------------------------------------------------
+
+/// Conceptual ERD Entity #18: JobRequisition (Strong) — Tier 1 Basic
+model JobRequisition {
+  jobId          String    @id @default(dbgenerated("uuid_generate_v4()")) @map("job_id") @db.Uuid /// @sensitivity Basic
+  tenantId       String    @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  departmentId   String    @map("department_id") @db.Uuid /// @sensitivity Basic
+  snapshotId     String    @map("snapshot_id") @db.Uuid /// @sensitivity Basic
+  jobTitle       String    @map("job_title") @db.VarChar(200) /// @sensitivity Basic
+  requiredSkills String[]  @default([]) @map("required_skills") /// @sensitivity Basic
+  rubricWeights  Json      @map("rubric_weights") /// @sensitivity Basic
+  headcount      Int       @default(1) @map("headcount") /// @sensitivity Basic
+  status         JobStatus @default(OPEN) @map("status") /// @sensitivity Basic
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant                Tenant                 @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  department            Department             @relation(fields: [departmentId], references: [departmentId], onDelete: Restrict)
+  knowledgeRuleSnapshot KnowledgeRuleSnapshot  @relation(fields: [snapshotId], references: [snapshotId], onDelete: Restrict)
+  candidateApplications CandidateApplication[]
+
+  @@index([tenantId, status])
+  @@index([tenantId, departmentId])
+  @@map("job_requisitions")
+}
+
+/// Conceptual ERD Entity #19: CandidateApplication (Strong) — Tier 2/3 (pgvector(384) HNSW + 0–100 Decimal(7,4) scores)
+model CandidateApplication {
+  applicationId   String                      @id @default(dbgenerated("uuid_generate_v4()")) @map("application_id") @db.Uuid /// @sensitivity Basic
+  tenantId        String                      @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  jobId           String                      @map("job_id") @db.Uuid /// @sensitivity Basic
+  candidatePiiEnc String                      @map("candidate_pii_enc") @db.Text /// @sensitivity Sensitive
+  sourceChannel   String                      @default("DIRECT") @map("source_channel") @db.VarChar(64) /// @sensitivity Basic
+  cvObjectKey     String                      @map("cv_object_key") @db.VarChar(512) /// @sensitivity Personal
+  cvEmbedding     Unsupported("vector(384)")? @map("cv_embedding") /// @sensitivity Basic
+  detScore        Decimal?                    @map("det_score") @db.Decimal(7, 4) /// @sensitivity Basic
+  bm25Score       Decimal?                    @map("bm25_score") @db.Decimal(7, 4) /// @sensitivity Basic
+  semanticScore   Decimal?                    @map("semantic_score") @db.Decimal(7, 4) /// @sensitivity Basic
+  compositeScore  Decimal?                    @map("composite_score") @db.Decimal(7, 4) /// @sensitivity Basic
+  rankTier        RankTier?                   @map("rank_tier") /// @sensitivity Basic
+  stage           String                      @default("APPLIED") @map("stage") @db.VarChar(64) /// @sensitivity Basic
+  createdAt       DateTime                    @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt       DateTime                    @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant         Tenant         @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  jobRequisition JobRequisition @relation(fields: [jobId], references: [jobId], onDelete: Cascade)
+
+  @@index([tenantId, jobId, rankTier])
+  @@index([tenantId, stage])
+  @@map("candidate_applications")
+}
+
+// ---------------------------------------------------------------------------
+// 20–22: Knowledge Prep Snapshots, Weak RuleExecutionTrace & WORM Audit Log (Entities #20..#22)
+// ---------------------------------------------------------------------------
+
+/// Conceptual ERD Entity #20: KnowledgeRuleSnapshot (Strong) — Tier 2/3 (Immutable once frozen)
+model KnowledgeRuleSnapshot {
+  snapshotId          String        @id @default(dbgenerated("uuid_generate_v4()")) @map("snapshot_id") @db.Uuid /// @sensitivity Basic
+  tenantId            String        @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  moduleKey           RuleModuleKey @map("module_key") /// @sensitivity Basic
+  versionTag          String        @map("version_tag") @db.VarChar(64) /// @sensitivity Basic
+  rulePayload         Json          @map("rule_payload") /// @sensitivity Personal
+  validFrom           DateTime      @map("valid_from") @db.Timestamptz(6) /// @sensitivity Basic
+  validTo             DateTime?     @map("valid_to") @db.Timestamptz(6) /// @sensitivity Basic
+  frozenHash          String        @map("frozen_hash") @db.Char(64) /// @sensitivity Basic
+  isStatutoryOverride Boolean       @default(false) @map("is_statutory_override") /// @sensitivity Basic
+  status              String        @default("PUBLISHED") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  supersedesId        String?       @map("supersedes_id") @db.Uuid /// @sensitivity Basic
+  revertOfId          String?       @map("revert_of_id") @db.Uuid /// @sensitivity Basic
+  approvalWorkflowId  String?       @map("approval_workflow_id") @db.Uuid /// @sensitivity Basic
+  createdByUserId     String?       @map("created_by_user_id") @db.Uuid /// @sensitivity Personal
+  approvedByUserId    String?       @map("approved_by_user_id") @db.Uuid /// @sensitivity Personal
+  publishedAt         DateTime?     @map("published_at") @db.Timestamptz(6) /// @sensitivity Basic
+  version             Int           @default(1) @map("version") /// @sensitivity Basic
+  sandboxDiffJson     Json?         @map("sandbox_diff_json") /// @sensitivity Personal
+  createdAt           DateTime      @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant                    Tenant                     @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  policyOverrides           PolicyOverride[]
+  approvalWorkflowInstances ApprovalWorkflowInstance[]
+  payrollCycles             PayrollCycle[]
+  jobRequisitions           JobRequisition[]
+  ruleExecutionTraces       RuleExecutionTrace[]
+  wormAuditLogs             WormAuditLog[]
+
+  @@unique([tenantId, moduleKey, versionTag])
+  @@index([tenantId, moduleKey, validFrom, validTo])
+  @@map("knowledge_rule_snapshots")
+}
+
+/// Conceptual ERD Entity #21: RuleExecutionTrace (Weak Entity of KnowledgeRuleSnapshot) — Tier 2/3 (Composite PK)
+model RuleExecutionTrace {
+  snapshotId     String        @map("snapshot_id") @db.Uuid /// @sensitivity Basic
+  traceSeq       Int           @map("trace_seq") /// @sensitivity Basic
+  tenantId       String        @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  moduleKey      RuleModuleKey @map("module_key") /// @sensitivity Basic
+  targetRecordId String        @map("target_record_id") @db.Uuid /// @sensitivity Basic
+  factsSummary   Json          @map("facts_summary") /// @sensitivity Sensitive
+  filterVerdict  String        @map("filter_verdict") @db.VarChar(64) /// @sensitivity Basic
+  rankPosition   Int?          @map("rank_position") /// @sensitivity Basic
+  explainJson    Json          @map("explain_json") /// @sensitivity Sensitive
+  executedAt     DateTime      @default(now()) @map("executed_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  knowledgeRuleSnapshot KnowledgeRuleSnapshot @relation(fields: [snapshotId], references: [snapshotId], onDelete: Cascade)
+  tenant                Tenant                @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
+  @@id([snapshotId, traceSeq])
+  @@index([tenantId, moduleKey, executedAt])
+  @@index([tenantId, targetRecordId])
+  @@map("rule_execution_traces")
+}
+
+/// Conceptual ERD Entity #22: WormAuditLog (Strong) — Tier 3 (Append-only SHA-256 chain computed strictly by DB trigger)
+model WormAuditLog {
+  auditId             String   @id @default(dbgenerated("uuid_generate_v4()")) @map("audit_id") @db.Uuid /// @sensitivity Basic
+  tenantId            String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  tenantSeq           BigInt   @default(0) @map("tenant_seq") /// @sensitivity Basic
+  actorUserId         String   @map("actor_user_id") @db.Uuid /// @sensitivity Personal
+  actorKind           String   @default("HUMAN") @map("actor_kind") @db.VarChar(16) /// @sensitivity Basic
+  snapshotId          String?  @map("snapshot_id") @db.Uuid /// @sensitivity Basic
+  changeRequestId     String?  @map("change_request_id") @db.Uuid /// @sensitivity Basic
+  workflowId          String?  @map("workflow_id") @db.Uuid /// @sensitivity Basic
+  action              String   @map("action") @db.VarChar(128) /// @sensitivity Basic
+  entityType          String   @map("entity_type") @db.VarChar(64) /// @sensitivity Basic
+  entityId            String?  @map("entity_id") @db.Uuid /// @sensitivity Basic
+  isStatutoryOverride Boolean  @default(false) @map("is_statutory_override") /// @sensitivity Basic
+  summaryEn           String?  @map("summary_en") @db.VarChar(500) /// @sensitivity Personal
+  summaryKh           String?  @map("summary_kh") @db.VarChar(500) /// @sensitivity Personal
+  beforeAfterJson     Json     @map("before_after_json") /// @sensitivity Sensitive
+  prevHash            String   @default("") @map("prev_hash") @db.Char(64) /// @sensitivity Basic
+  rowHash             String   @default("") @map("row_hash") @db.Char(64) /// @sensitivity Basic
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant                Tenant                 @relation(fields: [tenantId], references: [tenantId], onDelete: Restrict)
+  actorUser             UserAccount            @relation(fields: [actorUserId], references: [userId], onDelete: Restrict)
+  knowledgeRuleSnapshot KnowledgeRuleSnapshot? @relation(fields: [snapshotId], references: [snapshotId], onDelete: Restrict)
+
+  @@unique([tenantId, tenantSeq])
+  @@index([tenantId, createdAt])
+  @@index([tenantId, entityType, entityId])
+  @@index([tenantId, rowHash])
+  @@map("worm_audit_logs")
+}
+
+// ===========================================================================
+// Physical Operational Tables (see ERD_TO_PHYSICAL_MAPPING.md — Decision D9)
+// ===========================================================================
+
+/// Op Table 1: TenantMembership (Tenant-scoped RLS) — Maps global UserAccount to 1+ legal entities
+model TenantMembership {
+  membershipId String   @id @default(dbgenerated("uuid_generate_v4()")) @map("membership_id") @db.Uuid /// @sensitivity Basic
+  tenantId     String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  userId       String   @map("user_id") @db.Uuid /// @sensitivity Personal
+  isDefault    Boolean  @default(false) @map("is_default") /// @sensitivity Basic
+  status       String   @default("ACTIVE") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant    Tenant      @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  user      UserAccount @relation(fields: [userId], references: [userId], onDelete: Cascade)
+  userRoles UserRole[]
+
+  @@unique([tenantId, userId])
+  @@index([userId])
+  @@map("tenant_memberships")
+}
+
+/// Op Table 2: UserRole (Tenant-scoped RLS) — Multi-role assignment per TenantMembership
+model UserRole {
+  userRoleId   String   @id @default(dbgenerated("uuid_generate_v4()")) @map("user_role_id") @db.Uuid /// @sensitivity Basic
+  tenantId     String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  membershipId String   @map("membership_id") @db.Uuid /// @sensitivity Basic
+  roleId       String   @map("role_id") @db.Uuid /// @sensitivity Basic
+  assignedAt   DateTime @default(now()) @map("assigned_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant     Tenant           @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  membership TenantMembership @relation(fields: [membershipId], references: [membershipId], onDelete: Cascade)
+  role       Role             @relation(fields: [roleId], references: [roleId], onDelete: Cascade)
+
+  @@unique([tenantId, membershipId, roleId])
+  @@index([tenantId, roleId])
+  @@map("user_roles")
+}
+
+/// Op Table 3: UserSession (Global IAM table; no FORCE RLS) — Adapted from hyper-POS UserSession pattern
+model UserSession {
+  sessionId        String    @id @default(dbgenerated("uuid_generate_v4()")) @map("session_id") @db.Uuid /// @sensitivity Basic
+  userId           String    @map("user_id") @db.Uuid /// @sensitivity Personal
+  activeTenantId   String?   @map("active_tenant_id") @db.Uuid /// @sensitivity Basic
+  refreshTokenHash String    @unique @map("refresh_token_hash") @db.Char(64) /// @sensitivity Sensitive
+  tokenVersion     Int       @default(1) @map("token_version") /// @sensitivity Basic
+  userAgent        String?   @map("user_agent") @db.VarChar(512) /// @sensitivity Personal
+  ipAddress        String?   @map("ip_address") @db.VarChar(64) /// @sensitivity Personal
+  expiresAt        DateTime  @map("expires_at") @db.Timestamptz(6) /// @sensitivity Basic
+  revokedAt        DateTime? @map("revoked_at") @db.Timestamptz(6) /// @sensitivity Basic
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  user UserAccount @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+  @@map("user_sessions")
+}
+
+/// Op Table 4: IdempotencyRecord (Tenant-scoped RLS) — PostgreSQL durable Idempotency-Key store
+model IdempotencyRecord {
+  recordId       String   @id @default(dbgenerated("uuid_generate_v4()")) @map("record_id") @db.Uuid /// @sensitivity Basic
+  tenantId       String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  idempotencyKey String   @map("idempotency_key") @db.VarChar(128) /// @sensitivity Basic
+  requestMethod  String   @map("request_method") @db.VarChar(16) /// @sensitivity Basic
+  requestPath    String   @map("request_path") @db.VarChar(255) /// @sensitivity Basic
+  requestHash    String   @map("request_hash") @db.Char(64) /// @sensitivity Basic
+  statusCode     Int      @map("status_code") /// @sensitivity Basic
+  responseBody   Json?    @map("response_body") /// @sensitivity Personal
+  expiresAt      DateTime @map("expires_at") @db.Timestamptz(6) /// @sensitivity Basic
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([expiresAt])
+  @@map("idempotency_records")
+}
+
+/// Op Table 5: BiometricDevice (Tenant-scoped RLS) — HTTP ADMS (/iclock/cdata) & TCP :5005 device registry (D10)
+model BiometricDevice {
+  deviceId        String            @id @default(dbgenerated("uuid_generate_v4()")) @map("device_id") @db.Uuid /// @sensitivity Basic
+  tenantId        String            @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  branchId        String            @map("branch_id") @db.Uuid /// @sensitivity Basic
+  serialNumber    String            @unique @map("serial_number") @db.VarChar(64) /// @sensitivity Basic
+  modelName       String?           @map("model_name") @db.VarChar(64) /// @sensitivity Basic
+  protocol        BiometricProtocol     @map("protocol") /// @sensitivity Basic
+  deviceStatus    DeviceStatus          @default(PENDING_APPROVAL) @map("device_status") /// @sensitivity Basic
+  syncMode        DeviceSyncMode        @default(MANUAL_ON_DEMAND) @map("sync_mode") /// @sensitivity Basic
+  displayNameMode DeviceDisplayNameMode @default(EN_ONLY) @map("display_name_mode") /// @sensitivity Basic
+  deviceTimezone  String                @default("Asia/Phnom_Penh") @map("device_timezone") @db.VarChar(64) /// @sensitivity Basic
+  maxUsers        Int                   @default(3000) @map("max_users") /// @sensitivity Basic
+  usedUsers       Int                   @default(0) @map("used_users") /// @sensitivity Basic
+  maxFaces        Int                   @default(3000) @map("max_faces") /// @sensitivity Basic
+  usedFaces       Int                   @default(0) @map("used_faces") /// @sensitivity Basic
+  maxFp           Int                   @default(3000) @map("max_fp") /// @sensitivity Basic
+  maxCards        Int                   @default(3000) @map("max_cards") /// @sensitivity Basic
+  maxLogs         Int                   @default(100000) @map("max_logs") /// @sensitivity Basic
+  maxEnrollDigits Int                   @default(9) @map("max_enroll_digits") /// @sensitivity Basic
+  minEnrollId     Int                   @default(1) @map("min_enroll_id") /// @sensitivity Basic
+  maxEnrollId     Int                   @default(999999999) @map("max_enroll_id") /// @sensitivity Basic
+  hwFingerprint   String?               @map("hw_fingerprint") @db.VarChar(128) /// @sensitivity Sensitive
+  firmwareVersion String?               @map("firmware_version") @db.VarChar(64) /// @sensitivity Basic
+  fieldMapProfile String                @default("TIMMY_V1") @map("field_map_profile") @db.VarChar(32) /// @sensitivity Basic
+  secretHash      String?               @map("secret_hash") @db.Char(64) /// @sensitivity Sensitive
+  allowedCidrs    String[]              @default([]) @map("allowed_cidrs") /// @sensitivity Basic
+  lastSeenIp      String?               @map("last_seen_ip") @db.VarChar(64) /// @sensitivity Basic
+  lastLogIndex    BigInt?               @map("last_log_index") /// @sensitivity Basic
+  lastInventoryAt DateTime?             @map("last_inventory_at") @db.Timestamptz(6) /// @sensitivity Basic
+  replacesDeviceId String?              @map("replaces_device_id") @db.Uuid /// @sensitivity Basic
+  isActive        Boolean               @default(true) @map("is_active") /// @sensitivity Basic
+  lastHeartbeatAt DateTime?             @map("last_heartbeat_at") @db.Timestamptz(6) /// @sensitivity Basic
+  createdAt       DateTime              @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt       DateTime              @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant      Tenant                     @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  branch      Branch                     @relation(fields: [branchId], references: [branchId], onDelete: Restrict)
+  punches     AttendancePunch[]
+  rawLogs     BiometricRawLog[]
+  commands    DeviceCommandQueue[]
+  enrollments EmployeeDeviceEnrollment[]
+  inventory   DeviceUserInventory[]
+
+  @@index([tenantId, branchId])
+  @@map("biometric_devices")
+}
+
+/// Op Table 6: LeaveType (Tenant-scoped RLS) — Strictly separated from ShiftSchedule codes (ClickHR fix)
+model LeaveType {
+  leaveTypeId     String   @id @default(dbgenerated("uuid_generate_v4()")) @map("leave_type_id") @db.Uuid /// @sensitivity Basic
+  tenantId        String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  code            String   @map("code") @db.VarChar(32) /// @sensitivity Basic
+  nameEn          String   @map("name_en") @db.VarChar(128) /// @sensitivity Basic
+  nameKh          String   @map("name_kh") @db.VarChar(128) /// @sensitivity Basic
+  isPaid          Boolean  @default(true) @map("is_paid") /// @sensitivity Basic
+  annualQuotaDays Decimal  @default(18) @map("annual_quota_days") @db.Decimal(5, 2) /// @sensitivity Basic
+  requiresDoc     Boolean  @default(false) @map("requires_doc") /// @sensitivity Basic
+  isStatutory     Boolean  @default(false) @map("is_statutory") /// @sensitivity Basic
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  leaveBalances LeaveBalance[]
+  leaveRequests LeaveRequest[]
+
+  @@unique([tenantId, code])
+  @@map("leave_types")
+}
+
+/// Op Table 7: LeaveBalance (Tenant-scoped RLS) — Annualized employee leave ledger
+model LeaveBalance {
+  balanceId   String   @id @default(dbgenerated("uuid_generate_v4()")) @map("balance_id") @db.Uuid /// @sensitivity Basic
+  tenantId    String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId  String   @map("employee_id") @db.Uuid /// @sensitivity Basic
+  leaveTypeId String   @map("leave_type_id") @db.Uuid /// @sensitivity Basic
+  year        Int      @map("year") /// @sensitivity Basic
+  openingDays Decimal  @default(0) @map("opening_days") @db.Decimal(6, 2) /// @sensitivity Personal
+  accruedDays Decimal  @default(0) @map("accrued_days") @db.Decimal(6, 2) /// @sensitivity Personal
+  usedDays    Decimal  @default(0) @map("used_days") @db.Decimal(6, 2) /// @sensitivity Personal
+  carriedDays Decimal  @default(0) @map("carried_days") @db.Decimal(6, 2) /// @sensitivity Personal
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant    Tenant    @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  employee  Employee  @relation(fields: [employeeId], references: [employeeId], onDelete: Cascade)
+  leaveType LeaveType @relation(fields: [leaveTypeId], references: [leaveTypeId], onDelete: Restrict)
+
+  @@unique([tenantId, employeeId, leaveTypeId, year])
+  @@map("leave_balances")
+}
+
+/// Op Table 8: StaffAdvance (Tenant-scoped RLS) — Adapted from hyper-POS FIFO StaffAdvance pattern (D8)
+model StaffAdvance {
+  advanceId     String        @id @default(dbgenerated("uuid_generate_v4()")) @map("advance_id") @db.Uuid /// @sensitivity Basic
+  tenantId      String        @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId    String        @map("employee_id") @db.Uuid /// @sensitivity Basic
+  currency      String        @default("USD") @map("currency") @db.VarChar(8) /// @sensitivity Sensitive
+  principalAmt  Decimal       @map("principal_amt") @db.Decimal(14, 2) /// @sensitivity Sensitive
+  remainingAmt  Decimal       @map("remaining_amt") @db.Decimal(14, 2) /// @sensitivity Sensitive
+  issuedDate    DateTime      @map("issued_date") @db.Date /// @sensitivity Personal
+  reason        String?       @map("reason") @db.Text /// @sensitivity Personal
+  status        AdvanceStatus @default(ACTIVE) @map("status") /// @sensitivity Basic
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt     DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant     Tenant                  @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  employee   Employee                @relation(fields: [employeeId], references: [employeeId], onDelete: Restrict)
+  deductions StaffAdvanceDeduction[]
+
+  @@index([tenantId, employeeId, status, issuedDate])
+  @@map("staff_advances")
+}
+
+/// Op Table 9: StaffAdvanceDeduction (Tenant-scoped RLS) — Immutable FIFO repayment link to PayrollCycle
+model StaffAdvanceDeduction {
+  deductionId String   @id @default(dbgenerated("uuid_generate_v4()")) @map("deduction_id") @db.Uuid /// @sensitivity Basic
+  tenantId    String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  advanceId   String   @map("advance_id") @db.Uuid /// @sensitivity Basic
+  cycleId     String   @map("cycle_id") @db.Uuid /// @sensitivity Basic
+  amount      Decimal  @map("amount") @db.Decimal(14, 2) /// @sensitivity Sensitive
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant       Tenant       @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  staffAdvance StaffAdvance @relation(fields: [advanceId], references: [advanceId], onDelete: Restrict)
+  payrollCycle PayrollCycle @relation(fields: [cycleId], references: [cycleId], onDelete: Restrict)
+
+  @@index([tenantId, cycleId])
+  @@map("staff_advance_deductions")
+}
+
+/// Op Table 10: TelegramBotConfig (Tenant-scoped RLS) — Optional per-tenant bot override (D6)
+/// Encrypted with dedicated TELEGRAM_BOT_SECRET_KEY (NEVER falls back to JWT_SECRET).
+model TelegramBotConfig {
+  configId         String   @id @default(dbgenerated("uuid_generate_v4()")) @map("config_id") @db.Uuid /// @sensitivity Basic
+  tenantId         String   @unique @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  botTokenEnc      String   @map("bot_token_enc") @db.Text /// @sensitivity Sensitive
+  botUsername      String   @map("bot_username") @db.VarChar(64) /// @sensitivity Basic
+  hrGroupChatId    String?  @map("hr_group_chat_id") @db.VarChar(64) /// @sensitivity Personal
+  isEnabled        Boolean  @default(true) @map("is_enabled") /// @sensitivity Basic
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
+  @@map("telegram_bot_configs")
+}
+
+/// Op Table 11: TelegramOutbox (Tenant-scoped RLS) — Transactional outbox (FOR UPDATE SKIP LOCKED) per D3 & D6
+model TelegramOutbox {
+  outboxId      String       @id @default(dbgenerated("uuid_generate_v4()")) @map("outbox_id") @db.Uuid /// @sensitivity Basic
+  tenantId      String       @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  chatId        String       @map("chat_id") @db.VarChar(64) /// @sensitivity Personal
+  messageType   String       @map("message_type") @db.VarChar(64) /// @sensitivity Basic
+  payloadJson   Json         @map("payload_json") /// @sensitivity Personal
+  dedupeKey     String       @map("dedupe_key") @db.VarChar(128) /// @sensitivity Basic
+  status        OutboxStatus @default(PENDING) @map("status") /// @sensitivity Basic
+  retryCount    Int          @default(0) @map("retry_count") /// @sensitivity Basic
+  nextAttemptAt DateTime     @default(now()) @map("next_attempt_at") @db.Timestamptz(6) /// @sensitivity Basic
+  lastError     String?      @map("last_error") @db.Text /// @sensitivity Basic
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt     DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
+  @@unique([tenantId, dedupeKey])
+  @@index([status, nextAttemptAt])
+  @@map("telegram_outbox")
+}
+
+/// Op Table 12: WebPushConfig (Global table; no FORCE RLS) — Auto-generated VAPID keypair (zero Firebase/OneSignal)
+model WebPushConfig {
+  id            Int      @id @default(1) /// @sensitivity Basic
+  publicKey     String   @map("public_key") @db.Text /// @sensitivity Basic
+  privateKeyEnc String   @map("private_key_enc") @db.Text /// @sensitivity Sensitive
+  subject       String   @default("mailto:admin@nexhr.io") @db.VarChar(255) /// @sensitivity Basic
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@map("web_push_config")
+}
+
+/// Op Table 13: WebPushSubscription (Tenant-scoped RLS) — Browser/PWA VAPID subscriptions
+model WebPushSubscription {
+  subscriptionId String   @id @default(dbgenerated("uuid_generate_v4()")) @map("subscription_id") @db.Uuid /// @sensitivity Basic
+  tenantId       String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  userId         String   @map("user_id") @db.Uuid /// @sensitivity Personal
+  endpoint       String   @map("endpoint") @db.Text /// @sensitivity Personal
+  p256dh         String   @map("p256dh") @db.Text /// @sensitivity Sensitive
+  auth           String   @map("auth") @db.Text /// @sensitivity Sensitive
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant      @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  user   UserAccount @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@unique([tenantId, endpoint])
+  @@index([tenantId, userId])
+  @@map("web_push_subscriptions")
+}
+
+/// Op Table 14: FeatureFlag (Tenant-scoped RLS) — Replaces PostHog feature flags at $0 cost (D6)
+model FeatureFlag {
+  flagId      String   @id @default(dbgenerated("uuid_generate_v4()")) @map("flag_id") @db.Uuid /// @sensitivity Basic
+  tenantId    String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  flagKey     String   @map("flag_key") @db.VarChar(128) /// @sensitivity Basic
+  enabled     Boolean  @default(false) @map("enabled") /// @sensitivity Basic
+  configJson  Json?    @map("config_json") /// @sensitivity Basic
+  description String?  @map("description") @db.VarChar(255) /// @sensitivity Basic
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
+  @@unique([tenantId, flagKey])
+  @@map("feature_flags")
+}
+
+/// Op Table 15: SchedulerLease (Global table; no FORCE RLS) — Adapted from hyper-POS cron lease locking
+model SchedulerLease {
+  jobKey      String   @id @map("job_key") @db.VarChar(128) /// @sensitivity Basic
+  holderId    String   @map("holder_id") @db.VarChar(128) /// @sensitivity Basic
+  leasedUntil DateTime @map("leased_until") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@map("scheduler_leases")
+}
+
+// ===========================================================================
+// Phase-2 Zero-Loophole Physical Operational Tables (Op16..Op39 — D12–D20)
+// All tenant-scoped with FORCE ROW LEVEL SECURITY in 0001_rls_gist_worm/migration.sql
+// ===========================================================================
+
+/// Op Table 16: BiometricRawLog — Append-only raw TM-AI06F/device intake (DB trigger protects raw cols)
+model BiometricRawLog {
+  rawLogId           String          @id @default(dbgenerated("uuid_generate_v4()")) @map("raw_log_id") @db.Uuid /// @sensitivity Basic
+  tenantId           String          @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  deviceId           String          @map("device_id") @db.Uuid /// @sensitivity Basic
+  deviceSn           String          @map("device_sn") @db.VarChar(64) /// @sensitivity Basic
+  enrollId           Int             @map("enroll_id") /// @sensitivity Personal
+  deviceTime         DateTime        @map("device_time") @db.Timestamptz(6) /// @sensitivity Personal
+  verifyMode         Int?            @map("verify_mode") /// @sensitivity Basic
+  inoutFlag          Int?            @map("inout_flag") /// @sensitivity Basic
+  logIndex           BigInt?         @map("log_index") /// @sensitivity Basic
+  imageKey           String?         @map("image_key") @db.VarChar(512) /// @sensitivity Sensitive
+  dedupKey           String          @map("dedup_key") @db.Char(64) /// @sensitivity Basic
+  rawPayload         Json            @map("raw_payload") /// @sensitivity Personal
+  clockSuspect       Boolean         @default(false) @map("clock_suspect") /// @sensitivity Basic
+  mapStatus          RawLogMapStatus @default(PENDING) @map("map_status") /// @sensitivity Basic
+  mappedEmployeeId   String?         @map("mapped_employee_id") @db.Uuid /// @sensitivity Personal
+  mappedEnrollmentId String?         @map("mapped_enrollment_id") @db.Uuid /// @sensitivity Basic
+  receivedAt         DateTime        @default(now()) @map("received_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  device BiometricDevice @relation(fields: [deviceId], references: [deviceId], onDelete: Restrict)
+
+  @@unique([tenantId, dedupKey])
+  @@index([tenantId, mapStatus])
+  @@map("biometric_raw_logs")
+}
+
+/// Op Table 17: DeviceCommandQueue — Whitelisted outbound TM-AI06F commands (no plaintext biometric payloads!)
+model DeviceCommandQueue {
+  commandId      String            @id @default(dbgenerated("uuid_generate_v4()")) @map("command_id") @db.Uuid /// @sensitivity Basic
+  tenantId       String            @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  deviceId       String            @map("device_id") @db.Uuid /// @sensitivity Basic
+  cmd            DeviceCommandType @map("cmd") /// @sensitivity Basic
+  payloadRefJson Json?             @map("payload_ref_json") /// @sensitivity Basic
+  dedupeKey      String            @map("dedupe_key") @db.Char(64) /// @sensitivity Basic
+  seqRef         String?           @map("seq_ref") @db.VarChar(64) /// @sensitivity Basic
+  syncJobId      String?           @map("sync_job_id") @db.Uuid /// @sensitivity Basic
+  enrollmentId   String?           @map("enrollment_id") @db.Uuid /// @sensitivity Basic
+  status         String            @default("PENDING") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  attempts       Int               @default(0) @map("attempts") /// @sensitivity Basic
+  nextRetryAt    DateTime          @default(now()) @map("next_retry_at") @db.Timestamptz(6) /// @sensitivity Basic
+  ackedAt        DateTime?         @map("acked_at") @db.Timestamptz(6) /// @sensitivity Basic
+  lastError      String?           @map("last_error") @db.Text /// @sensitivity Basic
+  createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  device BiometricDevice @relation(fields: [deviceId], references: [deviceId], onDelete: Restrict)
+
+  @@unique([tenantId, dedupeKey])
+  @@index([tenantId, deviceId, status, nextRetryAt])
+  @@map("device_command_queue")
+}
+
+/// Op Table 18: EmployeeDeviceEnrollment — Bi-temporal integer enrollId <-> Employee per device (D21–D23)
+/// Non-overlapping validity enforced via EXCLUDE USING gist in migration 0002.
+model EmployeeDeviceEnrollment {
+  enrollmentId   String              @id @default(dbgenerated("uuid_generate_v4()")) @map("enrollment_id") @db.Uuid /// @sensitivity Basic
+  tenantId       String              @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId     String              @map("employee_id") @db.Uuid /// @sensitivity Basic
+  deviceId       String              @map("device_id") @db.Uuid /// @sensitivity Basic
+  enrollId       Int                 @map("enroll_id") /// @sensitivity Personal
+  syncState      EnrollmentSyncState @default(PENDING_PUSH) @map("sync_state") /// @sensitivity Basic
+  syncSource     String              @default("AUTO_GROUP") @map("sync_source") @db.VarChar(32) /// @sensitivity Basic
+  lastPushedHash String?             @map("last_pushed_hash") @db.Char(64) /// @sensitivity Basic
+  syncedAt       DateTime?           @map("synced_at") @db.Timestamptz(6) /// @sensitivity Basic
+  graceDeleteAt  DateTime?           @map("grace_delete_at") @db.Timestamptz(6) /// @sensitivity Basic
+  version        Int                 @default(1) @map("version") /// @sensitivity Basic
+  validFrom      DateTime            @default(now()) @map("valid_from") @db.Timestamptz(6) /// @sensitivity Basic
+  validTo        DateTime?           @map("valid_to") @db.Timestamptz(6) /// @sensitivity Basic
+
+  device BiometricDevice @relation(fields: [deviceId], references: [deviceId], onDelete: Restrict)
+
+  @@index([tenantId, employeeId])
+  @@index([tenantId, deviceId, enrollId])
+  @@map("employee_device_enrollments")
+}
+
+/// Op Table 19: DutyInstance — Multi-day continuous shifts (>24h boat/factory/security duties — D14)
+model DutyInstance {
+  dutyId       String    @id @default(dbgenerated("uuid_generate_v4()")) @map("duty_id") @db.Uuid /// @sensitivity Basic
+  tenantId     String    @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId   String    @map("employee_id") @db.Uuid /// @sensitivity Basic
+  startAt      DateTime  @map("start_at") @db.Timestamptz(6) /// @sensitivity Personal
+  plannedEndAt DateTime  @map("planned_end_at") @db.Timestamptz(6) /// @sensitivity Personal
+  actualEndAt  DateTime? @map("actual_end_at") @db.Timestamptz(6) /// @sensitivity Personal
+  status       String    @default("ACTIVE") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, employeeId, status])
+  @@map("duty_instances")
+}
+
+/// Op Table 20: DailyAttendanceSummary — Canonical zero-multiplier attendance->payroll bridge (D14/D15)
+model DailyAttendanceSummary {
+  summaryId               String         @id @default(dbgenerated("uuid_generate_v4()")) @map("summary_id") @db.Uuid /// @sensitivity Basic
+  tenantId                String         @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId              String         @map("employee_id") @db.Uuid /// @sensitivity Basic
+  workDate                DateTime       @map("work_date") @db.Date /// @sensitivity Basic
+  version                 Int            @default(1) @map("version") /// @sensitivity Basic
+  status                  String         @default("DRAFT") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  attendanceMode          AttendanceMode @map("attendance_mode") /// @sensitivity Basic
+  policySnapshotHash      String?        @map("policy_snapshot_hash") @db.Char(64) /// @sensitivity Basic
+  dutyInstanceId          String?        @map("duty_instance_id") @db.Uuid /// @sensitivity Basic
+  scanCount               Int            @default(0) @map("scan_count") /// @sensitivity Basic
+  presentDayFraction      Decimal        @default(0) @map("present_day_fraction") @db.Decimal(4, 2) /// @sensitivity Personal
+  halfDayFlag             Boolean        @default(false) @map("half_day_flag") /// @sensitivity Personal
+  absentDayFraction       Decimal        @default(0) @map("absent_day_fraction") @db.Decimal(4, 2) /// @sensitivity Personal
+  leaveDayFraction        Decimal        @default(0) @map("leave_day_fraction") @db.Decimal(4, 2) /// @sensitivity Personal
+  holidayWorkedFraction   Decimal        @default(0) @map("holiday_worked_fraction") @db.Decimal(4, 2) /// @sensitivity Personal
+  restDayWorkedFraction   Decimal        @default(0) @map("rest_day_worked_fraction") @db.Decimal(4, 2) /// @sensitivity Personal
+  workedMinutes           Int?           @map("worked_minutes") /// @sensitivity Personal
+  dayNormalMinutes        Int            @default(0) @map("day_normal_minutes") /// @sensitivity Personal
+  night2205NormalMinutes  Int            @default(0) @map("night_22_05_normal_minutes") /// @sensitivity Personal
+  dayOtMinutes            Int            @default(0) @map("day_ot_minutes") /// @sensitivity Personal
+  nightOt2205Minutes      Int            @default(0) @map("night_ot_22_05_minutes") /// @sensitivity Personal
+  holidayNormalMinutes    Int            @default(0) @map("holiday_normal_minutes") /// @sensitivity Personal
+  holidayNightMinutes     Int            @default(0) @map("holiday_night_minutes") /// @sensitivity Personal
+  holidayOtMinutes        Int            @default(0) @map("holiday_ot_minutes") /// @sensitivity Personal
+  restDayMinutes          Int            @default(0) @map("rest_day_minutes") /// @sensitivity Personal
+  unapprovedOverstayMin   Int            @default(0) @map("unapproved_overstay_min") /// @sensitivity Personal
+  lateMinutes             Int            @default(0) @map("late_minutes") /// @sensitivity Personal
+  earlyLeaveMinutes       Int            @default(0) @map("early_leave_minutes") /// @sensitivity Personal
+  anomaliesJson           Json?          @map("anomalies_json") /// @sensitivity Personal
+  customTagsJson          Json?          @map("custom_tags_json") /// @sensitivity Personal
+  approvalWorkflowId      String?        @map("approval_workflow_id") @db.Uuid /// @sensitivity Basic
+  createdAt               DateTime       @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@unique([tenantId, employeeId, workDate, version])
+  @@index([tenantId, workDate, status])
+  @@map("daily_attendance_summaries")
+}
+
+/// Op Table 21: AttendanceAdjustment — Approval-gated correction creating new DailyAttendanceSummary version
+model AttendanceAdjustment {
+  adjustmentId       String   @id @default(dbgenerated("uuid_generate_v4()")) @map("adjustment_id") @db.Uuid /// @sensitivity Basic
+  tenantId           String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId         String   @map("employee_id") @db.Uuid /// @sensitivity Basic
+  workDate           DateTime @map("work_date") @db.Date /// @sensitivity Basic
+  originSummaryId    String?  @map("origin_summary_id") @db.Uuid /// @sensitivity Basic
+  proposedJson       Json     @map("proposed_json") /// @sensitivity Personal
+  reason             String   @map("reason") @db.Text /// @sensitivity Personal
+  status             String   @default("PENDING") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  approvalWorkflowId String?  @map("approval_workflow_id") @db.Uuid /// @sensitivity Basic
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, employeeId, workDate])
+  @@map("attendance_adjustments")
+}
+
+/// Op Table 22: AttendanceException — Unified queue (missing scan, unmapped enrollid, skew, tie)
+model AttendanceException {
+  exceptionId        String   @id @default(dbgenerated("uuid_generate_v4()")) @map("exception_id") @db.Uuid /// @sensitivity Basic
+  tenantId           String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId         String?  @map("employee_id") @db.Uuid /// @sensitivity Basic
+  rawLogId           String?  @map("raw_log_id") @db.Uuid /// @sensitivity Basic
+  workDate           DateTime @map("work_date") @db.Date /// @sensitivity Basic
+  exceptionType      String   @map("exception_type") @db.VarChar(64) /// @sensitivity Basic
+  detailsJson        Json     @map("details_json") /// @sensitivity Personal
+  status             String   @default("OPEN") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  approvalWorkflowId String?  @map("approval_workflow_id") @db.Uuid /// @sensitivity Basic
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, status, exceptionType])
+  @@map("attendance_exceptions")
+}
+
+/// Op Table 23: PayGroup — Configurable divisor, cycle cadence & default currency (D16)
+model PayGroup {
+  payGroupId      String           @id @default(dbgenerated("uuid_generate_v4()")) @map("pay_group_id") @db.Uuid /// @sensitivity Basic
+  tenantId        String           @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  code            String           @map("code") @db.VarChar(32) /// @sensitivity Basic
+  nameEn          String           @map("name_en") @db.VarChar(128) /// @sensitivity Basic
+  nameKh          String           @map("name_kh") @db.VarChar(128) /// @sensitivity Basic
+  cycleType       PayrollCycleType @default(MONTHLY) @map("cycle_type") /// @sensitivity Basic
+  divisorMode     DivisorMode      @default(FIXED_26) @map("divisor_mode") /// @sensitivity Basic
+  defaultCurrency String           @default("USD") @map("default_currency") @db.VarChar(8) /// @sensitivity Basic
+  mtdTaxTrueUp    Boolean          @default(true) @map("mtd_tax_true_up") /// @sensitivity Basic
+  minNetPayKhr    Decimal          @default(0) @map("min_net_pay_khr") @db.Decimal(14, 0) /// @sensitivity Basic
+  version         Int              @default(1) @map("version") /// @sensitivity Basic
+  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@unique([tenantId, code])
+  @@map("pay_groups")
+}
+
+/// Op Table 24: CountableMetricDefinition — Unlimited tenant-defined countables ("countable all kind of thing")
+model CountableMetricDefinition {
+  metricDefId       String            @id @default(dbgenerated("uuid_generate_v4()")) @map("metric_def_id") @db.Uuid /// @sensitivity Basic
+  tenantId          String            @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  metricKey         String            @map("metric_key") @db.VarChar(64) /// @sensitivity Basic
+  labelEn           String            @map("label_en") @db.VarChar(128) /// @sensitivity Basic
+  labelKh           String            @map("label_kh") @db.VarChar(128) /// @sensitivity Basic
+  unitLabel         String            @map("unit_label") @db.VarChar(32) /// @sensitivity Basic
+  aggregation       MetricAggregation @default(SUM) @map("aggregation") /// @sensitivity Basic
+  source            MetricSource      @default(MANUAL_ENTRY) @map("source") /// @sensitivity Basic
+  approvalThreshold Decimal?          @map("approval_threshold") @db.Decimal(14, 4) /// @sensitivity Basic
+  isSystem          Boolean           @default(false) @map("is_system") /// @sensitivity Basic
+  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@unique([tenantId, metricKey])
+  @@map("countable_metric_definitions")
+}
+
+/// Op Table 25: EmployeeMetricEntry — Per-employee countable values (auto attendance, manual, CSV, webhook)
+model EmployeeMetricEntry {
+  entryId            String       @id @default(dbgenerated("uuid_generate_v4()")) @map("entry_id") @db.Uuid /// @sensitivity Basic
+  tenantId           String       @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId         String       @map("employee_id") @db.Uuid /// @sensitivity Basic
+  metricDefId        String       @map("metric_def_id") @db.Uuid /// @sensitivity Basic
+  cycleId            String?      @map("cycle_id") @db.Uuid /// @sensitivity Basic
+  metricDate         DateTime     @map("metric_date") @db.Date /// @sensitivity Basic
+  value              Decimal      @map("value") @db.Decimal(14, 4) /// @sensitivity Personal
+  source             MetricSource @map("source") /// @sensitivity Basic
+  externalRef        String?      @map("external_ref") @db.VarChar(128) /// @sensitivity Basic
+  status             String       @default("APPROVED") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  approvalWorkflowId String?      @map("approval_workflow_id") @db.Uuid /// @sensitivity Basic
+  createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@unique([tenantId, source, externalRef])
+  @@index([tenantId, employeeId, metricDate])
+  @@map("employee_metric_entries")
+}
+
+/// Op Table 26: PayrollComponentDefinition — Versioned dynamic earning/statutory/deduction/employer catalog (D16/D17)
+model PayrollComponentDefinition {
+  componentId             String            @id @default(dbgenerated("uuid_generate_v4()")) @map("component_id") @db.Uuid /// @sensitivity Basic
+  tenantId                String            @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  code                    String            @map("code") @db.VarChar(64) /// @sensitivity Basic
+  nameEn                  String            @map("name_en") @db.VarChar(128) /// @sensitivity Basic
+  nameKh                  String            @map("name_kh") @db.VarChar(128) /// @sensitivity Basic
+  phase                   ComponentPhase    @map("phase") /// @sensitivity Basic
+  calcMode                ComponentCalcMode @map("calc_mode") /// @sensitivity Basic
+  formulaAst              String?           @map("formula_ast") @db.Text /// @sensitivity Personal
+  dependsOnCodes          String[]          @default([]) @map("depends_on_codes") /// @sensitivity Basic
+  currency                String            @default("KHR") @map("currency") @db.VarChar(8) /// @sensitivity Basic
+  taxTreatment            TaxTreatment      @default(TAXABLE_TOS) @map("tax_treatment") /// @sensitivity Basic
+  nssfIncludable          Boolean           @default(false) @map("nssf_includable") /// @sensitivity Basic
+  seniorityBaseIncludable Boolean           @default(false) @map("seniority_base_includable") /// @sensitivity Basic
+  shortfallPolicy         ShortfallPolicy   @default(CARRY_FORWARD) @map("shortfall_policy") /// @sensitivity Basic
+  priorityOrder           Int               @default(100) @map("priority_order") /// @sensitivity Basic
+  isSystemLocked          Boolean           @default(false) @map("is_system_locked") /// @sensitivity Basic
+  isEnabled               Boolean           @default(true) @map("is_enabled") /// @sensitivity Basic
+  visibleOnPayslip        Boolean           @default(true) @map("visible_on_payslip") /// @sensitivity Basic
+  version                 Int               @default(1) @map("version") /// @sensitivity Basic
+  status                  String            @default("PUBLISHED") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  createdAt               DateTime          @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@unique([tenantId, code, version])
+  @@map("payroll_component_definitions")
+}
+
+/// Op Table 27: ContractComponentAssignment — Binds components/rates to individual contracts (Hybrid pay)
+model ContractComponentAssignment {
+  assignmentId  String    @id @default(dbgenerated("uuid_generate_v4()")) @map("assignment_id") @db.Uuid /// @sensitivity Basic
+  tenantId      String    @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  contractId    String    @map("contract_id") @db.Uuid /// @sensitivity Basic
+  componentCode String    @map("component_code") @db.VarChar(64) /// @sensitivity Basic
+  rateOrAmount  Decimal   @map("rate_or_amount") @db.Decimal(14, 4) /// @sensitivity Sensitive
+  currency      String    @default("USD") @map("currency") @db.VarChar(8) /// @sensitivity Basic
+  validFrom     DateTime  @map("valid_from") @db.Date /// @sensitivity Basic
+  validTo       DateTime? @map("valid_to") @db.Date /// @sensitivity Basic
+
+  @@index([tenantId, contractId])
+  @@map("contract_component_assignments")
+}
+
+/// Op Table 28: PayslipLineItem — Normalized dynamic payslip lines (immutable once parent cycle LOCKED/PAID)
+model PayslipLineItem {
+  lineId         String         @id @default(dbgenerated("uuid_generate_v4()")) @map("line_id") @db.Uuid /// @sensitivity Basic
+  tenantId       String         @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  cycleId        String         @map("cycle_id") @db.Uuid /// @sensitivity Basic
+  payslipSeq     Int            @map("payslip_seq") /// @sensitivity Basic
+  lineSeq        Int            @map("line_seq") /// @sensitivity Basic
+  componentCode  String         @map("component_code") @db.VarChar(64) /// @sensitivity Basic
+  componentVer   Int            @map("component_ver") /// @sensitivity Basic
+  phase          ComponentPhase @map("phase") /// @sensitivity Basic
+  qty            Decimal        @default(1) @map("qty") @db.Decimal(14, 4) /// @sensitivity Sensitive
+  rate           Decimal        @default(0) @map("rate") @db.Decimal(14, 4) /// @sensitivity Sensitive
+  currency       String         @map("currency") @db.VarChar(8) /// @sensitivity Basic
+  amountNative   Decimal        @map("amount_native") @db.Decimal(14, 2) /// @sensitivity Sensitive
+  amountKhr      Decimal        @map("amount_khr") @db.Decimal(14, 0) /// @sensitivity Sensitive
+  fxRate         Decimal        @map("fx_rate") @db.Decimal(10, 2) /// @sensitivity Basic
+  explainText    String?        @map("explain_text") @db.Text /// @sensitivity Sensitive
+  adjustmentId   String?        @map("adjustment_id") @db.Uuid /// @sensitivity Basic
+
+  @@unique([cycleId, payslipSeq, lineSeq])
+  @@index([tenantId, cycleId])
+  @@map("payslip_line_items")
+}
+
+/// Op Table 29: PayrollAdjustment — Forward-only retro deltas (never reopen LOCKED cycles — D19)
+model PayrollAdjustment {
+  adjustmentId       String   @id @default(dbgenerated("uuid_generate_v4()")) @map("adjustment_id") @db.Uuid /// @sensitivity Basic
+  tenantId           String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId         String   @map("employee_id") @db.Uuid /// @sensitivity Basic
+  originCycleId      String   @map("origin_cycle_id") @db.Uuid /// @sensitivity Basic
+  targetCycleId      String?  @map("target_cycle_id") @db.Uuid /// @sensitivity Basic
+  componentCode      String   @map("component_code") @db.VarChar(64) /// @sensitivity Basic
+  deltaAmountKhr     Decimal  @map("delta_amount_khr") @db.Decimal(14, 0) /// @sensitivity Sensitive
+  sourceType         String   @map("source_type") @db.VarChar(32) /// @sensitivity Basic
+  diffJson           Json     @map("diff_json") /// @sensitivity Sensitive
+  status             String   @default("PENDING") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  approvalWorkflowId String?  @map("approval_workflow_id") @db.Uuid /// @sensitivity Basic
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, targetCycleId, status])
+  @@map("payroll_adjustments")
+}
+
+/// Op Table 30: DeductionCarryForward — Arrears ledger when deductions exceed gross/minNetPay (D20)
+model DeductionCarryForward {
+  carryId       String   @id @default(dbgenerated("uuid_generate_v4()")) @map("carry_id") @db.Uuid /// @sensitivity Basic
+  tenantId      String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId    String   @map("employee_id") @db.Uuid /// @sensitivity Basic
+  originCycleId String   @map("origin_cycle_id") @db.Uuid /// @sensitivity Basic
+  componentCode String   @map("component_code") @db.VarChar(64) /// @sensitivity Basic
+  amountKhr     Decimal  @map("amount_khr") @db.Decimal(14, 0) /// @sensitivity Sensitive
+  remainingKhr  Decimal  @map("remaining_khr") @db.Decimal(14, 0) /// @sensitivity Sensitive
+  status        String   @default("OPEN") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, employeeId, status])
+  @@map("deduction_carry_forwards")
+}
+
+/// Op Table 31: StatutoryParameterTable — Effective-dated NSSF/GDT/Prakas443/NBC FX parameters (non-overlapping GiST)
+model StatutoryParameterTable {
+  paramId      String    @id @default(dbgenerated("uuid_generate_v4()")) @map("param_id") @db.Uuid /// @sensitivity Basic
+  tenantId     String    @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  paramKey     String    @map("param_key") @db.VarChar(64) /// @sensitivity Basic
+  valueJson    Json      @map("value_json") /// @sensitivity Basic
+  validFrom    DateTime  @map("valid_from") @db.Timestamptz(6) /// @sensitivity Basic
+  validTo      DateTime? @map("valid_to") @db.Timestamptz(6) /// @sensitivity Basic
+  status       String    @default("PUBLISHED") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  version      Int       @default(1) @map("version") /// @sensitivity Basic
+  supersedesId String?   @map("supersedes_id") @db.Uuid /// @sensitivity Basic
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, paramKey, status])
+  @@map("statutory_parameter_tables")
+}
+
+/// Op Table 32: GlAccountMapping — Maps dynamic PayrollComponent codes to hyper-POS GL accounts (D8/D19)
+model GlAccountMapping {
+  mappingId     String  @id @default(dbgenerated("uuid_generate_v4()")) @map("mapping_id") @db.Uuid /// @sensitivity Basic
+  tenantId      String  @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  componentCode String  @map("component_code") @db.VarChar(64) /// @sensitivity Basic
+  debitAccount  String  @map("debit_account") @db.VarChar(64) /// @sensitivity Basic
+  creditAccount String  @map("credit_account") @db.VarChar(64) /// @sensitivity Basic
+  costCenter    String? @map("cost_center") @db.VarChar(64) /// @sensitivity Basic
+
+  @@unique([tenantId, componentCode])
+  @@map("gl_account_mappings")
+}
+
+/// Op Table 33: GlExportBatch — Idempotent GL journal export batch (prevents double-import in hyper-POS)
+model GlExportBatch {
+  batchId       String   @id @default(dbgenerated("uuid_generate_v4()")) @map("batch_id") @db.Uuid /// @sensitivity Basic
+  tenantId      String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  cycleId       String   @map("cycle_id") @db.Uuid /// @sensitivity Basic
+  batchCode     String   @unique @map("batch_code") @db.VarChar(64) /// @sensitivity Basic
+  isReversal    Boolean  @default(false) @map("is_reversal") /// @sensitivity Basic
+  journalJson   Json     @map("journal_json") /// @sensitivity Sensitive
+  exportedAt    DateTime @default(now()) @map("exported_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, cycleId])
+  @@map("gl_export_batches")
+}
+
+/// Op Table 34: CustomFieldDefinition — Tenant-defined dynamic fields compiled into Zod schemas
+model CustomFieldDefinition {
+  fieldDefId    String   @id @default(dbgenerated("uuid_generate_v4()")) @map("field_def_id") @db.Uuid /// @sensitivity Basic
+  tenantId      String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  entityType    String   @map("entity_type") @db.VarChar(64) /// @sensitivity Basic
+  fieldKey      String   @map("field_key") @db.VarChar(64) /// @sensitivity Basic
+  labelEn       String   @map("label_en") @db.VarChar(128) /// @sensitivity Basic
+  labelKh       String   @map("label_kh") @db.VarChar(128) /// @sensitivity Basic
+  dataType      String   @map("data_type") @db.VarChar(32) /// @sensitivity Basic
+  validationJson Json?   @map("validation_json") /// @sensitivity Basic
+  sensitivity   String   @default("Personal") @map("sensitivity") @db.VarChar(16) /// @sensitivity Basic
+  version       Int      @default(1) @map("version") /// @sensitivity Basic
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@unique([tenantId, entityType, fieldKey])
+  @@map("custom_field_definitions")
+}
+
+/// Op Table 35: ChangeRequest — Universal Draft + microdiff + Dry-Run Impact + Rollback anchor (D17–D19)
+model ChangeRequest {
+  changeRequestId String              @id @default(dbgenerated("uuid_generate_v4()")) @map("change_request_id") @db.Uuid /// @sensitivity Basic
+  tenantId        String              @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  entityType      String              @map("entity_type") @db.VarChar(64) /// @sensitivity Basic
+  entityId        String?             @map("entity_id") @db.VarChar(128) /// @sensitivity Basic
+  baseVersion     Int                 @default(1) @map("base_version") /// @sensitivity Basic
+  proposedJson    Json                @map("proposed_json") /// @sensitivity Sensitive
+  diffJson        Json                @map("diff_json") /// @sensitivity Sensitive
+  impactJson      Json?               @map("impact_json") /// @sensitivity Sensitive
+  summaryEn       String              @map("summary_en") @db.VarChar(500) /// @sensitivity Personal
+  summaryKh       String              @map("summary_kh") @db.VarChar(500) /// @sensitivity Personal
+  effectiveFrom   DateTime            @map("effective_from") @db.Timestamptz(6) /// @sensitivity Basic
+  revertOfId      String?             @map("revert_of_id") @db.Uuid /// @sensitivity Basic
+  status          ChangeRequestStatus @default(DRAFT) @map("status") /// @sensitivity Basic
+  workflowId      String?             @map("workflow_id") @db.Uuid /// @sensitivity Basic
+  requestedById   String              @map("requested_by_id") @db.Uuid /// @sensitivity Personal
+  createdAt       DateTime            @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt       DateTime            @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, entityType, status])
+  @@map("change_requests")
+}
+
+/// Op Table 36: ApprovalPolicy — Configurable routing rules & per-action requireApproval toggle (D18)
+model ApprovalPolicy {
+  policyId           String    @id @default(dbgenerated("uuid_generate_v4()")) @map("policy_id") @db.Uuid /// @sensitivity Basic
+  tenantId           String    @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  actionKey          String    @map("action_key") @db.VarChar(64) /// @sensitivity Basic
+  requireApproval    Boolean   @default(true) @map("require_approval") /// @sensitivity Basic
+  allowTelegramTap   Boolean   @default(false) @map("allow_telegram_tap") /// @sensitivity Basic
+  requireStepUpMfa   Boolean   @default(false) @map("require_step_up_mfa") /// @sensitivity Basic
+  conditionsJson     Json?     @map("conditions_json") /// @sensitivity Basic
+  priority           Int       @default(100) @map("priority") /// @sensitivity Basic
+  validFrom          DateTime  @default(now()) @map("valid_from") @db.Timestamptz(6) /// @sensitivity Basic
+  validTo            DateTime? @map("valid_to") @db.Timestamptz(6) /// @sensitivity Basic
+  version            Int       @default(1) @map("version") /// @sensitivity Basic
+
+  @@index([tenantId, actionKey, priority])
+  @@map("approval_policies")
+}
+
+/// Op Table 37: ApprovalStage — Sequential or parallel quorum stages + SLA auto-escalation (D18)
+model ApprovalStage {
+  stageId         String    @id @default(dbgenerated("uuid_generate_v4()")) @map("stage_id") @db.Uuid /// @sensitivity Basic
+  tenantId        String    @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  policyId        String    @map("policy_id") @db.Uuid /// @sensitivity Basic
+  stageOrder      Int       @map("stage_order") /// @sensitivity Basic
+  mode            StageMode @default(SEQ) @map("mode") /// @sensitivity Basic
+  quorum          Int       @default(1) @map("quorum") /// @sensitivity Basic
+  approverType    String    @map("approver_type") @db.VarChar(32) /// @sensitivity Basic
+  approverRef     String    @map("approver_ref") @db.VarChar(128) /// @sensitivity Basic
+  slaHours        Int       @default(24) @map("sla_hours") /// @sensitivity Basic
+  escalateToRef   String?   @map("escalate_to_ref") @db.VarChar(128) /// @sensitivity Basic
+  allowInlineEdit Boolean   @default(false) @map("allow_inline_edit") /// @sensitivity Basic
+
+  @@index([tenantId, policyId, stageOrder])
+  @@map("approval_stages")
+}
+
+/// Op Table 38: ApprovalDelegation — Explicit & leave-triggered delegation (respects Four-Eyes SoD)
+model ApprovalDelegation {
+  delegationId String   @id @default(dbgenerated("uuid_generate_v4()")) @map("delegation_id") @db.Uuid /// @sensitivity Basic
+  tenantId     String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  fromUserId   String   @map("from_user_id") @db.Uuid /// @sensitivity Personal
+  toUserId     String   @map("to_user_id") @db.Uuid /// @sensitivity Personal
+  actionKeys   String[] @default([]) @map("action_keys") /// @sensitivity Basic
+  validFrom    DateTime @map("valid_from") @db.Timestamptz(6) /// @sensitivity Basic
+  validTo      DateTime @map("valid_to") @db.Timestamptz(6) /// @sensitivity Basic
+  isActive     Boolean  @default(true) @map("is_active") /// @sensitivity Basic
+
+  @@index([tenantId, fromUserId, isActive])
+  @@map("approval_delegations")
+}
+
+/// Op Table 39: ApprovalActionLog — Immutable per-stage decision log linked to WORM audit
+model ApprovalActionLog {
+  actionLogId   String           @id @default(dbgenerated("uuid_generate_v4()")) @map("action_log_id") @db.Uuid /// @sensitivity Basic
+  tenantId      String           @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  workflowId    String           @map("workflow_id") @db.Uuid /// @sensitivity Basic
+  stageOrder    Int              @map("stage_order") /// @sensitivity Basic
+  actorUserId   String           @map("actor_user_id") @db.Uuid /// @sensitivity Personal
+  onBehalfOfId  String?          @map("on_behalf_of_id") @db.Uuid /// @sensitivity Personal
+  decision      ApprovalDecision @map("decision") /// @sensitivity Basic
+  channel       String           @default("WEB") @map("channel") @db.VarChar(16) /// @sensitivity Basic
+  comment       String?          @map("comment") @db.Text /// @sensitivity Personal
+  wormAuditId   String?          @map("worm_audit_id") @db.Uuid /// @sensitivity Basic
+  decidedAt     DateTime         @default(now()) @map("decided_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, workflowId, stageOrder])
+  @@map("approval_action_logs")
+}
+
+// ===========================================================================
+// Phase-3 Multi-Device Number Ranges, Credential Vault & Selective Sync (Op40..Op47 — D21–D26)
+// All tenant-scoped with FORCE RLS + GiST exclusions in 0002_multidevice_ranges_and_sync/migration.sql
+// ===========================================================================
+
+/// Op Table 40: DeviceNumberRange — Independent per-branch (or device/tenant) integer enrollId ranges (D21)
+model DeviceNumberRange {
+  rangeId       String              @id @default(dbgenerated("uuid_generate_v4()")) @map("range_id") @db.Uuid /// @sensitivity Basic
+  tenantId      String              @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  scope         EnrollRangeScope    @default(BRANCH) @map("scope") /// @sensitivity Basic
+  branchId      String?             @map("branch_id") @db.Uuid /// @sensitivity Basic
+  deviceId      String?             @map("device_id") @db.Uuid /// @sensitivity Basic
+  label         String              @map("label") @db.VarChar(128) /// @sensitivity Basic
+  minId         Int                 @map("min_id") /// @sensitivity Basic
+  maxId         Int                 @map("max_id") /// @sensitivity Basic
+  nextCandidate Int                 @map("next_candidate") /// @sensitivity Basic
+  recyclePolicy EnrollRecyclePolicy @default(NEVER) @map("recycle_policy") /// @sensitivity Basic
+  cooldownDays  Int?                @map("cooldown_days") /// @sensitivity Basic
+  status        String              @default("ACTIVE") @map("status") @db.VarChar(32) /// @sensitivity Basic
+  createdAt     DateTime            @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, scope, branchId])
+  @@map("device_number_ranges")
+}
+
+/// Op Table 41: EnrollIdLedger — Permanent tombstone ledger preventing enrollId recycling poisoning (D23)
+model EnrollIdLedger {
+  ledgerId      String           @id @default(dbgenerated("uuid_generate_v4()")) @map("ledger_id") @db.Uuid /// @sensitivity Basic
+  tenantId      String           @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  namespace     String           @map("namespace") @db.VarChar(64) /// @sensitivity Basic
+  enrollId      Int              @map("enroll_id") /// @sensitivity Personal
+  employeeId    String?          @map("employee_id") @db.Uuid /// @sensitivity Personal
+  kind          EnrollLedgerKind @default(ASSIGNED) @map("kind") /// @sensitivity Basic
+  heldFrom      DateTime         @default(now()) @map("held_from") @db.Timestamptz(6) /// @sensitivity Basic
+  heldTo        DateTime?        @map("held_to") @db.Timestamptz(6) /// @sensitivity Basic
+  reusableAfter DateTime?        @map("reusable_after") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, namespace, enrollId])
+  @@map("enroll_id_ledger")
+}
+
+/// Op Table 42: EmployeeBiometricCredential — Encrypted master credential vault (D24)
+model EmployeeBiometricCredential {
+  credentialId   String                  @id @default(dbgenerated("uuid_generate_v4()")) @map("credential_id") @db.Uuid /// @sensitivity Basic
+  tenantId       String                  @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  employeeId     String                  @map("employee_id") @db.Uuid /// @sensitivity Basic
+  credentialType BiometricCredentialType @map("credential_type") /// @sensitivity Sensitive
+  backupNum      Int                     @map("backup_num") /// @sensitivity Basic
+  secretEnc      Bytes?                  @map("secret_enc") /// @sensitivity Sensitive
+  objectKey      String?                 @map("object_key") @db.VarChar(512) /// @sensitivity Sensitive
+  contentSha256  String                  @map("content_sha256") @db.Char(64) /// @sensitivity Basic
+  cardHmac       String?                 @map("card_hmac") @db.Char(64) /// @sensitivity Sensitive
+  vendorFormat   String?                 @map("vendor_format") @db.VarChar(64) /// @sensitivity Basic
+  sourceDeviceId String?                 @map("source_device_id") @db.Uuid /// @sensitivity Basic
+  consentAt      DateTime?               @map("consent_at") @db.Timestamptz(6) /// @sensitivity Personal
+  revokedAt      DateTime?               @map("revoked_at") @db.Timestamptz(6) /// @sensitivity Basic
+  createdAt      DateTime                @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, employeeId, backupNum])
+  @@map("employee_biometric_credentials")
+}
+
+/// Op Table 43: DeviceSyncGroup — Named selective device sync groups (D25)
+model DeviceSyncGroup {
+  groupId         String         @id @default(dbgenerated("uuid_generate_v4()")) @map("group_id") @db.Uuid /// @sensitivity Basic
+  tenantId        String         @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  name            String         @map("name") @db.VarChar(128) /// @sensitivity Basic
+  defaultSyncMode DeviceSyncMode @default(MANUAL_ON_DEMAND) @map("default_sync_mode") /// @sensitivity Basic
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@unique([tenantId, name])
+  @@map("device_sync_groups")
+}
+
+/// Op Table 44: DeviceSyncGroupDevice — Devices belonging to a sync group
+model DeviceSyncGroupDevice {
+  id       String @id @default(dbgenerated("uuid_generate_v4()")) @map("id") @db.Uuid /// @sensitivity Basic
+  tenantId String @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  groupId  String @map("group_id") @db.Uuid /// @sensitivity Basic
+  deviceId String @map("device_id") @db.Uuid /// @sensitivity Basic
+
+  @@unique([tenantId, groupId, deviceId])
+  @@map("device_sync_group_devices")
+}
+
+/// Op Table 45: DeviceSyncRule — INCLUDE / EXCLUDE targeting rules (EXCLUDE always wins — D25/D26)
+model DeviceSyncRule {
+  ruleId     String         @id @default(dbgenerated("uuid_generate_v4()")) @map("rule_id") @db.Uuid /// @sensitivity Basic
+  tenantId   String         @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  groupId    String?        @map("group_id") @db.Uuid /// @sensitivity Basic
+  deviceId   String?        @map("device_id") @db.Uuid /// @sensitivity Basic
+  scopeType  String         @map("scope_type") @db.VarChar(32) /// @sensitivity Basic
+  scopeRefId String         @map("scope_ref_id") @db.VarChar(128) /// @sensitivity Basic
+  effect     SyncRuleEffect @default(INCLUDE) @map("effect") /// @sensitivity Basic
+  validFrom  DateTime       @default(now()) @map("valid_from") @db.Timestamptz(6) /// @sensitivity Basic
+  validTo    DateTime?      @map("valid_to") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, deviceId, effect])
+  @@map("device_sync_rules")
+}
+
+/// Op Table 46: DeviceSyncJob — Dry-Run SyncPlanDiff + planHash confirm lock + approval link (D25)
+model DeviceSyncJob {
+  jobId              String        @id @default(dbgenerated("uuid_generate_v4()")) @map("job_id") @db.Uuid /// @sensitivity Basic
+  tenantId           String        @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  planJson           Json          @map("plan_json") /// @sensitivity Personal
+  planHash           String        @map("plan_hash") @db.Char(64) /// @sensitivity Basic
+  status             SyncJobStatus @default(DRAFT_PLAN) @map("status") /// @sensitivity Basic
+  approvalInstanceId String?       @map("approval_instance_id") @db.Uuid /// @sensitivity Basic
+  createdByUserId    String        @map("created_by_user_id") @db.Uuid /// @sensitivity Personal
+  createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  @@index([tenantId, status])
+  @@map("device_sync_jobs")
+}
+
+/// Op Table 47: DeviceUserInventory — Latest `getuserlist` snapshot per device for collision checks (D22/D25)
+model DeviceUserInventory {
+  inventoryId String   @id @default(dbgenerated("uuid_generate_v4()")) @map("inventory_id") @db.Uuid /// @sensitivity Basic
+  tenantId    String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  deviceId    String   @map("device_id") @db.Uuid /// @sensitivity Basic
+  enrollId    Int      @map("enroll_id") /// @sensitivity Personal
+  backupNums  Int[]    @default([]) @map("backup_nums") /// @sensitivity Basic
+  deviceName  String?  @map("device_name") @db.VarChar(128) /// @sensitivity Personal
+  seenAt      DateTime @default(now()) @map("seen_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  device BiometricDevice @relation(fields: [deviceId], references: [deviceId], onDelete: Restrict)
+
+  @@unique([tenantId, deviceId, enrollId])
+  @@map("device_user_inventory")
+}
