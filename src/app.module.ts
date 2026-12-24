@@ -9,6 +9,7 @@ import { IdempotencyInterceptor } from './common/interceptors/idempotency.interc
 import { CryptoModule } from './core/crypto/crypto.module';
 import { KnowledgePrepModule } from './core/knowledge-prep/knowledge-prep.module';
 import { PrismaModule } from './core/prisma/prisma.module';
+import { QueuesModule } from './core/queues/queues.module';
 import { RuleEngineModule } from './core/rule-engine/rule-engine.module';
 import { StorageModule } from './core/storage/storage.module';
 import { TypstModule } from './core/typst/typst.module';
@@ -34,6 +35,7 @@ import { RecruitmentModule } from './modules/recruitment/recruitment.module';
     CryptoModule,
     StorageModule,
     TypstModule,
+    QueuesModule,
     RuleEngineModule,
     KnowledgePrepModule,
     HealthModule,

@@ -23,10 +23,16 @@ export class TenantPrismaService
   async onModuleInit(): Promise<void> {
     // In dev/test/CLI (e.g. openapi:export, build), connections open lazily so
     // bootstrapping the Nest DI container does not require a live PostgreSQL instance.
-    if (
-      process.env.NODE_ENV === 'production' &&
-      process.env.SKIP_RLS_ROLE_CHECK !== 'true'
-    ) {
+    const isProdOrRailway =
+      process.env.NODE_ENV === 'production' ||
+      Boolean(process.env.RAILWAY_ENVIRONMENT?.trim());
+
+    if (isProdOrRailway) {
+      if (process.env.SKIP_RLS_ROLE_CHECK === 'true') {
+        throw new Error(
+          'FATAL RLS GUARD: SKIP_RLS_ROLE_CHECK=true is strictly forbidden when NODE_ENV=production or RAILWAY_ENVIRONMENT is set.',
+        );
+      }
       await this.assertLeastPrivilegeRole();
     }
   }

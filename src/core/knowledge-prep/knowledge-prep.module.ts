@@ -30,6 +30,7 @@ export class KnowledgePrepModule implements OnModuleInit {
   ) {}
 
   onModuleInit(): void {
+    this.knowledgePrep.registerDryRunHook(this.repository);
     this.knowledgePrep.registerFreezeHook(this.repository);
     this.knowledgePrep.registerWormHook(this.repository);
   }

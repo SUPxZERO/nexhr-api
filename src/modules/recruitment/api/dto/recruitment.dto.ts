@@ -3,6 +3,8 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 export type AtsStageDto =
   | 'APPLIED'
   | 'SCREENING'
+  | 'SCREENED'
+  | 'SHORTLISTED'
   | 'INTERVIEW'
   | 'OFFER'
   | 'HIRED'
@@ -24,6 +26,17 @@ export class RecencyMultipliersDto {
   older!: number;
 }
 
+export class NestedRubricWeightsDto {
+  @ApiPropertyOptional({ example: 0.45 })
+  det?: number;
+
+  @ApiPropertyOptional({ example: 0.3 })
+  bm25?: number;
+
+  @ApiPropertyOptional({ example: 0.25 })
+  sem?: number;
+}
+
 export class RubricWeightsDto {
   @ApiProperty({ example: 0.45 })
   detWeight!: number;
@@ -33,6 +46,12 @@ export class RubricWeightsDto {
 
   @ApiProperty({ example: 0.25 })
   semanticWeight!: number;
+
+  @ApiPropertyOptional({
+    type: NestedRubricWeightsDto,
+    description: 'Alternative nested weight format supported by normalizeRubricConfig',
+  })
+  weights?: NestedRubricWeightsDto;
 
   @ApiPropertyOptional({ type: [String], example: ['NSSF', 'Cambodia Labor Law'] })
   knockoutSkills?: string[];
@@ -195,13 +214,33 @@ export class BlindScreenPreviewDto {
 
 export class StageTransitionDto {
   @ApiPropertyOptional({
-    enum: ['APPLIED', 'SCREENING', 'INTERVIEW', 'OFFER', 'HIRED', 'REJECTED', 'WITHDRAWN'],
+    enum: [
+      'APPLIED',
+      'SCREENING',
+      'SCREENED',
+      'SHORTLISTED',
+      'INTERVIEW',
+      'OFFER',
+      'HIRED',
+      'REJECTED',
+      'WITHDRAWN',
+    ],
     description: 'Optional optimistic-concurrency check against persisted current stage',
   })
   fromStage?: AtsStageDto;
 
   @ApiProperty({
-    enum: ['APPLIED', 'SCREENING', 'INTERVIEW', 'OFFER', 'HIRED', 'REJECTED', 'WITHDRAWN'],
+    enum: [
+      'APPLIED',
+      'SCREENING',
+      'SCREENED',
+      'SHORTLISTED',
+      'INTERVIEW',
+      'OFFER',
+      'HIRED',
+      'REJECTED',
+      'WITHDRAWN',
+    ],
   })
   toStage!: AtsStageDto;
 
@@ -210,7 +249,10 @@ export class StageTransitionDto {
 }
 
 export class SemanticSearchDto {
-  @ApiProperty({ type: [Number], description: '384-dim offline INT8 MiniLM query embedding' })
+  @ApiProperty({
+    type: [Number],
+    description: '384-dim bilingual query embedding (deterministic hash or pluggable ONNX model)',
+  })
   queryEmbedding!: number[];
 
   @ApiPropertyOptional({ example: 10, minimum: 1, maximum: 100 })
@@ -220,4 +262,413 @@ export class SemanticSearchDto {
 export class ChannelAnalyticsQueryDto {
   @ApiPropertyOptional({ format: 'uuid', description: 'Optional job requisition filter' })
   jobId?: string;
+}
+
+export class ProblemDetailsErrorDto {
+  @ApiPropertyOptional({ example: 'fileName' })
+  field?: string;
+
+  @ApiPropertyOptional({ example: 'VALIDATION_ERROR' })
+  code?: string;
+
+  @ApiProperty({ example: 'fileName is required when uploading fileBase64 JSON.' })
+  message!: string;
+}
+
+export class ProblemDetailsDto {
+  @ApiProperty({ example: 'https://docs.nexhr.io/problems/http-403' })
+  type!: string;
+
+  @ApiProperty({ example: 'FORBIDDEN' })
+  title!: string;
+
+  @ApiProperty({ example: 403 })
+  status!: number;
+
+  @ApiProperty({ example: 'Access denied for recruitment:pii:unmask.' })
+  detail!: string;
+
+  @ApiProperty({ example: '/api/v1/recruitment/jobs/1111/candidates?blindMode=false' })
+  instance!: string;
+
+  @ApiPropertyOptional({ type: [ProblemDetailsErrorDto] })
+  errors?: ProblemDetailsErrorDto[];
+}
+
+export class JobWithRubricResponseDto {
+  @ApiProperty({ format: 'uuid' })
+  jobId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  tenantId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  departmentId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  snapshotId!: string;
+
+  @ApiProperty({ example: 'HR & Payroll Officer' })
+  jobTitle!: string;
+
+  @ApiProperty({ type: [String] })
+  requiredSkills!: string[];
+
+  @ApiProperty({ type: RubricWeightsDto })
+  rubricWeights!: RubricWeightsDto;
+
+  @ApiProperty({ example: 1 })
+  headcount!: number;
+
+  @ApiProperty({ enum: ['DRAFT', 'OPEN', 'CLOSED'] })
+  status!: JobStatusDto;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  createdAt!: Date;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  updatedAt!: Date;
+}
+
+export class CandidateShortlistItemResponseDto {
+  @ApiProperty({ format: 'uuid' })
+  applicationId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  jobId!: string;
+
+  @ApiProperty({ example: 'ANON-1234ABCD' })
+  anonymizedCode!: string;
+
+  @ApiProperty({ example: true })
+  blindMode!: boolean;
+
+  @ApiProperty({ type: Object, nullable: true, description: 'Null when blindMode=true (BR-22)' })
+  candidate!: Record<string, unknown> | null;
+
+  @ApiProperty({ example: 'TELEGRAM' })
+  sourceChannel!: string;
+
+  @ApiProperty({ example: 'SCREENING' })
+  stage!: string;
+
+  @ApiProperty({ example: 'tenants/jl/recruitment/job/uuid-cv.pdf' })
+  cvObjectKey!: string;
+
+  @ApiProperty({ type: Number, nullable: true })
+  detScore!: number | null;
+
+  @ApiProperty({ type: Number, nullable: true })
+  bm25Score!: number | null;
+
+  @ApiProperty({ type: Number, nullable: true })
+  semanticScore!: number | null;
+
+  @ApiProperty({ type: Number, nullable: true })
+  compositeScore!: number | null;
+
+  @ApiProperty({ type: Number, nullable: true })
+  totalScore!: number | null;
+
+  @ApiProperty({ enum: ['A', 'B', 'C', 'D'], nullable: true })
+  rankTier!: 'A' | 'B' | 'C' | 'D' | null;
+
+  @ApiProperty({ enum: ['A', 'B', 'C', 'D'], nullable: true })
+  tier!: 'A' | 'B' | 'C' | 'D' | null;
+
+  @ApiProperty({ example: true })
+  knockoutPassed!: boolean;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  createdAt!: Date;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  updatedAt!: Date;
+}
+
+export class SavedCandidateResponseDto {
+  @ApiProperty({ format: 'uuid' })
+  applicationId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  tenantId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  jobId!: string;
+
+  @ApiProperty({ example: 'DIRECT' })
+  sourceChannel!: string;
+
+  @ApiProperty({ example: 'tenants/jl/recruitment/job/uuid-cv.pdf' })
+  cvObjectKey!: string;
+
+  @ApiProperty({ type: Number, nullable: true })
+  detScore!: number | null;
+
+  @ApiProperty({ type: Number, nullable: true })
+  bm25Score!: number | null;
+
+  @ApiProperty({ type: Number, nullable: true })
+  semanticScore!: number | null;
+
+  @ApiProperty({ type: Number, nullable: true })
+  compositeScore!: number | null;
+
+  @ApiProperty({ enum: ['A', 'B', 'C', 'D'], nullable: true })
+  rankTier!: 'A' | 'B' | 'C' | 'D' | null;
+
+  @ApiProperty({ example: 'SCREENING' })
+  stage!: string;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  createdAt!: Date;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  updatedAt!: Date;
+}
+
+export class ParsedCvSectionsDto {
+  @ApiProperty()
+  SUMMARY!: string;
+
+  @ApiProperty()
+  EXPERIENCE!: string;
+
+  @ApiProperty()
+  EDUCATION!: string;
+
+  @ApiProperty()
+  SKILLS!: string;
+
+  @ApiProperty()
+  LANGUAGES!: string;
+
+  @ApiProperty()
+  CONTACT!: string;
+
+  @ApiProperty()
+  OTHER!: string;
+}
+
+export class ParsedCvDocumentResponseDto {
+  @ApiProperty()
+  fileName!: string;
+
+  @ApiProperty({
+    enum: [
+      'application/pdf',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'text/plain',
+      'text/markdown',
+      'UNKNOWN',
+    ],
+  })
+  mimeType!: string;
+
+  @ApiProperty()
+  magicByteValid!: boolean;
+
+  @ApiProperty()
+  pageCount!: number;
+
+  @ApiProperty()
+  charsPerPage!: number;
+
+  @ApiProperty()
+  usedOcr!: boolean;
+
+  @ApiProperty({ type: [String] })
+  ocrLanguages!: string[];
+
+  @ApiProperty()
+  rawText!: string;
+
+  @ApiProperty({ type: ParsedCvSectionsDto })
+  sections!: ParsedCvSectionsDto;
+
+  @ApiProperty({ enum: ['LOCAL_ZERO_COST'] })
+  engine!: 'LOCAL_ZERO_COST';
+
+  @ApiProperty({ example: 0 })
+  marginalCostUsd!: 0;
+
+  @ApiProperty()
+  processingMs!: number;
+}
+
+export class RedactedCountsDto {
+  @ApiProperty()
+  emails!: number;
+
+  @ApiProperty()
+  phones!: number;
+
+  @ApiProperty()
+  nationalIds!: number;
+
+  @ApiProperty()
+  names!: number;
+
+  @ApiProperty()
+  honorifics!: number;
+
+  @ApiProperty()
+  ageHints!: number;
+}
+
+export class BlindScreenResultResponseDto {
+  @ApiProperty()
+  scrubbedText!: string;
+
+  @ApiProperty({ type: RedactedCountsDto })
+  redactedCounts!: RedactedCountsDto;
+
+  @ApiProperty({ enum: ['BR-22'] })
+  policyTag!: 'BR-22';
+}
+
+export class HybridScoreBreakdownDto {
+  @ApiProperty()
+  detScore!: number;
+
+  @ApiProperty()
+  bm25Score!: number;
+
+  @ApiProperty()
+  semanticScore!: number;
+
+  @ApiProperty()
+  compositeScore!: number;
+
+  @ApiProperty()
+  recencyMultiplier!: number;
+
+  @ApiProperty()
+  educationScore!: number;
+}
+
+export class SkillMatchResultDto {
+  @ApiProperty({ type: [String] })
+  matchedSkills!: string[];
+
+  @ApiProperty()
+  matchCount!: number;
+
+  @ApiProperty()
+  coverageRatio!: number;
+}
+
+export class HybridEvaluationResultResponseDto {
+  @ApiProperty({ type: HybridScoreBreakdownDto })
+  scores!: HybridScoreBreakdownDto;
+
+  @ApiProperty({ enum: ['A', 'B', 'C', 'D'] })
+  rankTier!: 'A' | 'B' | 'C' | 'D';
+
+  @ApiProperty()
+  knockoutPassed!: boolean;
+
+  @ApiProperty({ type: [String] })
+  missingKnockoutSkills!: string[];
+
+  @ApiProperty({ type: SkillMatchResultDto })
+  skillMatch!: SkillMatchResultDto;
+
+  @ApiProperty({ type: [Number] })
+  cvEmbedding!: number[];
+
+  @ApiProperty({ type: [String] })
+  explainLines!: string[];
+
+  @ApiProperty({ example: 0 })
+  externalApiCalls!: 0;
+
+  @ApiProperty({ example: 0 })
+  marginalCostUsd!: 0;
+
+  @ApiProperty()
+  processingMs!: number;
+}
+
+export class EvaluateCandidateOutcomeResponseDto {
+  @ApiProperty({ type: SavedCandidateResponseDto })
+  candidate!: SavedCandidateResponseDto;
+
+  @ApiProperty({ type: ParsedCvDocumentResponseDto })
+  parsedCv!: ParsedCvDocumentResponseDto;
+
+  @ApiProperty({ type: BlindScreenResultResponseDto })
+  blindScreen!: BlindScreenResultResponseDto;
+
+  @ApiProperty({ type: HybridEvaluationResultResponseDto })
+  evaluation!: HybridEvaluationResultResponseDto;
+
+  @ApiProperty({ example: 1 })
+  traceSeq!: number;
+}
+
+export class PersistedStageTransitionResponseDto {
+  @ApiProperty({ format: 'uuid' })
+  applicationId!: string;
+
+  @ApiProperty()
+  allowed!: boolean;
+
+  @ApiProperty()
+  fromStage!: AtsStageDto;
+
+  @ApiProperty()
+  toStage!: AtsStageDto;
+
+  @ApiProperty()
+  reason!: string;
+
+  @ApiProperty()
+  persisted!: boolean;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  updatedAt!: Date;
+}
+
+export class SemanticCandidateMatchResponseDto {
+  @ApiProperty({ format: 'uuid' })
+  applicationId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  jobId!: string;
+
+  @ApiProperty()
+  sourceChannel!: string;
+
+  @ApiProperty()
+  stage!: string;
+
+  @ApiProperty({ enum: ['A', 'B', 'C', 'D'], nullable: true })
+  rankTier!: 'A' | 'B' | 'C' | 'D' | null;
+
+  @ApiProperty({ type: Number, nullable: true })
+  compositeScore!: number | null;
+
+  @ApiProperty({ example: 0.87 })
+  cosineSimilarity!: number;
+}
+
+export class ChannelAnalyticsSummaryResponseDto {
+  @ApiProperty({ example: 'TELEGRAM' })
+  channel!: string;
+
+  @ApiProperty({ example: 12 })
+  totalApplications!: number;
+
+  @ApiProperty({ example: 5 })
+  interviewedCount!: number;
+
+  @ApiProperty({ example: 2 })
+  hiredCount!: number;
+
+  @ApiProperty({ example: 3 })
+  rejectedCount!: number;
+
+  @ApiProperty({ example: 16.67 })
+  conversionRatePct!: number;
 }

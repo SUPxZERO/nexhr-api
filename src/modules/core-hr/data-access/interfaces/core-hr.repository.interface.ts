@@ -72,6 +72,9 @@ export interface BranchRecord {
   isPilot: boolean;
   radiusMeters: number;
   deviceIps: string[];
+  latitude: number | null;
+  longitude: number | null;
+  geofencePolygon: Record<string, unknown> | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -82,6 +85,9 @@ export interface CreateBranchInput {
   isPilot?: boolean;
   radiusMeters?: number;
   deviceIps?: string[];
+  latitude?: number | null;
+  longitude?: number | null;
+  geofencePolygon?: Record<string, unknown> | null;
 }
 
 export interface UpdateBranchInput {
@@ -89,6 +95,9 @@ export interface UpdateBranchInput {
   isPilot?: boolean;
   radiusMeters?: number;
   deviceIps?: string[];
+  latitude?: number | null;
+  longitude?: number | null;
+  geofencePolygon?: Record<string, unknown> | null;
 }
 
 export interface UpsertBranchInput {
@@ -98,6 +107,9 @@ export interface UpsertBranchInput {
   isPilot?: boolean;
   radiusMeters?: number;
   deviceIps?: string[];
+  latitude?: number | null;
+  longitude?: number | null;
+  geofencePolygon?: Record<string, unknown> | null;
 }
 
 export interface DepartmentRecord {
@@ -162,6 +174,8 @@ export interface EmployeeRecord {
 export interface ListEmployeesQuery {
   branchId?: string;
   departmentId?: string;
+  employeeId?: string;
+  userId?: string;
   status?: string;
   search?: string;
 }
@@ -295,6 +309,18 @@ export interface SaveOpeningBalancesInput {
   priorFdcGrossWagesTotal?: number;
 }
 
+export interface ImportOpeningBalancesAtomicResult {
+  total: number;
+  succeeded: number;
+  failed: number;
+  auditId: string;
+  results: Array<{
+    employeeId: string;
+    ok: boolean;
+    error?: string;
+  }>;
+}
+
 export interface OffboardingBundleInput {
   tenantId: string;
   employeeId: string;
@@ -365,9 +391,15 @@ export interface ICoreHrRepository {
   ): Promise<EmployeeRecord>;
   upsertEmployee(input: UpsertEmployeeInput): Promise<EmployeeRecord>;
 
+  hasActiveTenantMembership(tenantId: string, userId: string): Promise<boolean>;
+
   findContractsWithPriorTenure(
     tenantId: string,
     employeeId: string,
+  ): Promise<ContractWithPriorTenureRecord[]>;
+  listContractsByEmployeeIds(
+    tenantId: string,
+    employeeIds: string[],
   ): Promise<ContractWithPriorTenureRecord[]>;
   findContractById(
     tenantId: string,
@@ -385,6 +417,11 @@ export interface ICoreHrRepository {
   ): Promise<ContractWithPriorTenureRecord>;
 
   saveOpeningBalances(input: SaveOpeningBalancesInput): Promise<EmployeeRecord>;
+  importOpeningBalancesAtomic(
+    tenantId: string,
+    items: SaveOpeningBalancesInput[],
+    actorUserId: string,
+  ): Promise<ImportOpeningBalancesAtomicResult>;
   executeOffboardingBundle(
     input: OffboardingBundleInput,
   ): Promise<OffboardingBundleResult>;

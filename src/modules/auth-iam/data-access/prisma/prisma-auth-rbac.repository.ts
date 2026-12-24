@@ -3,6 +3,7 @@ import { Injectable } from '@nestjs/common';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import type {
   ActiveUserRoleRecord,
+  ActorEmployeeContext,
   BreakGlassLeaseInput,
   BreakGlassLeaseRecord,
   CreateUserSessionInput,
@@ -68,6 +69,7 @@ interface PrismaSchedulerLeaseRow {
   jobKey: string;
   holderId: string;
   leasedUntil: Date;
+  payloadJson?: unknown;
   updatedAt: Date;
 }
 
@@ -169,6 +171,35 @@ interface AuthRbacTxClient {
       };
     }): Promise<unknown>;
   };
+  employee: {
+    findFirst(args: {
+      where: {
+        tenantId: string;
+        userId: string;
+      };
+      select: {
+        employeeId: true;
+        branchId: true;
+        departmentId: true;
+      };
+    }): Promise<{
+      employeeId: string;
+      branchId: string;
+      departmentId: string;
+    } | null>;
+  };
+  telegramOutbox: {
+    create(args: {
+      data: {
+        tenantId: string;
+        chatId: string;
+        messageType: string;
+        payloadJson: Record<string, unknown>;
+        dedupeKey: string;
+        status: 'PENDING';
+      };
+    }): Promise<unknown>;
+  };
   schedulerLease: {
     findMany(args: {
       where: { jobKey: { startsWith: string } };
@@ -183,10 +214,12 @@ interface AuthRbacTxClient {
         jobKey: string;
         holderId: string;
         leasedUntil: Date;
+        payloadJson?: Record<string, unknown> | null;
       };
       update: {
         holderId: string;
         leasedUntil: Date;
+        payloadJson?: Record<string, unknown> | null;
       };
     }): Promise<PrismaSchedulerLeaseRow>;
     deleteMany(args: {
@@ -480,6 +513,20 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     return row ? this.parseBreakGlassRow(row) : null;
   }
 
+  async findActiveBreakGlassLeasesForUser(
+    tenantId: string,
+    userId: string,
+    at: Date = new Date(),
+  ): Promise<BreakGlassLeaseRecord[]> {
+    const leases = await this.listBreakGlassLeases(tenantId);
+    return leases.filter(
+      (lease) =>
+        lease.status === 'APPROVED' &&
+        lease.requesterUserId === userId &&
+        lease.expiresAt.getTime() > at.getTime(),
+    );
+  }
+
   async createBreakGlassLease(
     input: BreakGlassLeaseInput,
   ): Promise<BreakGlassLeaseRecord> {
@@ -497,24 +544,23 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
       status: input.status,
       createdAt: createdAt.toISOString(),
     };
-    const holderId = JSON.stringify(payload).slice(0, 128);
 
-    // Note: scheduler_leases.holder_id is VARCHAR(128), so store compact JSON metadata
-    // in wormAuditLog and use jobKey/holderId/leasedUntil for lease coordination.
+    const holderId = (
+      input.approverUserId ?? `PENDING:${input.requesterUserId}`
+    ).slice(0, 128);
+
     await this.tenantPrisma.schedulerLease.upsert({
       where: { jobKey },
       create: {
         jobKey,
-        holderId:
-          input.approverUserId ??
-          `PENDING:${input.requesterUserId}`.slice(0, 128),
+        holderId,
         leasedUntil: input.expiresAt,
+        payloadJson: payload as unknown as object,
       },
       update: {
-        holderId:
-          input.approverUserId ??
-          `PENDING:${input.requesterUserId}`.slice(0, 128),
+        holderId,
         leasedUntil: input.expiresAt,
+        payloadJson: payload as unknown as object,
       },
     });
 
@@ -531,7 +577,6 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
       details: {
         ...payload,
         expiresAt: input.expiresAt.toISOString(),
-        compactHolder: holderId.slice(0, 64),
       },
     });
 
@@ -557,6 +602,17 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     const existing = await this.findBreakGlassLeaseById(tenantId, leaseId);
     const jobKey = `break-glass:${tenantId}:${leaseId}`;
     const expiresAt = existing?.expiresAt ?? new Date(Date.now() + 60 * 60_000);
+    const updatedPayload: StoredBreakGlassPayload = {
+      leaseId,
+      tenantId,
+      requesterUserId: existing?.requesterUserId ?? '',
+      approverUserId,
+      reason: existing?.reason ?? '',
+      ttlMinutes: existing?.ttlMinutes ?? 60,
+      grantedScopes: existing?.grantedScopes ?? [],
+      status: 'APPROVED',
+      createdAt: (existing?.createdAt ?? new Date()).toISOString(),
+    };
 
     await this.tenantPrisma.schedulerLease.upsert({
       where: { jobKey },
@@ -564,10 +620,12 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
         jobKey,
         holderId: approverUserId.slice(0, 128),
         leasedUntil: expiresAt,
+        payloadJson: updatedPayload as unknown as object,
       },
       update: {
         holderId: approverUserId.slice(0, 128),
         leasedUntil: expiresAt,
+        payloadJson: updatedPayload as unknown as object,
       },
     });
 
@@ -582,6 +640,7 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
         leaseId,
         approverUserId,
         requesterUserId: existing?.requesterUserId ?? null,
+        grantedScopes: existing?.grantedScopes ?? [],
         expiresAt: expiresAt.toISOString(),
       },
     });
@@ -742,6 +801,60 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     });
   }
 
+  async atomicRevokeSessionForRefresh(sessionId: string): Promise<boolean> {
+    const rows = await this.tenantPrisma.$queryRaw<Array<{ session_id: string }>>`
+      UPDATE user_sessions
+      SET revoked_at = NOW()
+      WHERE session_id = ${sessionId}::uuid
+        AND revoked_at IS NULL
+      RETURNING session_id
+    `;
+    return rows.length > 0;
+  }
+
+  async findActorEmployeeContext(
+    tenantId: string,
+    userId: string,
+  ): Promise<ActorEmployeeContext | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as AuthRbacTxClient;
+      const emp = await tx.employee.findFirst({
+        where: { tenantId, userId },
+        select: {
+          employeeId: true,
+          branchId: true,
+          departmentId: true,
+        },
+      });
+      return emp ?? null;
+    }, tenantId);
+  }
+
+  async enqueueTelegramOtp(input: {
+    tenantId: string;
+    chatId: string;
+    otp: string;
+    dedupeKey: string;
+    expiresInSeconds: number;
+  }): Promise<void> {
+    await this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as AuthRbacTxClient;
+      await tx.telegramOutbox.create({
+        data: {
+          tenantId: input.tenantId,
+          chatId: input.chatId,
+          messageType: 'PASSWORD_RESET_OTP',
+          payloadJson: {
+            otp: input.otp,
+            expiresInSeconds: input.expiresInSeconds,
+          },
+          dedupeKey: input.dedupeKey.slice(0, 128),
+          status: 'PENDING',
+        },
+      });
+    }, input.tenantId);
+  }
+
   async revokeSessionFamily(
     userId: string,
     _familyId?: string,
@@ -775,17 +888,26 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
 
   async consumeEphemeralEntry(key: string): Promise<string | null> {
     const jobKey = key.slice(0, 128);
-    const row = await this.tenantPrisma.schedulerLease.findUnique({
-      where: { jobKey },
-    });
+    // Atomic single-use consume via DELETE ... RETURNING
+    const rows = await this.tenantPrisma.$queryRaw<
+      Array<{ holder_id: string; leased_until: Date }>
+    >`
+      DELETE FROM scheduler_leases
+      WHERE job_key = ${jobKey}
+      RETURNING holder_id, leased_until
+    `;
+    const row = rows[0];
     if (!row) {
       return null;
     }
-    await this.tenantPrisma.schedulerLease.deleteMany({ where: { jobKey } });
-    if (row.leasedUntil.getTime() <= Date.now()) {
+    const leasedUntil =
+      row.leased_until instanceof Date
+        ? row.leased_until
+        : new Date(row.leased_until);
+    if (leasedUntil.getTime() <= Date.now()) {
       return null;
     }
-    return row.holderId;
+    return row.holder_id;
   }
 
   private mapRoleGrant(row: PrismaRoleGrantRow): RoleGrantRecord {
@@ -816,6 +938,36 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     const tenantId = parts[1];
     const leaseId = parts.slice(2).join(':');
     const isPending = row.holderId.startsWith('PENDING:');
+
+    const payload =
+      row.payloadJson &&
+      typeof row.payloadJson === 'object' &&
+      !Array.isArray(row.payloadJson)
+        ? (row.payloadJson as Partial<StoredBreakGlassPayload>)
+        : null;
+
+    if (payload && typeof payload.requesterUserId === 'string') {
+      return {
+        leaseId: payload.leaseId ?? leaseId,
+        tenantId: payload.tenantId ?? tenantId,
+        requesterUserId: payload.requesterUserId,
+        approverUserId:
+          payload.approverUserId ?? (isPending ? null : row.holderId),
+        reason: payload.reason ?? '',
+        ttlMinutes:
+          typeof payload.ttlMinutes === 'number' ? payload.ttlMinutes : 60,
+        grantedScopes: Array.isArray(payload.grantedScopes)
+          ? payload.grantedScopes.filter((s): s is string => typeof s === 'string')
+          : [],
+        status:
+          payload.status === 'APPROVED' || !isPending
+            ? 'APPROVED'
+            : 'PENDING_APPROVAL',
+        expiresAt: row.leasedUntil,
+        createdAt: payload.createdAt ? new Date(payload.createdAt) : row.updatedAt,
+      };
+    }
+
     return {
       leaseId,
       tenantId,

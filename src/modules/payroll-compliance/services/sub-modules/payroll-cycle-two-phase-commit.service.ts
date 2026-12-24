@@ -1,4 +1,9 @@
-import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+} from '@nestjs/common';
 import Decimal from 'decimal.js';
 import { PAYROLL_VARIANCE_FLAG_RATIO } from '../constants/cambodian-statutory.constants';
 import type { PreviousCycleTotals } from '../../data-access/interfaces/payroll.repository.interface';
@@ -14,8 +19,8 @@ export type PayrollLifecycleStatus =
 
 const ALLOWED_TRANSITIONS: Record<PayrollLifecycleStatus, PayrollLifecycleStatus[]> = {
   DRAFT: ['CALCULATED', 'VOIDED'],
-  CALCULATED: ['RECONCILED', 'DRAFT', 'VOIDED'],
-  RECONCILED: ['APPROVED', 'CALCULATED', 'VOIDED'],
+  CALCULATED: ['RECONCILED', 'APPROVED', 'LOCKED', 'DRAFT', 'VOIDED'],
+  RECONCILED: ['APPROVED', 'LOCKED', 'CALCULATED', 'VOIDED'],
   APPROVED: ['LOCKED', 'VOIDED'],
   LOCKED: ['PAID'],
   PAID: [],
@@ -41,7 +46,7 @@ export class PayrollCycleTwoPhaseCommitService {
   assertValidTransition(from: PayrollLifecycleStatus, to: PayrollLifecycleStatus): void {
     const allowed = ALLOWED_TRANSITIONS[from] ?? [];
     if (!allowed.includes(to)) {
-      throw new BadRequestException(
+      throw new ConflictException(
         `Invalid payroll cycle transition from ${from} to ${to}`,
       );
     }

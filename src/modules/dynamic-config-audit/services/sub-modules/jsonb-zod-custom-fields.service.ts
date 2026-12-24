@@ -4,10 +4,13 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import safeRegex from 'safe-regex2';
 import { z, type ZodTypeAny } from 'zod';
 import {
   DYNAMIC_CONFIG_REPOSITORY,
+  type CustomFieldDataType,
   type CustomFieldDefinitionRecord,
+  type CustomFieldValidationRules,
   type IDynamicConfigRepository,
   type SaveCustomFieldDefinitionInput,
   type SensitivityTier,
@@ -21,6 +24,20 @@ const VALID_SENSITIVITY_TIERS: ReadonlySet<SensitivityTier> = new Set([
 ]);
 
 const MAX_REGEX_PATTERN_LENGTH = 200;
+const MAX_COMPILED_CACHE_ENTRIES = 500;
+
+export interface CustomFieldValidationDefinitionInput {
+  fieldDefId: string;
+  entityType: string;
+  fieldKey: string;
+  labelEn: string;
+  labelKh: string;
+  dataType: CustomFieldDataType;
+  validationJson: CustomFieldValidationRules | null;
+  sensitivity: SensitivityTier;
+  version: number;
+  createdAt: Date;
+}
 
 export interface CustomFieldValidationResult {
   valid: boolean;
@@ -28,21 +45,18 @@ export interface CustomFieldValidationResult {
   errors?: Array<{ path: string; message: string }>;
 }
 
-/**
- * Validates that a user-supplied regex pattern is bounded in length,
- * syntactically valid, and free of nested quantifiers / backreferences
- * that can trigger catastrophic backtracking (ReDoS).
- */
-export function assertSafeRegexPattern(pattern: string): RegExp {
-  if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
-    throw new BadRequestException(
-      `Regex pattern exceeds maximum allowed length of ${MAX_REGEX_PATTERN_LENGTH} characters.`,
-    );
-  }
+interface CachedFieldSchema {
+  signature: string;
+  schema: ZodTypeAny;
+}
 
+/**
+ * Checks for backreferences and repeated alternation groups (e.g. `(a|aa)+$`)
+ * that some star-height analyzers do not reject on their own.
+ */
+function hasBackrefOrQuantifiedAlternation(pattern: string): string | null {
   let inCharClass = false;
-  let prevWasQuantifier = false;
-  const groupStack: boolean[] = [];
+  const groupHasAltStack: boolean[] = [];
 
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i];
@@ -50,11 +64,8 @@ export function assertSafeRegexPattern(pattern: string): RegExp {
     if (ch === '\\') {
       const next = pattern[i + 1];
       if (!inCharClass && next && /[1-9]/.test(next)) {
-        throw new BadRequestException(
-          'Regex backreferences are not allowed due to ReDoS risk.',
-        );
+        return 'Regex backreferences are not allowed due to ReDoS risk.';
       }
-      prevWasQuantifier = false;
       i += 1;
       continue;
     }
@@ -68,84 +79,80 @@ export function assertSafeRegexPattern(pattern: string): RegExp {
 
     if (ch === '[') {
       inCharClass = true;
-      prevWasQuantifier = false;
       continue;
     }
 
     if (ch === '(') {
-      groupStack.push(false);
-      prevWasQuantifier = false;
+      groupHasAltStack.push(false);
+      continue;
+    }
+
+    if (ch === '|' && groupHasAltStack.length > 0) {
+      groupHasAltStack[groupHasAltStack.length - 1] = true;
       continue;
     }
 
     if (ch === ')') {
-      const groupHasQuantifier = groupStack.pop() ?? false;
+      const hasAlt = groupHasAltStack.pop() ?? false;
       const next = pattern[i + 1];
-      const followedByQuantifier =
-        next === '+' || next === '*' || next === '{';
-
-      if (groupHasQuantifier && followedByQuantifier) {
-        throw new BadRequestException(
-          'Regex pattern contains nested quantifiers and is rejected to prevent ReDoS.',
-        );
+      if (hasAlt && (next === '+' || next === '*' || next === '{')) {
+        return 'Regex pattern contains a quantified alternation group and is rejected to prevent ReDoS.';
       }
-
-      if (groupHasQuantifier && groupStack.length > 0) {
-        groupStack[groupStack.length - 1] = true;
-      }
-      prevWasQuantifier = false;
-      continue;
     }
-
-    const isQuantifier = ch === '+' || ch === '*' || ch === '{';
-    if (isQuantifier) {
-      if (prevWasQuantifier) {
-        throw new BadRequestException(
-          'Regex pattern contains consecutive quantifiers and is rejected to prevent ReDoS.',
-        );
-      }
-      if (groupStack.length > 0) {
-        groupStack[groupStack.length - 1] = true;
-      }
-      prevWasQuantifier = true;
-      if (ch === '{') {
-        const closeIdx = pattern.indexOf('}', i + 1);
-        if (closeIdx !== -1) {
-          i = closeIdx;
-        }
-      }
-      continue;
-    }
-
-    if (ch === '?') {
-      // Allow lazy modifier like +?, *?, {m,n}? without treating it as consecutive
-      prevWasQuantifier = false;
-      continue;
-    }
-
-    prevWasQuantifier = false;
   }
 
+  return null;
+}
+
+/**
+ * Validates that a user-supplied regex pattern is bounded in length,
+ * syntactically valid, and free of ReDoS backtracking risk via `safe-regex2`.
+ */
+export function assertSafeRegexPattern(pattern: string): RegExp {
+  if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
+    throw new BadRequestException(
+      `Regex pattern exceeds maximum allowed length of ${MAX_REGEX_PATTERN_LENGTH} characters.`,
+    );
+  }
+
+  let compiled: RegExp;
   try {
-    return new RegExp(pattern);
+    compiled = new RegExp(pattern);
   } catch (err) {
     throw new BadRequestException(
       `Invalid regex pattern: ${err instanceof Error ? err.message : 'syntax error'}.`,
     );
   }
+
+  const extraRisk = hasBackrefOrQuantifiedAlternation(pattern);
+  if (extraRisk) {
+    throw new BadRequestException(extraRisk);
+  }
+
+  if (!safeRegex(pattern)) {
+    throw new BadRequestException(
+      'Regex pattern is unsafe and rejected to prevent catastrophic backtracking (ReDoS).',
+    );
+  }
+
+  return compiled;
 }
 
 @Injectable()
 export class JsonbZodCustomFieldsService {
-  private readonly compiledSchemaCache = new Map<
-    string,
-    z.ZodObject<Record<string, ZodTypeAny>>
-  >();
+  /**
+   * Bounded LRU cache strictly scoped as `${tenantId}:${fieldKey}` (max 500 entries).
+   */
+  private readonly compiledFieldCache = new Map<string, CachedFieldSchema>();
 
   constructor(
     @Inject(DYNAMIC_CONFIG_REPOSITORY)
     private readonly repository: IDynamicConfigRepository,
   ) {}
+
+  getCompiledCacheSize(): number {
+    return this.compiledFieldCache.size;
+  }
 
   listCustomFields(
     tenantId: string,
@@ -183,7 +190,7 @@ export class JsonbZodCustomFieldsService {
     }
 
     const saved = await this.repository.saveCustomFieldDefinition(input);
-    this.invalidateCache(input.tenantId, input.entityType);
+    this.invalidateFieldCache(input.tenantId, input.fieldKey);
     return saved;
   }
 
@@ -227,39 +234,47 @@ export class JsonbZodCustomFieldsService {
     }
 
     const updated = await this.repository.updateCustomFieldDefinition(input);
-    this.invalidateCache(existing.tenantId, existing.entityType);
+    this.invalidateFieldCache(existing.tenantId, existing.fieldKey);
     return updated;
   }
 
   compileSchema(
-    definitions: CustomFieldDefinitionRecord[],
-    cacheKey?: string,
+    tenantId: string,
+    definitions: CustomFieldValidationDefinitionInput[],
   ): z.ZodObject<Record<string, ZodTypeAny>> {
-    if (cacheKey) {
-      const cached = this.compiledSchemaCache.get(cacheKey);
-      if (cached) {
-        return cached;
-      }
+    if (!tenantId?.trim()) {
+      throw new BadRequestException('Active tenant context is required.');
     }
 
     const shape: Record<string, ZodTypeAny> = {};
     for (const def of definitions) {
-      shape[def.fieldKey] = this.buildFieldSchema(def);
+      const cacheKey = `${tenantId}:${def.fieldKey}`;
+      const signature = JSON.stringify({
+        dataType: def.dataType,
+        version: def.version,
+        validationJson: def.validationJson ?? null,
+      });
+
+      const cached = this.getCachedSchema(cacheKey, signature);
+      if (cached) {
+        shape[def.fieldKey] = cached;
+        continue;
+      }
+
+      const fieldSchema = this.buildFieldSchema(def);
+      this.setCachedSchema(cacheKey, signature, fieldSchema);
+      shape[def.fieldKey] = fieldSchema;
     }
 
-    const schema = z.object(shape).strict();
-    if (cacheKey) {
-      this.compiledSchemaCache.set(cacheKey, schema);
-    }
-    return schema;
+    return z.object(shape).strict();
   }
 
   validatePayload(
-    definitions: CustomFieldDefinitionRecord[],
+    tenantId: string,
+    definitions: CustomFieldValidationDefinitionInput[],
     payload: Record<string, unknown>,
-    cacheKey?: string,
   ): CustomFieldValidationResult {
-    const schema = this.compileSchema(definitions, cacheKey);
+    const schema = this.compileSchema(tenantId, definitions);
     const result = schema.safeParse(payload);
     if (result.success) {
       return { valid: true, data: result.data };
@@ -274,16 +289,53 @@ export class JsonbZodCustomFieldsService {
     };
   }
 
-  invalidateCache(tenantId: string, entityType: string): void {
-    const prefix = `${tenantId}:${entityType}:`;
-    for (const key of this.compiledSchemaCache.keys()) {
+  invalidateFieldCache(tenantId: string, fieldKey: string): void {
+    this.compiledFieldCache.delete(`${tenantId}:${fieldKey}`);
+  }
+
+  invalidateCache(tenantId: string): void {
+    const prefix = `${tenantId}:`;
+    for (const key of this.compiledFieldCache.keys()) {
       if (key.startsWith(prefix)) {
-        this.compiledSchemaCache.delete(key);
+        this.compiledFieldCache.delete(key);
       }
     }
   }
 
-  private buildFieldSchema(def: CustomFieldDefinitionRecord): ZodTypeAny {
+  private getCachedSchema(key: string, signature: string): ZodTypeAny | null {
+    const entry = this.compiledFieldCache.get(key);
+    if (!entry || entry.signature !== signature) {
+      if (entry) {
+        this.compiledFieldCache.delete(key);
+      }
+      return null;
+    }
+
+    // Refresh LRU recency order
+    this.compiledFieldCache.delete(key);
+    this.compiledFieldCache.set(key, entry);
+    return entry.schema;
+  }
+
+  private setCachedSchema(
+    key: string,
+    signature: string,
+    schema: ZodTypeAny,
+  ): void {
+    if (this.compiledFieldCache.has(key)) {
+      this.compiledFieldCache.delete(key);
+    } else if (this.compiledFieldCache.size >= MAX_COMPILED_CACHE_ENTRIES) {
+      const oldestKey = this.compiledFieldCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.compiledFieldCache.delete(oldestKey);
+      }
+    }
+    this.compiledFieldCache.set(key, { signature, schema });
+  }
+
+  private buildFieldSchema(
+    def: CustomFieldValidationDefinitionInput,
+  ): ZodTypeAny {
     const rules = def.validationJson ?? {};
     let fieldSchema: ZodTypeAny;
 

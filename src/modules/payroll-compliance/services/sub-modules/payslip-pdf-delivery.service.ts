@@ -5,6 +5,12 @@ import {
   type PayslipRenderResult,
 } from '../../../../core/typst/typst-payslip.service';
 import { R2StorageService } from '../../../../core/storage/r2-storage.service';
+import {
+  PAYSLIP_QUEUE_DISPATCHER,
+  type PayslipQueueDispatcherPort,
+} from '../../../../core/queues/queues.tokens';
+
+export { PAYSLIP_QUEUE_DISPATCHER };
 
 export interface PayslipRenderJob {
   queue: 'payroll-pdf-generate';
@@ -17,13 +23,10 @@ export interface PayslipRenderJob {
   renderer: 'TYPST';
   fonts: readonly ['Battambang', 'Noto Sans Khmer'];
   status: 'QUEUED' | 'DISPATCHED';
+  [key: string]: unknown;
 }
 
-export interface PayslipQueueDispatcher {
-  addBulk(jobs: PayslipRenderJob[]): Promise<void>;
-}
-
-export const PAYSLIP_QUEUE_DISPATCHER = Symbol('PAYSLIP_QUEUE_DISPATCHER');
+export type PayslipQueueDispatcher = PayslipQueueDispatcherPort;
 
 /**
  * Payslip PDF Delivery sub-module.

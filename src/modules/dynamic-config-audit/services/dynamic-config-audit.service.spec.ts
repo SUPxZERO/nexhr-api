@@ -1,6 +1,10 @@
 import { BadRequestException } from '@nestjs/common';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KnowledgePrepService } from '../../../core/knowledge-prep/knowledge-prep.service';
+import {
+  appendWormAuditSchema,
+  validateCustomFieldPayloadSchema,
+} from '../api/dto/dynamic-config-audit.dto';
 import type {
   ApprovalWorkflowInstanceRecord,
   CustomFieldDefinitionRecord,
@@ -46,6 +50,7 @@ function createMockRepository(): Record<
     saveSnapshotAndDiff: vi.fn(),
     listWormAuditLogs: vi.fn(),
     listAllWormAuditLogsForVerify: vi.fn(),
+    verifyWormAuditChainDb: vi.fn(),
     appendWormAuditEntry: vi.fn(),
     executeReadOnlyReportQuery: vi.fn(),
   };
@@ -198,17 +203,27 @@ describe('DynamicConfigAuditService', () => {
     );
   });
 
-  describe('ReDoS protection in custom field regex validation', () => {
-    it.each(['(a+)+', '(a*)*', '(\\w+)+', '([a-z]+)+', '(a+)*', '(a{1,5})+'])(
-      'rejects nested quantifier pattern %s',
+  describe('ReDoS protection and tenant-scoped LRU cache in custom fields', () => {
+    it.each([
+      '(a|aa)+$',
+      '(a+)+',
+      '(a*)*',
+      '(\\w+)+',
+      '([a-z]+)+',
+      '(a+)*',
+      '(a{1,5})+',
+    ])(
+      'rejects unsafe ReDoS pattern %s',
       (pattern) => {
         expect(() => assertSafeRegexPattern(pattern)).toThrow(
           BadRequestException,
         );
         expect(() =>
-          service.validateCustomFieldPayload([makeFieldDef(pattern)], {
-            badge_code: 'aaaaaaaaaa!',
-          }),
+          service.validateCustomFieldPayload(
+            TENANT_ID,
+            [makeFieldDef(pattern)],
+            { badge_code: 'aaaaaaaaaa!' },
+          ),
         ).toThrow(BadRequestException);
       },
     );
@@ -231,11 +246,88 @@ describe('DynamicConfigAuditService', () => {
 
     it('accepts safe bounded regex patterns and validates payloads', () => {
       const result = service.validateCustomFieldPayload(
+        TENANT_ID,
         [makeFieldDef('^[A-Z]{2,4}-\\d{3}$')],
         { badge_code: 'HR-042' },
       );
       expect(result.valid).toBe(true);
       expect(result.data).toEqual({ badge_code: 'HR-042' });
+    });
+
+    it('isolates compiled field cache per tenant and caps LRU at 500 entries', () => {
+      const customFields = new JsonbZodCustomFieldsService(
+        repo as unknown as IDynamicConfigRepository,
+      );
+      const otherTenantId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+      const resA = customFields.validatePayload(
+        TENANT_ID,
+        [makeFieldDef('^[A-Z]+$')],
+        { badge_code: 'ABC' },
+      );
+      const resB = customFields.validatePayload(
+        otherTenantId,
+        [makeFieldDef('^\\d+$')],
+        { badge_code: '123' },
+      );
+      expect(resA.valid).toBe(true);
+      expect(resB.valid).toBe(true);
+      expect(customFields.getCompiledCacheSize()).toBe(2);
+
+      // Re-validate tenant A to ensure tenant B did not poison tenant A's cache
+      expect(
+        customFields.validatePayload(
+          TENANT_ID,
+          [makeFieldDef('^[A-Z]+$')],
+          { badge_code: '123' },
+        ).valid,
+      ).toBe(false);
+
+      // Populate 550 distinct entries and verify strict LRU bound at 500
+      for (let i = 0; i < 550; i += 1) {
+        const def: CustomFieldDefinitionRecord = {
+          ...makeFieldDef('^[a-z]+$'),
+          fieldKey: `field_${i}`,
+        };
+        customFields.validatePayload(TENANT_ID, [def], {
+          [`field_${i}`]: 'ok',
+        });
+      }
+      expect(customFields.getCompiledCacheSize()).toBe(500);
+    });
+
+    it('strips tenantId and cacheKey from validateCustomFieldPayloadSchema', () => {
+      const parsed = validateCustomFieldPayloadSchema.parse({
+        definitions: [
+          {
+            fieldDefId: '88888888-8888-4888-8888-888888888888',
+            tenantId: TENANT_ID,
+            entityType: 'employee',
+            fieldKey: 'badge_code',
+            labelEn: 'Badge Code',
+            labelKh: 'កូដកាត',
+            dataType: 'STRING',
+            validationJson: { required: true },
+            sensitivity: 'Basic',
+            version: 1,
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+        payload: { badge_code: 'HR-001' },
+        cacheKey: 'poisoned-key',
+      });
+      expect('cacheKey' in parsed).toBe(false);
+      expect('tenantId' in parsed.definitions[0]).toBe(false);
+    });
+
+    it('strips actorKind from appendWormAuditSchema', () => {
+      const parsed = appendWormAuditSchema.parse({
+        actorKind: 'SYSTEM',
+        action: 'MANUAL_NOTE',
+        entityType: 'config',
+        beforeAfterJson: { ok: true },
+      });
+      expect('actorKind' in parsed).toBe(false);
     });
 
     it('rejects registration with an unsafe regex before persisting', async () => {
@@ -546,44 +638,75 @@ describe('DynamicConfigAuditService', () => {
       };
     }
 
-    it('returns valid: true for an intact chain from genesis to head', async () => {
-      const h1 = '1'.repeat(64);
-      const h2 = '2'.repeat(64);
-      repo.listAllWormAuditLogsForVerify.mockResolvedValue([
-        makeAuditRow('1', 'audit-1', GENESIS, h1),
-        makeAuditRow('2', 'audit-2', h1, h2),
-      ]);
+    it('delegates verifyTenantWormChain to verify_worm_audit_chain DB function', async () => {
+      repo.verifyWormAuditChainDb.mockResolvedValue({
+        isValid: true,
+        totalRows: 2,
+        brokenAuditId: null,
+        reason:
+          'WORM SHA-256 chain intact (tenant_seq + prev_hash + recomputed row_hash verified)',
+      });
 
       const result = await service.verifyTenantWormChain(TENANT_ID);
 
+      expect(repo.verifyWormAuditChainDb).toHaveBeenCalledWith(TENANT_ID);
       expect(result).toEqual({
         valid: true,
         entryCount: 2,
-        headHash: h2,
+        headHash: null,
         brokenAtId: null,
+        reason:
+          'WORM SHA-256 chain intact (tenant_seq + prev_hash + recomputed row_hash verified)',
       });
     });
 
-    it('detects tampered chain links and returns brokenAtId', async () => {
-      const h1 = '1'.repeat(64);
-      const h2 = '2'.repeat(64);
-      repo.listAllWormAuditLogsForVerify.mockResolvedValue([
-        makeAuditRow('1', 'audit-1', GENESIS, h1),
-        makeAuditRow('2', 'audit-2', 'f'.repeat(64), h2),
-      ]);
+    it('returns genesis headHash when DB verification reports empty chain', async () => {
+      repo.verifyWormAuditChainDb.mockResolvedValue({
+        isValid: true,
+        totalRows: 0,
+        brokenAuditId: null,
+        reason:
+          'WORM SHA-256 chain intact (tenant_seq + prev_hash + recomputed row_hash verified)',
+      });
+
+      const result = await service.verifyTenantWormChain(TENANT_ID);
+
+      expect(result.valid).toBe(true);
+      expect(result.entryCount).toBe(0);
+      expect(result.headHash).toBe(GENESIS);
+    });
+
+    it('surfaces row_hash tamper detected by PostgreSQL verify_worm_audit_chain', async () => {
+      repo.verifyWormAuditChainDb.mockResolvedValue({
+        isValid: false,
+        totalRows: 2,
+        brokenAuditId: 'audit-2',
+        reason: 'row_hash tamper detected at audit_id=audit-2',
+      });
 
       const result = await service.verifyTenantWormChain(TENANT_ID);
 
       expect(result.valid).toBe(false);
       expect(result.brokenAtId).toBe('audit-2');
+      expect(result.reason).toContain('row_hash tamper detected');
     });
 
-    it('detects tampered genesis entry when tenantSeq is 1', async () => {
-      repo.listAllWormAuditLogsForVerify.mockResolvedValue([
-        makeAuditRow('1', 'audit-1', 'e'.repeat(64), '1'.repeat(64)),
+    it('detects tampered chain links in verifyChainLinks utility', () => {
+      const h1 = '1'.repeat(64);
+      const h2 = '2'.repeat(64);
+      const result = service.verifyWormChainLinks([
+        makeAuditRow('1', 'audit-1', GENESIS, h1),
+        makeAuditRow('2', 'audit-2', 'f'.repeat(64), h2),
       ]);
 
-      const result = await service.verifyTenantWormChain(TENANT_ID);
+      expect(result.valid).toBe(false);
+      expect(result.brokenAtId).toBe('audit-2');
+    });
+
+    it('detects tampered genesis entry when tenantSeq is 1', () => {
+      const result = service.verifyWormChainLinks([
+        makeAuditRow('1', 'audit-1', 'e'.repeat(64), '1'.repeat(64)),
+      ]);
 
       expect(result.valid).toBe(false);
       expect(result.brokenAtId).toBe('audit-1');
@@ -616,7 +739,27 @@ describe('DynamicConfigAuditService', () => {
       );
     });
 
-    it('rejects disallowed selectFields, filters, and orderBy fields', async () => {
+    it('keeps auditId allowlisted on worm_audit_logs reports', async () => {
+      repo.executeReadOnlyReportQuery.mockResolvedValue({
+        entity: 'worm_audit_logs',
+        rows: [{ auditId: 'a1', action: 'CONFIG_UPDATE' }],
+        limit: 10,
+        offset: 0,
+        returnedCount: 1,
+      });
+
+      const result = await service.runReadOnlyReportQuery({
+        tenantId: TENANT_ID,
+        entity: 'worm_audit_logs',
+        selectFields: ['auditId', 'action'],
+        limit: 10,
+        offset: 0,
+      });
+
+      expect(result.returnedCount).toBe(1);
+    });
+
+    it('rejects disallowed selectFields, filters, and orderBy fields with allowed fields list', async () => {
       await expect(
         service.runReadOnlyReportQuery({
           tenantId: TENANT_ID,
@@ -625,7 +768,7 @@ describe('DynamicConfigAuditService', () => {
           limit: 10,
           offset: 0,
         }),
-      ).rejects.toThrow(BadRequestException);
+      ).rejects.toThrow(/Allowed fields:.*employeeId.*fullNameEn/);
 
       await expect(
         service.runReadOnlyReportQuery({
@@ -636,7 +779,7 @@ describe('DynamicConfigAuditService', () => {
           limit: 10,
           offset: 0,
         }),
-      ).rejects.toThrow(BadRequestException);
+      ).rejects.toThrow(/Allowed fields:.*employeeId.*status/);
 
       await expect(
         service.runReadOnlyReportQuery({
@@ -647,7 +790,7 @@ describe('DynamicConfigAuditService', () => {
           limit: 10,
           offset: 0,
         }),
-      ).rejects.toThrow(BadRequestException);
+      ).rejects.toThrow(/Allowed fields:.*createdAt.*employeeId/);
     });
   });
 });

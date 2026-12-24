@@ -1,12 +1,17 @@
 import {
+  BadRequestException,
   ForbiddenException,
+  NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import type { IIntegrationsRepository } from '../data-access/interfaces/integrations.repository.interface';
-import { IntegrationsService } from './integrations.service';
+import {
+  IntegrationsService,
+  type NotificationsDispatchQueue,
+} from './integrations.service';
 import {
   BLOCKED_FACTORY_WIPE_COMMANDS,
   BiometricProtocolAdapterService,
@@ -54,6 +59,21 @@ function createMockRepository(): IIntegrationsRepository {
     })),
     listDeviceRawLogs: vi.fn().mockResolvedValue([]),
     listActiveEnrollmentsForEmployee: vi.fn().mockResolvedValue([]),
+    createDeviceEnrollment: vi.fn().mockImplementation(async (tenantId, input) => ({
+      enrollmentId: '99999999-9999-4999-8999-999999999999',
+      tenantId,
+      employeeId: input.employeeId,
+      deviceId: input.deviceId,
+      enrollId: input.enrollId,
+      syncState: 'PENDING_PUSH',
+      syncSource: input.syncSource ?? 'MANUAL',
+      lastPushedHash: null,
+      syncedAt: null,
+      graceDeleteAt: null,
+      version: 1,
+      validFrom: new Date(),
+      validTo: null,
+    })),
     getTelegramGroupConfig: vi.fn().mockResolvedValue(null),
     upsertTelegramGroupConfig: vi.fn().mockImplementation(async (input) => ({
       configId: '66666666-6666-4666-8666-666666666666',
@@ -87,7 +107,7 @@ function createMockRepository(): IIntegrationsRepository {
   };
 }
 
-function createHarness() {
+function createHarness(notificationsQueue?: NotificationsDispatchQueue) {
   const repository = createMockRepository();
   const biometricAdapter = new BiometricProtocolAdapterService();
   const telegramReporting = new TelegramBotReportingService();
@@ -104,6 +124,7 @@ function createHarness() {
     smsEmailWebhookAdapter,
     egressFirewall,
     fieldEncryption,
+    notificationsQueue,
   );
   return {
     service,
@@ -177,6 +198,13 @@ describe('IntegrationsService', () => {
       'https://192.168.1.1/router',
       'https://[::1]/local',
       'https://[::ffff:127.0.0.1]/mapped',
+      'https://[::ffff:8.8.8.8]/mapped-any',
+      'https://[64:ff9b::127.0.0.1]/nat64',
+      'https://[64:ff9b::8.8.8.8]/nat64-any',
+      'https://[fe80::1]/link-local',
+      'https://[febf::1]/link-local-high',
+      'https://[fc00::1]/ula',
+      'https://[fd12:3456::1]/ula-fd',
       'https://localhost/secret',
       'https://r2/bucket',
       'https://redis/0',
@@ -187,6 +215,52 @@ describe('IntegrationsService', () => {
       const { service } = createHarness();
       const result = service.validateWebhookTarget(url);
       expect(result.allowed).toBe(false);
+    });
+
+    it('blocks DNS rebinding resolving to reserved IPv4/IPv6 ranges (SEC-18)', async () => {
+      const { egressFirewall } = createHarness();
+
+      for (const badAddr of [
+        { address: '127.0.0.1', family: 4 },
+        { address: '10.0.0.1', family: 4 },
+        { address: '172.16.0.1', family: 4 },
+        { address: '192.168.1.1', family: 4 },
+        { address: '169.254.169.254', family: 4 },
+        { address: 'fe80::1', family: 6 },
+        { address: 'fc00::1', family: 6 },
+        { address: '::ffff:127.0.0.1', family: 6 },
+        { address: '64:ff9b::8.8.8.8', family: 6 },
+      ]) {
+        const res = await egressFirewall.validateOutboundUrlWithDns(
+          'https://rebind.example.com/hook',
+          async () => [badAddr],
+        );
+        expect(res.allowed).toBe(false);
+        await expect(
+          egressFirewall.assertSafeOutboundUrl(
+            'https://rebind.example.com/hook',
+            async () => [badAddr],
+          ),
+        ).rejects.toThrow(ForbiddenException);
+      }
+
+      const ok = await egressFirewall.assertSafeOutboundUrl(
+        'https://public.example.com/hook',
+        async () => [{ address: '93.184.216.34', family: 4 }],
+      );
+      expect(ok).toEqual({
+        allowed: true,
+        hostname: 'public.example.com',
+        resolvedAddresses: ['93.184.216.34'],
+      });
+
+      const failedDns = await egressFirewall.validateOutboundUrlWithDns(
+        'https://missing.example.com/hook',
+        async () => {
+          throw new Error('ENOTFOUND');
+        },
+      );
+      expect(failedDns.allowed).toBe(false);
     });
 
     it('allows valid public https URLs and builds an SSRF-safe agent', () => {
@@ -325,7 +399,7 @@ describe('IntegrationsService', () => {
       const result = await service.handleEmployeeOffboarded({
         tenantId: TENANT_ID,
         employeeId: EMPLOYEE_ID,
-        reason: 'RESIGNED',
+        departureReason: 'RESIGNED',
       });
 
       expect(result.queuedCommands).toBe(2);
@@ -338,9 +412,86 @@ describe('IntegrationsService', () => {
           expect.objectContaining({
             cmd: 'deleteuser',
             backupnum: 12,
+            backupNum: 12,
+            reason: 'RESIGNED',
+            departureReason: 'RESIGNED',
           }),
         );
       }
+    });
+  });
+
+  describe('Device enrollments & Telegram notifications-dispatch queue (C7)', () => {
+    it('creates an employee biometric device enrollment when device exists', async () => {
+      const { service, repository } = createHarness();
+      const enrollment = await service.createDeviceEnrollment(
+        TENANT_ID,
+        DEVICE_ID,
+        { employeeId: EMPLOYEE_ID, enrollId: 101 },
+      );
+
+      expect(enrollment.deviceId).toBe(DEVICE_ID);
+      expect(enrollment.employeeId).toBe(EMPLOYEE_ID);
+      expect(enrollment.enrollId).toBe(101);
+      expect(repository.createDeviceEnrollment).toHaveBeenCalledWith(
+        TENANT_ID,
+        expect.objectContaining({
+          deviceId: DEVICE_ID,
+          employeeId: EMPLOYEE_ID,
+          enrollId: 101,
+          syncSource: 'MANUAL',
+        }),
+      );
+    });
+
+    it('rejects invalid enrollId or unknown device on createDeviceEnrollment', async () => {
+      const { service, repository } = createHarness();
+      await expect(
+        service.createDeviceEnrollment(TENANT_ID, DEVICE_ID, {
+          employeeId: EMPLOYEE_ID,
+          enrollId: 0,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      vi.mocked(repository.findDeviceById).mockResolvedValueOnce(null);
+      await expect(
+        service.createDeviceEnrollment(TENANT_ID, DEVICE_ID, {
+          employeeId: EMPLOYEE_ID,
+          enrollId: 101,
+        }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('enqueues notifications-dispatch on queueTelegramTestMessage when queue is available', async () => {
+      const queueMock: NotificationsDispatchQueue = {
+        add: vi.fn().mockResolvedValue({ id: 'job-1' }),
+      };
+      const { service } = createHarness(queueMock);
+
+      const res = await service.queueTelegramTestMessage(
+        TENANT_ID,
+        'user-1',
+        '-1001234567890',
+        'hello test',
+      );
+
+      expect(res.dispatched).toBe(true);
+      expect(queueMock.add).toHaveBeenCalledWith('notifications-dispatch', {
+        tenantId: TENANT_ID,
+        outboxId: res.attemptId,
+        batchSize: 1,
+      });
+    });
+
+    it('returns dispatched=false gracefully when queue is absent', async () => {
+      const { service } = createHarness();
+      const res = await service.queueTelegramTestMessage(
+        TENANT_ID,
+        'user-1',
+        '-1001234567890',
+        'hello test',
+      );
+      expect(res.dispatched).toBe(false);
     });
   });
 });

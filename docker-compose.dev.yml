@@ -14,7 +14,7 @@ services:
     ports:
       - '5432:5432'
     volumes:
-      - nexhr_dev_pgdata:/var/lib/postgresql/data
+      - nexhr_dev_pgdata:/var/lib/postgresql/data/pgdata
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U nexhr -d nexhr_dev']
       interval: 5s

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   BadRequestException,
   ConflictException,
@@ -5,7 +6,10 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import type { FrozenRuleContext } from '../../../core/rule-engine/rule-engine.interfaces';
+import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
 import {
   ATTENDANCE_REPOSITORY,
   type AppendPunchInput,
@@ -15,12 +19,14 @@ import {
   type AttendancePunchRecord,
   type BranchGeofencePostgisQuery,
   type BranchGeofencePostgisResult,
+  type CreateHolidayCalendarInput,
   type CreateLeaveRequestInput,
   type CreateShiftScheduleTemplateInput,
   type DailyAttendanceSummaryRecord,
   type DailyScheduleListQuery,
   type DeductLeaveBalanceInput,
   type ExceptionListQuery,
+  type FsmStateKey,
   type HolidayCalendarRecord,
   type IAttendanceRepository,
   type LeaveBalanceDeductionResult,
@@ -38,6 +44,7 @@ import {
   type SavedDailyScheduleRecord,
   type ShiftScheduleTemplateRecord,
   type SummaryListQuery,
+  type UserEmployeeScopeRecord,
 } from '../data-access/interfaces/attendance.repository.interface';
 import {
   AttendanceModeRegistry,
@@ -59,7 +66,10 @@ import {
   type SplitShiftOtInput,
   type SplitShiftOtResult,
 } from './sub-modules/cross-midnight-split-ot.service';
-import { HolidayCalendarClashService } from './sub-modules/holiday-calendar-clash.service';
+import {
+  HolidayCalendarClashService,
+  type HolidayClashResolution,
+} from './sub-modules/holiday-calendar-clash.service';
 import { MultiPunchFsmIngestService } from './sub-modules/multi-punch-fsm-ingest.service';
 import {
   PolicyInheritanceScheduleService,
@@ -70,6 +80,31 @@ import {
   type LeaveEntitlementEstimate,
 } from './sub-modules/statutory-leave-gist.service';
 
+export interface IngestPunchCommand extends AppendPunchInput {
+  qrToken?: string | null;
+  mockLocationDetected?: boolean;
+  hasSelfie?: boolean;
+  serverReceivedAt?: Date;
+}
+
+export interface CreateHolidayCommand {
+  tenantId: string;
+  officialKhDate: Date;
+  holidayNameKh: string;
+  holidayNameEn: string;
+  calendarMode?: string;
+  year?: number;
+  isAnnualLeaveOverlap?: boolean;
+  isConsecutiveHoliday?: boolean;
+  hasRestDaySwap?: boolean;
+  isCustomTenantOverride?: boolean;
+  weekendRestDayIndexes?: number[];
+}
+
+export interface CreateHolidayResult extends HolidayCalendarRecord {
+  clashResolution: HolidayClashResolution;
+}
+
 export interface OfflinePunchSyncItem {
   employeeId: string;
   branchId: string;
@@ -79,6 +114,7 @@ export interface OfflinePunchSyncItem {
   shiftId?: string | null;
   dailySchedId?: string | null;
   deviceId?: string | null;
+  qrToken?: string | null;
   latitude?: number;
   longitude?: number;
   accuracyMeters?: number | null;
@@ -118,6 +154,8 @@ export class AttendanceLeaveService {
     private readonly splitOt: CrossMidnightSplitOtService,
     private readonly holidayClash: HolidayCalendarClashService,
     private readonly leaveGist: StatutoryLeaveGistService,
+    @Optional()
+    private readonly rulePipeline: RulePipelineRunner = new RulePipelineRunner(),
   ) {}
 
   getModuleStatus() {
@@ -170,18 +208,352 @@ export class AttendanceLeaveService {
     return this.attendanceRepo.listDailySchedules(query);
   }
 
-  upsertDailySchedule(
+  async upsertDailySchedule(
     input: SavedDailyScheduleInput,
   ): Promise<SavedDailyScheduleRecord> {
-    return this.policySchedule.materializeDailySchedule(input);
+    try {
+      return await this.policySchedule.materializeDailySchedule(input);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.startsWith('SCHEDULE_LOCKED:')) {
+        throw new ConflictException(
+          'Cannot modify a locked SavedDailySchedule snapshot.',
+        );
+      }
+      throw err;
+    }
+  }
+
+  resolveUserEmployeeScope(
+    tenantId: string,
+    userId: string,
+  ): Promise<UserEmployeeScopeRecord | null> {
+    return this.attendanceRepo.resolveUserEmployeeScope(tenantId, userId);
   }
 
   listPunches(query: PunchListQuery): Promise<AttendancePunchRecord[]> {
     return this.attendanceRepo.listPunches(query);
   }
 
-  ingestPunch(input: AppendPunchInput): Promise<AppendPunchResult> {
-    return this.fsmIngest.ingestPunch(input);
+  async ingestPunch(input: IngestPunchCommand): Promise<AppendPunchResult> {
+    const serverReceivedAt = input.serverReceivedAt ?? new Date();
+
+    // SEC-14 / C6: Enforce ±1 step TOTP QR validation on QR check-ins
+    if (input.source === 'QR') {
+      if (
+        !input.qrToken ||
+        !this.antiSpoofing.verifyQrToken(
+          input.tenantId,
+          input.branchId,
+          input.qrToken,
+          input.punchedAt,
+        )
+      ) {
+        throw new ForbiddenException('Invalid or expired QR check-in token.');
+      }
+    }
+
+    const latestPunch =
+      typeof this.attendanceRepo.findLatestPunch === 'function'
+        ? await this.attendanceRepo.findLatestPunch(
+            input.tenantId,
+            input.employeeId,
+          )
+        : null;
+
+    const dayPunches =
+      typeof this.attendanceRepo.findPunchesForDay === 'function'
+        ? await this.attendanceRepo.findPunchesForDay(
+            input.tenantId,
+            input.employeeId,
+            input.punchedAt,
+          )
+        : [];
+
+    let geoResult: BranchGeofencePostgisResult | null = null;
+    if (
+      typeof input.latitude === 'number' &&
+      typeof input.longitude === 'number' &&
+      typeof this.attendanceRepo.checkBranchGeofencePostgis === 'function'
+    ) {
+      geoResult = await this.attendanceRepo.checkBranchGeofencePostgis({
+        tenantId: input.tenantId,
+        branchId: input.branchId,
+        latitude: input.latitude,
+        longitude: input.longitude,
+      });
+    }
+
+    const frozenCtx: FrozenRuleContext = {
+      snapshotId: `att-${input.tenantId}`,
+      tenantId: input.tenantId,
+      moduleKey: 'attendance-leave',
+      frozenHash: createHash('sha256')
+        .update(`${input.tenantId}:${input.branchId}:${input.source}`)
+        .digest('hex'),
+      validFrom: serverReceivedAt,
+      validTo: null,
+      rulesPayload: {
+        source: input.source,
+        geofenceConfigured: geoResult ? geoResult.geofenceConfigured : true,
+      },
+    };
+
+    interface PunchPipelineFacts {
+      input: IngestPunchCommand;
+      latestPunch: AttendancePunchRecord | null;
+      dayPunches: AttendancePunchRecord[];
+      geoResult: BranchGeofencePostgisResult | null;
+      serverReceivedAt: Date;
+    }
+
+    interface PunchRuleOutcome {
+      code: string;
+      severity: number;
+      detail: string;
+    }
+
+    interface PunchPipelineExplain {
+      traceId: string;
+      anomalyCount: number;
+      topAnomaly: string | null;
+    }
+
+    const typedPipeline = this.rulePipeline as unknown as RulePipelineRunner<
+      PunchPipelineFacts,
+      PunchPipelineFacts,
+      PunchRuleOutcome,
+      PunchRuleOutcome[],
+      PunchPipelineExplain
+    >;
+
+    const pipelineResult = await typedPipeline.execute(
+      { input, latestPunch, dayPunches, geoResult, serverReceivedAt },
+      frozenCtx,
+      {
+        factNormalizer: {
+          normalize: (raw) => raw,
+        },
+        ruleEvaluator: {
+          evaluate: (facts) => {
+            const transition = this.fsmIngest.evaluateTransition(
+              facts.latestPunch?.fsmState ?? null,
+              facts.latestPunch?.punchedAt ?? null,
+              facts.input.punchedAt,
+              facts.serverReceivedAt,
+            );
+
+            const hasCoords =
+              typeof facts.input.latitude === 'number' &&
+              typeof facts.input.longitude === 'number';
+            const geofenceConfigured = facts.geoResult
+              ? facts.geoResult.geofenceConfigured
+              : !hasCoords
+                ? true
+                : false;
+
+            const antiSpoof = hasCoords
+              ? this.antiSpoofing.assessCheckIn({
+                  latitude: facts.input.latitude!,
+                  longitude: facts.input.longitude!,
+                  branchCenterLat: facts.input.latitude!,
+                  branchCenterLng: facts.input.longitude!,
+                  accuracyMeters: facts.input.accuracyMeters ?? null,
+                  mockLocationDetected: facts.input.mockLocationDetected,
+                  clockSkewSeconds: facts.input.clockSkewSeconds ?? 0,
+                  hasSelfie: facts.input.hasSelfie,
+                  geofenceConfigured,
+                  precomputedGeofenceValid: facts.geoResult
+                    ? facts.geoResult.withinGeofence
+                    : false,
+                  precomputedDistanceMeters: facts.geoResult?.distanceMeters ?? 0,
+                })
+              : {
+                  distanceMeters: 0,
+                  geofenceValid: facts.input.geofenceValid ?? true,
+                  riskScore:
+                    Math.abs(facts.input.clockSkewSeconds ?? 0) >
+                    ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
+                      ? 20
+                      : 0,
+                  requiresHumanReview: false,
+                  signals:
+                    Math.abs(facts.input.clockSkewSeconds ?? 0) >
+                    ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
+                      ? ['EXCESSIVE_CLOCK_SKEW']
+                      : [],
+                };
+
+            const anomalies: PunchRuleOutcome[] = [];
+            for (const sig of antiSpoof.signals) {
+              anomalies.push({
+                code: sig,
+                severity:
+                  sig === 'MOCK_LOCATION_FLAG' || sig === 'OUTSIDE_GEOFENCE'
+                    ? 90
+                    : sig === 'UNCONFIGURED_GEOFENCE'
+                      ? 60
+                      : 40,
+                detail: `Signal ${sig} detected during punch ingest.`,
+              });
+            }
+            if (transition.debounced) {
+              anomalies.push({
+                code: 'DEBOUNCED_DUPLICATE',
+                severity: 20,
+                detail: `Punch within ${ATTENDANCE_INGEST_DEFAULTS.DEBOUNCE_WINDOW_SECONDS}s debounce window.`,
+              });
+            }
+            if (transition.clockSkewFlagged) {
+              anomalies.push({
+                code: 'EXCESSIVE_CLOCK_SKEW',
+                severity: 55,
+                detail: `Clock skew exceeded ${ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS}s.`,
+              });
+            }
+            if (transition.requiresCheckoutAutoReg) {
+              anomalies.push({
+                code: 'MISSING_CHECKOUT_AUTO_REG',
+                severity: 70,
+                detail: `Previous check-in exceeded ${ATTENDANCE_INGEST_DEFAULTS.MISSING_CHECKOUT_AUTO_REG_HOURS}h.`,
+              });
+            }
+            if (antiSpoof.requiresHumanReview) {
+              anomalies.push({
+                code: 'ELEVATED_SPOOF_RISK',
+                severity: 85,
+                detail: `Composite anti-spoofing riskScore=${antiSpoof.riskScore}.`,
+              });
+            }
+
+            return anomalies;
+          },
+        },
+        filterStrategy: {
+          filter: (evaluated) => evaluated,
+        },
+        rankStrategy: {
+          rank: (filtered) => {
+            const sorted = [...filtered].sort((a, b) => b.severity - a.severity);
+            return sorted;
+          },
+        },
+        explainBuilder: {
+          build: (_facts, ranked, _ctx, trace) => ({
+            traceId: trace.traceId,
+            anomalyCount: ranked.length,
+            topAnomaly: ranked[0]?.code ?? null,
+          }),
+        },
+      },
+    );
+
+    // Compute canonical FSM/anti-spoof/mode values deterministically
+    const transition = this.fsmIngest.evaluateTransition(
+      latestPunch?.fsmState ?? null,
+      latestPunch?.punchedAt ?? null,
+      input.punchedAt,
+      serverReceivedAt,
+    );
+
+    const hasCoords =
+      typeof input.latitude === 'number' && typeof input.longitude === 'number';
+    const geofenceConfigured = geoResult
+      ? geoResult.geofenceConfigured
+      : !hasCoords
+        ? true
+        : false;
+    const antiSpoof = hasCoords
+      ? this.antiSpoofing.assessCheckIn({
+          latitude: input.latitude!,
+          longitude: input.longitude!,
+          branchCenterLat: input.latitude!,
+          branchCenterLng: input.longitude!,
+          accuracyMeters: input.accuracyMeters ?? null,
+          mockLocationDetected: input.mockLocationDetected,
+          clockSkewSeconds: input.clockSkewSeconds ?? 0,
+          hasSelfie: input.hasSelfie,
+          geofenceConfigured,
+          precomputedGeofenceValid: geoResult ? geoResult.withinGeofence : false,
+          precomputedDistanceMeters: geoResult?.distanceMeters ?? 0,
+        })
+      : {
+          distanceMeters: 0,
+          geofenceValid: input.geofenceValid ?? true,
+          riskScore:
+            Math.abs(input.clockSkewSeconds ?? 0) >
+            ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
+              ? 20
+              : 0,
+          requiresHumanReview: false,
+          signals: [] as string[],
+        };
+
+    const result = await this.fsmIngest.ingestPunch({
+      ...input,
+      fsmState: transition.nextState as FsmStateKey,
+      debounced: transition.debounced,
+      geofenceValid: geofenceConfigured ? antiSpoof.geofenceValid : false,
+      riskScore: antiSpoof.riskScore,
+    });
+
+    if (!result.deduplicated) {
+      const modeEval = this.modeRegistry.evaluate({
+        mode: 'FIXED_SHIFT',
+        workDate: input.punchedAt,
+        punches: [
+          ...dayPunches.map((p) => ({ punchedAt: p.punchedAt })),
+          { punchedAt: input.punchedAt },
+        ],
+      });
+
+      const anomalyCodes = Array.from(
+        new Set(pipelineResult.ranked.map((r) => r.code)),
+      );
+
+      if (typeof this.attendanceRepo.upsertDailyAttendanceSummary === 'function') {
+        await this.attendanceRepo.upsertDailyAttendanceSummary({
+          tenantId: input.tenantId,
+          employeeId: input.employeeId,
+          workDate: input.punchedAt,
+          attendanceMode: modeEval.mode,
+          scanCount: dayPunches.length + 1,
+          presentDayFraction: modeEval.presenceCreditDays.toFixed(2),
+          halfDayFlag: modeEval.presenceCreditDays === 0.5,
+          workedMinutes: modeEval.workedMinutes,
+          dayNormalMinutes: modeEval.workedMinutes,
+          night2205NormalMinutes: input.nightMinutes2205 ?? 0,
+          dayOtMinutes: input.overtimeMinutes ?? 0,
+          nightOt2205Minutes: 0,
+          anomaliesJson:
+            anomalyCodes.length > 0
+              ? { codes: anomalyCodes, traceId: pipelineResult.trace.traceId }
+              : null,
+        });
+      }
+
+      if (typeof this.attendanceRepo.createAttendanceException === 'function') {
+        const exceptionCodes = anomalyCodes.filter(
+          (code) => code !== 'DEBOUNCED_DUPLICATE',
+        );
+        for (const code of exceptionCodes) {
+          await this.attendanceRepo.createAttendanceException({
+            tenantId: input.tenantId,
+            employeeId: input.employeeId,
+            rawLogId: input.rawLogId ?? null,
+            workDate: input.punchedAt,
+            exceptionType: code,
+            detailsJson: {
+              punchId: result.punch.punchId,
+              riskScore: antiSpoof.riskScore,
+              traceId: pipelineResult.trace.traceId,
+            },
+          });
+        }
+      }
+    }
+
+    return result;
   }
 
   /**
@@ -212,48 +584,47 @@ export class AttendanceLeaveService {
         continue;
       }
 
-      let geofenceValid = true;
-      if (
-        typeof item.latitude === 'number' &&
-        typeof item.longitude === 'number'
-      ) {
-        const geo = await this.attendanceRepo.checkBranchGeofencePostgis({
+      try {
+        const ingested = await this.ingestPunch({
           tenantId,
+          employeeId: item.employeeId,
           branchId: item.branchId,
-          latitude: item.latitude,
-          longitude: item.longitude,
+          shiftId: item.shiftId ?? null,
+          dailySchedId: item.dailySchedId ?? null,
+          deviceId: item.deviceId ?? null,
+          punchedAt: item.punchedAt,
+          source: item.source,
+          qrToken: item.qrToken ?? null,
+          latitude: item.latitude ?? null,
+          longitude: item.longitude ?? null,
+          accuracyMeters: item.accuracyMeters ?? null,
+          clockSkewSeconds: item.clockSkewSeconds ?? 0,
+          clientRequestId: item.clientRequestId,
+          idempotencyKey: item.clientRequestId,
+          serverReceivedAt: now,
         });
-        geofenceValid = geo ? geo.withinGeofence : true;
+
+        if (ingested.deduplicated) {
+          deduplicatedCount += 1;
+        } else {
+          acceptedCount += 1;
+        }
+
+        results.push({
+          clientRequestId: item.clientRequestId,
+          accepted: true,
+          deduplicated: ingested.deduplicated,
+          punch: ingested.punch,
+        });
+      } catch (err) {
+        rejectedCount += 1;
+        results.push({
+          clientRequestId: item.clientRequestId,
+          accepted: false,
+          deduplicated: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
-
-      const ingested = await this.fsmIngest.ingestPunch({
-        tenantId,
-        employeeId: item.employeeId,
-        branchId: item.branchId,
-        shiftId: item.shiftId ?? null,
-        dailySchedId: item.dailySchedId ?? null,
-        deviceId: item.deviceId ?? null,
-        punchedAt: item.punchedAt,
-        source: item.source,
-        geofenceValid,
-        accuracyMeters: item.accuracyMeters ?? null,
-        clockSkewSeconds: item.clockSkewSeconds ?? 0,
-        clientRequestId: item.clientRequestId,
-        idempotencyKey: item.clientRequestId,
-      });
-
-      if (ingested.deduplicated) {
-        deduplicatedCount += 1;
-      } else {
-        acceptedCount += 1;
-      }
-
-      results.push({
-        clientRequestId: item.clientRequestId,
-        accepted: true,
-        deduplicated: ingested.deduplicated,
-        punch: ingested.punch,
-      });
     }
 
     return {
@@ -306,6 +677,42 @@ export class AttendanceLeaveService {
     return this.holidayClash.getTenantHolidayCalendar(tenantId, year);
   }
 
+  async createHoliday(
+    command: CreateHolidayCommand,
+  ): Promise<CreateHolidayResult> {
+    const clashResolution = this.holidayClash.resolveClash(
+      command.officialKhDate,
+      {
+        isAnnualLeaveOverlap: command.isAnnualLeaveOverlap,
+        isConsecutiveHoliday: command.isConsecutiveHoliday,
+        hasRestDaySwap: command.hasRestDaySwap,
+        isCustomTenantOverride: command.isCustomTenantOverride,
+        weekendRestDayIndexes: command.weekendRestDayIndexes,
+      },
+    );
+
+    const payload: CreateHolidayCalendarInput = {
+      tenantId: command.tenantId,
+      officialKhDate: command.officialKhDate,
+      observedDate: clashResolution.observedDate,
+      holidayNameKh: command.holidayNameKh,
+      holidayNameEn: command.holidayNameEn,
+      calendarMode: command.calendarMode ?? 'FOLLOW',
+      clashRules: {
+        clashCase: clashResolution.clashCase,
+        compensationAction: clashResolution.compensationAction,
+        weekendRestDayIndexes: command.weekendRestDayIndexes ?? [0],
+      },
+      year: command.year ?? command.officialKhDate.getUTCFullYear(),
+    };
+
+    const created = await this.attendanceRepo.createHolidayCalendar(payload);
+    return {
+      ...created,
+      clashResolution,
+    };
+  }
+
   listLeaveTypes(tenantId: string): Promise<LeaveTypeRecord[]> {
     return this.attendanceRepo.listLeaveTypes(tenantId);
   }
@@ -339,7 +746,31 @@ export class AttendanceLeaveService {
         `Leave request overlaps with existing leave (${overlaps[0].leaveId}).`,
       );
     }
-    return this.attendanceRepo.createLeaveRequest(input);
+
+    let resolvedSickMonthTier = input.sickMonthTier ?? null;
+    const normalizedType = input.leaveType.trim().toUpperCase();
+    const isSickLeave =
+      normalizedType === 'SL' ||
+      normalizedType === 'SICK' ||
+      normalizedType === 'SICK_LEAVE';
+    if (isSickLeave) {
+      const year = input.startDate.getUTCFullYear();
+      const ytdSickDays =
+        typeof this.attendanceRepo.getYtdSickLeaveDays === 'function'
+          ? await this.attendanceRepo.getYtdSickLeaveDays(
+              input.tenantId,
+              input.employeeId,
+              year,
+            )
+          : 0;
+      const cumulative = ytdSickDays + Number(input.totalDays || 0);
+      resolvedSickMonthTier = this.leaveGist.getSickLeaveTier(cumulative);
+    }
+
+    return this.attendanceRepo.createLeaveRequest({
+      ...input,
+      sickMonthTier: resolvedSickMonthTier,
+    });
   }
 
   async approveLeaveRequest(

@@ -1,0 +1,130 @@
+import { Global, Module, OnModuleDestroy, Logger } from '@nestjs/common';
+import { Queue } from 'bullmq';
+import {
+  ATTENDANCE_INGEST_QUEUE,
+  CORE_QUEUE_NAMES,
+  CV_EVAL_QUEUE,
+  DEFAULT_BULLMQ_JOB_OPTIONS,
+  MAINTENANCE_WORM_QUEUE,
+  NOTIFICATIONS_QUEUE,
+  PAYSLIP_QUEUE_DISPATCHER,
+  REPORT_EXPORTS_QUEUE,
+  parseCoreRedisConnection,
+  type PayslipQueueDispatcherPort,
+} from './queues.tokens';
+
+function createManagedQueue(
+  name: string,
+  registry: Queue[],
+): Queue {
+  const queue = new Queue(name, {
+    connection: parseCoreRedisConnection(),
+    defaultJobOptions: { ...DEFAULT_BULLMQ_JOB_OPTIONS },
+  });
+  queue.on('error', () => {
+    // Prevent unhandled EventEmitter errors when Redis is offline in dev/test
+  });
+  registry.push(queue);
+  return queue;
+}
+
+/**
+ * Registers a repeatable `maintenance-worm` job on the queue.
+ */
+export async function scheduleMaintenanceWormRepeatable(
+  queue: Queue,
+  tenantId: string,
+  pattern = process.env.MAINTENANCE_WORM_CRON?.trim() || '0 * * * *',
+): Promise<void> {
+  await queue.add(
+    'maintenance-worm-check',
+    { tenantId },
+    {
+      ...DEFAULT_BULLMQ_JOB_OPTIONS,
+      repeat: { pattern },
+      jobId: `maintenance-worm:${tenantId}`,
+    },
+  );
+}
+
+const managedQueues: Queue[] = [];
+
+/**
+ * Global BullMQ producer module exporting all 6 hardened queues with
+ * `removeOnComplete: 500, removeOnFail: 1000` default job retention.
+ */
+@Global()
+@Module({
+  providers: [
+    {
+      provide: ATTENDANCE_INGEST_QUEUE,
+      useFactory: () =>
+        createManagedQueue(CORE_QUEUE_NAMES.ATTENDANCE_INGEST, managedQueues),
+    },
+    {
+      provide: CV_EVAL_QUEUE,
+      useFactory: () =>
+        createManagedQueue(CORE_QUEUE_NAMES.CV_EVAL_LOCAL, managedQueues),
+    },
+    {
+      provide: REPORT_EXPORTS_QUEUE,
+      useFactory: () =>
+        createManagedQueue(CORE_QUEUE_NAMES.REPORT_EXPORTS, managedQueues),
+    },
+    {
+      provide: NOTIFICATIONS_QUEUE,
+      useFactory: () =>
+        createManagedQueue(CORE_QUEUE_NAMES.NOTIFICATIONS_DISPATCH, managedQueues),
+    },
+    {
+      provide: MAINTENANCE_WORM_QUEUE,
+      useFactory: () =>
+        createManagedQueue(CORE_QUEUE_NAMES.MAINTENANCE_WORM, managedQueues),
+    },
+    {
+      provide: PAYSLIP_QUEUE_DISPATCHER,
+      useFactory: (): PayslipQueueDispatcherPort => {
+        const queue = createManagedQueue(
+          CORE_QUEUE_NAMES.PAYROLL_PDF_GENERATE,
+          managedQueues,
+        );
+        return {
+          async addBulk(jobs) {
+            if (jobs.length === 0) return;
+            await queue.addBulk(
+              jobs.map((data) => ({
+                name: 'render-payslip',
+                data,
+                opts: {
+                  ...DEFAULT_BULLMQ_JOB_OPTIONS,
+                  jobId: `payslip:${data.tenantId}:${data.cycleId}:${data.payslipSeq}`,
+                },
+              })),
+            );
+          },
+        };
+      },
+    },
+  ],
+  exports: [
+    ATTENDANCE_INGEST_QUEUE,
+    CV_EVAL_QUEUE,
+    REPORT_EXPORTS_QUEUE,
+    NOTIFICATIONS_QUEUE,
+    MAINTENANCE_WORM_QUEUE,
+    PAYSLIP_QUEUE_DISPATCHER,
+  ],
+})
+export class QueuesModule implements OnModuleDestroy {
+  private readonly logger = new Logger(QueuesModule.name);
+
+  async onModuleDestroy(): Promise<void> {
+    if (managedQueues.length === 0) return;
+    const toClose = managedQueues.splice(0, managedQueues.length);
+    const results = await Promise.allSettled(toClose.map((q) => q.close()));
+    const failures = results.filter((r) => r.status === 'rejected').length;
+    if (failures > 0) {
+      this.logger.warn(`Closed BullMQ queues with ${failures} close error(s).`);
+    }
+  }
+}

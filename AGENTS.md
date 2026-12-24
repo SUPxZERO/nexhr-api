@@ -54,7 +54,7 @@ src/modules/<module-name>/
 ---
 
 ## 3. Custom Railway PostgreSQL 16 (PostGIS + pgvector) & RLS Security Rules
-- **Custom Postgres Image (Loophole #2)**: Deploy `docker/Dockerfile.postgres` (`postgis/postgis:16-3.4` + `postgresql-16-pgvector` + `docker/initdb/01_create_roles.sh`) as a dedicated Railway service with a persistent **Railway Volume** mounted at `/var/lib/postgresql/data`.
+- **Custom Postgres Image (Loophole #2)**: Deploy `docker/Dockerfile.postgres` (`pgvector/pgvector:pg16` + `postgresql-16-postgis-3` + `docker/initdb/01_create_roles.sh` — NOT EOL `postgis/postgis:16-3.4`) as a dedicated Railway service with a persistent **Railway Volume** mounted at `/var/lib/postgresql/data`.
 - **Least-Privilege Role Separation (Loophole #3)**:
   - `DATABASE_URL` MUST connect as **`nexhr_app`** (`NOSUPERUSER NOBYPASSRLS`) for runtime requests.
   - `DIRECT_URL` connects as **`postgres`** superuser ONLY for `pnpm prisma migrate deploy` — never `prisma db push` in production.

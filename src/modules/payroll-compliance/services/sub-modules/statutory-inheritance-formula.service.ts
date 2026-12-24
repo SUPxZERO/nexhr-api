@@ -206,19 +206,35 @@ export class StatutoryInheritanceFormulaService {
         NSSF_PENSION_EMPLOYER_RATE,
       ),
       gdtDependentReliefKhr: readDecimal(
-        [['gdt_tos_2024', 'dependent_relief_khr'], ['gdtDependentReliefKhr']],
+        [
+          ['gdt_tos', 'dependent_relief_khr'],
+          ['gdt_tos_2024', 'dependent_relief_khr'],
+          ['gdtDependentReliefKhr'],
+        ],
         GDT_DEPENDENT_RELIEF_KHR,
       ),
       gdtNonResidentRate: readDecimal(
-        [['gdt_tos_2024', 'non_resident_flat_rate'], ['gdtNonResidentRate']],
+        [
+          ['gdt_tos', 'non_resident_flat_rate'],
+          ['gdt_tos_2024', 'non_resident_flat_rate'],
+          ['gdtNonResidentRate'],
+        ],
         GDT_NON_RESIDENT_TOS_RATE,
       ),
       gdtFbtRate: readDecimal(
-        [['gdt_tos_2024', 'fbt_employer_rate'], ['gdtFbtRate']],
+        [
+          ['gdt_tos', 'fbt_employer_rate'],
+          ['gdt_tos_2024', 'fbt_employer_rate'],
+          ['gdtFbtRate'],
+        ],
         GDT_FBT_EMPLOYER_RATE,
       ),
       deductNssfFromTaxableSalary: readBool(
-        [['gdt_tos_2024', 'deduct_nssf_employee'], ['deductNssfFromTaxableSalary']],
+        [
+          ['gdt_tos', 'deduct_nssf_employee'],
+          ['gdt_tos_2024', 'deduct_nssf_employee'],
+          ['deductNssfFromTaxableSalary'],
+        ],
         true,
       ),
       prakas443Divisor: readDecimal(
@@ -246,7 +262,11 @@ export class StatutoryInheritanceFormulaService {
         PRAKAS_443_MIN_TENURE_MONTHS,
       ),
       prakas443AnnualExemptionCapKhr: readDecimal(
-        [['prakas_443', 'annual_exemption_cap_khr'], ['prakas443AnnualExemptionCapKhr']],
+        [
+          ['prakas_443', 'annual_tax_exempt_cap_khr'],
+          ['prakas_443', 'annual_exemption_cap_khr'],
+          ['prakas443AnnualExemptionCapKhr'],
+        ],
         PRAKAS_443_ANNUAL_EXEMPTION_CAP_KHR,
       ),
       prakas443TaxExemptAll: readBool(

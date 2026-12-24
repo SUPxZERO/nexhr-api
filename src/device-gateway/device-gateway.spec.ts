@@ -147,14 +147,20 @@ describe('Timmy TM-AI06F Dual WS/TCP Device Gateway Simulator', () => {
       }),
     ).toBe(403);
 
-    // Disallowed IP via x-forwarded-for -> 403
-    expect(
-      await expectUpgradeRejected(wsUrl, {
+    // /api/v1/health alias also returns 200
+    const healthV1Res = await fetch(`http://127.0.0.1:${gateway.port}/api/v1/health`);
+    expect(healthV1Res.status).toBe(200);
+
+    // Spoofed x-forwarded-for must NOT override req.socket.remoteAddress (127.0.0.1 is allowed)
+    const allowedWs = new WebSocket(wsUrl, {
+      headers: {
         'x-forwarded-for': '203.0.113.99',
         'x-device-sn': 'TM-001',
         'x-device-fingerprint': 'fp-valid',
-      }),
-    ).toBe(403);
+      },
+    });
+    await new Promise<void>((resolve) => allowedWs.once('open', () => resolve()));
+    allowedWs.close();
   });
 
   it('TIMMY_V1: persists BiometricRawLog BEFORE sendlog ACK, enqueues job, and flags UNMAPPED_ENROLL_ID', async () => {

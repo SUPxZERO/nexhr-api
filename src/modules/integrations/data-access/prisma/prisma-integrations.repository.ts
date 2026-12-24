@@ -6,8 +6,10 @@ import type {
   BiometricRawLogRecord,
   CachedNbcRateRecord,
   CreateBiometricDeviceInput,
+  CreateEmployeeDeviceEnrollmentInput,
   DeliveryAttemptRecord,
   DeviceCommandRecord,
+  EmployeeDeviceEnrollmentRecord,
   IIntegrationsRepository,
   LogDeliveryAttemptInput,
   QueueDeviceCommandInput,
@@ -146,6 +148,30 @@ interface IntegrationsTxClient {
         device: { serialNumber: string };
       }>
     >;
+    create(args: {
+      data: {
+        tenantId: string;
+        employeeId: string;
+        deviceId: string;
+        enrollId: number;
+        syncState: string;
+        syncSource: string;
+      };
+    }): Promise<{
+      enrollmentId: string;
+      tenantId: string;
+      employeeId: string;
+      deviceId: string;
+      enrollId: number;
+      syncState: unknown;
+      syncSource: string;
+      lastPushedHash: string | null;
+      syncedAt: Date | null;
+      graceDeleteAt: Date | null;
+      version: number;
+      validFrom: Date;
+      validTo: Date | null;
+    }>;
   };
   telegramBotConfig: {
     findUnique(args: {
@@ -516,6 +542,40 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
         deviceSerialNumber: row.device.serialNumber,
         enrollId: row.enrollId,
       }));
+    }, tenantId);
+  }
+
+  async createDeviceEnrollment(
+    tenantId: string,
+    input: CreateEmployeeDeviceEnrollmentInput,
+  ): Promise<EmployeeDeviceEnrollmentRecord> {
+    return this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as IntegrationsTxClient;
+      const created = await tx.employeeDeviceEnrollment.create({
+        data: {
+          tenantId,
+          employeeId: input.employeeId,
+          deviceId: input.deviceId,
+          enrollId: input.enrollId,
+          syncState: 'PENDING_PUSH',
+          syncSource: input.syncSource ?? 'MANUAL',
+        },
+      });
+      return {
+        enrollmentId: created.enrollmentId,
+        tenantId: created.tenantId,
+        employeeId: created.employeeId,
+        deviceId: created.deviceId,
+        enrollId: created.enrollId,
+        syncState: String(created.syncState),
+        syncSource: created.syncSource,
+        lastPushedHash: created.lastPushedHash,
+        syncedAt: created.syncedAt,
+        graceDeleteAt: created.graceDeleteAt,
+        version: created.version,
+        validFrom: created.validFrom,
+        validTo: created.validTo,
+      };
     }, tenantId);
   }
 

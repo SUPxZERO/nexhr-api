@@ -1,4 +1,4 @@
-import { Injectable, NotImplementedException } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import diff from 'microdiff';
 import type {
@@ -12,6 +12,7 @@ import type {
   KnowledgeSnapshot,
   WormAuditEntry,
 } from './knowledge-prep.interfaces';
+import { PrismaKnowledgeRepository } from './prisma-knowledge.repository';
 
 function canonicalize(value: unknown): unknown {
   if (value === null || typeof value !== 'object') {
@@ -44,6 +45,16 @@ export class KnowledgePrepService {
   private dryRunHook?: IDryRunSandboxHook;
   private freezeHook?: ISnapshotFreezeHook;
   private wormHook?: IWormChainRecorderHook;
+
+  constructor(
+    @Optional() private readonly repository?: PrismaKnowledgeRepository,
+  ) {
+    if (repository) {
+      this.dryRunHook = repository;
+      this.freezeHook = repository;
+      this.wormHook = repository;
+    }
+  }
 
   registerDryRunHook(hook: IDryRunSandboxHook): void {
     this.dryRunHook = hook;
@@ -133,23 +144,25 @@ export class KnowledgePrepService {
     input: FreezeSnapshotInput<TPayload>,
   ): Promise<KnowledgeSnapshot<TPayload>> {
     const frozenHash = this.computeFrozenHash(input.payload);
-    if (!this.freezeHook) {
-      throw new NotImplementedException(
-        'KnowledgePrepService.freezeSnapshot hook is not registered yet.',
+    const hook = this.freezeHook ?? this.repository;
+    if (!hook) {
+      throw new Error(
+        'KnowledgePrepService.freezeSnapshot requires PrismaKnowledgeRepository or a registered freeze hook.',
       );
     }
-    return this.freezeHook.freeze(input, frozenHash);
+    return hook.freeze(input, frozenHash);
   }
 
   /**
    * Stage 6 (Record): Appends a tamper-evident entry into `worm_audit_logs`.
    */
   async appendWormRecord(input: AppendWormRecordInput): Promise<WormAuditEntry> {
-    if (!this.wormHook) {
-      throw new NotImplementedException(
-        'KnowledgePrepService.appendWormRecord hook is not registered yet.',
+    const hook = this.wormHook ?? this.repository;
+    if (!hook) {
+      throw new Error(
+        'KnowledgePrepService.appendWormRecord requires PrismaKnowledgeRepository or a registered worm hook.',
       );
     }
-    return this.wormHook.append(input);
+    return hook.append(input);
   }
 }

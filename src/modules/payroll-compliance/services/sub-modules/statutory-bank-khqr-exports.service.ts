@@ -204,4 +204,79 @@ export class StatutoryBankKhqrExportsService {
       content,
     };
   }
+
+  private crc16CcittFalse(input: string): string {
+    let crc = 0xffff;
+    for (let i = 0; i < input.length; i += 1) {
+      crc ^= input.charCodeAt(i) << 8;
+      for (let j = 0; j < 8; j += 1) {
+        if ((crc & 0x8000) !== 0) {
+          crc = ((crc << 1) ^ 0x1021) & 0xffff;
+        } else {
+          crc = (crc << 1) & 0xffff;
+        }
+      }
+    }
+    return crc.toString(16).toUpperCase().padStart(4, '0');
+  }
+
+  private emvTlv(tag: string, value: string): string {
+    return `${tag}${String(value.length).padStart(2, '0')}${value}`;
+  }
+
+  buildBakongKhqrBatch(
+    cycleId: string,
+    periodMonth: string,
+    items: ExportLineItem[],
+  ): GeneratedExportArtifact {
+    let totalKhr = new Decimal('0');
+    const entries = items.map((item) => {
+      const amount = new Decimal(item.netPayRoundedKhr || '0').toFixed(0);
+      totalKhr = totalKhr.plus(amount);
+      const ref = `${item.employeeCode}-${periodMonth}`;
+      const body =
+        this.emvTlv('00', '01') +
+        this.emvTlv('01', '12') +
+        this.emvTlv('52', '5999') +
+        this.emvTlv('53', '116') +
+        this.emvTlv('54', amount) +
+        this.emvTlv('58', 'KH') +
+        this.emvTlv('59', item.fullNameEn.slice(0, 25)) +
+        this.emvTlv('62', this.emvTlv('01', ref.slice(0, 25))) +
+        '6304';
+      const crc = this.crc16CcittFalse(body);
+      return {
+        employeeCode: item.employeeCode,
+        fullNameEn: item.fullNameEn,
+        amountKhr: amount,
+        currency: 'KHR',
+        khqrPayload: `${body}${crc}`,
+      };
+    });
+
+    const batchId = `KHQR-${periodMonth}-${cycleId.slice(0, 8)}`;
+    const content = JSON.stringify(
+      {
+        batchId,
+        cycleId,
+        periodMonth,
+        currency: 'KHR',
+        totalAmountKhr: totalKhr.toFixed(0),
+        entries,
+      },
+      null,
+      2,
+    );
+
+    return {
+      exportType: 'BAKONG_KHQR',
+      batchId,
+      filename: `${batchId}.json`,
+      mimeType: 'application/json; charset=utf-8',
+      recordCount: entries.length,
+      totalAmountKhr: totalKhr.toFixed(0),
+      sha256Checksum: this.computeSha256(content),
+      content,
+    };
+  }
 }

@@ -15,7 +15,9 @@ export interface ResolvedDeviceContext {
   deviceId: string;
   serialNumber: string;
   fieldMapProfile: DeviceProtocolProfile;
+  deviceStatus?: string | null;
   hwFingerprint?: string | null;
+  allowedCidrs?: string[] | null;
 }
 
 export interface SaveRawLogInput {

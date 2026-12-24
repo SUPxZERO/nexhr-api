@@ -1,10 +1,20 @@
 import {
   BadRequestException,
+  Inject,
   Injectable,
+  Logger,
+  Optional,
   PayloadTooLargeException,
   UnsupportedMediaTypeException,
 } from '@nestjs/common';
 import * as mammoth from 'mammoth';
+
+export const CV_OCR_RUNNER = Symbol('CV_OCR_RUNNER');
+
+export type CvOcrRunner = (
+  buffer: Buffer,
+  languages: readonly string[],
+) => Promise<string>;
 
 export type SupportedCvMimeType =
   | 'application/pdf'
@@ -114,11 +124,22 @@ const SECTION_PATTERNS: ReadonlyArray<{ key: CvSectionKey; pattern: RegExp }> = 
   { key: 'CONTACT', pattern: /^(?:contact|coordonnées|ទំនាក់ទំនង)\b/i },
 ];
 
+export const PDF_OCR_FALLBACK_MIN_CHARS = 50;
+
+interface TesseractWorkerLike {
+  recognize: (image: Buffer) => Promise<{ data?: { text?: string } }>;
+  terminate: () => Promise<unknown>;
+}
+
+interface TesseractModuleLike {
+  createWorker: (langs?: string | string[]) => Promise<TesseractWorkerLike>;
+}
+
 // ESM-safe dynamic import so CommonJS TypeScript compiles cleanly without downgrading to require().
 const importEsmModule = new Function(
   'specifier',
   'return import(specifier)',
-) as (specifier: string) => Promise<UnpdfModule>;
+) as (specifier: string) => Promise<unknown>;
 
 function getFileExtension(fileName: string): string {
   const lower = fileName.trim().toLowerCase();
@@ -128,13 +149,39 @@ function getFileExtension(fileName: string): string {
 
 @Injectable()
 export class ZeroCostParserOcrService {
+  private readonly logger = new Logger(ZeroCostParserOcrService.name);
   private unpdfPromise: Promise<UnpdfModule> | null = null;
+
+  constructor(
+    @Optional()
+    @Inject(CV_OCR_RUNNER)
+    private readonly ocrRunner?: CvOcrRunner,
+  ) {}
 
   private loadUnpdf(): Promise<UnpdfModule> {
     if (!this.unpdfPromise) {
-      this.unpdfPromise = importEsmModule('unpdf');
+      this.unpdfPromise = importEsmModule('unpdf') as Promise<UnpdfModule>;
     }
     return this.unpdfPromise;
+  }
+
+  /**
+   * Conditional local OCR fallback using tesseract.js (eng+khm).
+   * Guarded cleanly so offline/missing traineddata errors never crash uploads.
+   */
+  async runLocalOcr(buffer: Buffer): Promise<string> {
+    if (this.ocrRunner) {
+      return this.ocrRunner(buffer, LOCAL_CV_PARSER_CONFIG.bakedLanguages);
+    }
+
+    const tesseract = (await importEsmModule('tesseract.js')) as TesseractModuleLike;
+    const worker = await tesseract.createWorker([...LOCAL_CV_PARSER_CONFIG.bakedLanguages]);
+    try {
+      const result = await worker.recognize(buffer);
+      return result?.data?.text ?? '';
+    } finally {
+      await worker.terminate().catch(() => undefined);
+    }
   }
 
   verifyMagicBytes(headerBytes: Uint8Array, fileName?: string): MagicByteCheckResult {
@@ -253,6 +300,7 @@ export class ZeroCostParserOcrService {
 
     let extractedText = '';
     let pageCount = 1;
+    let usedOcr = false;
 
     if (mimeType === 'application/pdf') {
       try {
@@ -263,6 +311,20 @@ export class ZeroCostParserOcrService {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'unreadable PDF stream';
         throw new BadRequestException(`Failed to extract text from PDF file: ${msg}`);
+      }
+
+      if (extractedText.trim().length < PDF_OCR_FALLBACK_MIN_CHARS) {
+        try {
+          const ocrText = await this.runLocalOcr(buffer);
+          if (ocrText.trim().length > extractedText.trim().length) {
+            extractedText = ocrText;
+            usedOcr = true;
+          }
+        } catch (err) {
+          this.logger.warn(
+            `tesseract.js OCR fallback skipped for "${fileName}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       }
     } else if (
       mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
@@ -289,8 +351,8 @@ export class ZeroCostParserOcrService {
       magicByteValid: true,
       pageCount,
       charsPerPage: ocrDecision.charsPerPage,
-      usedOcr: ocrDecision.trigger,
-      ocrLanguages: ocrDecision.trigger ? LOCAL_CV_PARSER_CONFIG.bakedLanguages : [],
+      usedOcr: usedOcr || ocrDecision.trigger,
+      ocrLanguages: usedOcr || ocrDecision.trigger ? LOCAL_CV_PARSER_CONFIG.bakedLanguages : [],
       rawText: extractedText,
       sections,
       engine: 'LOCAL_ZERO_COST',

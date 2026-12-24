@@ -6,12 +6,13 @@ import {
   Injectable,
   Logger,
   NestInterceptor,
+  StreamableFile,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { ClsService } from 'nestjs-cls';
-import { from, mergeMap, Observable, of } from 'rxjs';
+import { catchError, from, mergeMap, Observable, of, throwError } from 'rxjs';
 import {
   TENANT_ID_CLS_KEY,
   TenantPrismaService,
@@ -20,6 +21,7 @@ import {
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+const IN_PROGRESS_STATUS_CODE = 0;
 
 function canonicalize(value: unknown): unknown {
   if (value === null || typeof value !== 'object') {
@@ -54,13 +56,23 @@ function computeRequestHash(
   return createHash('sha256').update(payload, 'utf8').digest('hex');
 }
 
+function isBinaryResponse(value: unknown): boolean {
+  return (
+    value instanceof StreamableFile ||
+    Buffer.isBuffer(value) ||
+    value instanceof Uint8Array
+  );
+}
+
 /**
  * DI-managed PostgreSQL-backed Idempotency-Key interceptor for mutating HTTP requests.
  *
  * - Non-mutating requests or requests without `Idempotency-Key` pass through untouched.
- * - Scopes replay records by `(tenantId, idempotencyKey)` inside RLS transactions.
- * - Replays stored response if SHA-256 request payload hash matches.
- * - Throws RFC 9457 `409 Conflict` if reused with a different request payload.
+ * - Acquires an atomic `IN_PROGRESS` lock row (`statusCode = 0`) scoped by `(tenantId, idempotencyKey)`.
+ * - Concurrent duplicate requests receive RFC 9457 `409 Conflict`.
+ * - Payload hash mismatches receive RFC 9457 `409 Conflict`.
+ * - Completed requests replay the stored status & JSON body.
+ * - `StreamableFile` / `Buffer` responses skip JSON serialization safely.
  */
 @Injectable()
 export class IdempotencyInterceptor implements NestInterceptor {
@@ -108,7 +120,6 @@ export class IdempotencyInterceptor implements NestInterceptor {
     const tenantId =
       this.cls.get<string>(TENANT_ID_CLS_KEY) ?? request.user?.tenantId;
     if (!tenantId) {
-      // Unauthenticated/public mutating routes (e.g. login) pass through without DB record
       return next.handle();
     }
 
@@ -121,114 +132,225 @@ export class IdempotencyInterceptor implements NestInterceptor {
     );
 
     return from(
-      this.tenantPrisma.runInTenantTransaction(async (txRaw) => {
-        const tx = txRaw as Prisma.TransactionClient;
-        return tx.idempotencyRecord.findUnique({
-          where: {
-            tenantId_idempotencyKey: {
-              tenantId,
-              idempotencyKey: key,
-            },
-          },
-        });
-      }, tenantId),
+      this.acquireLockOrReadExisting({
+        tenantId,
+        idempotencyKey: key,
+        requestMethod,
+        requestPath,
+        requestHash,
+      }),
     ).pipe(
-      mergeMap((existing) => {
-        const now = new Date();
-        if (existing && existing.expiresAt > now) {
-          if (existing.requestHash !== requestHash) {
-            throw new ConflictException({
-              type: 'https://docs.nexhr.io/problems/idempotency-conflict',
-              title: 'Idempotency-Key Conflict',
-              detail:
-                'The supplied Idempotency-Key was already used with a different request payload.',
-            });
-          }
-
-          response?.status(existing.statusCode);
+      mergeMap((lockResult) => {
+        if (lockResult.action === 'replay') {
+          response?.status(lockResult.statusCode);
           response?.setHeader('Idempotency-Replayed', 'true');
-          return of(existing.responseBody);
+          return of(lockResult.responseBody);
+        }
+
+        if (lockResult.action === 'conflict-payload') {
+          throw new ConflictException({
+            type: 'https://docs.nexhr.io/problems/idempotency-conflict',
+            title: 'Idempotency-Key Conflict',
+            detail:
+              'The supplied Idempotency-Key was already used with a different request payload.',
+          });
+        }
+
+        if (lockResult.action === 'conflict-in-progress') {
+          throw new ConflictException({
+            type: 'https://docs.nexhr.io/problems/idempotency-in-progress',
+            title: 'Idempotent Request In Progress',
+            detail:
+              'A request with the supplied Idempotency-Key is currently being processed.',
+          });
         }
 
         return next.handle().pipe(
           mergeMap((responseBody) =>
             from(
-              this.persistRecord({
+              this.completeLock({
                 tenantId,
                 idempotencyKey: key,
-                requestMethod,
-                requestPath,
-                requestHash,
                 statusCode: response?.statusCode ?? 200,
                 responseBody,
-                expiredExists: Boolean(existing),
               }),
             ).pipe(mergeMap(() => of(responseBody))),
+          ),
+          catchError((err: unknown) =>
+            from(this.releaseLock(tenantId, key)).pipe(
+              mergeMap(() => throwError(() => err)),
+            ),
           ),
         );
       }),
     );
   }
 
-  private async persistRecord(params: {
+  private async acquireLockOrReadExisting(params: {
     tenantId: string;
     idempotencyKey: string;
     requestMethod: string;
     requestPath: string;
     requestHash: string;
-    statusCode: number;
-    responseBody: unknown;
-    expiredExists: boolean;
-  }): Promise<void> {
+  }): Promise<
+    | { action: 'acquired' }
+    | { action: 'conflict-payload' }
+    | { action: 'conflict-in-progress' }
+    | { action: 'replay'; statusCode: number; responseBody: unknown }
+  > {
     const expiresAt = new Date(Date.now() + IDEMPOTENCY_TTL_MS);
-    const safeJsonBody =
-      params.responseBody === undefined
-        ? Prisma.JsonNull
-        : (JSON.parse(JSON.stringify(params.responseBody)) as Prisma.InputJsonValue);
 
     try {
       await this.tenantPrisma.runInTenantTransaction(async (txRaw) => {
         const tx = txRaw as Prisma.TransactionClient;
-        if (params.expiredExists) {
-          await tx.idempotencyRecord.update({
-            where: {
-              tenantId_idempotencyKey: {
-                tenantId: params.tenantId,
-                idempotencyKey: params.idempotencyKey,
-              },
-            },
-            data: {
-              requestMethod: params.requestMethod,
-              requestPath: params.requestPath,
-              requestHash: params.requestHash,
-              statusCode: params.statusCode,
-              responseBody: safeJsonBody,
-              expiresAt,
-            },
-          });
-        } else {
-          await tx.idempotencyRecord.create({
-            data: {
+        await tx.idempotencyRecord.create({
+          data: {
+            tenantId: params.tenantId,
+            idempotencyKey: params.idempotencyKey,
+            requestMethod: params.requestMethod,
+            requestPath: params.requestPath,
+            requestHash: params.requestHash,
+            statusCode: IN_PROGRESS_STATUS_CODE,
+            responseBody: { status: 'IN_PROGRESS' },
+            expiresAt,
+          },
+        });
+      }, params.tenantId);
+      return { action: 'acquired' };
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code !== 'P2002') {
+        this.logger.warn(
+          `Failed to acquire idempotency lock for key "${params.idempotencyKey}": ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        return { action: 'acquired' };
+      }
+    }
+
+    // Lock row already exists — inspect atomically
+    try {
+      return await this.tenantPrisma.runInTenantTransaction(async (txRaw) => {
+        const tx = txRaw as Prisma.TransactionClient;
+        const existing = await tx.idempotencyRecord.findUnique({
+          where: {
+            tenantId_idempotencyKey: {
               tenantId: params.tenantId,
               idempotencyKey: params.idempotencyKey,
+            },
+          },
+        });
+
+        if (!existing || existing.expiresAt <= new Date()) {
+          const reclaimed = await tx.idempotencyRecord.updateMany({
+            where: {
+              tenantId: params.tenantId,
+              idempotencyKey: params.idempotencyKey,
+              expiresAt: { lte: new Date() },
+            },
+            data: {
               requestMethod: params.requestMethod,
               requestPath: params.requestPath,
               requestHash: params.requestHash,
-              statusCode: params.statusCode,
-              responseBody: safeJsonBody,
+              statusCode: IN_PROGRESS_STATUS_CODE,
+              responseBody: { status: 'IN_PROGRESS' },
               expiresAt,
             },
           });
+          return reclaimed.count > 0
+            ? { action: 'acquired' as const }
+            : { action: 'conflict-in-progress' as const };
         }
+
+        if (existing.requestHash !== params.requestHash) {
+          return { action: 'conflict-payload' as const };
+        }
+
+        if (existing.statusCode === IN_PROGRESS_STATUS_CODE) {
+          return { action: 'conflict-in-progress' as const };
+        }
+
+        return {
+          action: 'replay' as const,
+          statusCode: existing.statusCode,
+          responseBody: existing.responseBody,
+        };
       }, params.tenantId);
     } catch (err) {
-      // Ignore unique race if a concurrent identical request stored it first
-      const code = (err as { code?: string })?.code;
-      if (code === 'P2002') {
-        return;
-      }
       this.logger.warn(
-        `Failed to persist idempotency record for key "${params.idempotencyKey}": ${
+        `Failed to inspect existing idempotency key "${params.idempotencyKey}": ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return { action: 'conflict-in-progress' };
+    }
+  }
+
+  private async completeLock(params: {
+    tenantId: string;
+    idempotencyKey: string;
+    statusCode: number;
+    responseBody: unknown;
+  }): Promise<void> {
+    let safeJsonBody: Prisma.InputJsonValue | typeof Prisma.JsonNull;
+
+    if (params.responseBody === undefined) {
+      safeJsonBody = Prisma.JsonNull;
+    } else if (isBinaryResponse(params.responseBody)) {
+      safeJsonBody = { status: 'BINARY_STREAM_COMPLETED' };
+    } else {
+      try {
+        safeJsonBody = JSON.parse(
+          JSON.stringify(params.responseBody),
+        ) as Prisma.InputJsonValue;
+      } catch {
+        safeJsonBody = { status: 'NON_SERIALIZABLE_RESPONSE' };
+      }
+    }
+
+    try {
+      await this.tenantPrisma.runInTenantTransaction(async (txRaw) => {
+        const tx = txRaw as Prisma.TransactionClient;
+        await tx.idempotencyRecord.updateMany({
+          where: {
+            tenantId: params.tenantId,
+            idempotencyKey: params.idempotencyKey,
+          },
+          data: {
+            statusCode: params.statusCode,
+            responseBody: safeJsonBody,
+            expiresAt: new Date(Date.now() + IDEMPOTENCY_TTL_MS),
+          },
+        });
+      }, params.tenantId);
+    } catch (err) {
+      this.logger.warn(
+        `Failed to finalize idempotency record for key "${params.idempotencyKey}": ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
+  private async releaseLock(
+    tenantId: string,
+    idempotencyKey: string,
+  ): Promise<void> {
+    try {
+      await this.tenantPrisma.runInTenantTransaction(async (txRaw) => {
+        const tx = txRaw as Prisma.TransactionClient;
+        await tx.idempotencyRecord.deleteMany({
+          where: {
+            tenantId,
+            idempotencyKey,
+            statusCode: IN_PROGRESS_STATUS_CODE,
+          },
+        });
+      }, tenantId);
+    } catch (err) {
+      this.logger.warn(
+        `Failed to release idempotency lock for key "${idempotencyKey}": ${
           err instanceof Error ? err.message : String(err)
         }`,
       );

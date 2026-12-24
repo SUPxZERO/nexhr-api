@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -127,19 +127,33 @@ function buildMinimalFallbackPdf(input: PayslipRenderInput): Buffer {
  * with `renderer: 'fallback-dev-pdf'` on hosts without Typst (e.g. local Windows dev).
  */
 @Injectable()
-export class TypstPayslipService {
+export class TypstPayslipService implements OnModuleInit {
   private readonly logger = new Logger(TypstPayslipService.name);
   private readonly typstBin: string;
   private readonly templatePath: string;
   private typstAvailableCache: boolean | null = null;
 
   constructor() {
-    this.typstBin = process.env.TYPST_BIN?.trim() || 'typst';
+    this.typstBin =
+      process.env.TYPST_BIN_PATH?.trim() ||
+      process.env.TYPST_BIN?.trim() ||
+      'typst';
     this.templatePath = path.resolve(
       __dirname,
       'templates',
       'payslip-kh.typ',
     );
+  }
+
+  async onModuleInit(): Promise<void> {
+    if (process.env.NODE_ENV === 'production') {
+      const available = await this.isTypstAvailable();
+      if (!available) {
+        throw new Error(
+          `FATAL TYPST CONFIG: In NODE_ENV=production, Typst binary "${this.typstBin}" (TYPST_BIN_PATH / TYPST_BIN) must be installed and executable.`,
+        );
+      }
+    }
   }
 
   async isTypstAvailable(): Promise<boolean> {
@@ -161,6 +175,11 @@ export class TypstPayslipService {
   async renderPayslip(input: PayslipRenderInput): Promise<PayslipRenderResult> {
     const hasTypst = await this.isTypstAvailable();
     if (!hasTypst) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error(
+          `FATAL TYPST ERROR: Typst binary "${this.typstBin}" is unavailable in production; refusing to emit fallback-dev-pdf.`,
+        );
+      }
       const buffer = buildMinimalFallbackPdf(input);
       return {
         buffer,

@@ -4,18 +4,20 @@ import {
   ForbiddenException,
   Inject,
   Injectable,
-  Optional,
+  OnModuleDestroy,
   UnauthorizedException,
 } from '@nestjs/common';
 import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
+import Redis from 'ioredis';
 import { authenticator } from 'otplib';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import {
   AUTH_RBAC_REPOSITORY,
   type ActiveUserRoleRecord,
+  type ActorEmployeeContext,
   type BreakGlassLeaseRecord,
   type IAuthRbacRepository,
   type RoleGrantInput,
@@ -65,13 +67,24 @@ export interface SafeUserView {
   status: string;
 }
 
-export interface AuthSessionResult {
+export interface AuthContextFields {
+  activeTenantId: string | null;
+  roleKeys: string[];
+  permissions: string[];
+  employeeId: string | null;
+}
+
+export interface AuthSessionResult extends AuthContextFields {
   user: SafeUserView;
   accessToken: string;
   refreshToken: string;
   csrfToken: string;
   sessionId: string;
-  activeTenantId: string | null;
+  memberships: UserMembershipSummary[];
+}
+
+export interface AuthMeResult extends AuthContextFields {
+  user: SafeUserView;
   memberships: UserMembershipSummary[];
 }
 
@@ -82,9 +95,21 @@ export interface LoginMeta {
 
 const CHALLENGE_TTL_SECONDS = 300;
 const PASSWORD_RESET_TTL_SECONDS = 600;
+const TOTP_PENDING_TTL_SECONDS = 600;
+const TOTP_REPLAY_TTL_SECONDS = 60;
+const SESSION_REVOKED_CACHE_TTL_SECONDS = 900; // Matches 15m access token TTL
+
+// Pre-computed dummy Argon2id hash to equalize login timing for unknown emails.
+const DUMMY_ARGON2_HASH =
+  '$argon2id$v=19$m=65536,t=3,p=1$c29tZXNhbHQxMjM0NTY3OA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG';
 
 @Injectable()
-export class AuthIamService {
+export class AuthIamService implements OnModuleDestroy {
+  private redis: Redis | null = null;
+  private redisAttempted = false;
+  private readonly revokedSessionIds = new Map<string, number>();
+  private readonly usedTotpCodes = new Map<string, number>();
+
   constructor(
     @Inject(AUTH_RBAC_REPOSITORY)
     private readonly authRbacRepo: IAuthRbacRepository,
@@ -92,9 +117,40 @@ export class AuthIamService {
     private readonly webAuthnPasskey: WebAuthnPasskeyService,
     private readonly dynamicRbac: DynamicRbacEngineService,
     private readonly breakGlassJit: BreakGlassJitService,
-    @Optional()
-    private readonly fieldEncryption?: FieldEncryptionService,
+    private readonly fieldEncryption: FieldEncryptionService,
   ) {}
+
+  async onModuleDestroy(): Promise<void> {
+    if (this.redis) {
+      await this.redis.quit().catch(() => {});
+      this.redis = null;
+    }
+  }
+
+  private getRedis(): Redis | null {
+    if (this.redisAttempted) {
+      return this.redis;
+    }
+    this.redisAttempted = true;
+    const redisUrl = process.env.REDIS_URL;
+    if (!redisUrl || process.env.NODE_ENV === 'test') {
+      return null;
+    }
+    try {
+      const client = new Redis(redisUrl, {
+        lazyConnect: true,
+        maxRetriesPerRequest: 1,
+        enableOfflineQueue: false,
+      });
+      client.on('error', () => {
+        // Fallback cleanly to in-memory/DB on Redis errors
+      });
+      this.redis = client;
+      return client;
+    } catch {
+      return null;
+    }
+  }
 
   getModuleStatus(): AuthModuleStatusView {
     const tokenPolicy = this.leanAuthRtr.getTokenPolicy();
@@ -124,6 +180,8 @@ export class AuthIamService {
       await this.authRbacRepo.findUserAccountByEmail(normalizedEmail);
 
     if (!account || account.status !== 'ACTIVE') {
+      // Constant-time-ish dummy Argon2id check to mitigate email enumeration
+      await this.leanAuthRtr.verifyPassword(password, DUMMY_ARGON2_HASH);
       throw new UnauthorizedException('Invalid email or password.');
     }
 
@@ -139,7 +197,10 @@ export class AuthIamService {
       if (!totpCode) {
         throw new UnauthorizedException('TOTP verification code required.');
       }
-      const totpOk = this.verifyTotpForAccount(account, totpCode);
+      const totpOk = await this.verifyTotpForAccountWithReplayGuard(
+        account,
+        totpCode,
+      );
       if (!totpOk) {
         throw new UnauthorizedException('Invalid TOTP verification code.');
       }
@@ -185,12 +246,17 @@ export class AuthIamService {
       !this.leanAuthRtr.safeEqualHex(incomingHash, session.refreshTokenHash);
 
     if (isReusedOrMismatch) {
-      await this.handleRefreshTokenReuse(session.userId, session.activeTenantId, session.sessionId, payload.fid);
+      await this.handleRefreshTokenReuse(
+        session.userId,
+        session.activeTenantId,
+        session.sessionId,
+        payload.fid,
+      );
       throw new UnauthorizedException('Refresh token reuse detected.');
     }
 
     if (session.expiresAt.getTime() <= Date.now()) {
-      await this.authRbacRepo.revokeSession(session.sessionId);
+      await this.revokeSessionAndCache(session.sessionId);
       throw new UnauthorizedException('Refresh token expired.');
     }
 
@@ -200,11 +266,29 @@ export class AuthIamService {
       account.status !== 'ACTIVE' ||
       account.tokenVersion !== payload.tv
     ) {
-      await this.authRbacRepo.revokeSession(session.sessionId);
+      await this.revokeSessionAndCache(session.sessionId);
       throw new UnauthorizedException('Account is inactive or token revoked.');
     }
 
-    await this.authRbacRepo.revokeSession(session.sessionId);
+    // Atomic RTR rotation: ensure only one concurrent refresh can consume this session
+    if (this.authRbacRepo.atomicRevokeSessionForRefresh) {
+      const wonRace = await this.authRbacRepo.atomicRevokeSessionForRefresh(
+        session.sessionId,
+      );
+      if (!wonRace) {
+        await this.handleRefreshTokenReuse(
+          session.userId,
+          session.activeTenantId,
+          session.sessionId,
+          payload.fid,
+        );
+        throw new UnauthorizedException('Refresh token reuse detected.');
+      }
+      await this.markSessionRevokedInCache(session.sessionId);
+    } else {
+      await this.revokeSessionAndCache(session.sessionId);
+    }
+
     const memberships = await this.authRbacRepo.listUserMemberships(
       account.userId,
     );
@@ -221,13 +305,46 @@ export class AuthIamService {
     if (!sessionId) {
       return;
     }
-    await this.authRbacRepo.revokeSession(sessionId);
+    await this.revokeSessionAndCache(sessionId);
   }
 
-  async getMe(accessToken: string | undefined): Promise<{
-    user: SafeUserView;
-    memberships: UserMembershipSummary[];
-  }> {
+  async isSessionActive(sessionId: string): Promise<boolean> {
+    if (!sessionId) {
+      return false;
+    }
+
+    // 1. Check fast revocation cache (local + Redis)
+    const now = Date.now();
+    const cachedExp = this.revokedSessionIds.get(sessionId);
+    if (cachedExp !== undefined) {
+      if (cachedExp > now) {
+        return false;
+      }
+      this.revokedSessionIds.delete(sessionId);
+    }
+
+    const client = this.getRedis();
+    if (client) {
+      try {
+        const revoked = await client.get(`auth:session:revoked:${sessionId}`);
+        if (revoked !== null) {
+          return false;
+        }
+      } catch {
+        // Fall through to DB check
+      }
+    }
+
+    // 2. Authoritative DB check
+    const active = await this.authRbacRepo.findActiveSessionById(sessionId);
+    if (!active) {
+      await this.markSessionRevokedInCache(sessionId);
+      return false;
+    }
+    return true;
+  }
+
+  async getMe(accessToken: string | undefined): Promise<AuthMeResult> {
     if (!accessToken) {
       throw new UnauthorizedException('Authentication required.');
     }
@@ -237,16 +354,14 @@ export class AuthIamService {
       throw new UnauthorizedException('Invalid or expired access token.');
     }
 
-    return this.getMeByUserId(payload.sub, payload.tv);
+    return this.getMeByUserId(payload.sub, payload.tv, payload.tid ?? null);
   }
 
   async getMeByUserId(
     userId: string,
     expectedTokenVersion?: number,
-  ): Promise<{
-    user: SafeUserView;
-    memberships: UserMembershipSummary[];
-  }> {
+    preferredTenantId?: string | null,
+  ): Promise<AuthMeResult> {
     const account = await this.authRbacRepo.findUserAccountById(userId);
     if (
       !account ||
@@ -258,7 +373,25 @@ export class AuthIamService {
     }
 
     const memberships = await this.authRbacRepo.listUserMemberships(userId);
-    return { user: this.toSafeUser(account), memberships };
+    const activeMembership =
+      (preferredTenantId
+        ? memberships.find(
+            (m) => m.tenantId === preferredTenantId && m.status === 'ACTIVE',
+          )
+        : undefined) ??
+      memberships.find((m) => m.isDefault && m.status === 'ACTIVE') ??
+      memberships.find((m) => m.status === 'ACTIVE') ??
+      memberships[0] ??
+      null;
+
+    const activeTenantId = activeMembership?.tenantId ?? null;
+    const context = await this.buildAuthContextFields(activeTenantId, userId);
+
+    return {
+      user: this.toSafeUser(account),
+      memberships,
+      ...context,
+    };
   }
 
   async switchTenant(
@@ -283,7 +416,7 @@ export class AuthIamService {
     }
 
     await this.authRbacRepo.updateSessionActiveTenant(sessionId, targetTenantId);
-    await this.authRbacRepo.revokeSession(sessionId);
+    await this.revokeSessionAndCache(sessionId);
 
     return this.issueSessionTokens(account, targetTenantId, meta, memberships);
   }
@@ -312,6 +445,16 @@ export class AuthIamService {
     }
     const roles = await this.authRbacRepo.findActiveUserRoles(tenantId, userId);
     return roles.map((r) => r.roleName);
+  }
+
+  async getActorEmployeeContext(
+    tenantId: string | null | undefined,
+    userId: string,
+  ): Promise<ActorEmployeeContext | null> {
+    if (!tenantId || !this.authRbacRepo.findActorEmployeeContext) {
+      return null;
+    }
+    return this.authRbacRepo.findActorEmployeeContext(tenantId, userId);
   }
 
   async extractSessionIdFromToken(
@@ -356,7 +499,7 @@ export class AuthIamService {
     };
   }
 
-  // --- TOTP (otplib@12 sync authenticator) ---
+  // --- TOTP (otplib@12 sync authenticator with replay protection) ---
 
   async setupTotp(userId: string): Promise<{
     secret: string;
@@ -367,14 +510,24 @@ export class AuthIamService {
       throw new UnauthorizedException('Account is inactive.');
     }
 
+    // Never allow overwriting active MFA without step-up verification
+    if (account.mfaEnabled) {
+      throw new ForbiddenException(
+        'MFA is already enabled. Complete step-up verification before reconfiguring TOTP.',
+      );
+    }
+
     const secret = authenticator.generateSecret();
     const issuer = process.env.TOTP_ISSUER ?? 'NEXHR';
     const otpauthUrl = authenticator.keyuri(account.email, issuer, secret);
-    const storedSecret = this.fieldEncryption
-      ? this.fieldEncryption.encrypt(secret)
-      : secret;
+    const encryptedSecret = this.fieldEncryption.encrypt(secret);
 
-    await this.authRbacRepo.updateUserTotpSecret(userId, storedSecret, false);
+    // Store pending secret separately without mutating mfaEnabled / active totpSecretEnc
+    await this.authRbacRepo.saveEphemeralEntry(
+      `totp:pending:${userId}`,
+      encryptedSecret,
+      TOTP_PENDING_TTL_SECONDS,
+    );
     return { secret, otpauthUrl };
   }
 
@@ -383,18 +536,40 @@ export class AuthIamService {
     code: string,
   ): Promise<{ enabled: boolean }> {
     const account = await this.authRbacRepo.findUserAccountById(userId);
-    if (!account || account.status !== 'ACTIVE' || !account.totpSecretEnc) {
+    if (!account || account.status !== 'ACTIVE') {
+      throw new UnauthorizedException('Account is inactive.');
+    }
+
+    const pendingEncrypted = await this.authRbacRepo.consumeEphemeralEntry(
+      `totp:pending:${userId}`,
+    );
+    const candidateEncrypted = pendingEncrypted ?? account.totpSecretEnc;
+    if (!candidateEncrypted) {
       throw new BadRequestException('TOTP setup has not been initiated.');
     }
 
-    const verified = this.verifyTotpForAccount(account, code);
+    const secret = this.fieldEncryption.decrypt(candidateEncrypted);
+    const verified = this.verifyTotpCode(secret, code);
     if (!verified) {
+      // Restore pending secret on invalid code so the user can retry within TTL
+      if (pendingEncrypted) {
+        await this.authRbacRepo.saveEphemeralEntry(
+          `totp:pending:${userId}`,
+          pendingEncrypted,
+          TOTP_PENDING_TTL_SECONDS,
+        );
+      }
       throw new UnauthorizedException('Invalid TOTP verification code.');
+    }
+
+    const fresh = await this.claimTotpCode(userId, code.trim());
+    if (!fresh) {
+      throw new UnauthorizedException('TOTP verification code was already used.');
     }
 
     await this.authRbacRepo.updateUserTotpSecret(
       userId,
-      account.totpSecretEnc,
+      candidateEncrypted,
       true,
     );
     return { enabled: true };
@@ -570,6 +745,26 @@ export class AuthIamService {
       PASSWORD_RESET_TTL_SECONDS,
     );
 
+    // Enqueue OTP delivery into telegram_outbox for the user's active tenant
+    if (this.authRbacRepo.enqueueTelegramOtp) {
+      const memberships = await this.authRbacRepo.listUserMemberships(
+        account.userId,
+      );
+      const targetMembership =
+        memberships.find((m) => m.isDefault && m.status === 'ACTIVE') ??
+        memberships.find((m) => m.status === 'ACTIVE') ??
+        null;
+      if (targetMembership) {
+        await this.authRbacRepo.enqueueTelegramOtp({
+          tenantId: targetMembership.tenantId,
+          chatId: account.telegramChatId,
+          otp,
+          dedupeKey: `pwreset:${account.userId}:${randomUUID()}`,
+          expiresInSeconds: PASSWORD_RESET_TTL_SECONDS,
+        });
+      }
+    }
+
     return { ok: true };
   }
 
@@ -679,6 +874,105 @@ export class AuthIamService {
     };
   }
 
+  private async buildAuthContextFields(
+    activeTenantId: string | null,
+    userId: string,
+  ): Promise<AuthContextFields> {
+    if (!activeTenantId) {
+      return {
+        activeTenantId: null,
+        roleKeys: [],
+        permissions: [],
+        employeeId: null,
+      };
+    }
+
+    const [{ roleKeys, permissions }, actorCtx] = await Promise.all([
+      this.dynamicRbac.getEffectivePermissions(activeTenantId, userId),
+      this.getActorEmployeeContext(activeTenantId, userId),
+    ]);
+
+    return {
+      activeTenantId,
+      roleKeys,
+      permissions,
+      employeeId: actorCtx?.employeeId ?? null,
+    };
+  }
+
+  private async revokeSessionAndCache(sessionId: string): Promise<void> {
+    await this.authRbacRepo.revokeSession(sessionId);
+    await this.markSessionRevokedInCache(sessionId);
+  }
+
+  private async markSessionRevokedInCache(sessionId: string): Promise<void> {
+    const expiresAt = Date.now() + SESSION_REVOKED_CACHE_TTL_SECONDS * 1000;
+    this.revokedSessionIds.set(sessionId, expiresAt);
+
+    // Opportunistic prune so map stays bounded
+    if (this.revokedSessionIds.size > 10_000) {
+      const now = Date.now();
+      for (const [k, exp] of this.revokedSessionIds) {
+        if (exp <= now) {
+          this.revokedSessionIds.delete(k);
+        }
+      }
+    }
+
+    const client = this.getRedis();
+    if (client) {
+      await client
+        .set(
+          `auth:session:revoked:${sessionId}`,
+          '1',
+          'EX',
+          SESSION_REVOKED_CACHE_TTL_SECONDS,
+        )
+        .catch(() => {});
+    }
+  }
+
+  private async claimTotpCode(userId: string, code: string): Promise<boolean> {
+    const key = `totp:used:${userId}:${code}`;
+    const client = this.getRedis();
+    if (client) {
+      try {
+        const res = await client.set(
+          key,
+          '1',
+          'EX',
+          TOTP_REPLAY_TTL_SECONDS,
+          'NX',
+        );
+        return res === 'OK';
+      } catch {
+        // Fall through to in-memory replay guard
+      }
+    }
+
+    const now = Date.now();
+    const existing = this.usedTotpCodes.get(key);
+    if (existing !== undefined && existing > now) {
+      return false;
+    }
+    this.usedTotpCodes.set(key, now + TOTP_REPLAY_TTL_SECONDS * 1000);
+    return true;
+  }
+
+  private async verifyTotpForAccountWithReplayGuard(
+    account: UserAccountRecord,
+    code: string,
+  ): Promise<boolean> {
+    if (!account.totpSecretEnc) {
+      return false;
+    }
+    const secret = this.fieldEncryption.decrypt(account.totpSecretEnc);
+    if (!this.verifyTotpCode(secret, code)) {
+      return false;
+    }
+    return this.claimTotpCode(account.userId, code.trim());
+  }
+
   private async handleRefreshTokenReuse(
     userId: string,
     tenantId: string | null,
@@ -686,6 +980,7 @@ export class AuthIamService {
     familyId?: string,
   ): Promise<void> {
     await this.authRbacRepo.revokeSessionFamily(userId, familyId);
+    await this.markSessionRevokedInCache(sessionId);
     await this.authRbacRepo.incrementUserTokenVersion(userId);
     if (tenantId) {
       await this.authRbacRepo.logSecurityEvent({
@@ -703,16 +998,6 @@ export class AuthIamService {
         },
       });
     }
-  }
-
-  private verifyTotpForAccount(account: UserAccountRecord, code: string): boolean {
-    if (!account.totpSecretEnc) {
-      return false;
-    }
-    const secret = this.fieldEncryption
-      ? this.fieldEncryption.decrypt(account.totpSecretEnc)
-      : account.totpSecretEnc;
-    return this.verifyTotpCode(secret, code);
   }
 
   private parseStoredCredentials(raw: unknown): StoredPasskeyCredential[] {
@@ -779,14 +1064,19 @@ export class AuthIamService {
       expiresAt,
     });
 
+    const context = await this.buildAuthContextFields(
+      activeTenantId,
+      account.userId,
+    );
+
     return {
       user: this.toSafeUser(account),
       accessToken,
       refreshToken,
       csrfToken,
       sessionId,
-      activeTenantId,
       memberships,
+      ...context,
     };
   }
 

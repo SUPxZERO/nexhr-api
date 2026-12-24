@@ -1,0 +1,11 @@
+# NEXHR Worker — Railway Service Configuration (2 of 3)
+# Private BullMQ background worker service (no public domain, no HTTP healthcheck).
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+startCommand = "node dist/worker.main.js"
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5

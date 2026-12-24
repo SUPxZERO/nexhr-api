@@ -11,19 +11,44 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import {
+  ApiBadRequestResponse,
+  ApiCreatedResponse,
+  ApiForbiddenResponse,
+  ApiNotFoundResponse,
+  ApiOkResponse,
   ApiOperation,
   ApiParam,
   ApiQuery,
-  ApiResponse,
   ApiTags,
+  ApiUnauthorizedResponse,
+  ApiUnprocessableEntityResponse,
 } from '@nestjs/swagger';
-import { CurrentTenant, CurrentUser } from '../../../common/decorators';
+import {
+  CurrentTenant,
+  CurrentUser,
+  RequirePermission,
+} from '../../../common/decorators';
 import { IntegrationsService } from '../services/integrations.service';
 import {
+  BiometricDeviceResponseDto,
+  BiometricDeviceWithProfileResponseDto,
+  BiometricRawLogResponseDto,
   CheckBiometricCommandDto,
+  CommandSafetyCheckResponseDto,
   CreateBiometricDeviceDto,
+  CreateDeviceEnrollmentDto,
+  DeviceCommandResponseDto,
+  EgressValidationResponseDto,
+  EmployeeDeviceEnrollmentResponseDto,
+  IntegrationsModuleStatusResponseDto,
+  NbcFxRateRecordResponseDto,
+  NbcFxRateResponseDto,
+  ProblemDetailsDto,
   QueueDeviceSyncCommandDto,
   SendTelegramTestMessageDto,
+  TelegramGroupConfigResponseDto,
+  TelegramOutboxResponseDto,
+  TelegramTestDispatchResponseDto,
   UpdateBiometricDeviceDto,
   UpsertNbcFxRateDto,
   UpsertTelegramGroupConfigDto,
@@ -38,27 +63,52 @@ function requireTenantId(tenantId: string | null): string {
 }
 
 @ApiTags('integrations')
+@ApiUnauthorizedResponse({
+  description: 'Authentication or active tenant context required',
+  type: ProblemDetailsDto,
+})
+@ApiForbiddenResponse({
+  description: 'Insufficient RBAC permission or policy violation',
+  type: ProblemDetailsDto,
+})
 @Controller('integrations')
 export class IntegrationsController {
   constructor(private readonly integrationsService: IntegrationsService) {}
 
   @Get('status')
+  @RequirePermission('integrations:devices:read', 'TENANT')
   @ApiOperation({ summary: 'Get integrations module status and policies' })
-  @ApiResponse({ status: 200, description: 'Module status and active policies' })
+  @ApiOkResponse({
+    description: 'Module status and active policies',
+    type: IntegrationsModuleStatusResponseDto,
+  })
   getStatus() {
     return this.integrationsService.getModuleStatus();
   }
 
   @Get('devices')
+  @RequirePermission('integrations:devices:read', 'TENANT')
   @ApiOperation({ summary: 'List biometric devices for active tenant' })
-  @ApiResponse({ status: 200, description: 'List of tenant biometric devices' })
+  @ApiOkResponse({
+    description: 'List of tenant biometric devices',
+    type: BiometricDeviceResponseDto,
+    isArray: true,
+  })
   listDevices(@CurrentTenant() tenantId: string | null) {
     return this.integrationsService.listDevices(requireTenantId(tenantId));
   }
 
   @Post('devices')
+  @RequirePermission('integrations:devices:write', 'TENANT')
   @ApiOperation({ summary: 'Register a new biometric device for active tenant' })
-  @ApiResponse({ status: 201, description: 'Biometric device created' })
+  @ApiCreatedResponse({
+    description: 'Biometric device created',
+    type: BiometricDeviceResponseDto,
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid device payload',
+    type: ProblemDetailsDto,
+  })
   createDevice(
     @CurrentTenant() tenantId: string | null,
     @Body() dto: CreateBiometricDeviceDto,
@@ -76,19 +126,30 @@ export class IntegrationsController {
   }
 
   @Post('devices/command-safety-check')
+  @RequirePermission('integrations:devices:read', 'TENANT')
   @ApiOperation({
     summary: 'Verify a Timmy AiFace WS command against the factory-wipe blocklist',
   })
-  @ApiResponse({ status: 201, description: 'Command safety check result' })
+  @ApiCreatedResponse({
+    description: 'Command safety check result',
+    type: CommandSafetyCheckResponseDto,
+  })
   checkCommandSafety(@Body() dto: CheckBiometricCommandDto) {
     return this.integrationsService.checkBiometricCommandSafety(dto.command);
   }
 
   @Patch('devices/:id')
+  @RequirePermission('integrations:devices:write', 'TENANT')
   @ApiOperation({ summary: 'Update a biometric device configuration' })
   @ApiParam({ name: 'id', description: 'Biometric device UUID' })
-  @ApiResponse({ status: 200, description: 'Biometric device updated' })
-  @ApiResponse({ status: 404, description: 'Biometric device not found' })
+  @ApiOkResponse({
+    description: 'Biometric device updated',
+    type: BiometricDeviceResponseDto,
+  })
+  @ApiNotFoundResponse({
+    description: 'Biometric device not found',
+    type: ProblemDetailsDto,
+  })
   updateDevice(
     @CurrentTenant() tenantId: string | null,
     @Param('id') id: string,
@@ -101,14 +162,54 @@ export class IntegrationsController {
     );
   }
 
+  @Post('devices/:id/enrollments')
+  @RequirePermission('integrations:devices:write', 'TENANT')
+  @ApiOperation({
+    summary: 'Register an employee biometric device enrollment',
+  })
+  @ApiParam({ name: 'id', description: 'Biometric device UUID' })
+  @ApiCreatedResponse({
+    description: 'Employee device enrollment created',
+    type: EmployeeDeviceEnrollmentResponseDto,
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid enrollment payload or enrollId',
+    type: ProblemDetailsDto,
+  })
+  @ApiNotFoundResponse({
+    description: 'Biometric device not found',
+    type: ProblemDetailsDto,
+  })
+  createDeviceEnrollment(
+    @CurrentTenant() tenantId: string | null,
+    @Param('id') id: string,
+    @Body() dto: CreateDeviceEnrollmentDto,
+  ) {
+    return this.integrationsService.createDeviceEnrollment(
+      requireTenantId(tenantId),
+      id,
+      {
+        employeeId: dto.employeeId,
+        enrollId: dto.enrollId,
+        syncSource: dto.syncSource,
+      },
+    );
+  }
+
   @Post('devices/:id/sync-command')
+  @RequirePermission('integrations:devices:write', 'TENANT')
   @ApiOperation({
     summary: 'Queue a whitelisted biometric sync command (enforces factory-wipe blocklist)',
   })
   @ApiParam({ name: 'id', description: 'Biometric device UUID' })
-  @ApiResponse({ status: 201, description: 'Command queued' })
-  @ApiResponse({ status: 403, description: 'Command blocked by safety policy' })
-  @ApiResponse({ status: 404, description: 'Biometric device not found' })
+  @ApiCreatedResponse({
+    description: 'Command queued',
+    type: DeviceCommandResponseDto,
+  })
+  @ApiNotFoundResponse({
+    description: 'Biometric device not found',
+    type: ProblemDetailsDto,
+  })
   queueSyncCommand(
     @CurrentTenant() tenantId: string | null,
     @Param('id') id: string,
@@ -126,11 +227,19 @@ export class IntegrationsController {
   }
 
   @Get('devices/:id/raw-logs')
+  @RequirePermission('integrations:devices:read', 'TENANT')
   @ApiOperation({ summary: 'List raw biometric logs for a device' })
   @ApiParam({ name: 'id', description: 'Biometric device UUID' })
   @ApiQuery({ name: 'limit', required: false, description: 'Max records (1-200)' })
-  @ApiResponse({ status: 200, description: 'Raw biometric logs' })
-  @ApiResponse({ status: 404, description: 'Biometric device not found' })
+  @ApiOkResponse({
+    description: 'Raw biometric logs',
+    type: BiometricRawLogResponseDto,
+    isArray: true,
+  })
+  @ApiNotFoundResponse({
+    description: 'Biometric device not found',
+    type: ProblemDetailsDto,
+  })
   listDeviceRawLogs(
     @CurrentTenant() tenantId: string | null,
     @Param('id') id: string,
@@ -145,10 +254,17 @@ export class IntegrationsController {
   }
 
   @Get('devices/:serialNumber')
+  @RequirePermission('integrations:devices:read', 'TENANT')
   @ApiOperation({ summary: 'Lookup biometric device by serial number' })
   @ApiParam({ name: 'serialNumber', description: 'Device serial number' })
-  @ApiResponse({ status: 200, description: 'Biometric device and Timmy profile' })
-  @ApiResponse({ status: 404, description: 'Biometric device not found' })
+  @ApiOkResponse({
+    description: 'Biometric device and Timmy profile',
+    type: BiometricDeviceWithProfileResponseDto,
+  })
+  @ApiNotFoundResponse({
+    description: 'Biometric device not found',
+    type: ProblemDetailsDto,
+  })
   async getDeviceBySerial(
     @CurrentTenant() tenantId: string | null,
     @Param('serialNumber') serialNumber: string,
@@ -171,8 +287,12 @@ export class IntegrationsController {
   }
 
   @Get('telegram/config')
+  @RequirePermission('integrations:telegram:read', 'TENANT')
   @ApiOperation({ summary: 'Get active tenant Telegram bot config (token masked)' })
-  @ApiResponse({ status: 200, description: 'Masked Telegram configuration or null' })
+  @ApiOkResponse({
+    description: 'Masked Telegram configuration (null if not configured)',
+    type: TelegramGroupConfigResponseDto,
+  })
   getTelegramConfig(@CurrentTenant() tenantId: string | null) {
     return this.integrationsService.getTelegramGroupConfig(
       requireTenantId(tenantId),
@@ -180,8 +300,16 @@ export class IntegrationsController {
   }
 
   @Put('telegram/config')
+  @RequirePermission('integrations:telegram:write', 'TENANT')
   @ApiOperation({ summary: 'Create or update tenant Telegram bot group config' })
-  @ApiResponse({ status: 200, description: 'Saved config with masked token' })
+  @ApiOkResponse({
+    description: 'Saved config with masked token',
+    type: TelegramGroupConfigResponseDto,
+  })
+  @ApiBadRequestResponse({
+    description: 'Missing or invalid botToken',
+    type: ProblemDetailsDto,
+  })
   upsertTelegramConfig(
     @CurrentTenant() tenantId: string | null,
     @Body() dto: UpsertTelegramGroupConfigDto,
@@ -196,9 +324,14 @@ export class IntegrationsController {
   }
 
   @Get('telegram/outbox')
+  @RequirePermission('integrations:telegram:read', 'TENANT')
   @ApiOperation({ summary: 'List Telegram outbox delivery records for active tenant' })
   @ApiQuery({ name: 'limit', required: false, description: 'Max records (1-200)' })
-  @ApiResponse({ status: 200, description: 'Telegram outbox entries' })
+  @ApiOkResponse({
+    description: 'Telegram outbox entries',
+    type: TelegramOutboxResponseDto,
+    isArray: true,
+  })
   listTelegramOutbox(
     @CurrentTenant() tenantId: string | null,
     @Query('limit') limit?: string,
@@ -211,9 +344,19 @@ export class IntegrationsController {
   }
 
   @Post('telegram/test')
-  @ApiOperation({ summary: 'Queue a test message in telegram_outbox' })
-  @ApiResponse({ status: 201, description: 'Test message queued' })
-  @ApiResponse({ status: 400, description: 'Missing chat ID configuration' })
+  @RequirePermission('integrations:telegram:write', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Queue a test message in telegram_outbox and enqueue notifications-dispatch when available',
+  })
+  @ApiCreatedResponse({
+    description: 'Test message queued',
+    type: TelegramTestDispatchResponseDto,
+  })
+  @ApiBadRequestResponse({
+    description: 'Missing chat ID configuration',
+    type: ProblemDetailsDto,
+  })
   sendTelegramTest(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser('userId') actorUserId: string | undefined,
@@ -228,6 +371,7 @@ export class IntegrationsController {
   }
 
   @Get('fx/nbc')
+  @RequirePermission('integrations:fx:read', 'TENANT')
   @ApiOperation({
     summary: 'Get published NBC USD/KHR official rate (fails closed with 422 if missing)',
   })
@@ -236,8 +380,14 @@ export class IntegrationsController {
     required: false,
     description: 'Effective date (YYYY-MM-DD)',
   })
-  @ApiResponse({ status: 200, description: 'Published NBC FX rate' })
-  @ApiResponse({ status: 422, description: 'Missing or invalid NBC FX rate' })
+  @ApiOkResponse({
+    description: 'Published NBC FX rate',
+    type: NbcFxRateResponseDto,
+  })
+  @ApiUnprocessableEntityResponse({
+    description: 'Missing or invalid NBC FX rate',
+    type: ProblemDetailsDto,
+  })
   getNbcRate(
     @CurrentTenant() tenantId: string | null,
     @Query('date') date?: string,
@@ -250,9 +400,16 @@ export class IntegrationsController {
   }
 
   @Put('fx/nbc')
+  @RequirePermission('integrations:fx:write', 'TENANT')
   @ApiOperation({ summary: 'Persist a validated positive NBC USD/KHR official rate' })
-  @ApiResponse({ status: 200, description: 'Persisted NBC FX rate' })
-  @ApiResponse({ status: 422, description: 'Rate must be a positive finite number' })
+  @ApiOkResponse({
+    description: 'Persisted NBC FX rate',
+    type: NbcFxRateRecordResponseDto,
+  })
+  @ApiUnprocessableEntityResponse({
+    description: 'Rate must be a positive finite number',
+    type: ProblemDetailsDto,
+  })
   upsertNbcRate(
     @CurrentTenant() tenantId: string | null,
     @Body() dto: UpsertNbcFxRateDto,
@@ -266,9 +423,16 @@ export class IntegrationsController {
   }
 
   @Post('egress/validate')
-  @ApiOperation({ summary: 'Validate outbound webhook URL against Rule 8 SSRF policy' })
-  @ApiResponse({ status: 201, description: 'Egress URL validation result' })
+  @RequirePermission('integrations:devices:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Validate outbound webhook URL against Rule 8 SSRF policy with DNS rebinding protection',
+  })
+  @ApiCreatedResponse({
+    description: 'Egress URL validation result',
+    type: EgressValidationResponseDto,
+  })
   validateEgress(@Body() dto: ValidateWebhookTargetDto) {
-    return this.integrationsService.validateWebhookTarget(dto.url);
+    return this.integrationsService.validateWebhookTargetWithDns(dto.url);
   }
 }

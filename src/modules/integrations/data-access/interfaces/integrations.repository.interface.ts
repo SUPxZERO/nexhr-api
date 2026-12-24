@@ -107,6 +107,29 @@ export interface ActiveEmployeeDeviceEnrollmentRecord {
   enrollId: number;
 }
 
+export interface CreateEmployeeDeviceEnrollmentInput {
+  deviceId: string;
+  employeeId: string;
+  enrollId: number;
+  syncSource?: string;
+}
+
+export interface EmployeeDeviceEnrollmentRecord {
+  enrollmentId: string;
+  tenantId: string;
+  employeeId: string;
+  deviceId: string;
+  enrollId: number;
+  syncState: string;
+  syncSource: string;
+  lastPushedHash: string | null;
+  syncedAt: Date | null;
+  graceDeleteAt: Date | null;
+  version: number;
+  validFrom: Date;
+  validTo: Date | null;
+}
+
 export interface UpsertTelegramGroupConfigInput {
   tenantId: string;
   botTokenEnc: string;
@@ -205,6 +228,10 @@ export interface IIntegrationsRepository {
     tenantId: string,
     employeeId: string,
   ): Promise<ActiveEmployeeDeviceEnrollmentRecord[]>;
+  createDeviceEnrollment(
+    tenantId: string,
+    input: CreateEmployeeDeviceEnrollmentInput,
+  ): Promise<EmployeeDeviceEnrollmentRecord>;
   getTelegramGroupConfig(
     tenantId: string,
   ): Promise<TelegramGroupConfigWithSecretRecord | null>;

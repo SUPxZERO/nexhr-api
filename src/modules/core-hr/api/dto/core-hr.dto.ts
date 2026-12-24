@@ -48,13 +48,13 @@ export class UpdateTenantDto {
   @ApiPropertyOptional({ example: 'សិប្បកម្ម ជេអិល' })
   khmerName?: string;
 
-  @ApiPropertyOptional({ example: 'K001-901234567' })
+  @ApiPropertyOptional({ type: String, example: 'K001-901234567', nullable: true })
   taxId?: string | null;
 
   @ApiPropertyOptional({ example: 'USD' })
   defaultCurrency?: string;
 
-  @ApiPropertyOptional({ type: 'object', additionalProperties: true })
+  @ApiPropertyOptional({ type: 'object', additionalProperties: true, nullable: true })
   retentionPolicyJson?: Record<string, unknown> | null;
 }
 
@@ -68,7 +68,7 @@ export class TenantResponseDto {
   @ApiProperty()
   khmerName!: string;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: String, nullable: true })
   taxId!: string | null;
 
   @ApiProperty()
@@ -83,10 +83,10 @@ export class TenantResponseDto {
   @ApiPropertyOptional({ type: 'object', additionalProperties: true, nullable: true })
   retentionPolicyJson!: unknown | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Date })
   createdAt!: Date;
 
-  @ApiProperty()
+  @ApiProperty({ type: Date })
   updatedAt!: Date;
 }
 
@@ -100,19 +100,19 @@ export class AuditEntrySummaryDto {
   @ApiProperty()
   entityType!: string;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   entityId!: string | null;
 
   @ApiProperty({ format: 'uuid' })
   actorUserId!: string;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: String, nullable: true })
   summaryEn!: string | null;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: String, nullable: true })
   summaryKh!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Date })
   createdAt!: Date;
 }
 
@@ -135,7 +135,7 @@ export class TenantSummaryResponseDto {
   @ApiProperty()
   pendingLeaveRequests!: number;
 
-  @ApiPropertyOptional({ nullable: true, example: '2026-12' })
+  @ApiPropertyOptional({ type: String, nullable: true, example: '2026-12' })
   latestPayrollPeriod!: string | null;
 
   @ApiProperty({ example: 42500000 })
@@ -161,6 +161,9 @@ export const createBranchSchema = z
     isPilot: z.boolean().optional(),
     radiusMeters: z.number().int().min(10).max(50000).optional(),
     deviceIps: z.array(z.string().min(1).max(64)).optional(),
+    latitude: z.number().min(-90).max(90).nullable().optional(),
+    longitude: z.number().min(-180).max(180).nullable().optional(),
+    geofencePolygon: z.record(z.unknown()).nullable().optional(),
   })
   .strict();
 
@@ -170,6 +173,9 @@ export const updateBranchSchema = z
     isPilot: z.boolean().optional(),
     radiusMeters: z.number().int().min(10).max(50000).optional(),
     deviceIps: z.array(z.string().min(1).max(64)).optional(),
+    latitude: z.number().min(-90).max(90).nullable().optional(),
+    longitude: z.number().min(-180).max(180).nullable().optional(),
+    geofencePolygon: z.record(z.unknown()).nullable().optional(),
   })
   .strict();
 
@@ -185,6 +191,19 @@ export class CreateBranchDto {
 
   @ApiPropertyOptional({ type: [String] })
   deviceIps?: string[];
+
+  @ApiPropertyOptional({ type: Number, nullable: true, example: 11.5564 })
+  latitude?: number | null;
+
+  @ApiPropertyOptional({ type: Number, nullable: true, example: 104.9282 })
+  longitude?: number | null;
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
+  geofencePolygon?: Record<string, unknown> | null;
 }
 
 export class UpdateBranchDto {
@@ -199,6 +218,19 @@ export class UpdateBranchDto {
 
   @ApiPropertyOptional({ type: [String] })
   deviceIps?: string[];
+
+  @ApiPropertyOptional({ type: Number, nullable: true, example: 11.5564 })
+  latitude?: number | null;
+
+  @ApiPropertyOptional({ type: Number, nullable: true, example: 104.9282 })
+  longitude?: number | null;
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
+  geofencePolygon?: Record<string, unknown> | null;
 }
 
 export class BranchResponseDto {
@@ -220,10 +252,23 @@ export class BranchResponseDto {
   @ApiProperty({ type: [String] })
   deviceIps!: string[];
 
-  @ApiProperty()
+  @ApiPropertyOptional({ type: Number, nullable: true, example: 11.5564 })
+  latitude!: number | null;
+
+  @ApiPropertyOptional({ type: Number, nullable: true, example: 104.9282 })
+  longitude!: number | null;
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
+  geofencePolygon!: Record<string, unknown> | null;
+
+  @ApiProperty({ type: Date })
   createdAt!: Date;
 
-  @ApiProperty()
+  @ApiProperty({ type: Date })
   updatedAt!: Date;
 }
 
@@ -250,30 +295,30 @@ export const updateDepartmentSchema = z
   .strict();
 
 export class CreateDepartmentDto {
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   branchId?: string | null;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   parentDeptId?: string | null;
 
   @ApiProperty({ example: 'Production Operations' })
   deptName!: string;
 
-  @ApiPropertyOptional({ example: 'CC-PROD-01', nullable: true })
+  @ApiPropertyOptional({ type: String, example: 'CC-PROD-01', nullable: true })
   costCenterCode?: string | null;
 }
 
 export class UpdateDepartmentDto {
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   branchId?: string | null;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   parentDeptId?: string | null;
 
   @ApiPropertyOptional({ example: 'Production & QA' })
   deptName?: string;
 
-  @ApiPropertyOptional({ example: 'CC-PROD-02', nullable: true })
+  @ApiPropertyOptional({ type: String, example: 'CC-PROD-02', nullable: true })
   costCenterCode?: string | null;
 }
 
@@ -284,22 +329,22 @@ export class DepartmentResponseDto {
   @ApiProperty({ format: 'uuid' })
   tenantId!: string;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   branchId!: string | null;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   parentDeptId!: string | null;
 
   @ApiProperty()
   deptName!: string;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: String, nullable: true })
   costCenterCode!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Date })
   createdAt!: Date;
 
-  @ApiProperty()
+  @ApiProperty({ type: Date })
   updatedAt!: Date;
 }
 
@@ -512,6 +557,35 @@ export class UpdateEmployeeDto {
   customFields?: Record<string, unknown> | null;
 }
 
+export class FdcAlertSummaryDto {
+  @ApiProperty({ example: 23 })
+  totalCumulativeFdcMonths!: number;
+
+  @ApiProperty({ example: 1 })
+  remainingMonths!: number;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['WARN_90D_CAP', 'TACIT_UDC_CONVERSION_PENDING'],
+    nullable: true,
+  })
+  fdcCapAlert!: 'WARN_90D_CAP' | 'TACIT_UDC_CONVERSION_PENDING' | null;
+
+  @ApiProperty({ example: false })
+  tacitUdcConversionPending!: boolean;
+}
+
+export class ExtendedModuleCapabilityDto {
+  @ApiProperty({ example: 'EXT-01' })
+  code!: string;
+
+  @ApiProperty({ example: 'Document Register & Expiry Alerts' })
+  name!: string;
+
+  @ApiProperty({ enum: ['R1B', 'R2', 'R3'] })
+  phase!: 'R1B' | 'R2' | 'R3';
+}
+
 export class EmployeePublicResponseDto {
   @ApiProperty({ format: 'uuid' })
   employeeId!: string;
@@ -525,10 +599,10 @@ export class EmployeePublicResponseDto {
   @ApiProperty({ format: 'uuid' })
   departmentId!: string;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   managerId!: string | null;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   userId!: string | null;
 
   @ApiProperty()
@@ -540,16 +614,16 @@ export class EmployeePublicResponseDto {
   @ApiProperty()
   fullNameKh!: string;
 
-  @ApiPropertyOptional({ nullable: true, example: '*****6789' })
+  @ApiPropertyOptional({ type: String, nullable: true, example: '*****6789' })
   nationalIdMasked!: string | null;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: String, nullable: true })
   nssfId!: string | null;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: String, nullable: true })
   bankCode!: string | null;
 
-  @ApiPropertyOptional({ nullable: true, example: '*****4321' })
+  @ApiPropertyOptional({ type: String, nullable: true, example: '*****4321' })
   bankAccountMasked!: string | null;
 
   @ApiProperty()
@@ -564,22 +638,23 @@ export class EmployeePublicResponseDto {
   @ApiProperty()
   enableSeniority!: boolean;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   payGroupId!: string | null;
-
-  @ApiPropertyOptional({ nullable: true })
-  devicePin!: string | null;
 
   @ApiProperty()
   version!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Date })
   hireDate!: Date;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: Date, nullable: true })
   terminationDate!: Date | null;
 
-  @ApiPropertyOptional({ enum: DEPARTURE_REASONS, nullable: true })
+  @ApiPropertyOptional({
+    type: String,
+    enum: DEPARTURE_REASONS,
+    nullable: true,
+  })
   departureReason!: DepartureReasonValue | null;
 
   @ApiProperty()
@@ -588,10 +663,13 @@ export class EmployeePublicResponseDto {
   @ApiProperty()
   openingWorkedDaysInSemester!: number;
 
-  @ApiProperty()
+  @ApiPropertyOptional({ type: FdcAlertSummaryDto })
+  fdcAlert?: FdcAlertSummaryDto;
+
+  @ApiProperty({ type: Date })
   createdAt!: Date;
 
-  @ApiProperty()
+  @ApiProperty({ type: Date })
   updatedAt!: Date;
 }
 
@@ -675,6 +753,9 @@ export class ImportOpeningBalancesResponseDto {
 
   @ApiProperty()
   failed!: number;
+
+  @ApiProperty({ format: 'uuid' })
+  auditId!: string;
 
   @ApiProperty({ type: [Object] })
   results!: Array<{ employeeId: string; ok: boolean; error?: string }>;
@@ -866,16 +947,16 @@ export class ContractResponseDto {
   @ApiProperty({ enum: PAY_BASES })
   payBasis!: PayBasisValue;
 
-  @ApiProperty({ example: '450.00' })
-  baseSalary!: string;
+  @ApiPropertyOptional({ type: String, example: '450.00', nullable: true })
+  baseSalary!: string | null;
 
-  @ApiProperty()
-  salaryCurrency!: string;
+  @ApiPropertyOptional({ type: String, example: 'USD', nullable: true })
+  salaryCurrency!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Date })
   validFrom!: Date;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: Date, nullable: true })
   validTo!: Date | null;
 
   @ApiProperty()
@@ -886,6 +967,9 @@ export class ContractResponseDto {
 
   @ApiProperty()
   priorCumulativeFdcMonths!: number;
+
+  @ApiPropertyOptional({ type: Number, nullable: true })
+  priorFdcGrossWagesTotal!: number | null;
 
   @ApiProperty()
   probationMonths!: number;
@@ -917,6 +1001,7 @@ export class FdcTenureEvaluationResponseDto {
   tacitUdcConversionPending!: boolean;
 
   @ApiPropertyOptional({
+    type: String,
     enum: ['WARN_90D_CAP', 'TACIT_UDC_CONVERSION_PENDING'],
     nullable: true,
   })
@@ -925,6 +1010,24 @@ export class FdcTenureEvaluationResponseDto {
   @ApiProperty({ example: 3 })
   probationCapMonths!: number;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: Number, nullable: true })
   alertThresholdDays!: number | null;
+}
+
+export class EmployeeDetailResponseDto extends EmployeePublicResponseDto {
+  @ApiPropertyOptional({
+    type: 'array',
+    items: { type: 'object', additionalProperties: true },
+    nullable: true,
+  })
+  opening6mWageHistory?: unknown | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  devicePin?: string | null;
+
+  @ApiPropertyOptional({ type: ContractResponseDto, nullable: true })
+  activeContract!: ContractResponseDto | null;
+
+  @ApiProperty({ type: FdcTenureEvaluationResponseDto })
+  fdcTenure!: FdcTenureEvaluationResponseDto;
 }

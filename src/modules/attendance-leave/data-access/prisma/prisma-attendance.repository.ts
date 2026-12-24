@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import type {
@@ -9,6 +10,8 @@ import type {
   AttendancePunchRecord,
   BranchGeofencePostgisQuery,
   BranchGeofencePostgisResult,
+  CreateAttendanceExceptionInput,
+  CreateHolidayCalendarInput,
   CreateLeaveRequestInput,
   CreateShiftScheduleTemplateInput,
   DailyAttendanceSummaryRecord,
@@ -33,6 +36,8 @@ import type {
   SavedDailyScheduleRecord,
   ShiftScheduleTemplateRecord,
   SummaryListQuery,
+  UpsertDailyAttendanceSummaryInput,
+  UserEmployeeScopeRecord,
 } from '../interfaces/attendance.repository.interface';
 
 interface TxLike {
@@ -44,19 +49,23 @@ interface TxLike {
     create(args: unknown): Promise<Record<string, unknown>>;
   };
   savedDailySchedule: {
+    findUnique(args: unknown): Promise<Record<string, unknown> | null>;
     upsert(args: unknown): Promise<Record<string, unknown>>;
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
   };
   attendancePunch: {
     findUnique(args: unknown): Promise<Record<string, unknown> | null>;
+    findFirst(args: unknown): Promise<Record<string, unknown> | null>;
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
     create(args: unknown): Promise<Record<string, unknown>>;
   };
   dailyAttendanceSummary: {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
+    upsert(args: unknown): Promise<Record<string, unknown>>;
   };
   attendanceException: {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
+    create(args: unknown): Promise<Record<string, unknown>>;
   };
   leaveType: {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
@@ -71,6 +80,10 @@ interface TxLike {
     create(args: unknown): Promise<Record<string, unknown>>;
     update(args: unknown): Promise<Record<string, unknown>>;
   };
+  approvalWorkflowInstance?: {
+    create(args: unknown): Promise<Record<string, unknown>>;
+    updateMany(args: unknown): Promise<unknown>;
+  };
   employee: {
     findFirst(args: unknown): Promise<Record<string, unknown> | null>;
   };
@@ -79,11 +92,16 @@ interface TxLike {
   };
   holidayCalendar: {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
+    create(args: unknown): Promise<Record<string, unknown>>;
   };
   $queryRaw<T = unknown>(
     query: TemplateStringsArray,
     ...values: unknown[]
   ): Promise<T>;
+  $executeRaw?(
+    query: TemplateStringsArray,
+    ...values: unknown[]
+  ): Promise<number>;
 }
 
 /**
@@ -155,6 +173,23 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
   ): Promise<SavedDailyScheduleRecord> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
+      const existing = await tx.savedDailySchedule.findUnique({
+        where: {
+          tenantId_employeeId_workDate: {
+            tenantId: input.tenantId,
+            employeeId: input.employeeId,
+            workDate: input.workDate,
+          },
+        },
+        select: { dailySchedId: true, isLocked: true },
+      });
+
+      if (existing?.isLocked === true) {
+        throw new Error(
+          `SCHEDULE_LOCKED:${String(existing.dailySchedId)}:${input.employeeId}`,
+        );
+      }
+
       const row = await tx.savedDailySchedule.upsert({
         where: {
           tenantId_employeeId_workDate: {
@@ -302,11 +337,92 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         },
       });
 
+      if (
+        typeof input.latitude === 'number' &&
+        typeof input.longitude === 'number'
+      ) {
+        const punchId = String(created.punchId);
+        if (typeof tx.$executeRaw === 'function') {
+          await tx.$executeRaw`
+            UPDATE attendance_punches
+            SET geo_point = ST_SetSRID(ST_MakePoint(${input.longitude}::double precision, ${input.latitude}::double precision), 4326)::geography
+            WHERE tenant_id = ${input.tenantId}::uuid
+              AND punch_id = ${punchId}::uuid
+          `;
+        } else {
+          await tx.$queryRaw`
+            UPDATE attendance_punches
+            SET geo_point = ST_SetSRID(ST_MakePoint(${input.longitude}::double precision, ${input.latitude}::double precision), 4326)::geography
+            WHERE tenant_id = ${input.tenantId}::uuid
+              AND punch_id = ${punchId}::uuid
+          `;
+        }
+      }
+
       return {
         punch: this.mapPunchRow(created),
         deduplicated: false,
       };
     }, input.tenantId);
+  }
+
+  async findLatestPunch(
+    tenantId: string,
+    employeeId: string,
+  ): Promise<AttendancePunchRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const row = await tx.attendancePunch.findFirst({
+        where: { tenantId, employeeId },
+        orderBy: [{ punchedAt: 'desc' }],
+      });
+      return row ? this.mapPunchRow(row) : null;
+    }, tenantId);
+  }
+
+  async findPunchesForDay(
+    tenantId: string,
+    employeeId: string,
+    workDate: Date,
+  ): Promise<AttendancePunchRecord[]> {
+    const startOfDay = new Date(
+      Date.UTC(
+        workDate.getUTCFullYear(),
+        workDate.getUTCMonth(),
+        workDate.getUTCDate(),
+      ),
+    );
+    const endOfDay = new Date(startOfDay.getTime() + 86400000 - 1);
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const rows = await tx.attendancePunch.findMany({
+        where: {
+          tenantId,
+          employeeId,
+          punchedAt: { gte: startOfDay, lte: endOfDay },
+        },
+        orderBy: [{ punchedAt: 'asc' }],
+      });
+      return rows.map((row) => this.mapPunchRow(row));
+    }, tenantId);
+  }
+
+  async resolveUserEmployeeScope(
+    tenantId: string,
+    userId: string,
+  ): Promise<UserEmployeeScopeRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const emp = await tx.employee.findFirst({
+        where: { tenantId, userId },
+        select: { employeeId: true, branchId: true },
+      });
+      if (!emp) return null;
+      return {
+        employeeId: String(emp.employeeId),
+        branchId: String(emp.branchId),
+      };
+    }, tenantId);
   }
 
   async listPunches(query: PunchListQuery): Promise<AttendancePunchRecord[]> {
@@ -331,7 +447,8 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
   }
 
   /**
-   * Real PostGIS ST_DWithin geofence check against branches.center_point (geography(Point, 4326)).
+   * Real PostGIS ST_DWithin + geofence_polygon ST_Covers geofence check against branches.
+   * When both center_point and geofence_polygon are null, returns geofenceConfigured: false.
    */
   async checkBranchGeofencePostgis(
     query: BranchGeofencePostgisQuery,
@@ -342,6 +459,7 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         SELECT
           branch_id,
           radius_meters,
+          (center_point IS NOT NULL OR geofence_polygon IS NOT NULL) AS geofence_configured,
           COALESCE(
             ST_Distance(
               center_point,
@@ -350,12 +468,16 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
             0
           ) AS distance_meters,
           CASE
-            WHEN center_point IS NULL THEN true
-            ELSE ST_DWithin(
+            WHEN geofence_polygon IS NOT NULL THEN ST_Covers(
+              geofence_polygon,
+              ST_SetSRID(ST_MakePoint(${query.longitude}::double precision, ${query.latitude}::double precision), 4326)
+            )
+            WHEN center_point IS NOT NULL THEN ST_DWithin(
               center_point,
               ST_SetSRID(ST_MakePoint(${query.longitude}::double precision, ${query.latitude}::double precision), 4326)::geography,
               COALESCE(${query.radiusOverrideMeters ?? null}::double precision, radius_meters::double precision)
             )
+            ELSE false
           END AS within_geofence
         FROM branches
         WHERE tenant_id = ${query.tenantId}::uuid
@@ -368,13 +490,110 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
       }
 
       const row = rows[0];
+      const geofenceConfigured =
+        row.geofence_configured === undefined
+          ? true
+          : Boolean(row.geofence_configured);
       return {
         branchId: String(row.branch_id),
         withinGeofence: Boolean(row.within_geofence),
+        geofenceConfigured,
         distanceMeters: Math.round(Number(row.distance_meters ?? 0) * 100) / 100,
         radiusMeters: Number(query.radiusOverrideMeters ?? row.radius_meters ?? 150),
       };
     }, query.tenantId);
+  }
+
+  async upsertDailyAttendanceSummary(
+    input: UpsertDailyAttendanceSummaryInput,
+  ): Promise<DailyAttendanceSummaryRecord> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const workDate = new Date(
+        Date.UTC(
+          input.workDate.getUTCFullYear(),
+          input.workDate.getUTCMonth(),
+          input.workDate.getUTCDate(),
+        ),
+      );
+      const row = await tx.dailyAttendanceSummary.upsert({
+        where: {
+          tenantId_employeeId_workDate_version: {
+            tenantId: input.tenantId,
+            employeeId: input.employeeId,
+            workDate,
+            version: 1,
+          },
+        },
+        create: {
+          tenantId: input.tenantId,
+          employeeId: input.employeeId,
+          workDate,
+          version: 1,
+          status: 'DRAFT',
+          attendanceMode: input.attendanceMode,
+          scanCount: input.scanCount,
+          presentDayFraction: input.presentDayFraction,
+          halfDayFlag: input.halfDayFlag,
+          workedMinutes: input.workedMinutes,
+          dayNormalMinutes: input.dayNormalMinutes,
+          night2205NormalMinutes: input.night2205NormalMinutes,
+          dayOtMinutes: input.dayOtMinutes,
+          nightOt2205Minutes: input.nightOt2205Minutes,
+          anomaliesJson: input.anomaliesJson ?? null,
+        },
+        update: {
+          attendanceMode: input.attendanceMode,
+          scanCount: input.scanCount,
+          presentDayFraction: input.presentDayFraction,
+          halfDayFlag: input.halfDayFlag,
+          workedMinutes: input.workedMinutes,
+          dayNormalMinutes: input.dayNormalMinutes,
+          night2205NormalMinutes: input.night2205NormalMinutes,
+          dayOtMinutes: input.dayOtMinutes,
+          nightOt2205Minutes: input.nightOt2205Minutes,
+          anomaliesJson: input.anomaliesJson ?? null,
+        },
+      });
+      return this.mapSummaryRow(row);
+    }, input.tenantId);
+  }
+
+  async createAttendanceException(
+    input: CreateAttendanceExceptionInput,
+  ): Promise<AttendanceExceptionRecord> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const workDate = new Date(
+        Date.UTC(
+          input.workDate.getUTCFullYear(),
+          input.workDate.getUTCMonth(),
+          input.workDate.getUTCDate(),
+        ),
+      );
+      const row = await tx.attendanceException.create({
+        data: {
+          tenantId: input.tenantId,
+          employeeId: input.employeeId ?? null,
+          rawLogId: input.rawLogId ?? null,
+          workDate,
+          exceptionType: input.exceptionType,
+          detailsJson: input.detailsJson,
+          status: 'OPEN',
+        },
+      });
+      return {
+        exceptionId: String(row.exceptionId),
+        tenantId: String(row.tenantId),
+        employeeId: (row.employeeId as string | null) ?? null,
+        rawLogId: (row.rawLogId as string | null) ?? null,
+        workDate: new Date(row.workDate as string | Date),
+        exceptionType: String(row.exceptionType),
+        detailsJson: (row.detailsJson as Record<string, unknown>) ?? {},
+        status: String(row.status),
+        createdAt: new Date(row.createdAt as string | Date),
+      };
+    }, input.tenantId);
   }
 
   async listSummaries(
@@ -396,31 +615,7 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         orderBy: [{ workDate: 'desc' }, { version: 'desc' }],
         take: Math.min(query.limit ?? 100, 500),
       });
-      return rows.map((row) => ({
-        summaryId: String(row.summaryId),
-        tenantId: String(row.tenantId),
-        employeeId: String(row.employeeId),
-        workDate: new Date(row.workDate as string | Date),
-        version: Number(row.version ?? 1),
-        status: String(row.status),
-        attendanceMode:
-          row.attendanceMode as DailyAttendanceSummaryRecord['attendanceMode'],
-        scanCount: Number(row.scanCount ?? 0),
-        presentDayFraction: String(row.presentDayFraction ?? '0'),
-        halfDayFlag: Boolean(row.halfDayFlag),
-        absentDayFraction: String(row.absentDayFraction ?? '0'),
-        leaveDayFraction: String(row.leaveDayFraction ?? '0'),
-        workedMinutes:
-          row.workedMinutes === null || row.workedMinutes === undefined
-            ? null
-            : Number(row.workedMinutes),
-        dayNormalMinutes: Number(row.dayNormalMinutes ?? 0),
-        night2205NormalMinutes: Number(row.night2205NormalMinutes ?? 0),
-        dayOtMinutes: Number(row.dayOtMinutes ?? 0),
-        nightOt2205Minutes: Number(row.nightOt2205Minutes ?? 0),
-        lateMinutes: Number(row.lateMinutes ?? 0),
-        earlyLeaveMinutes: Number(row.earlyLeaveMinutes ?? 0),
-      }));
+      return rows.map((row) => this.mapSummaryRow(row));
     }, query.tenantId);
   }
 
@@ -565,6 +760,14 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
 
       const rows = await tx.leaveBalance.findMany({
         where,
+        include: {
+          leaveType: {
+            select: { code: true, nameEn: true, nameKh: true },
+          },
+          employee: {
+            select: { employeeCode: true, fullNameEn: true, fullNameKh: true },
+          },
+        },
         orderBy: [{ year: 'desc' }],
       });
 
@@ -574,11 +777,19 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         const carried = Number(row.carriedDays ?? 0);
         const used = Number(row.usedDays ?? 0);
         const remaining = Math.round((opening + accrued + carried - used) * 100) / 100;
+        const leaveType = row.leaveType as Record<string, unknown> | undefined;
+        const employee = row.employee as Record<string, unknown> | undefined;
         return {
           balanceId: String(row.balanceId),
           tenantId: String(row.tenantId),
           employeeId: String(row.employeeId),
+          employeeCode: employee?.employeeCode ? String(employee.employeeCode) : null,
+          employeeNameEn: employee?.fullNameEn ? String(employee.fullNameEn) : null,
+          employeeNameKh: employee?.fullNameKh ? String(employee.fullNameKh) : null,
           leaveTypeId: String(row.leaveTypeId),
+          leaveTypeCode: leaveType?.code ? String(leaveType.code) : null,
+          leaveTypeNameEn: leaveType?.nameEn ? String(leaveType.nameEn) : null,
+          leaveTypeNameKh: leaveType?.nameKh ? String(leaveType.nameKh) : null,
           year: Number(row.year),
           openingDays: String(row.openingDays ?? '0'),
           accruedDays: String(row.accruedDays ?? '0'),
@@ -627,8 +838,70 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
           reason: input.reason ?? null,
         },
       });
+
+      if (tx.approvalWorkflowInstance) {
+        const leaveId = String(created.leaveId);
+        const emp = await tx.employee.findFirst({
+          where: { tenantId: input.tenantId, employeeId: input.employeeId },
+          select: { userId: true },
+        });
+        const requesterId =
+          input.actorUserId ??
+          (emp?.userId ? String(emp.userId) : input.employeeId);
+        const payloadHash = createHash('sha256')
+          .update(
+            JSON.stringify({
+              leaveId,
+              employeeId: input.employeeId,
+              leaveType: input.leaveType,
+              startDate: input.startDate.toISOString(),
+              endDate: input.endDate.toISOString(),
+              totalDays: input.totalDays,
+              sickMonthTier: input.sickMonthTier ?? null,
+            }),
+          )
+          .digest('hex');
+
+        await tx.approvalWorkflowInstance.create({
+          data: {
+            tenantId: input.tenantId,
+            requesterId,
+            targetEntityType: 'LeaveRequest',
+            targetEntityId: leaveId,
+            targetVersion: 1,
+            payloadHash,
+            currentStage: 1,
+            totalStages: 1,
+            decision: 'PENDING',
+          },
+        });
+      }
+
       return this.mapLeaveRequestRow(created);
     }, input.tenantId);
+  }
+
+  async getYtdSickLeaveDays(
+    tenantId: string,
+    employeeId: string,
+    year: number,
+  ): Promise<number> {
+    const startOfYear = new Date(Date.UTC(year, 0, 1));
+    const endOfYear = new Date(Date.UTC(year, 11, 31, 23, 59, 59, 999));
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const rows = await tx.leaveRequest.findMany({
+        where: {
+          tenantId,
+          employeeId,
+          status: { in: ['PENDING', 'APPROVED'] },
+          leaveType: { in: ['SL', 'SICK', 'SICK_LEAVE'] },
+          startDate: { gte: startOfYear, lte: endOfYear },
+        },
+        select: { totalDays: true },
+      });
+      return rows.reduce((sum, row) => sum + Number(row.totalDays ?? 0), 0);
+    }, tenantId);
   }
 
   /**
@@ -715,6 +988,23 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         data: { status: 'APPROVED' },
       });
 
+      if (tx.approvalWorkflowInstance) {
+        await tx.approvalWorkflowInstance.updateMany({
+          where: {
+            tenantId: input.tenantId,
+            targetEntityType: 'LeaveRequest',
+            targetEntityId: input.leaveId,
+            decision: 'PENDING',
+          },
+          data: {
+            decision: 'APPROVED',
+            approverId: input.approverUserId,
+            decidedAt: new Date(),
+            comment: input.comment ?? null,
+          },
+        });
+      }
+
       const auditAction = 'LEAVE_REQUEST_APPROVED';
       await tx.wormAuditLog.create({
         data: {
@@ -767,6 +1057,23 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         data: { status: 'REJECTED' },
       });
 
+      if (tx.approvalWorkflowInstance) {
+        await tx.approvalWorkflowInstance.updateMany({
+          where: {
+            tenantId: input.tenantId,
+            targetEntityType: 'LeaveRequest',
+            targetEntityId: input.leaveId,
+            decision: 'PENDING',
+          },
+          data: {
+            decision: 'REJECTED',
+            approverId: input.approverUserId,
+            decidedAt: new Date(),
+            comment: input.comment ?? null,
+          },
+        });
+      }
+
       await tx.wormAuditLog.create({
         data: {
           tenantId: input.tenantId,
@@ -800,18 +1107,73 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         orderBy: [{ observedDate: 'asc' }],
       });
 
-      return rows.map((row) => ({
-        holidayId: String(row.holidayId),
-        tenantId: String(row.tenantId),
-        officialKhDate: new Date(row.officialKhDate as string | Date),
-        observedDate: new Date(row.observedDate as string | Date),
-        holidayNameKh: String(row.holidayNameKh),
-        holidayNameEn: String(row.holidayNameEn),
-        calendarMode: String(row.calendarMode),
-        clashRules: (row.clashRules as Record<string, unknown>) ?? {},
-        year: Number(row.year),
-      }));
+      return rows.map((row) => this.mapHolidayRow(row));
     }, tenantId);
+  }
+
+  async createHolidayCalendar(
+    input: CreateHolidayCalendarInput,
+  ): Promise<HolidayCalendarRecord> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const row = await tx.holidayCalendar.create({
+        data: {
+          tenantId: input.tenantId,
+          officialKhDate: input.officialKhDate,
+          observedDate: input.observedDate,
+          holidayNameKh: input.holidayNameKh,
+          holidayNameEn: input.holidayNameEn,
+          calendarMode: input.calendarMode ?? 'FOLLOW',
+          clashRules: input.clashRules,
+          year: input.year,
+        },
+      });
+      return this.mapHolidayRow(row);
+    }, input.tenantId);
+  }
+
+  private mapHolidayRow(row: Record<string, unknown>): HolidayCalendarRecord {
+    return {
+      holidayId: String(row.holidayId),
+      tenantId: String(row.tenantId),
+      officialKhDate: new Date(row.officialKhDate as string | Date),
+      observedDate: new Date(row.observedDate as string | Date),
+      holidayNameKh: String(row.holidayNameKh),
+      holidayNameEn: String(row.holidayNameEn),
+      calendarMode: String(row.calendarMode),
+      clashRules: (row.clashRules as Record<string, unknown>) ?? {},
+      year: Number(row.year),
+    };
+  }
+
+  private mapSummaryRow(
+    row: Record<string, unknown>,
+  ): DailyAttendanceSummaryRecord {
+    return {
+      summaryId: String(row.summaryId),
+      tenantId: String(row.tenantId),
+      employeeId: String(row.employeeId),
+      workDate: new Date(row.workDate as string | Date),
+      version: Number(row.version ?? 1),
+      status: String(row.status),
+      attendanceMode:
+        row.attendanceMode as DailyAttendanceSummaryRecord['attendanceMode'],
+      scanCount: Number(row.scanCount ?? 0),
+      presentDayFraction: String(row.presentDayFraction ?? '0'),
+      halfDayFlag: Boolean(row.halfDayFlag),
+      absentDayFraction: String(row.absentDayFraction ?? '0'),
+      leaveDayFraction: String(row.leaveDayFraction ?? '0'),
+      workedMinutes:
+        row.workedMinutes === null || row.workedMinutes === undefined
+          ? null
+          : Number(row.workedMinutes),
+      dayNormalMinutes: Number(row.dayNormalMinutes ?? 0),
+      night2205NormalMinutes: Number(row.night2205NormalMinutes ?? 0),
+      dayOtMinutes: Number(row.dayOtMinutes ?? 0),
+      nightOt2205Minutes: Number(row.nightOt2205Minutes ?? 0),
+      lateMinutes: Number(row.lateMinutes ?? 0),
+      earlyLeaveMinutes: Number(row.earlyLeaveMinutes ?? 0),
+    };
   }
 
   private mapPunchRow(row: Record<string, unknown>): AttendancePunchRecord {

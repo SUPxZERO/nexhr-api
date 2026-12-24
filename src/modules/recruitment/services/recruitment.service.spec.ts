@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
+import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
 import type { R2StorageService } from '../../../core/storage/r2-storage.service';
 import type {
   CandidateWithPiiRecord,
@@ -17,8 +18,12 @@ import type {
   SavedCandidateRecord,
   WormAuditInput,
 } from '../data-access/interfaces/recruitment.repository.interface';
-import { RecruitmentService } from './recruitment.service';
-import { HybridScoringTaxonomyService } from './sub-modules/hybrid-scoring-taxonomy.service';
+import { type CvEvalQueuePort, RecruitmentService } from './recruitment.service';
+import {
+  DETERMINISTIC_EMBEDDING_LABEL,
+  HybridScoringTaxonomyService,
+  normalizeRubricConfig,
+} from './sub-modules/hybrid-scoring-taxonomy.service';
 import { JobPipelineBlindScreeningService } from './sub-modules/job-pipeline-blind-screening.service';
 import { ZeroCostParserOcrService } from './sub-modules/zero-cost-parser-ocr.service';
 
@@ -508,5 +513,129 @@ describe('RecruitmentModule', () => {
       rejectedCount: 1,
       conversionRatePct: 50,
     });
+  });
+
+  it('uses honest embedding explain label, supports unified rubricWeights, and fixes knockoutPassed (L2)', async () => {
+    const { service, savedCandidates, defaultJob } = createHarness();
+
+    // Nested weights.{det,bm25,sem}
+    expect(normalizeRubricConfig({ weights: { det: 0.5, bm25: 0.2, sem: 0.3 } })).toMatchObject({
+      detWeight: 0.5,
+      bm25Weight: 0.2,
+      semanticWeight: 0.3,
+    });
+    // Flat defaults to 0.45 / 0.30 / 0.25
+    expect(normalizeRubricConfig({})).toMatchObject({
+      detWeight: 0.45,
+      bm25Weight: 0.3,
+      semanticWeight: 0.25,
+    });
+
+    const outcome = await service.evaluateAndSaveCandidate({
+      tenantId: defaultJob.tenantId,
+      actorUserId: 'user-hr-001',
+      jobId: defaultJob.jobId,
+      sourceChannel: 'DIRECT',
+      cvObjectKey: 'tenants/jl/cvs/test.pdf',
+      fileName: 'test.pdf',
+      extractedText: 'Cambodia Labor Law, NSSF, Payroll, HRIS',
+    });
+
+    expect(outcome.evaluation.explainLines.some((l) => l.includes(DETERMINISTIC_EMBEDDING_LABEL))).toBe(true);
+    expect(outcome.evaluation.explainLines.some((l) => l.includes('MiniLM-L12-v2'))).toBe(false);
+
+    // Tier D with low score (<50) must NOT falsely report knockoutPassed=true
+    savedCandidates.push({
+      applicationId: 'app-tier-d-low',
+      tenantId: defaultJob.tenantId,
+      jobId: defaultJob.jobId,
+      candidatePiiEnc: 'v1:a:b:c',
+      sourceChannel: 'DIRECT',
+      cvObjectKey: 'k-low',
+      detScore: 20,
+      bm25Score: 20,
+      semanticScore: 20,
+      compositeScore: 20,
+      rankTier: 'D',
+      stage: 'SCREENED',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const list = await service.listCandidatesForJob(defaultJob.jobId, defaultJob.tenantId, true);
+    const tierD = list.find((c) => c.applicationId === 'app-tier-d-low');
+    expect(tierD?.knockoutPassed).toBe(false);
+
+    // Preserves SCREENED / SHORTLISTED stage transitions
+    const moved = await service.transitionCandidateStage(
+      'app-tier-d-low',
+      defaultJob.tenantId,
+      'user-hr-001',
+      'SHORTLISTED',
+      'SCREENED',
+    );
+    expect(moved.fromStage).toBe('SCREENED');
+    expect(moved.toStage).toBe('SHORTLISTED');
+  });
+
+  it('triggers mockable OCR fallback when unpdf returns < 50 chars and enqueues cv-eval-local job cleanly', async () => {
+    const ocrRunner = vi.fn(async () => 'Scanned CV text: Cambodia Labor Law, NSSF, GDT Tax on Salary, Payroll');
+    const parser = new ZeroCostParserOcrService(ocrRunner);
+    // Mock loadUnpdf so test stays fast and deterministic
+    (parser as unknown as { loadUnpdf: () => Promise<unknown> }).loadUnpdf = vi.fn(async () => ({
+      extractText: async () => ({ totalPages: 1, text: '   ' }),
+    }));
+
+    const parsed = await parser.extractTextFromBuffer(
+      Buffer.from('%PDF-1.7\nminimal-pdf-content', 'utf8'),
+      'scanned.pdf',
+      'application/pdf',
+    );
+    expect(ocrRunner).toHaveBeenCalledTimes(1);
+    expect(parsed.usedOcr).toBe(true);
+    expect(parsed.rawText).toContain('Cambodia Labor Law');
+
+    // Error guard: OCR failure does not crash upload
+    const failingParser = new ZeroCostParserOcrService(async () => {
+      throw new Error('offline tessdata missing');
+    });
+    (failingParser as unknown as { loadUnpdf: () => Promise<unknown> }).loadUnpdf = vi.fn(async () => ({
+      extractText: async () => ({ totalPages: 1, text: 'short text' }),
+    }));
+    const fallbackDoc = await failingParser.extractTextFromBuffer(
+      Buffer.from('%PDF-1.7\nminimal-pdf-content', 'utf8'),
+      'scanned.pdf',
+      'application/pdf',
+    );
+    expect(fallbackDoc.rawText).toBe('short text');
+
+    // Queue enqueueing via optional CV_EVAL_LOCAL_QUEUE token
+    const h = createHarness();
+    const queue: CvEvalQueuePort = { add: vi.fn(async () => ({ id: 'job-1' })) };
+    const queuedService = new RecruitmentService(
+      h.repo,
+      h.pipelineService,
+      h.parserOcrService,
+      h.hybridScoringService,
+      h.r2Storage,
+      h.fieldEncryption,
+      new RulePipelineRunner(),
+      queue,
+    );
+    await queuedService.evaluateAndSaveCandidate({
+      tenantId: h.defaultJob.tenantId,
+      actorUserId: 'user-hr-001',
+      jobId: h.defaultJob.jobId,
+      sourceChannel: 'DIRECT',
+      cvObjectKey: 'tenants/jl/cvs/q.pdf',
+      fileName: 'q.pdf',
+      extractedText: 'Cambodia Labor Law, NSSF, Payroll',
+    });
+    expect(queue.add).toHaveBeenCalledWith(
+      'cv-eval-local',
+      expect.objectContaining({
+        tenantId: h.defaultJob.tenantId,
+        jobId: h.defaultJob.jobId,
+      }),
+    );
   });
 });

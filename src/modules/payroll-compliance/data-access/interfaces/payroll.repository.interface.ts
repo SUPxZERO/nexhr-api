@@ -1,5 +1,32 @@
 export const PAYROLL_REPOSITORY = Symbol('PAYROLL_REPOSITORY');
 
+/**
+ * Standardizes `opening6mWageHistory` parsing.
+ * Supports canonical `[{ period, grossWageKhr }]` entries as well as legacy
+ * scalar string/number arrays.
+ */
+export function parseOpening6mWageHistory(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const result: string[] = [];
+  for (const item of raw) {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const entry = item as Record<string, unknown>;
+      const wage = entry.grossWageKhr ?? entry.gross_wage_khr ?? entry.amountKhr;
+      if (wage !== undefined && wage !== null && String(wage).trim() !== '') {
+        result.push(String(wage));
+      }
+    } else if (typeof item === 'string' || typeof item === 'number') {
+      const trimmed = String(item).trim();
+      if (trimmed !== '') {
+        result.push(trimmed);
+      }
+    }
+  }
+  return result;
+}
+
 export interface StatutorySnapshotRecord {
   snapshotId: string;
   tenantId: string;
@@ -229,15 +256,36 @@ export interface PayrollCycleSummary {
   payslipCount?: number;
 }
 
+export interface CreatePayrollCycleInput {
+  tenantId: string;
+  branchId?: string | null;
+  payGroupId?: string | null;
+  snapshotId: string;
+  periodMonth: string;
+  cycleCode: string;
+  cycleType?: string;
+  payCycleDays?: number;
+  serviceStartDate: Date;
+  serviceEndDate: Date;
+  nbcUsdKhrRate: string;
+  preparerId: string;
+}
+
 export interface PayslipDetailRecord {
   payslipId: string;
   cycleId: string;
   payslipSeq: number;
   tenantId: string;
+  companyNameEn: string | null;
+  companyNameKh: string | null;
   employeeId: string;
+  employeeUserId: string | null;
   employeeCode: string;
   fullNameEn: string;
   fullNameKh: string;
+  departmentName: string | null;
+  positionTitle: string | null;
+  contractType: string | null;
   nssfId: string | null;
   bankCode: string | null;
   bankAccountMasked: string | null;
@@ -317,6 +365,8 @@ export interface IPayrollRepository {
   listCycles(tenantId: string): Promise<PayrollCycleSummary[]>;
 
   findCycleById(tenantId: string, cycleId: string): Promise<PayrollCycleSummary | null>;
+
+  createCycle(input: CreatePayrollCycleInput): Promise<PayrollCycleSummary>;
 
   approveCycleAndAudit(
     input: ApproveCyclePersistInput,

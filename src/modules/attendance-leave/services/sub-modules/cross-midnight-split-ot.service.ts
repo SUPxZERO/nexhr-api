@@ -47,7 +47,10 @@ export class CrossMidnightSplitOtService {
 
     let preMidnightMinutes = 0;
     let postMidnightMinutes = 0;
-    let nightMinutes2205 = 0;
+    let normalDayMinutes = 0;
+    let normalNightMinutes = 0;
+    let dayOvertimeMinutes = 0;
+    let nightOvertimeMinutes = 0;
 
     const startLocalMs = startMs + tzOffsetMin * 60000;
     const startLocalDate = new Date(startLocalMs);
@@ -64,15 +67,26 @@ export class CrossMidnightSplitOtService {
 
       const d = new Date(currentLocalMs);
       const minuteOfDay = d.getUTCHours() * 60 + d.getUTCMinutes();
-      if (this.isWithinStatutoryNightWindow(minuteOfDay)) {
-        nightMinutes2205 += 1;
+      const isNight = this.isWithinStatutoryNightWindow(minuteOfDay);
+
+      if (offsetMin < input.scheduledMinutes) {
+        if (isNight) {
+          normalNightMinutes += 1;
+        } else {
+          normalDayMinutes += 1;
+        }
+      } else {
+        if (isNight) {
+          nightOvertimeMinutes += 1;
+        } else {
+          dayOvertimeMinutes += 1;
+        }
       }
     }
 
-    const daytimeMinutes = totalMinutes - nightMinutes2205;
-    const overtimeMinutes = Math.max(0, totalMinutes - input.scheduledMinutes);
-    const nightOvertimeMinutes = Math.min(overtimeMinutes, nightMinutes2205);
-    const dayOvertimeMinutes = overtimeMinutes - nightOvertimeMinutes;
+    const nightMinutes2205 = normalNightMinutes + nightOvertimeMinutes;
+    const daytimeMinutes = normalDayMinutes + dayOvertimeMinutes;
+    const overtimeMinutes = dayOvertimeMinutes + nightOvertimeMinutes;
 
     const applicableOtMultiplier = input.isPublicHoliday
       ? STATUTORY_OT_MULTIPLIERS.PUBLIC_HOLIDAY_OT

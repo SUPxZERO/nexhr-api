@@ -4,6 +4,7 @@
   "private": true,
   "description": "NEXHR Enterprise Multi-Tenant HRIS API — 5-Layer Modular Monolith (NestJS 11 + Prisma 6 + BullMQ)",
   "license": "UNLICENSED",
+  "packageManager": "pnpm@12.6.0",
   "engines": {
     "node": ">=22.0.0"
   },
@@ -57,8 +58,10 @@
     "otplib": "12.0.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
+    "safe-regex2": "^5.1.2",
     "ssrf-req-filter": "^1.1.1",
     "swagger-ui-express": "^5.0.1",
+    "tesseract.js": "^7.0.0",
     "unpdf": "^3.1.0",
     "ws": "^8.23.4",
     "zod": "^3.24.2"

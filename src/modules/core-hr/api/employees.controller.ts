@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  ForbiddenException,
   Get,
   HttpCode,
   HttpStatus,
@@ -9,14 +10,19 @@ import {
   Post,
   Put,
   Query,
+  Req,
 } from '@nestjs/common';
 import {
+  ApiBadRequestResponse,
   ApiBody,
   ApiCreatedResponse,
+  ApiForbiddenResponse,
+  ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
   ApiQuery,
   ApiTags,
+  ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import {
   CurrentTenant,
@@ -24,6 +30,7 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { CoreHrService } from '../services/core-hr.service';
 import type {
   EmployeeDetailView,
@@ -32,14 +39,19 @@ import type {
 import type { ExtendedModuleCapability } from '../services/sub-modules/extended-employee-assets.service';
 import type { ImportOpeningBalancesResult } from '../services/sub-modules/migration-opening-balances.service';
 import {
+  canViewSensitiveSalary,
   parseBody,
   requireActorUser,
   requireTenant,
+  resolveRbacContext,
+  type CoreHrRequestLike,
 } from './core-hr-context.util';
 import {
   CreateEmployeeDto,
+  EmployeeDetailResponseDto,
   EmployeePublicResponseDto,
   ExecuteOffboardingBundleDto,
+  ExtendedModuleCapabilityDto,
   FdcTenureEvaluationResponseDto,
   ImportOpeningBalancesDto,
   ImportOpeningBalancesResponseDto,
@@ -55,30 +67,83 @@ import {
 } from './dto/core-hr.dto';
 
 @ApiTags('employees')
+@ApiUnauthorizedResponse({ type: ProblemDetailsDto })
+@ApiForbiddenResponse({ type: ProblemDetailsDto })
 @Controller('employees')
 export class EmployeesController {
   constructor(private readonly coreHrService: CoreHrService) {}
 
+  private assertScopeOnEmployee(
+    rbac: ReturnType<typeof resolveRbacContext>,
+    employee: Pick<
+      EmployeePublicView,
+      'employeeId' | 'userId' | 'branchId' | 'departmentId'
+    >,
+  ): void {
+    if (
+      rbac.effectiveScope === 'SELF' &&
+      employee.employeeId !== rbac.actorEmployeeId &&
+      employee.userId !== rbac.actorUserId
+    ) {
+      throw new ForbiddenException('Access denied outside SELF scope.');
+    }
+    if (
+      rbac.effectiveScope === 'BRANCH' &&
+      rbac.actorBranchId &&
+      employee.branchId !== rbac.actorBranchId
+    ) {
+      throw new ForbiddenException('Access denied outside BRANCH scope.');
+    }
+    if (
+      rbac.effectiveScope === 'DEPARTMENT' &&
+      rbac.actorDepartmentId &&
+      employee.departmentId !== rbac.actorDepartmentId
+    ) {
+      throw new ForbiddenException('Access denied outside DEPARTMENT scope.');
+    }
+  }
+
   @Get()
   @RequirePermission('core-hr:employees:read', 'TENANT', 'Personal')
-  @ApiOperation({ summary: 'List employees in the active tenant' })
+  @ApiOperation({ summary: 'List employees visible to caller scope in the active tenant' })
   @ApiQuery({ name: 'branchId', required: false, type: String })
   @ApiQuery({ name: 'departmentId', required: false, type: String })
   @ApiQuery({ name: 'status', required: false, type: String })
   @ApiQuery({ name: 'search', required: false, type: String })
   @ApiOkResponse({ type: [EmployeePublicResponseDto] })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   listEmployees(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
     @Query() rawQuery: Record<string, unknown>,
   ): Promise<EmployeePublicView[]> {
     const resolvedTenantId = requireTenant(tenantId);
+    const rbac = resolveRbacContext(req, user);
     const query = parseBody(listEmployeesQuerySchema, rawQuery);
-    return this.coreHrService.listEmployees(resolvedTenantId, query);
+
+    const scopedQuery = {
+      ...query,
+      ...(rbac.effectiveScope === 'SELF'
+        ? rbac.actorEmployeeId
+          ? { employeeId: rbac.actorEmployeeId }
+          : { userId: rbac.actorUserId }
+        : {}),
+      ...(rbac.effectiveScope === 'BRANCH' && rbac.actorBranchId
+        ? { branchId: rbac.actorBranchId }
+        : {}),
+      ...(rbac.effectiveScope === 'DEPARTMENT' && rbac.actorDepartmentId
+        ? { departmentId: rbac.actorDepartmentId }
+        : {}),
+    };
+
+    return this.coreHrService.listEmployees(resolvedTenantId, scopedQuery);
   }
 
   @Get('capabilities/extended')
   @RequirePermission('core-hr:employees:read', 'TENANT')
   @ApiOperation({ summary: 'List extended HR/asset module capabilities' })
+  @ApiOkResponse({ type: [ExtendedModuleCapabilityDto] })
   listExtendedCapabilities(): readonly ExtendedModuleCapability[] {
     return this.coreHrService.listExtendedCapabilities();
   }
@@ -87,15 +152,20 @@ export class EmployeesController {
   @HttpCode(HttpStatus.OK)
   @RequirePermission('core-hr:employees:write', 'TENANT', 'Sensitive')
   @ApiOperation({
-    summary: 'Batch import Day-1 migration opening balances for employees',
+    summary:
+      'Atomically batch import Day-1 migration opening balances for employees',
   })
   @ApiBody({ type: ImportOpeningBalancesDto })
   @ApiOkResponse({ type: ImportOpeningBalancesResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
   importOpeningBalances(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
     @Body() body: unknown,
   ): Promise<ImportOpeningBalancesResult> {
     const resolvedTenantId = requireTenant(tenantId);
+    const actor = requireActorUser(user);
     const dto = parseBody(importOpeningBalancesSchema, body);
     return this.coreHrService.importOpeningBalances(
       resolvedTenantId,
@@ -110,6 +180,7 @@ export class EmployeesController {
           : null,
         priorFdcGrossWagesTotal: item.priorFdcGrossWagesTotal,
       })),
+      actor.userId,
     );
   }
 
@@ -119,12 +190,24 @@ export class EmployeesController {
     summary:
       'Get employee detail with masked PII, active contract, and FDC tenure alert',
   })
-  @ApiOkResponse({ type: EmployeePublicResponseDto })
-  getEmployeeById(
+  @ApiOkResponse({ type: EmployeeDetailResponseDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  async getEmployeeById(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
     @Param('id') id: string,
   ): Promise<EmployeeDetailView> {
-    return this.coreHrService.getEmployeeById(requireTenant(tenantId), id);
+    const resolvedTenantId = requireTenant(tenantId);
+    const rbac = resolveRbacContext(req, user);
+    const includeSensitive = canViewSensitiveSalary(rbac, user);
+    const detail = await this.coreHrService.getEmployeeById(
+      resolvedTenantId,
+      id,
+      { includeSensitive },
+    );
+    this.assertScopeOnEmployee(rbac, detail);
+    return detail;
   }
 
   @Post()
@@ -135,6 +218,7 @@ export class EmployeesController {
   })
   @ApiBody({ type: CreateEmployeeDto })
   @ApiCreatedResponse({ type: EmployeePublicResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   createEmployee(
     @CurrentTenant() tenantId: string | null,
     @Body() body: unknown,
@@ -173,6 +257,8 @@ export class EmployeesController {
   })
   @ApiBody({ type: UpdateEmployeeDto })
   @ApiOkResponse({ type: EmployeePublicResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
   updateEmployee(
     @CurrentTenant() tenantId: string | null,
     @Param('id') id: string,
@@ -210,25 +296,49 @@ export class EmployeesController {
     summary: 'Evaluate cumulative FDC tenure against the 24-month statutory cap',
   })
   @ApiOkResponse({ type: FdcTenureEvaluationResponseDto })
-  evaluateFdcTenure(
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  async evaluateFdcTenure(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
     @Param('id') id: string,
   ): Promise<FdcTenureEvaluationResponseDto> {
-    return this.coreHrService.evaluateFdcTenure(requireTenant(tenantId), id);
+    const resolvedTenantId = requireTenant(tenantId);
+    const rbac = resolveRbacContext(req, user);
+    const detail = await this.coreHrService.getEmployeeById(
+      resolvedTenantId,
+      id,
+      { includeSensitive: false },
+    );
+    this.assertScopeOnEmployee(rbac, detail);
+    return {
+      employeeId: detail.fdcTenure.employeeId,
+      tenantId: detail.fdcTenure.tenantId,
+      totalCumulativeFdcMonths: detail.fdcTenure.totalCumulativeFdcMonths,
+      maxAllowedMonths: detail.fdcTenure.maxAllowedMonths,
+      remainingMonths: detail.fdcTenure.remainingMonths,
+      tacitUdcConversionPending: detail.fdcTenure.tacitUdcConversionPending,
+      fdcCapAlert: detail.fdcTenure.fdcCapAlert,
+      probationCapMonths: detail.fdcTenure.probationCapMonths,
+      alertThresholdDays: detail.fdcTenure.alertThresholdDays,
+    };
   }
 
   @Put(':id/opening-balances')
   @RequirePermission('core-hr:employees:write', 'TENANT', 'Sensitive')
   @ApiOperation({ summary: 'Save Day-1 migration opening balances' })
   @ApiBody({ type: SaveOpeningBalancesDto })
-  saveOpeningBalances(
+  @ApiOkResponse({ type: EmployeePublicResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  async saveOpeningBalances(
     @CurrentTenant() tenantId: string | null,
     @Param('id') id: string,
     @Body() body: unknown,
-  ) {
+  ): Promise<EmployeePublicView> {
     const resolvedTenantId = requireTenant(tenantId);
     const dto = parseBody(saveOpeningBalancesSchema, body);
-    return this.coreHrService.saveOpeningBalances({
+    const saved = await this.coreHrService.saveOpeningBalances({
       tenantId: resolvedTenantId,
       employeeId: id,
       opening6mWageHistory: dto.opening6mWageHistory,
@@ -240,6 +350,18 @@ export class EmployeesController {
         : null,
       priorFdcGrossWagesTotal: dto.priorFdcGrossWagesTotal,
     });
+    const {
+      nationalIdEnc: _nationalIdEnc,
+      bankAccountEnc: _bankAccountEnc,
+      opening6mWageHistory: _opening6mWageHistory,
+      devicePin: _devicePin,
+      ...rest
+    } = saved;
+    return {
+      ...rest,
+      nationalIdMasked: null,
+      bankAccountMasked: null,
+    };
   }
 
   @Post(':id/offboard')
@@ -251,6 +373,8 @@ export class EmployeesController {
   })
   @ApiBody({ type: ExecuteOffboardingBundleDto })
   @ApiOkResponse({ type: OffboardingBundleResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
   executeOffboardingBundle(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,

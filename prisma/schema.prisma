@@ -7,6 +7,7 @@
 generator client {
   provider        = "prisma-client-js"
   previewFeatures = ["postgresqlExtensions"]
+  binaryTargets   = ["native", "debian-openssl-3.0.x", "linux-arm64-openssl-3.0.x"]
 }
 
 datasource db {
@@ -46,6 +47,7 @@ enum PolicyLayerScope {
 
 enum PunchSource {
   DEVICE_WS
+  /// @deprecated Legacy ZKTeco ADMS enum retained for DB backward compatibility; use DEVICE_WS.
   ADMS
   TCP
   PWA
@@ -57,6 +59,7 @@ enum PunchSource {
 enum BiometricProtocol {
   TIMMY_AIFACE_WS
   TIMMY_AIFACE_HTTP
+  /// @deprecated Legacy ZKTeco ADMS enum retained for DB backward compatibility; use TIMMY_AIFACE_WS / TIMMY_AIFACE_HTTP.
   ZKTECO_ADMS
   TCP_RAW
 }
@@ -1337,6 +1340,7 @@ model SchedulerLease {
   jobKey      String   @id @map("job_key") @db.VarChar(128) /// @sensitivity Basic
   holderId    String   @map("holder_id") @db.VarChar(128) /// @sensitivity Basic
   leasedUntil DateTime @map("leased_until") @db.Timestamptz(6) /// @sensitivity Basic
+  payloadJson Json?    @map("payload_json") /// @sensitivity Basic
   updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
 
   @@map("scheduler_leases")

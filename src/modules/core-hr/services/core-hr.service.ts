@@ -116,8 +116,13 @@ export class CoreHrService {
   getEmployeeById(
     tenantId: string,
     employeeId: string,
+    options?: { includeSensitive?: boolean },
   ): Promise<EmployeeDetailView> {
-    return this.employeeLifecycle.getEmployeeById(tenantId, employeeId);
+    return this.employeeLifecycle.getEmployeeById(
+      tenantId,
+      employeeId,
+      options,
+    );
   }
 
   createEmployee(input: UpsertEmployeeInput): Promise<EmployeePublicView> {
@@ -139,8 +144,13 @@ export class CoreHrService {
   listContracts(
     tenantId: string,
     employeeId: string,
+    options?: { includeSalary?: boolean },
   ): Promise<DecryptedContractView[]> {
-    return this.biTemporalContractFdc.listContracts(tenantId, employeeId);
+    return this.biTemporalContractFdc.listContracts(
+      tenantId,
+      employeeId,
+      options,
+    );
   }
 
   createContract(
@@ -179,8 +189,13 @@ export class CoreHrService {
   importOpeningBalances(
     tenantId: string,
     items: ImportOpeningBalanceItem[],
+    actorUserId: string,
   ): Promise<ImportOpeningBalancesResult> {
-    return this.migrationOpeningBalances.importOpeningBalances(tenantId, items);
+    return this.migrationOpeningBalances.importOpeningBalances(
+      tenantId,
+      items,
+      actorUserId,
+    );
   }
 
   executeOffboardingBundle(

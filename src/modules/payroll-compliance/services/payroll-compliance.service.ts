@@ -1,13 +1,16 @@
 import {
   BadRequestException,
+  ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   NotFoundException,
-  Optional,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import Decimal from 'decimal.js';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
+import type { FrozenRuleContext } from '../../../core/rule-engine/rule-engine.interfaces';
+import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
 import type { PayslipRenderResult } from '../../../core/typst/typst-payslip.service';
 import {
   PAYROLL_REPOSITORY,
@@ -15,6 +18,7 @@ import {
   type PayGroupRecord,
   type PayrollComponentRecord,
   type PayrollCycleSummary,
+  type PayrollEmployeeFact,
   type PayslipDetailRecord,
   type PayslipLineItemPersistRecord,
   type PayslipPersistRecord,
@@ -55,6 +59,7 @@ import {
 import {
   PayrollCycleTwoPhaseCommitService,
   type CycleVarianceReport,
+  type PayrollLifecycleStatus,
 } from './sub-modules/payroll-cycle-two-phase-commit.service';
 import { PayslipPdfDeliveryService } from './sub-modules/payslip-pdf-delivery.service';
 import {
@@ -62,6 +67,37 @@ import {
   type ExportLineItem,
   type SupportedBankCode,
 } from './sub-modules/statutory-bank-khqr-exports.service';
+
+export interface CreateCycleInput {
+  tenantId: string;
+  periodMonth: string;
+  cycleCode: string;
+  cycleType?: string;
+  branchId?: string | null;
+  payGroupId?: string | null;
+  payCycleDays?: number;
+  serviceStartDate?: string;
+  serviceEndDate?: string;
+  nbcUsdKhrRate: string;
+  snapshotId?: string | null;
+  preparerId: string;
+}
+
+export interface PayslipAccessActor {
+  userId: string;
+  roleKeys?: string[];
+  hasTenantScope?: boolean;
+}
+
+const TENANT_PAYSLIP_ROLES = new Set([
+  'OWNER',
+  'SUPER_ADMIN',
+  'TENANT_ADMIN',
+  'HR_ADMIN',
+  'HR_MANAGER',
+  'PAYROLL_OFFICER',
+  'PAYROLL_APPROVER',
+]);
 
 export interface CalculateCycleInput {
   tenantId: string;
@@ -82,6 +118,15 @@ export interface CalculateCycleResult {
   savedLineItems: number;
   totalDisbursementKhr: string;
   variance: CycleVarianceReport;
+  pipelineTrace: {
+    traceId: string;
+    snapshotId: string;
+    frozenHash: string;
+    ruleMatchesCount: number;
+    filteredCount: number;
+    rankedCount: number;
+    stageTimingsMs: Record<string, number>;
+  };
   sampleCalculations: Array<{
     employeeId: string;
     explain: EmployeePayrollCalculation['explain'];
@@ -166,6 +211,17 @@ function parsePayslipCompositeId(id: string): { cycleId: string; payslipSeq: num
   return { cycleId, payslipSeq };
 }
 
+interface NormalizedPayrollFact {
+  fact: PayrollEmployeeFact;
+  baseSalaryKhr: Decimal;
+}
+
+interface EvaluatedPayrollFact {
+  fact: PayrollEmployeeFact;
+  baseSalaryKhr: Decimal;
+  calc: EmployeePayrollCalculation;
+}
+
 @Injectable()
 export class PayrollComplianceService {
   constructor(
@@ -176,8 +232,34 @@ export class PayrollComplianceService {
     private readonly cycleCommitService: PayrollCycleTwoPhaseCommitService,
     private readonly payslipDeliveryService: PayslipPdfDeliveryService,
     private readonly exportsService: StatutoryBankKhqrExportsService,
-    @Optional() private readonly encryption?: FieldEncryptionService,
+    private readonly encryption: FieldEncryptionService,
+    private readonly pipelineRunner: RulePipelineRunner<
+      PayrollEmployeeFact[],
+      NormalizedPayrollFact[],
+      EvaluatedPayrollFact,
+      EvaluatedPayrollFact[],
+      Array<{ employeeId: string; explain: EmployeePayrollCalculation['explain'] }>
+    >,
   ) {}
+
+  private assertPayslipReadAccess(payslip: PayslipDetailRecord, actor?: PayslipAccessActor): void {
+    if (!actor) {
+      return;
+    }
+    if (payslip.employeeUserId && payslip.employeeUserId === actor.userId) {
+      return;
+    }
+    if (actor.hasTenantScope) {
+      return;
+    }
+    const roleKeys = actor.roleKeys ?? [];
+    if (roleKeys.some((r) => TENANT_PAYSLIP_ROLES.has(r.toUpperCase()))) {
+      return;
+    }
+    throw new ForbiddenException(
+      'Access denied: you can only access your own payslip under SELF scope.',
+    );
+  }
 
   private parseRequiredFxRate(rawRate: string | undefined | null): Decimal {
     const trimmed = typeof rawRate === 'string' ? rawRate.trim() : '';
@@ -209,7 +291,7 @@ export class PayrollComplianceService {
   }
 
   private encryptAmount(plaintext: string): string {
-    return this.encryption ? this.encryption.encrypt(plaintext) : plaintext;
+    return this.encryption.encrypt(plaintext);
   }
 
   private mapPayslipToExportItem(p: PayslipDetailRecord): ExportLineItem {
@@ -340,6 +422,47 @@ export class PayrollComplianceService {
     return cycle;
   }
 
+  async createCycle(input: CreateCycleInput): Promise<PayrollCycleSummary> {
+    const fxRate = this.parseRequiredFxRate(input.nbcUsdKhrRate);
+
+    let snapshotId = input.snapshotId?.trim() || null;
+    if (!snapshotId) {
+      const snapshot = await this.payrollRepo.findStatutorySnapshot(input.tenantId);
+      if (!snapshot) {
+        throw new UnprocessableEntityException({
+          title: 'No Published Payroll Snapshot',
+          detail: 'A published PAYROLL knowledge rule snapshot is required to create a payroll cycle.',
+          code: 'PAYROLL_SNAPSHOT_MISSING',
+        });
+      }
+      snapshotId = snapshot.snapshotId;
+    }
+
+    const periodMatch = /^(\d{4})-(\d{2})$/.exec(input.periodMonth.trim());
+    if (!periodMatch) {
+      throw new BadRequestException('periodMonth must be in YYYY-MM format.');
+    }
+    const year = Number.parseInt(periodMatch[1], 10);
+    const month = Number.parseInt(periodMatch[2], 10);
+    const defaultStart = new Date(Date.UTC(year, month - 1, 1));
+    const defaultEnd = new Date(Date.UTC(year, month, 0));
+
+    return this.payrollRepo.createCycle({
+      tenantId: input.tenantId,
+      branchId: input.branchId ?? null,
+      payGroupId: input.payGroupId ?? null,
+      snapshotId,
+      periodMonth: input.periodMonth.trim(),
+      cycleCode: input.cycleCode.trim().toUpperCase(),
+      cycleType: input.cycleType ?? 'MONTHLY',
+      payCycleDays: input.payCycleDays ?? 30,
+      serviceStartDate: input.serviceStartDate ? new Date(input.serviceStartDate) : defaultStart,
+      serviceEndDate: input.serviceEndDate ? new Date(input.serviceEndDate) : defaultEnd,
+      nbcUsdKhrRate: fxRate.toFixed(2),
+      preparerId: input.preparerId,
+    });
+  }
+
   previewCalculation(input: StatutoryPreviewInput): EmployeePayrollCalculation['explain'] {
     const policy = this.inheritanceService.resolveEffectivePolicy(
       null,
@@ -378,6 +501,18 @@ export class PayrollComplianceService {
     // Strictly reject missing or non-positive NBC FX rate (zero hardcoded '4100' fallback)
     const fxRate = this.parseRequiredFxRate(input.nbcUsdKhrRate);
 
+    // Guard cycle lifecycle: only DRAFT or CALCULATED cycles may be calculated/recalculated
+    const existingCycle = await this.payrollRepo.findCycleById(input.tenantId, input.cycleId);
+    if (
+      existingCycle &&
+      existingCycle.cycleStatus !== 'DRAFT' &&
+      existingCycle.cycleStatus !== 'CALCULATED'
+    ) {
+      throw new ConflictException(
+        `Payroll cycle ${input.cycleId} is in status ${existingCycle.cycleStatus} and cannot be recalculated (only DRAFT or CALCULATED allowed).`,
+      );
+    }
+
     const snapshot = await this.payrollRepo.findStatutorySnapshot(input.tenantId);
     const policy = this.inheritanceService.resolveEffectivePolicy(
       snapshot?.snapshotId ?? null,
@@ -392,45 +527,92 @@ export class PayrollComplianceService {
       input.periodMonth,
     );
 
+    const ctx: FrozenRuleContext = {
+      snapshotId: snapshot?.snapshotId ?? 'default-policy',
+      tenantId: input.tenantId,
+      moduleKey: 'PAYROLL',
+      frozenHash: snapshot?.frozenHash ?? '0'.repeat(64),
+      validFrom: snapshot?.validFrom ?? new Date(),
+      validTo: snapshot?.validTo ?? null,
+      rulesPayload: snapshot?.rulePayload ?? {},
+    };
+
+    // Execute 5-stage deterministic rule pipeline: Facts -> Rule -> Filter -> Rank -> Explain
+    const pipelineResult = await this.pipelineRunner.execute(
+      facts,
+      ctx,
+      {
+        factNormalizer: {
+          normalize: (rawFacts) =>
+            rawFacts.map((fact) => ({
+              fact,
+              baseSalaryKhr:
+                fact.salaryCurrency === 'USD'
+                  ? new Decimal(fact.baseSalaryAmount || '0').mul(fxRate)
+                  : new Decimal(fact.baseSalaryAmount || '0'),
+            })),
+        },
+        ruleEvaluator: {
+          evaluate: (normalizedFacts) =>
+            normalizedFacts.map(({ fact, baseSalaryKhr }) => ({
+              fact,
+              baseSalaryKhr,
+              calc: this.statutoryEngine.computeEmployeePayroll(
+                {
+                  employeeId: fact.employeeId,
+                  contractType: fact.contractType,
+                  residencyStatus: fact.residencyStatus,
+                  dependentsCount: fact.dependentsCount,
+                  enableSalaryTax: fact.enableSalaryTax,
+                  enableSeniority: fact.enableSeniority,
+                  baseSalaryKhr,
+                  allowancesKhr: new Decimal(fact.allowancesKhr || '0'),
+                  overtimePayKhr: new Decimal(fact.overtimePayKhr || '0'),
+                  bonusKhr: new Decimal(fact.bonusKhr || '0'),
+                  fringeBenefitAmountKhr: new Decimal(fact.fringeBenefitAmountKhr || '0'),
+                  loanDeductionKhr: new Decimal(fact.loanDeductionKhr || '0'),
+                  advanceDeductionKhr: new Decimal(fact.advanceDeductionKhr || '0'),
+                  workedDaysInSemester: fact.workedDaysInSemester,
+                  tenureMonths: fact.tenureMonths,
+                  opening6mWageHistoryKhr: fact.opening6mWageHistoryKhr.map((w) => new Decimal(w)),
+                  priorFdcGrossWagesTotalKhr: new Decimal(fact.priorFdcGrossWagesTotalKhr || '0'),
+                  currentFdcGrossWagesTotalKhr: new Decimal(fact.currentFdcGrossWagesTotalKhr || '0'),
+                  isSeniorityPayoutMonth: input.isSeniorityPayoutMonth ?? false,
+                  isFdcFinalSettlement: input.isFdcFinalSettlement ?? false,
+                },
+                policy,
+              ),
+            })),
+        },
+        filterStrategy: {
+          filter: (evaluated) => evaluated,
+        },
+        rankStrategy: {
+          rank: (filtered) =>
+            [...filtered].sort((a, b) =>
+              a.fact.employeeCode.localeCompare(b.fact.employeeCode),
+            ),
+        },
+        explainBuilder: {
+          build: (_normalized, ranked) =>
+            ranked.slice(0, 10).map((item) => ({
+              employeeId: item.fact.employeeId,
+              explain: item.calc.explain,
+            })),
+        },
+      },
+      input.preparerId,
+    );
+
     let totalDisbursementKhr = new Decimal('0');
     const payslips: PayslipPersistRecord[] = [];
     const lineItems: PayslipLineItemPersistRecord[] = [];
     const traces: RuleTracePersistRecord[] = [];
-    const sampleCalculations: CalculateCycleResult['sampleCalculations'] = [];
+    const sampleCalculations = pipelineResult.explain;
 
-    for (let i = 0; i < facts.length; i += 1) {
-      const fact = facts[i];
+    for (let i = 0; i < pipelineResult.ranked.length; i += 1) {
+      const { fact, baseSalaryKhr, calc } = pipelineResult.ranked[i];
       const payslipSeq = i + 1;
-      const baseSalaryKhr =
-        fact.salaryCurrency === 'USD'
-          ? new Decimal(fact.baseSalaryAmount || '0').mul(fxRate)
-          : new Decimal(fact.baseSalaryAmount || '0');
-
-      const calc = this.statutoryEngine.computeEmployeePayroll(
-        {
-          employeeId: fact.employeeId,
-          contractType: fact.contractType,
-          residencyStatus: fact.residencyStatus,
-          dependentsCount: fact.dependentsCount,
-          enableSalaryTax: fact.enableSalaryTax,
-          enableSeniority: fact.enableSeniority,
-          baseSalaryKhr,
-          allowancesKhr: new Decimal(fact.allowancesKhr || '0'),
-          overtimePayKhr: new Decimal(fact.overtimePayKhr || '0'),
-          bonusKhr: new Decimal(fact.bonusKhr || '0'),
-          fringeBenefitAmountKhr: new Decimal(fact.fringeBenefitAmountKhr || '0'),
-          loanDeductionKhr: new Decimal(fact.loanDeductionKhr || '0'),
-          advanceDeductionKhr: new Decimal(fact.advanceDeductionKhr || '0'),
-          workedDaysInSemester: fact.workedDaysInSemester,
-          tenureMonths: fact.tenureMonths,
-          opening6mWageHistoryKhr: fact.opening6mWageHistoryKhr.map((w) => new Decimal(w)),
-          priorFdcGrossWagesTotalKhr: new Decimal(fact.priorFdcGrossWagesTotalKhr || '0'),
-          currentFdcGrossWagesTotalKhr: new Decimal(fact.currentFdcGrossWagesTotalKhr || '0'),
-          isSeniorityPayoutMonth: input.isSeniorityPayoutMonth ?? false,
-          isFdcFinalSettlement: input.isFdcFinalSettlement ?? false,
-        },
-        policy,
-      );
 
       totalDisbursementKhr = totalDisbursementKhr.plus(calc.netPayRoundedKhr);
 
@@ -530,12 +712,11 @@ export class PayrollComplianceService {
           },
           filterVerdict: 'ELIGIBLE',
           rankPosition: payslipSeq,
-          explainJson: calc.explain,
+          explainJson: {
+            ...calc.explain,
+            pipelineTraceId: pipelineResult.trace.traceId,
+          },
         });
-      }
-
-      if (sampleCalculations.length < 10) {
-        sampleCalculations.push({ employeeId: fact.employeeId, explain: calc.explain });
       }
     }
 
@@ -566,10 +747,19 @@ export class PayrollComplianceService {
       cycleId: input.cycleId,
       periodMonth: input.periodMonth,
       snapshotVersionTag: policy.versionTag,
-      processedEmployees: facts.length,
+      processedEmployees: pipelineResult.ranked.length,
       savedLineItems: lineItems.length,
       totalDisbursementKhr: totalDisbursementKhr.toFixed(0),
       variance,
+      pipelineTrace: {
+        traceId: pipelineResult.trace.traceId,
+        snapshotId: pipelineResult.trace.snapshotId,
+        frozenHash: pipelineResult.trace.frozenHash,
+        ruleMatchesCount: pipelineResult.trace.ruleMatchesCount,
+        filteredCount: pipelineResult.trace.filteredCount,
+        rankedCount: pipelineResult.trace.rankedCount,
+        stageTimingsMs: { ...pipelineResult.trace.stageTimingsMs },
+      },
       sampleCalculations,
     };
   }
@@ -585,6 +775,10 @@ export class PayrollComplianceService {
       throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
     }
 
+    this.cycleCommitService.assertValidTransition(
+      cycle.cycleStatus as PayrollLifecycleStatus,
+      'LOCKED',
+    );
     this.cycleCommitService.assertZeroBlockingErrors(blockingErrors);
     this.cycleCommitService.assertFourEyesSod(cycle.preparerId, approverId);
 
@@ -626,12 +820,18 @@ export class PayrollComplianceService {
     return this.payrollRepo.listPayslipsForUser(tenantId, userId);
   }
 
-  async getPayslipExplain(tenantId: string, payslipId: string) {
+  async getPayslipExplain(
+    tenantId: string,
+    payslipId: string,
+    actor?: PayslipAccessActor,
+  ) {
     const { cycleId, payslipSeq } = parsePayslipCompositeId(payslipId);
     const payslip = await this.payrollRepo.findPayslipDetail(tenantId, cycleId, payslipSeq);
     if (!payslip) {
       throw new NotFoundException(`Payslip ${payslipId} not found`);
     }
+    this.assertPayslipReadAccess(payslip, actor);
+
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
     const trace = await this.payrollRepo.findPayslipTrace(
       tenantId,
@@ -654,17 +854,31 @@ export class PayrollComplianceService {
   async renderPayslipPdf(
     tenantId: string,
     payslipId: string,
+    actor?: PayslipAccessActor,
   ): Promise<PayslipRenderResult & { filename: string; objectKey: string }> {
     const { cycleId, payslipSeq } = parsePayslipCompositeId(payslipId);
     const payslip = await this.payrollRepo.findPayslipDetail(tenantId, cycleId, payslipSeq);
     if (!payslip) {
       throw new NotFoundException(`Payslip ${payslipId} not found`);
     }
+    this.assertPayslipReadAccess(payslip, actor);
 
     const fxRate = new Decimal(payslip.nbcUsdKhrRate || '0');
     const safeFx = fxRate.gt(0) ? fxRate : new Decimal('1');
     const toUsd = (khr: string) =>
       Number(new Decimal(khr || '0').div(safeFx).toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toFixed(2));
+
+    const lineByCode = new Map<string, PayslipLineItemPersistRecord>();
+    for (const li of payslip.lineItems) {
+      lineByCode.set(li.componentCode, li);
+    }
+
+    const baseSalaryKhr = lineByCode.get('BASIC_SALARY')?.amountKhr ?? payslip.grossPayKhr;
+    const allowancesKhr = lineByCode.get('ALLOWANCES')?.amountKhr ?? '0';
+    const dayOtKhr = lineByCode.get('DAY_OT')?.amountKhr ?? lineByCode.get('OVERTIME_PAY')?.amountKhr ?? '0';
+    const nightOtKhr = lineByCode.get('NIGHT_OT')?.amountKhr ?? '0';
+    const dayOtHours = Number(lineByCode.get('DAY_OT')?.qty ?? '0');
+    const nightOtHours = Number(lineByCode.get('NIGHT_OT')?.qty ?? '0');
 
     const nssf = payslip.nssfContributions ?? {};
     const grossKhr = new Decimal(payslip.grossPayKhr || '0');
@@ -683,24 +897,24 @@ export class PayrollComplianceService {
       payslip.pdfObjectKey ?? `tenants/${tenantId}/payroll/${cycleId}/payslip-${payslipSeq}.pdf`;
 
     const rendered = await this.payslipDeliveryService.renderAndStorePayslipPdf(objectKey, {
-      companyNameKh: 'សិប្បកម្ម ជេអិល',
-      companyNameEn: 'JL Enterprise',
+      companyNameKh: payslip.companyNameKh ?? payslip.companyNameEn ?? 'Organization',
+      companyNameEn: payslip.companyNameEn ?? 'Organization',
       employeeNameKh: payslip.fullNameKh,
       employeeNameEn: payslip.fullNameEn,
       employeeCode: payslip.employeeCode,
-      department: 'Operations',
-      position: 'Staff',
-      contractType: 'UDC/FDC',
+      department: payslip.departmentName ?? 'N/A',
+      position: payslip.positionTitle ?? 'Staff',
+      contractType: payslip.contractType ?? 'N/A',
       payPeriod: payslip.periodMonth,
       payDate: new Date().toISOString().slice(0, 10),
       payslipSeq: payslip.payslipSeq,
       nbcFxRate: Number(safeFx.toFixed(2)),
-      baseSalaryUsd: toUsd(grossKhr.toFixed(0)),
-      dayOtHours: 0,
-      dayOtPayUsd: 0,
-      nightOtHours: 0,
-      nightOtPayUsd: 0,
-      allowancesUsd: 0,
+      baseSalaryUsd: toUsd(baseSalaryKhr),
+      dayOtHours,
+      dayOtPayUsd: toUsd(dayOtKhr),
+      nightOtHours,
+      nightOtPayUsd: toUsd(nightOtKhr),
+      allowancesUsd: toUsd(allowancesKhr),
       grossPayUsd: toUsd(grossKhr.toFixed(0)),
       grossPayKhr: Number(grossKhr.toFixed(0)),
       nssfHealthCareUsd: toUsd(String(nssf.healthEmployerKhr ?? '0')),
@@ -794,6 +1008,105 @@ export class PayrollComplianceService {
       tenantId,
       cycleId,
       exportType: 'GL_JOURNAL',
+      batchId: artifact.batchId,
+      objectKey: `tenants/${tenantId}/exports/${artifact.filename}`,
+      recordCount: artifact.recordCount,
+      totalAmountKhr: artifact.totalAmountKhr,
+      sha256Checksum: artifact.sha256Checksum,
+      createdByUserId: actorUserId,
+    });
+    return artifact;
+  }
+
+  async exportNssfPortal(
+    tenantId: string,
+    cycleId: string,
+    periodMonth: string,
+    actorUserId: string,
+  ) {
+    const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
+    const effectivePeriod = periodMonth || cycle?.periodMonth;
+    if (!effectivePeriod) {
+      throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
+    }
+
+    const payslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
+    const exportItems = payslips.map((p) => this.mapPayslipToExportItem(p));
+    const artifact = this.exportsService.buildNssfPortalCsv(
+      cycleId,
+      effectivePeriod,
+      exportItems,
+    );
+    await this.payrollRepo.recordBankExportArtifact({
+      tenantId,
+      cycleId,
+      exportType: 'NSSF_PORTAL',
+      batchId: artifact.batchId,
+      objectKey: `tenants/${tenantId}/exports/${artifact.filename}`,
+      recordCount: artifact.recordCount,
+      totalAmountKhr: artifact.totalAmountKhr,
+      sha256Checksum: artifact.sha256Checksum,
+      createdByUserId: actorUserId,
+    });
+    return artifact;
+  }
+
+  async exportGdtEtax(
+    tenantId: string,
+    cycleId: string,
+    periodMonth: string,
+    actorUserId: string,
+  ) {
+    const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
+    const effectivePeriod = periodMonth || cycle?.periodMonth;
+    if (!effectivePeriod) {
+      throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
+    }
+
+    const payslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
+    const exportItems = payslips.map((p) => this.mapPayslipToExportItem(p));
+    const artifact = this.exportsService.buildGdtEtaxCsv(
+      cycleId,
+      effectivePeriod,
+      exportItems,
+    );
+    await this.payrollRepo.recordBankExportArtifact({
+      tenantId,
+      cycleId,
+      exportType: 'GDT_ETAX',
+      batchId: artifact.batchId,
+      objectKey: `tenants/${tenantId}/exports/${artifact.filename}`,
+      recordCount: artifact.recordCount,
+      totalAmountKhr: artifact.totalAmountKhr,
+      sha256Checksum: artifact.sha256Checksum,
+      createdByUserId: actorUserId,
+    });
+    return artifact;
+  }
+
+  async exportBakongKhqr(
+    tenantId: string,
+    cycleId: string,
+    periodMonth: string,
+    actorUserId: string,
+  ) {
+    const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
+    const effectivePeriod = periodMonth || cycle?.periodMonth;
+    if (!effectivePeriod) {
+      throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
+    }
+
+    const payslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
+    const exportItems = payslips.map((p) => this.mapPayslipToExportItem(p));
+    const artifact = this.exportsService.buildBakongKhqrBatch(
+      cycleId,
+      effectivePeriod,
+      exportItems,
+    );
+    await this.payrollRepo.recordBankExportArtifact({
+      tenantId,
+      cycleId,
+      exportType: 'BAKONG_KHQR',
       batchId: artifact.batchId,
       objectKey: `tenants/${tenantId}/exports/${artifact.filename}`,
       recordCount: artifact.recordCount,

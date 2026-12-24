@@ -1,5 +1,5 @@
-import { createHmac } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { Injectable, type OnModuleInit } from '@nestjs/common';
 import { ATTENDANCE_INGEST_DEFAULTS } from '../constants/statutory-attendance.constants';
 
 export interface GeofenceCheckInput {
@@ -14,6 +14,9 @@ export interface GeofenceCheckInput {
   hasSelfie?: boolean;
   beaconMatched?: boolean;
   ibeaconEnabled?: boolean;
+  geofenceConfigured?: boolean;
+  precomputedGeofenceValid?: boolean;
+  precomputedDistanceMeters?: number;
 }
 
 export interface AntiSpoofingAssessment {
@@ -33,38 +36,91 @@ export interface QrTotpTokenResult {
   remainingSeconds: number;
 }
 
+const MIN_QR_TOTP_SECRET_BYTES = 32;
+
 /**
  * Anti-Spoofing & Geofence sub-module.
  * Computes Haversine distance (pre-check before PostGIS ST_DWithin in Layer 4),
  * evaluates composite check-in risk score, defers ATT-06 iBeacon out of R1,
- * and generates 15s rotating TOTP QR codes.
+ * and generates/verifies 15s rotating TOTP QR codes.
  */
 @Injectable()
-export class AntiSpoofingGeofenceService {
+export class AntiSpoofingGeofenceService implements OnModuleInit {
   readonly qrRotationSeconds =
     ATTENDANCE_INGEST_DEFAULTS.TOTP_QR_ROTATION_SECONDS;
   readonly ibeaconEnabledInR1 =
     ATTENDANCE_INGEST_DEFAULTS.IBEACON_ATT06_ENABLED_IN_R1;
 
+  onModuleInit(): void {
+    // Fail-fast in production if QR_TOTP_SECRET is missing or weaker than 32 bytes.
+    if (process.env.NODE_ENV === 'production') {
+      this.getQrTotpSecret();
+    }
+  }
+
+  private getQrTotpSecret(): string {
+    const secret = process.env.QR_TOTP_SECRET;
+    if (process.env.NODE_ENV === 'production') {
+      if (!secret || Buffer.byteLength(secret, 'utf8') < MIN_QR_TOTP_SECRET_BYTES) {
+        throw new Error(
+          `QR_TOTP_SECRET must be set and at least ${MIN_QR_TOTP_SECRET_BYTES} bytes in production.`,
+        );
+      }
+      return secret;
+    }
+    return secret || 'nexhr-dev-qr-totp-key';
+  }
+
+  private computeTotpForCounter(
+    tenantId: string,
+    branchId: string,
+    counter: number,
+  ): string {
+    const secretRoot = this.getQrTotpSecret();
+    const derivedKey = createHmac('sha256', secretRoot)
+      .update(`${tenantId}:${branchId}`)
+      .digest();
+
+    const counterBuf = Buffer.alloc(8);
+    counterBuf.writeBigUInt64BE(BigInt(counter), 0);
+
+    const hmac = createHmac('sha1', derivedKey).update(counterBuf).digest();
+    const offset = hmac[hmac.length - 1] & 0x0f;
+    const binary =
+      ((hmac[offset] & 0x7f) << 24) |
+      ((hmac[offset + 1] & 0xff) << 16) |
+      ((hmac[offset + 2] & 0xff) << 8) |
+      (hmac[offset + 3] & 0xff);
+    return String(binary % 1_000_000).padStart(6, '0');
+  }
+
   assessCheckIn(input: GeofenceCheckInput): AntiSpoofingAssessment {
     const radius =
       input.radiusMeters ??
       ATTENDANCE_INGEST_DEFAULTS.DEFAULT_GEOFENCE_RADIUS_METERS;
-    const distanceMeters = this.haversineDistanceMeters(
-      input.latitude,
-      input.longitude,
-      input.branchCenterLat,
-      input.branchCenterLng,
-    );
+    const distanceMeters =
+      input.precomputedDistanceMeters ??
+      this.haversineDistanceMeters(
+        input.latitude,
+        input.longitude,
+        input.branchCenterLat,
+        input.branchCenterLng,
+      );
 
     const effectiveBeaconMatch =
       Boolean(input.beaconMatched) &&
       (Boolean(input.ibeaconEnabled) || this.ibeaconEnabledInR1);
-    const geofenceValid = distanceMeters <= radius || effectiveBeaconMatch;
+    const geofenceValid =
+      input.precomputedGeofenceValid !== undefined
+        ? input.precomputedGeofenceValid || effectiveBeaconMatch
+        : distanceMeters <= radius || effectiveBeaconMatch;
     const signals: string[] = [];
     let riskScore = 0;
 
-    if (!geofenceValid) {
+    if (input.geofenceConfigured === false) {
+      riskScore += 15;
+      signals.push('UNCONFIGURED_GEOFENCE');
+    } else if (!geofenceValid) {
       riskScore += 45;
       signals.push('OUTSIDE_GEOFENCE');
     }
@@ -112,22 +168,7 @@ export class AntiSpoofingGeofenceService {
     const periodStartSec = counter * stepSeconds;
     const expiresAtSec = periodStartSec + stepSeconds;
 
-    const secretRoot = process.env.QR_TOTP_SECRET || 'nexhr-dev-qr-totp-key';
-    const derivedKey = createHmac('sha256', secretRoot)
-      .update(`${tenantId}:${branchId}`)
-      .digest();
-
-    const counterBuf = Buffer.alloc(8);
-    counterBuf.writeBigUInt64BE(BigInt(counter), 0);
-
-    const hmac = createHmac('sha1', derivedKey).update(counterBuf).digest();
-    const offset = hmac[hmac.length - 1] & 0x0f;
-    const binary =
-      ((hmac[offset] & 0x7f) << 24) |
-      ((hmac[offset + 1] & 0xff) << 16) |
-      ((hmac[offset + 2] & 0xff) << 8) |
-      (hmac[offset + 3] & 0xff);
-    const token = String(binary % 1_000_000).padStart(6, '0');
+    const token = this.computeTotpForCounter(tenantId, branchId, counter);
 
     return {
       branchId,
@@ -137,6 +178,40 @@ export class AntiSpoofingGeofenceService {
       expiresAt: new Date(expiresAtSec * 1000).toISOString(),
       remainingSeconds: Math.max(1, expiresAtSec - nowSec),
     };
+  }
+
+  /**
+   * Validates a 6-digit QR TOTP token with ±1 step tolerance (constant-time compare).
+   */
+  verifyQrToken(
+    tenantId: string,
+    branchId: string,
+    token: string,
+    now: Date = new Date(),
+    windowSteps = 1,
+  ): boolean {
+    if (!/^\d{6}$/.test(token)) {
+      return false;
+    }
+    const nowSec = Math.floor(now.getTime() / 1000);
+    const currentCounter = Math.floor(nowSec / this.qrRotationSeconds);
+    const providedBuf = Buffer.from(token, 'utf8');
+
+    for (let delta = -windowSteps; delta <= windowSteps; delta += 1) {
+      const candidate = this.computeTotpForCounter(
+        tenantId,
+        branchId,
+        currentCounter + delta,
+      );
+      const candidateBuf = Buffer.from(candidate, 'utf8');
+      if (
+        candidateBuf.length === providedBuf.length &&
+        timingSafeEqual(candidateBuf, providedBuf)
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private haversineDistanceMeters(

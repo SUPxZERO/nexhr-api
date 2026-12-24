@@ -153,7 +153,7 @@ export class MembershipSummaryDto {
   @ApiProperty({ example: 'JL Enterprise' })
   companyName!: string;
 
-  @ApiPropertyOptional({ nullable: true, example: 'សិប្បកម្ម ជេអិល' })
+  @ApiPropertyOptional({ type: String, nullable: true, example: 'សិប្បកម្ម ជេអិល' })
   khmerName!: string | null;
 
   @ApiProperty({ example: 'jl-enterprise' })
@@ -190,6 +190,26 @@ export class AuthSessionResponseDto {
   @ApiProperty({ example: 'a1b2c3d4...' })
   csrfToken!: string;
 
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    example: '00000000-0000-0000-0000-000000000001',
+  })
+  activeTenantId!: string | null;
+
+  @ApiProperty({ type: [String], example: ['OWNER'] })
+  roleKeys!: string[];
+
+  @ApiProperty({ type: [String], example: ['*:*', 'core-hr:employees:read'] })
+  permissions!: string[];
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    example: '00000000-0000-0000-0000-000000000099',
+  })
+  employeeId!: string | null;
+
   @ApiProperty({ type: [MembershipSummaryDto] })
   memberships!: MembershipSummaryDto[];
 }
@@ -197,6 +217,26 @@ export class AuthSessionResponseDto {
 export class AuthMeUserResponseDto {
   @ApiProperty({ type: AuthUserDto })
   user!: AuthUserDto;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    example: '00000000-0000-0000-0000-000000000001',
+  })
+  activeTenantId!: string | null;
+
+  @ApiProperty({ type: [String], example: ['OWNER'] })
+  roleKeys!: string[];
+
+  @ApiProperty({ type: [String], example: ['*:*', 'core-hr:employees:read'] })
+  permissions!: string[];
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    example: '00000000-0000-0000-0000-000000000099',
+  })
+  employeeId!: string | null;
 
   @ApiProperty({ type: [MembershipSummaryDto] })
   memberships!: MembershipSummaryDto[];
@@ -271,7 +311,7 @@ export class RoleGrantItemDto {
   })
   scopeTier!: 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT';
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: Object, nullable: true })
   conditionsJson?: Record<string, unknown> | null;
 }
 
@@ -319,6 +359,7 @@ export class RbacEvaluateResponseDto {
   allowed!: boolean;
 
   @ApiPropertyOptional({
+    type: String,
     nullable: true,
     enum: ['SELF', 'GROUP', 'BRANCH', 'TENANT'],
   })
@@ -361,7 +402,11 @@ export class BreakGlassLeaseResponseDto {
   @ApiProperty({ example: '00000000-0000-0000-0000-000000000002' })
   requesterUserId!: string;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    example: '00000000-0000-0000-0000-000000000003',
+  })
   approverUserId!: string | null;
 
   @ApiProperty({ example: 'Emergency payroll correction' })

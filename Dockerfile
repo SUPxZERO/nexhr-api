@@ -9,7 +9,7 @@ ENV PATH="$PNPM_HOME:$PATH"
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates
-RUN corepack enable && corepack prepare pnpm@9 --activate
+RUN corepack enable && corepack prepare pnpm@12.6.0 --activate
 WORKDIR /app
 
 # Build dependencies (includes devDeps + native build toolchain for argon2 if needed)
@@ -28,16 +28,18 @@ COPY src ./src
 COPY scripts ./scripts
 RUN pnpm prisma generate && pnpm run build
 
-# Production-only dependencies (compiled argon2 native binary + generated Prisma client)
-FROM base AS prod-deps
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update -y && apt-get install -y --no-install-recommends python3 make g++
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml* ./
-COPY prisma ./prisma
-RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
-    pnpm install --frozen-lockfile --prod \
-    && pnpm rebuild argon2
+# Production-only dependencies (preserves generated .prisma/client + compiled argon2 native binary)
+FROM build AS prod-deps
+RUN set -eux; \
+    mkdir -p /tmp/prisma-gen; \
+    PRISMA_CLIENT_DIR="$(dirname "$(node -e "console.log(require.resolve('@prisma/client'))")")"; \
+    cp -a "${PRISMA_CLIENT_DIR}/../../.prisma" /tmp/prisma-gen/.prisma; \
+    pnpm prune --prod --ignore-scripts; \
+    PRISMA_CLIENT_DIR_PROD="$(dirname "$(node -e "console.log(require.resolve('@prisma/client'))")")"; \
+    rm -rf "${PRISMA_CLIENT_DIR_PROD}/../../.prisma"; \
+    cp -a /tmp/prisma-gen/.prisma "${PRISMA_CLIENT_DIR_PROD}/../../.prisma"; \
+    rm -rf /tmp/prisma-gen; \
+    pnpm rebuild argon2
 
 FROM node:22-bookworm-slim AS runner
 ENV NODE_ENV=production
@@ -78,6 +80,10 @@ COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist
 COPY --from=build --chown=node:node /app/prisma ./prisma
 COPY --from=build --chown=node:node /app/package.json ./package.json
+RUN chown -R node:node /app
+
+# Fail build if generated .prisma/client did not make it into the runner image
+RUN node -e "const { PrismaClient } = require('@prisma/client'); console.log('prisma ok:', typeof PrismaClient)"
 
 # Non-root runtime user
 USER node

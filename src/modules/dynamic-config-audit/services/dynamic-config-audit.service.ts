@@ -26,6 +26,7 @@ import {
 } from './sub-modules/approval-workflow-dag.service';
 import {
   JsonbZodCustomFieldsService,
+  type CustomFieldValidationDefinitionInput,
   type CustomFieldValidationResult,
 } from './sub-modules/jsonb-zod-custom-fields.service';
 import {
@@ -68,14 +69,14 @@ export class DynamicConfigAuditService {
   }
 
   validateCustomFieldPayload(
-    definitions: CustomFieldDefinitionRecord[],
+    tenantId: string,
+    definitions: CustomFieldValidationDefinitionInput[],
     payload: Record<string, unknown>,
-    cacheKey?: string,
   ): CustomFieldValidationResult {
     return this.customFieldsService.validatePayload(
+      tenantId,
       definitions,
       payload,
-      cacheKey,
     );
   }
 

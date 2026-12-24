@@ -1,11 +1,14 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
-import type { INestApplicationContext } from '@nestjs/common';
+import type { INestApplicationContext, Type } from '@nestjs/common';
 import { Worker, type ConnectionOptions } from 'bullmq';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { AppModule } from './app.module';
 import { TenantPrismaService } from './core/prisma/tenant-prisma.service';
+import { R2StorageService } from './core/storage/r2-storage.service';
+import { TypstPayslipService, type PayslipRenderInput } from './core/typst/typst-payslip.service';
+import { FieldEncryptionService } from './core/crypto/field-encryption.service';
 import {
   BULLMQ_QUEUE_CONCURRENCY,
   BULLMQ_QUEUE_SPECS,
@@ -14,6 +17,7 @@ import {
   type QueueProcessorRegistry,
 } from './worker/worker-queues';
 import {
+  assertSafeOutboundUrl,
   processAttendanceIngestJob,
   processCvEvalLocalJob,
   processMaintenanceWormJob,
@@ -27,6 +31,7 @@ import {
   type ObjectStoragePort,
   type PayrollPdfGenerateJobData,
   type ReportExportJobData,
+  type TelegramOutboxRow,
   type TypstRendererPort,
 } from './worker/processors';
 
@@ -53,9 +58,9 @@ function createLocalStorageFallback(): ObjectStoragePort {
   };
 }
 
-function resolveOptionalService<T>(
+function resolveOptionalClass<T>(
   app: INestApplicationContext,
-  token: string,
+  token: Type<T>,
 ): T | null {
   try {
     return app.get<T>(token, { strict: false });
@@ -64,7 +69,74 @@ function resolveOptionalService<T>(
   }
 }
 
+function wrapR2StorageService(r2: R2StorageService): ObjectStoragePort {
+  return {
+    async putObject({ key, body, contentType }) {
+      const res = await r2.putObject(key, body, contentType);
+      return { objectKey: res.key, sizeBytes: res.size };
+    },
+  };
+}
+
+function toPayslipRenderInput(data: PayrollPdfGenerateJobData): PayslipRenderInput {
+  const p = (data.payload ?? {}) as Record<string, unknown>;
+  const num = (k: string, fallback = 0): number => {
+    const v = p[k];
+    return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  };
+  const str = (k: string, fallback = ''): string => {
+    const v = p[k];
+    return typeof v === 'string' ? v : fallback;
+  };
+
+  return {
+    companyNameKh: str('companyNameKh', 'NEXHR'),
+    companyNameEn: str('companyNameEn', 'NEXHR'),
+    employeeNameKh: str('employeeNameKh', data.employeeId),
+    employeeNameEn: str('employeeNameEn', data.employeeId),
+    employeeCode: str('employeeCode', data.employeeId),
+    department: str('department', 'N/A'),
+    position: str('position', 'N/A'),
+    contractType: str('contractType', 'UDC'),
+    payPeriod: str('payPeriod', data.cycleId),
+    payDate: str('payDate', new Date().toISOString().slice(0, 10)),
+    payslipSeq: data.payslipSeq,
+    nbcFxRate: num('nbcFxRate', 4100),
+    baseSalaryUsd: num('baseSalaryUsd'),
+    dayOtHours: num('dayOtHours'),
+    dayOtPayUsd: num('dayOtPayUsd'),
+    nightOtHours: num('nightOtHours'),
+    nightOtPayUsd: num('nightOtPayUsd'),
+    allowancesUsd: num('allowancesUsd'),
+    grossPayUsd: num('grossPayUsd'),
+    grossPayKhr: num('grossPayKhr'),
+    nssfHealthCareUsd: num('nssfHealthCareUsd'),
+    nssfEmploymentInjuryUsd: num('nssfEmploymentInjuryUsd'),
+    nssfPensionEmployeeUsd: num('nssfPensionEmployeeUsd'),
+    gdtTosUsd: num('gdtTosUsd'),
+    gdtTosKhr: num('gdtTosKhr'),
+    prakas443FdcUsd: num('prakas443FdcUsd'),
+    totalDeductionsUsd: num('totalDeductionsUsd'),
+    totalDeductionsKhr: num('totalDeductionsKhr'),
+    netPayUsd: num('netPayUsd'),
+    netPayKhr: num('netPayKhr'),
+  };
+}
+
+function wrapTypstPayslipService(typst: TypstPayslipService): TypstRendererPort {
+  return {
+    async renderPayslipPdf(input) {
+      const rendered = await typst.renderPayslip(toPayslipRenderInput(input));
+      return rendered.buffer;
+    },
+  };
+}
+
 function createPrismaTxClient(tx: unknown): {
+  $queryRaw: <T = unknown>(
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ) => Promise<T>;
   employeeDeviceEnrollment: {
     findFirst: (args: unknown) => Promise<{
       enrollmentId: string;
@@ -84,18 +156,22 @@ function createPrismaTxClient(tx: unknown): {
   payslip: {
     update: (args: unknown) => Promise<unknown>;
   };
-  telegramOutbox: {
-    findMany: (args: unknown) => Promise<
-      Array<{
-        outboxId: string;
-        tenantId: string;
-        chatId: string;
-        messageType: string;
-        payloadJson: Record<string, unknown>;
-        retryCount: number;
-      }>
-    >;
+  candidateApplication: {
     update: (args: unknown) => Promise<unknown>;
+  };
+  telegramBotConfig: {
+    findUnique: (args: unknown) => Promise<{ botTokenEnc: string; isActive: boolean } | null>;
+  };
+  telegramOutbox: {
+    update: (args: unknown) => Promise<unknown>;
+  };
+  deviceCommandQueue: {
+    findMany: (args: unknown) => Promise<
+      Array<{ commandId: string; deviceId: string; createdAt: Date }>
+    >;
+  };
+  knowledgeRuleSnapshot: {
+    deleteMany: (args: unknown) => Promise<{ count: number }>;
   };
   wormAuditLog: {
     findMany: (args: unknown) => Promise<
@@ -111,25 +187,37 @@ function createPrismaTxClient(tx: unknown): {
   return tx as ReturnType<typeof createPrismaTxClient>;
 }
 
+function scoreToRankTier(score: number): 'TIER_1' | 'TIER_2' | 'TIER_3' {
+  if (score >= 80) return 'TIER_1';
+  if (score >= 50) return 'TIER_2';
+  return 'TIER_3';
+}
+
 export function buildWorkerProcessorRegistry(
   app: INestApplicationContext,
 ): QueueProcessorRegistry {
   const prisma = app.get(TenantPrismaService, { strict: false });
-  const r2Service = resolveOptionalService<ObjectStoragePort>(
-    app,
-    'R2StorageService',
-  );
-  const typstService = resolveOptionalService<TypstRendererPort>(
-    app,
-    'TypstPayslipService',
-  );
-  const storage: ObjectStoragePort = r2Service ?? createLocalStorageFallback();
-  const renderer: TypstRendererPort = typstService ?? {
-    async renderPayslipPdf(input) {
-      const content = `%PDF-1.4\n% NEXHR Typst fallback payslip ${input.cycleId}:${input.payslipSeq}\n`;
-      return Buffer.from(content, 'utf8');
-    },
-  };
+  const r2Service = resolveOptionalClass(app, R2StorageService);
+  const typstService = resolveOptionalClass(app, TypstPayslipService);
+  const cryptoService = resolveOptionalClass(app, FieldEncryptionService);
+
+  const storage: ObjectStoragePort = r2Service
+    ? wrapR2StorageService(r2Service)
+    : createLocalStorageFallback();
+
+  const renderer: TypstRendererPort = typstService
+    ? wrapTypstPayslipService(typstService)
+    : {
+        async renderPayslipPdf(input) {
+          if (process.env.NODE_ENV === 'production') {
+            throw new Error(
+              'FATAL WORKER DI: TypstPayslipService is missing in production.',
+            );
+          }
+          const content = `%PDF-1.4\n% NEXHR Typst fallback payslip ${input.cycleId}:${input.payslipSeq}\n`;
+          return Buffer.from(content, 'utf8');
+        },
+      };
 
   return {
     'attendance-ingest': (job) =>
@@ -242,11 +330,22 @@ export function buildWorkerProcessorRegistry(
       processCvEvalLocalJob(
         job as { id?: string; data: CvEvalLocalJobData },
         {
-          async saveScore(result) {
-            console.log(
-              `[worker:cv-eval-local] scored application=${result.applicationId} tenant=${result.tenantId} score=${result.score}`,
-            );
-          },
+          saveScore: (result) =>
+            prisma.runInTenantTransaction(async (rawTx) => {
+              const tx = createPrismaTxClient(rawTx);
+              await tx.candidateApplication.update({
+                where: { applicationId: result.applicationId },
+                data: {
+                  detScore: result.score,
+                  compositeScore: result.score,
+                  rankTier: scoreToRankTier(result.score),
+                  stage: 'SCREENED',
+                },
+              });
+              console.log(
+                `[worker:cv-eval-local] persisted application=${result.applicationId} tenant=${result.tenantId} score=${result.score}`,
+              );
+            }, result.tenantId),
         },
       ),
 
@@ -263,24 +362,67 @@ export function buildWorkerProcessorRegistry(
           claimPendingOutbox: (tenantId, limit, outboxId) =>
             prisma.runInTenantTransaction(async (rawTx) => {
               const tx = createPrismaTxClient(rawTx);
-              return tx.telegramOutbox.findMany({
-                where: {
-                  tenantId,
-                  ...(outboxId ? { outboxId } : {}),
-                  status: 'PENDING',
-                  nextAttemptAt: { lte: new Date() },
-                },
-                orderBy: { createdAt: 'asc' },
-                take: limit,
-                select: {
-                  outboxId: true,
-                  tenantId: true,
-                  chatId: true,
-                  messageType: true,
-                  payloadJson: true,
-                  retryCount: true,
-                },
+              const rows = outboxId
+                ? await tx.$queryRaw<
+                    Array<{
+                      outbox_id: string;
+                      tenant_id: string;
+                      chat_id: string;
+                      message_type: string;
+                      payload_json: Record<string, unknown>;
+                      retry_count: number;
+                    }>
+                  >`SELECT outbox_id, tenant_id, chat_id, message_type, payload_json, retry_count
+                    FROM telegram_outbox
+                    WHERE tenant_id = ${tenantId}::uuid
+                      AND outbox_id = ${outboxId}::uuid
+                      AND status = 'PENDING'
+                      AND next_attempt_at <= NOW()
+                    ORDER BY created_at ASC
+                    LIMIT ${limit}
+                    FOR UPDATE SKIP LOCKED`
+                : await tx.$queryRaw<
+                    Array<{
+                      outbox_id: string;
+                      tenant_id: string;
+                      chat_id: string;
+                      message_type: string;
+                      payload_json: Record<string, unknown>;
+                      retry_count: number;
+                    }>
+                  >`SELECT outbox_id, tenant_id, chat_id, message_type, payload_json, retry_count
+                    FROM telegram_outbox
+                    WHERE tenant_id = ${tenantId}::uuid
+                      AND status = 'PENDING'
+                      AND next_attempt_at <= NOW()
+                    ORDER BY created_at ASC
+                    LIMIT ${limit}
+                    FOR UPDATE SKIP LOCKED`;
+
+              return rows.map(
+                (r): TelegramOutboxRow => ({
+                  outboxId: r.outbox_id,
+                  tenantId: r.tenant_id,
+                  chatId: r.chat_id,
+                  messageType: r.message_type,
+                  payloadJson: r.payload_json ?? {},
+                  retryCount: Number(r.retry_count ?? 0),
+                }),
+              );
+            }, tenantId),
+          getBotToken: (tenantId) =>
+            prisma.runInTenantTransaction(async (rawTx) => {
+              const tx = createPrismaTxClient(rawTx);
+              const cfg = await tx.telegramBotConfig.findUnique({
+                where: { tenantId },
+                select: { botTokenEnc: true, isActive: true },
               });
+              if (!cfg || !cfg.isActive || !cfg.botTokenEnc) {
+                return null;
+              }
+              return cryptoService
+                ? cryptoService.decryptTelegramToken(cfg.botTokenEnc)
+                : cfg.botTokenEnc;
             }, tenantId),
           markSent: (tenantId, outboxId) =>
             prisma.runInTenantTransaction(async (rawTx) => {
@@ -306,9 +448,11 @@ export function buildWorkerProcessorRegistry(
               });
             }, tenantId),
           async sendTelegramMessage({ endpointUrl, chatId, messageType, payload }) {
+            assertSafeOutboundUrl(endpointUrl);
             const response = await fetch(endpointUrl, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
+              signal: AbortSignal.timeout(10_000),
               body: JSON.stringify({
                 chat_id: chatId,
                 text: String(payload.text ?? `[${messageType}]`),
@@ -325,6 +469,28 @@ export function buildWorkerProcessorRegistry(
       processMaintenanceWormJob(
         job as { id?: string; data: MaintenanceWormJobData },
         {
+          verifyChainViaSql: (tenantId) =>
+            prisma.runInTenantTransaction(async (rawTx) => {
+              const tx = createPrismaTxClient(rawTx);
+              const rows = await tx.$queryRaw<
+                Array<{
+                  is_valid: boolean;
+                  total_rows: bigint | number | string;
+                  broken_audit_id: string | null;
+                  reason: string | null;
+                }>
+              >`SELECT is_valid, total_rows, broken_audit_id, reason FROM verify_worm_audit_chain(${tenantId}::uuid)`;
+              const row = rows[0];
+              if (!row) {
+                return { isValid: true, totalRows: 0, brokenAtAuditId: null };
+              }
+              return {
+                isValid: Boolean(row.is_valid),
+                totalRows: Number(row.total_rows ?? 0),
+                brokenAtAuditId: row.broken_audit_id ?? null,
+                reason: row.reason ?? undefined,
+              };
+            }, tenantId),
           listAuditChainRows: (tenantId, maxRows) =>
             prisma.runInTenantTransaction(async (rawTx) => {
               const tx = createPrismaTxClient(rawTx);
@@ -340,9 +506,40 @@ export function buildWorkerProcessorRegistry(
                 },
               });
             }, tenantId),
+          findOverdueDeleteUserCommands: (tenantId, olderThan) =>
+            prisma.runInTenantTransaction(async (rawTx) => {
+              const tx = createPrismaTxClient(rawTx);
+              return tx.deviceCommandQueue.findMany({
+                where: {
+                  tenantId,
+                  cmd: 'DELETE_USER',
+                  status: { in: ['PENDING', 'IN_FLIGHT'] },
+                  createdAt: { lt: olderThan },
+                },
+                select: {
+                  commandId: true,
+                  deviceId: true,
+                  createdAt: true,
+                },
+                take: 100,
+              });
+            }, tenantId),
+          pruneOldSnapshots: (tenantId, olderThan) =>
+            prisma.runInTenantTransaction(async (rawTx) => {
+              const tx = createPrismaTxClient(rawTx);
+              // Only prune mutable DRAFT rows older than 90 days; PUBLISHED/FROZEN are trigger-protected.
+              const deleted = await tx.knowledgeRuleSnapshot.deleteMany({
+                where: {
+                  tenantId,
+                  status: 'DRAFT',
+                  createdAt: { lt: olderThan },
+                },
+              });
+              return deleted.count;
+            }, tenantId),
           async recordCheckpoint(checkpoint) {
             console.log(
-              `[worker:maintenance-worm] tenant=${checkpoint.tenantId} valid=${String(checkpoint.valid)} checked=${checkpoint.checkedCount} brokenAt=${checkpoint.brokenAtAuditId ?? 'none'}`,
+              `[worker:maintenance-worm] tenant=${checkpoint.tenantId} valid=${String(checkpoint.valid)} checked=${checkpoint.checkedCount} brokenAt=${checkpoint.brokenAtAuditId ?? 'none'} overdueDeleteUser=${checkpoint.overdueDeleteUserCount ?? 0} prunedDraftSnapshots=${checkpoint.prunedSnapshotCount ?? 0}`,
             );
           },
         },

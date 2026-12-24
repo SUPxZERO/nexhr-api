@@ -3,6 +3,8 @@ import { Injectable } from '@nestjs/common';
 export type AtsStage =
   | 'APPLIED'
   | 'SCREENING'
+  | 'SCREENED'
+  | 'SHORTLISTED'
   | 'INTERVIEW'
   | 'OFFER'
   | 'HIRED'
@@ -53,8 +55,10 @@ export interface ChannelAnalyticsSummary {
 }
 
 const VALID_STAGE_TRANSITIONS: Record<AtsStage, readonly AtsStage[]> = {
-  APPLIED: ['SCREENING', 'REJECTED', 'WITHDRAWN'],
-  SCREENING: ['INTERVIEW', 'REJECTED', 'WITHDRAWN'],
+  APPLIED: ['SCREENING', 'SCREENED', 'SHORTLISTED', 'REJECTED', 'WITHDRAWN'],
+  SCREENING: ['SCREENED', 'SHORTLISTED', 'INTERVIEW', 'REJECTED', 'WITHDRAWN'],
+  SCREENED: ['SHORTLISTED', 'INTERVIEW', 'REJECTED', 'WITHDRAWN'],
+  SHORTLISTED: ['INTERVIEW', 'OFFER', 'REJECTED', 'WITHDRAWN'],
   INTERVIEW: ['OFFER', 'REJECTED', 'WITHDRAWN'],
   OFFER: ['HIRED', 'REJECTED', 'WITHDRAWN'],
   HIRED: [],

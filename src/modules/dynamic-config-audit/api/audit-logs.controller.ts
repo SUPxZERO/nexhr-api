@@ -8,12 +8,16 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import {
+  ApiBadRequestResponse,
   ApiBearerAuth,
   ApiBody,
+  ApiCreatedResponse,
+  ApiForbiddenResponse,
+  ApiOkResponse,
   ApiOperation,
   ApiQuery,
-  ApiResponse,
   ApiTags,
+  ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import type { ZodType } from 'zod';
 import {
@@ -25,6 +29,10 @@ import {
 import { DynamicConfigAuditService } from '../services/dynamic-config-audit.service';
 import {
   AppendWormAuditDto,
+  ChainVerificationResponseDto,
+  PaginatedWormAuditLogsResponseDto,
+  ProblemDetailsDto,
+  WormAuditEntryResponseDto,
   appendWormAuditSchema,
   listWormAuditLogsQuerySchema,
 } from './dto/dynamic-config-audit.dto';
@@ -59,6 +67,9 @@ function requireUserId(user: AuthenticatedUser | undefined): string {
 
 @ApiTags('audit-logs')
 @ApiBearerAuth()
+@ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid request parameters or body' })
+@ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+@ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'Insufficient permissions' })
 @Controller('audit-logs')
 export class AuditLogsController {
   constructor(private readonly service: DynamicConfigAuditService) {}
@@ -71,7 +82,10 @@ export class AuditLogsController {
   @ApiQuery({ name: 'actorUserId', required: false })
   @ApiQuery({ name: 'page', required: false, example: 1 })
   @ApiQuery({ name: 'limit', required: false, example: 50 })
-  @ApiResponse({ status: 200, description: 'Paginated WORM audit log entries' })
+  @ApiOkResponse({
+    type: PaginatedWormAuditLogsResponseDto,
+    description: 'Paginated WORM audit log entries',
+  })
   listAuditLogs(
     @CurrentTenant() tenantId: string | null,
     @Query() query: Record<string, unknown>,
@@ -87,17 +101,23 @@ export class AuditLogsController {
 
   @Get('verify')
   @RequirePermission('audit:read')
-  @ApiOperation({ summary: 'Verify tenant SHA-256 WORM audit hash chain from genesis to head' })
-  @ApiResponse({ status: 200, description: 'Chain verification result' })
+  @ApiOperation({ summary: 'Verify tenant SHA-256 WORM audit hash chain from genesis to head via PostgreSQL' })
+  @ApiOkResponse({
+    type: ChainVerificationResponseDto,
+    description: 'Database-recomputed WORM SHA-256 chain verification result',
+  })
   verifyWormChain(@CurrentTenant() tenantId: string | null) {
     return this.service.verifyTenantWormChain(requireTenant(tenantId));
   }
 
   @Post()
   @RequirePermission('audit:write')
-  @ApiOperation({ summary: 'Append an immutable SHA-256-chained WORM audit entry' })
+  @ApiOperation({ summary: 'Append an immutable SHA-256-chained WORM audit entry (actorKind forced to HUMAN)' })
   @ApiBody({ type: AppendWormAuditDto })
-  @ApiResponse({ status: 201, description: 'WORM audit entry appended' })
+  @ApiCreatedResponse({
+    type: WormAuditEntryResponseDto,
+    description: 'WORM audit entry appended',
+  })
   appendWormAudit(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
@@ -108,6 +128,8 @@ export class AuditLogsController {
       ...dto,
       tenantId: requireTenant(tenantId),
       actorUserId: requireUserId(user),
+      // Prevent REST callers from spoofing SYSTEM or BOT actorKind
+      actorKind: 'HUMAN',
     });
   }
 }

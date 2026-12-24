@@ -129,6 +129,8 @@ export interface AppendPunchInput {
   punchedAt: Date;
   clockSkewSeconds?: number;
   source: PunchSourceKey;
+  latitude?: number | null;
+  longitude?: number | null;
   geofenceValid?: boolean;
   debounced?: boolean;
   accuracyMeters?: number | null;
@@ -183,8 +185,39 @@ export interface BranchGeofencePostgisQuery {
 export interface BranchGeofencePostgisResult {
   branchId: string;
   withinGeofence: boolean;
+  geofenceConfigured: boolean;
   distanceMeters: number;
   radiusMeters: number;
+}
+
+export interface UpsertDailyAttendanceSummaryInput {
+  tenantId: string;
+  employeeId: string;
+  workDate: Date;
+  attendanceMode: AttendanceModeKey;
+  scanCount: number;
+  presentDayFraction: string;
+  halfDayFlag: boolean;
+  workedMinutes: number | null;
+  dayNormalMinutes: number;
+  night2205NormalMinutes: number;
+  dayOtMinutes: number;
+  nightOt2205Minutes: number;
+  anomaliesJson?: Record<string, unknown> | null;
+}
+
+export interface CreateAttendanceExceptionInput {
+  tenantId: string;
+  employeeId?: string | null;
+  rawLogId?: string | null;
+  workDate: Date;
+  exceptionType: string;
+  detailsJson: Record<string, unknown>;
+}
+
+export interface UserEmployeeScopeRecord {
+  employeeId: string;
+  branchId: string;
 }
 
 export interface DailyAttendanceSummaryRecord {
@@ -254,7 +287,13 @@ export interface LeaveBalanceRecord {
   balanceId: string;
   tenantId: string;
   employeeId: string;
+  employeeCode: string | null;
+  employeeNameEn: string | null;
+  employeeNameKh: string | null;
   leaveTypeId: string;
+  leaveTypeCode: string | null;
+  leaveTypeNameEn: string | null;
+  leaveTypeNameKh: string | null;
   year: number;
   openingDays: string;
   accruedDays: string;
@@ -295,6 +334,7 @@ export interface LeaveRequestListQuery {
 export interface CreateLeaveRequestInput {
   tenantId: string;
   employeeId: string;
+  actorUserId?: string | null;
   leaveTypeId?: string | null;
   leaveType: string;
   startDate: Date;
@@ -368,6 +408,17 @@ export interface HolidayCalendarRecord {
   year: number;
 }
 
+export interface CreateHolidayCalendarInput {
+  tenantId: string;
+  officialKhDate: Date;
+  observedDate: Date;
+  holidayNameKh: string;
+  holidayNameEn: string;
+  calendarMode?: string;
+  clashRules: Record<string, unknown>;
+  year: number;
+}
+
 /**
  * Layer 3 -> Layer 4 Repository Contract for Attendance & Leave.
  * Implementations live exclusively in `data-access/prisma/`.
@@ -400,9 +451,33 @@ export interface IAttendanceRepository {
 
   listPunches(query: PunchListQuery): Promise<AttendancePunchRecord[]>;
 
+  findLatestPunch(
+    tenantId: string,
+    employeeId: string,
+  ): Promise<AttendancePunchRecord | null>;
+
+  findPunchesForDay(
+    tenantId: string,
+    employeeId: string,
+    workDate: Date,
+  ): Promise<AttendancePunchRecord[]>;
+
+  resolveUserEmployeeScope(
+    tenantId: string,
+    userId: string,
+  ): Promise<UserEmployeeScopeRecord | null>;
+
   checkBranchGeofencePostgis(
     query: BranchGeofencePostgisQuery,
   ): Promise<BranchGeofencePostgisResult | null>;
+
+  upsertDailyAttendanceSummary(
+    input: UpsertDailyAttendanceSummaryInput,
+  ): Promise<DailyAttendanceSummaryRecord>;
+
+  createAttendanceException(
+    input: CreateAttendanceExceptionInput,
+  ): Promise<AttendanceExceptionRecord>;
 
   listSummaries(
     query: SummaryListQuery,
@@ -434,6 +509,12 @@ export interface IAttendanceRepository {
     input: CreateLeaveRequestInput,
   ): Promise<LeaveRequestRecord>;
 
+  getYtdSickLeaveDays(
+    tenantId: string,
+    employeeId: string,
+    year: number,
+  ): Promise<number>;
+
   approveLeaveRequestAtomic(
     input: ApproveLeaveRequestInput,
   ): Promise<ApproveLeaveRequestResult>;
@@ -446,4 +527,8 @@ export interface IAttendanceRepository {
     tenantId: string,
     year: number,
   ): Promise<HolidayCalendarRecord[]>;
+
+  createHolidayCalendar(
+    input: CreateHolidayCalendarInput,
+  ): Promise<HolidayCalendarRecord>;
 }

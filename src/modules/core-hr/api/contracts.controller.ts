@@ -1,24 +1,43 @@
 import {
   Body,
   Controller,
+  ForbiddenException,
   Get,
   HttpCode,
   HttpStatus,
   Param,
   Patch,
   Post,
+  Req,
 } from '@nestjs/common';
 import {
+  ApiBadRequestResponse,
   ApiBody,
+  ApiConflictResponse,
   ApiCreatedResponse,
+  ApiForbiddenResponse,
+  ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
   ApiTags,
+  ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
-import { CurrentTenant, RequirePermission } from '../../../common/decorators';
+import {
+  CurrentTenant,
+  CurrentUser,
+  RequirePermission,
+  type AuthenticatedUser,
+} from '../../../common/decorators';
+import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { CoreHrService } from '../services/core-hr.service';
 import type { DecryptedContractView } from '../services/sub-modules/bitemporal-contract-fdc.service';
-import { parseBody, requireTenant } from './core-hr-context.util';
+import {
+  canViewSensitiveSalary,
+  parseBody,
+  requireTenant,
+  resolveRbacContext,
+  type CoreHrRequestLike,
+} from './core-hr-context.util';
 import {
   ContractResponseDto,
   CreateContractDto,
@@ -28,9 +47,47 @@ import {
 } from './dto/core-hr.dto';
 
 @ApiTags('contracts')
+@ApiUnauthorizedResponse({ type: ProblemDetailsDto })
+@ApiForbiddenResponse({ type: ProblemDetailsDto })
 @Controller('employees/:employeeId/contracts')
 export class ContractsController {
   constructor(private readonly coreHrService: CoreHrService) {}
+
+  private async assertEmployeeInScope(
+    tenantId: string,
+    employeeId: string,
+    req: CoreHrRequestLike,
+    user: AuthenticatedUser | undefined,
+  ) {
+    const rbac = resolveRbacContext(req, user);
+    const employee = await this.coreHrService.getEmployeeById(
+      tenantId,
+      employeeId,
+      { includeSensitive: false },
+    );
+    if (
+      rbac.effectiveScope === 'SELF' &&
+      employee.employeeId !== rbac.actorEmployeeId &&
+      employee.userId !== rbac.actorUserId
+    ) {
+      throw new ForbiddenException('Access denied outside SELF scope.');
+    }
+    if (
+      rbac.effectiveScope === 'BRANCH' &&
+      rbac.actorBranchId &&
+      employee.branchId !== rbac.actorBranchId
+    ) {
+      throw new ForbiddenException('Access denied outside BRANCH scope.');
+    }
+    if (
+      rbac.effectiveScope === 'DEPARTMENT' &&
+      rbac.actorDepartmentId &&
+      employee.departmentId !== rbac.actorDepartmentId
+    ) {
+      throw new ForbiddenException('Access denied outside DEPARTMENT scope.');
+    }
+    return rbac;
+  }
 
   @Get()
   @RequirePermission('core-hr:contracts:read', 'TENANT', 'Sensitive')
@@ -38,14 +95,24 @@ export class ContractsController {
     summary: 'List bi-temporal UDC/FDC contracts for an employee',
   })
   @ApiOkResponse({ type: [ContractResponseDto] })
-  listContracts(
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  async listContracts(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
     @Param('employeeId') employeeId: string,
   ): Promise<DecryptedContractView[]> {
-    return this.coreHrService.listContracts(
-      requireTenant(tenantId),
+    const resolvedTenantId = requireTenant(tenantId);
+    const rbac = await this.assertEmployeeInScope(
+      resolvedTenantId,
       employeeId,
+      req,
+      user,
     );
+    const includeSalary = canViewSensitiveSalary(rbac, user);
+    return this.coreHrService.listContracts(resolvedTenantId, employeeId, {
+      includeSalary,
+    });
   }
 
   @Post()
@@ -56,6 +123,8 @@ export class ContractsController {
   })
   @ApiBody({ type: CreateContractDto })
   @ApiCreatedResponse({ type: ContractResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiConflictResponse({ type: ProblemDetailsDto })
   createContract(
     @CurrentTenant() tenantId: string | null,
     @Param('employeeId') employeeId: string,
@@ -91,6 +160,9 @@ export class ContractsController {
   })
   @ApiBody({ type: UpdateContractDto })
   @ApiOkResponse({ type: ContractResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  @ApiConflictResponse({ type: ProblemDetailsDto })
   updateContract(
     @CurrentTenant() tenantId: string | null,
     @Param('employeeId') employeeId: string,

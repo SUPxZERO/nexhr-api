@@ -1,11 +1,13 @@
-import { Injectable, Optional } from '@nestjs/common';
+import { ConflictException, Injectable, Logger } from '@nestjs/common';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import { FieldEncryptionService } from '../../../../core/crypto/field-encryption.service';
-import type {
-  ApproveCyclePersistInput,
+import {
+  parseOpening6mWageHistory,
+  type ApproveCyclePersistInput,
   BankExportArtifactInput,
   CreatePayGroupInput,
   CreatePayrollComponentInput,
+  CreatePayrollCycleInput,
   IPayrollRepository,
   PayGroupRecord,
   PayrollComponentRecord,
@@ -38,6 +40,7 @@ interface PrismaLikeClient {
   payrollCycle: {
     findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
     findFirst: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
+    create: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
     update: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   };
   payslip: {
@@ -46,6 +49,7 @@ interface PrismaLikeClient {
     deleteMany: (args: Record<string, unknown>) => Promise<{ count: number }>;
     createMany: (args: Record<string, unknown>) => Promise<{ count: number }>;
     update: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    updateMany: (args: Record<string, unknown>) => Promise<{ count: number }>;
     aggregate: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   };
   payslipLineItem: {
@@ -81,21 +85,23 @@ function maskAccountNumber(raw: string | null): string | null {
 
 @Injectable()
 export class PrismaPayrollRepository implements IPayrollRepository {
+  private readonly logger = new Logger(PrismaPayrollRepository.name);
+
   constructor(
     private readonly tenantPrisma: TenantPrismaService,
-    @Optional() private readonly encryption?: FieldEncryptionService,
+    private readonly encryption: FieldEncryptionService,
   ) {}
 
   private decryptField(value: unknown, fallback = '0'): string {
     if (typeof value !== 'string' || value.trim() === '') {
       return fallback;
     }
-    if (!this.encryption) {
-      return value;
-    }
     try {
       return this.encryption.decrypt(value);
-    } catch {
+    } catch (err) {
+      this.logger.warn(
+        `Field decryption failed; returning fallback (${err instanceof Error ? err.message : String(err)})`,
+      );
       return fallback;
     }
   }
@@ -176,7 +182,11 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     row: Record<string, unknown>,
     lineItems: PayslipLineItemPersistRecord[] = [],
   ): PayslipDetailRecord {
+    const tenant = (row.tenant as Record<string, unknown> | undefined) ?? {};
     const employee = (row.employee as Record<string, unknown> | undefined) ?? {};
+    const department = (employee.department as Record<string, unknown> | undefined) ?? {};
+    const contracts = (employee.contracts as Array<Record<string, unknown>> | undefined) ?? [];
+    const activeContract = contracts[0];
     const cycle = (row.payrollCycle as Record<string, unknown> | undefined) ?? {};
     const bankAccountPlain = employee.bankAccountEnc
       ? this.decryptField(employee.bankAccountEnc, '')
@@ -187,10 +197,16 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       cycleId: String(row.cycleId),
       payslipSeq: Number(row.payslipSeq),
       tenantId: String(row.tenantId),
+      companyNameEn: tenant.companyName ? String(tenant.companyName) : null,
+      companyNameKh: tenant.khmerName ? String(tenant.khmerName) : null,
       employeeId: String(row.employeeId),
+      employeeUserId: employee.userId ? String(employee.userId) : null,
       employeeCode: String(employee.employeeCode ?? ''),
       fullNameEn: String(employee.fullNameEn ?? ''),
       fullNameKh: String(employee.fullNameKh ?? ''),
+      departmentName: department.deptName ? String(department.deptName) : null,
+      positionTitle: employee.positionTitle ? String(employee.positionTitle) : null,
+      contractType: activeContract?.contractType ? String(activeContract.contractType) : null,
       nssfId: employee.nssfId ? String(employee.nssfId) : null,
       bankCode: employee.bankCode ? String(employee.bankCode) : null,
       bankAccountMasked: maskAccountNumber(bankAccountPlain),
@@ -290,6 +306,9 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           ],
         },
         include: {
+          department: {
+            select: { deptName: true },
+          },
           contracts: {
             where: { status: 'RUNNING' },
             orderBy: { validFrom: 'desc' },
@@ -301,9 +320,8 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       return employees.map((emp) => {
         const contracts = (emp.contracts as Array<Record<string, unknown>> | undefined) ?? [];
         const activeContract = contracts[0];
-        const openingWages = Array.isArray(emp.opening6mWageHistory)
-          ? (emp.opening6mWageHistory as unknown[]).map((w) => String(w))
-          : [];
+        const department = (emp.department as Record<string, unknown> | undefined) ?? {};
+        const openingWages = parseOpening6mWageHistory(emp.opening6mWageHistory);
         const decryptedBaseSalary = this.decryptField(activeContract?.baseSalaryEnc, '0');
         const bankAccountPlain = emp.bankAccountEnc
           ? this.decryptField(emp.bankAccountEnc, '')
@@ -314,6 +332,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           employeeCode: String(emp.employeeCode),
           fullNameEn: String(emp.fullNameEn),
           fullNameKh: String(emp.fullNameKh),
+          departmentName: department.deptName ? String(department.deptName) : undefined,
           contractType: activeContract?.contractType === 'FDC' ? 'FDC' : 'UDC',
           residencyStatus: emp.residencyStatus === 'NON_RESIDENT' ? 'NON_RESIDENT' : 'RESIDENT',
           dependentsCount: Number(emp.dependentsCount ?? 0),
@@ -628,6 +647,46 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     }, tenantId);
   }
 
+  async createCycle(input: CreatePayrollCycleInput): Promise<PayrollCycleSummary> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as PrismaLikeClient;
+      const existing = await db.payrollCycle.findFirst({
+        where: {
+          tenantId: input.tenantId,
+          periodMonth: input.periodMonth,
+          cycleCode: input.cycleCode,
+        },
+      });
+      if (existing) {
+        throw new ConflictException(
+          `Payroll cycle already exists for period ${input.periodMonth} and code ${input.cycleCode}`,
+        );
+      }
+      const created = await db.payrollCycle.create({
+        data: {
+          tenantId: input.tenantId,
+          branchId: input.branchId ?? null,
+          payGroupId: input.payGroupId ?? null,
+          snapshotId: input.snapshotId,
+          periodMonth: input.periodMonth,
+          cycleCode: input.cycleCode,
+          cycleType: input.cycleType ?? 'MONTHLY',
+          payCycleDays: input.payCycleDays ?? 30,
+          serviceStartDate: input.serviceStartDate,
+          serviceEndDate: input.serviceEndDate,
+          nbcUsdKhrRate: input.nbcUsdKhrRate,
+          cycleStatus: 'DRAFT',
+          totalDisbursement: '0',
+          preparerId: input.preparerId,
+        },
+        include: {
+          _count: { select: { payslips: true } },
+        },
+      });
+      return this.mapCycle(created);
+    }, input.tenantId);
+  }
+
   async approveCycleAndAudit(
     input: ApproveCyclePersistInput,
   ): Promise<{
@@ -647,6 +706,11 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           approverId: input.approverId,
           lockedAt,
         },
+      });
+
+      await db.payslip.updateMany({
+        where: { tenantId: input.tenantId, cycleId: input.cycleId },
+        data: { status: 'LOCKED' },
       });
 
       const audit = await db.wormAuditLog.create({
@@ -685,14 +749,25 @@ export class PrismaPayrollRepository implements IPayrollRepository {
         where: { tenantId, cycleId },
         orderBy: { payslipSeq: 'asc' },
         include: {
+          tenant: {
+            select: { companyName: true, khmerName: true },
+          },
           employee: {
             select: {
+              userId: true,
               employeeCode: true,
               fullNameEn: true,
               fullNameKh: true,
               nssfId: true,
               bankCode: true,
               bankAccountEnc: true,
+              department: { select: { deptName: true } },
+              contracts: {
+                where: { status: 'RUNNING' },
+                orderBy: { validFrom: 'desc' },
+                take: 1,
+                select: { contractType: true },
+              },
             },
           },
           payrollCycle: {
@@ -732,14 +807,25 @@ export class PrismaPayrollRepository implements IPayrollRepository {
         where: { tenantId, employeeId: String(employee.employeeId) },
         orderBy: { createdAt: 'desc' },
         include: {
+          tenant: {
+            select: { companyName: true, khmerName: true },
+          },
           employee: {
             select: {
+              userId: true,
               employeeCode: true,
               fullNameEn: true,
               fullNameKh: true,
               nssfId: true,
               bankCode: true,
               bankAccountEnc: true,
+              department: { select: { deptName: true } },
+              contracts: {
+                where: { status: 'RUNNING' },
+                orderBy: { validFrom: 'desc' },
+                take: 1,
+                select: { contractType: true },
+              },
             },
           },
           payrollCycle: {
@@ -761,14 +847,25 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       const row = await db.payslip.findFirst({
         where: { tenantId, cycleId, payslipSeq },
         include: {
+          tenant: {
+            select: { companyName: true, khmerName: true },
+          },
           employee: {
             select: {
+              userId: true,
               employeeCode: true,
               fullNameEn: true,
               fullNameKh: true,
               nssfId: true,
               bankCode: true,
               bankAccountEnc: true,
+              department: { select: { deptName: true } },
+              contracts: {
+                where: { status: 'RUNNING' },
+                orderBy: { validFrom: 'desc' },
+                take: 1,
+                select: { contractType: true },
+              },
             },
           },
           payrollCycle: {

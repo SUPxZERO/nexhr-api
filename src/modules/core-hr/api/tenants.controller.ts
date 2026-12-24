@@ -1,11 +1,16 @@
 import { Body, Controller, Get, Patch } from '@nestjs/common';
 import {
+  ApiBadRequestResponse,
   ApiBody,
+  ApiForbiddenResponse,
+  ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
   ApiTags,
+  ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import { CurrentTenant, RequirePermission } from '../../../common/decorators';
+import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { CoreHrService } from '../services/core-hr.service';
 import { parseBody, requireTenant } from './core-hr-context.util';
 import {
@@ -16,6 +21,8 @@ import {
 } from './dto/core-hr.dto';
 
 @ApiTags('tenants')
+@ApiUnauthorizedResponse({ type: ProblemDetailsDto })
+@ApiForbiddenResponse({ type: ProblemDetailsDto })
 @Controller('tenants')
 export class TenantsController {
   constructor(private readonly coreHrService: CoreHrService) {}
@@ -24,6 +31,7 @@ export class TenantsController {
   @RequirePermission('core-hr:tenants:read', 'TENANT')
   @ApiOperation({ summary: 'Get active tenant organization profile' })
   @ApiOkResponse({ type: TenantResponseDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
   getCurrentTenant(
     @CurrentTenant() tenantId: string | null,
   ): Promise<TenantResponseDto> {
@@ -35,6 +43,8 @@ export class TenantsController {
   @ApiOperation({ summary: 'Update active tenant organization profile' })
   @ApiBody({ type: UpdateTenantDto })
   @ApiOkResponse({ type: TenantResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
   updateCurrentTenant(
     @CurrentTenant() tenantId: string | null,
     @Body() body: unknown,
@@ -50,6 +60,7 @@ export class TenantsController {
     summary: 'Get live dashboard KPI summary for the active tenant',
   })
   @ApiOkResponse({ type: TenantSummaryResponseDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
   getCurrentTenantSummary(
     @CurrentTenant() tenantId: string | null,
   ): Promise<TenantSummaryResponseDto> {

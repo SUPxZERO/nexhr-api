@@ -11,11 +11,15 @@ import {
   Put,
 } from '@nestjs/common';
 import {
+  ApiBadRequestResponse,
   ApiBody,
   ApiCreatedResponse,
+  ApiForbiddenResponse,
+  ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
   ApiTags,
+  ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import {
   CurrentTenant,
@@ -23,6 +27,7 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { AuthIamService } from '../services/auth-iam.service';
 import {
   BreakGlassLeaseResponseDto,
@@ -48,6 +53,8 @@ export class RbacController {
   @RequirePermission('rbac:roles:read', 'TENANT')
   @ApiOperation({ summary: 'List all roles in the active tenant' })
   @ApiOkResponse({ type: [RoleResponseDto] })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'Missing rbac:roles:read permission' })
   async listRoles(
     @CurrentTenant() tenantId: string | null,
   ): Promise<RoleResponseDto[]> {
@@ -61,6 +68,9 @@ export class RbacController {
   @ApiOperation({ summary: 'Create a role in the active tenant' })
   @ApiBody({ type: CreateRoleRequestDto })
   @ApiCreatedResponse({ type: RoleResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid role payload' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'Missing rbac:roles:write permission' })
   async createRole(
     @CurrentTenant() tenantId: string | null,
     @Body() body: unknown,
@@ -82,6 +92,9 @@ export class RbacController {
   @ApiOperation({ summary: 'Replace all grants on a role and bump role_ver' })
   @ApiBody({ type: ReplaceRoleGrantsRequestDto })
   @ApiOkResponse({ type: [RoleGrantResponseDto] })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid role grants payload' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'Missing rbac:grants:write permission' })
   async replaceRoleGrants(
     @CurrentTenant() tenantId: string | null,
     @Param('id') roleId: string,
@@ -105,6 +118,9 @@ export class RbacController {
   @ApiOperation({ summary: 'Evaluate an RBAC permission decision with explanation' })
   @ApiBody({ type: RbacEvaluateRequestDto })
   @ApiOkResponse({ type: RbacEvaluateResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid RBAC evaluate payload' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'Missing rbac:evaluate permission' })
   async evaluate(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser,
@@ -128,6 +144,8 @@ export class RbacController {
   @RequirePermission('rbac:break-glass:read', 'TENANT')
   @ApiOperation({ summary: 'List break-glass JIT leases in the active tenant' })
   @ApiOkResponse({ type: [BreakGlassLeaseResponseDto] })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'Missing rbac:break-glass:read permission' })
   async listBreakGlass(
     @CurrentTenant() tenantId: string | null,
   ): Promise<BreakGlassLeaseResponseDto[]> {
@@ -146,6 +164,9 @@ export class RbacController {
   @ApiOperation({ summary: 'Request an emergency break-glass JIT lease' })
   @ApiBody({ type: CreateBreakGlassRequestDto })
   @ApiCreatedResponse({ type: BreakGlassLeaseResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid break-glass request payload' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'Missing rbac:break-glass:request permission' })
   async requestBreakGlass(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser,
@@ -175,6 +196,9 @@ export class RbacController {
   @RequirePermission('rbac:break-glass:approve', 'TENANT')
   @ApiOperation({ summary: 'Approve a pending break-glass lease (dual-custody)' })
   @ApiOkResponse({ type: BreakGlassLeaseResponseDto })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'Dual-custody violation or missing permission' })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto, description: 'Break-glass lease not found' })
   async approveBreakGlass(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser,

@@ -32,6 +32,7 @@ import type {
   UpsertWorkflowPolicyInput,
   WorkflowDagRecord,
   WormAuditEntryRecord,
+  WormChainDbVerificationRow,
 } from '../interfaces/dynamic-config.repository.interface';
 
 interface PrismaDelegate {
@@ -59,11 +60,15 @@ interface DynamicConfigTxClient {
   dailyAttendanceSummary: PrismaDelegate;
   leaveRequest: PrismaDelegate;
   payrollCycle: PrismaDelegate;
+  $queryRaw<T = unknown>(
+    query: TemplateStringsArray,
+    ...values: unknown[]
+  ): Promise<T>;
 }
 
 const REPORT_ENTITY_TO_DELEGATE: Record<
   AllowedReportEntity,
-  keyof DynamicConfigTxClient
+  Exclude<keyof DynamicConfigTxClient, '$queryRaw'>
 > = {
   employees: 'employee',
   attendance_punches: 'attendancePunch',
@@ -548,6 +553,40 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         orderBy: { tenantSeq: 'asc' },
       });
       return rows.map((row) => this.mapWormAuditEntry(row));
+    }, tenantId);
+  }
+
+  async verifyWormAuditChainDb(
+    tenantId: string,
+  ): Promise<WormChainDbVerificationRow> {
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      const rows = await client.$queryRaw<
+        Array<{
+          is_valid: boolean;
+          total_rows: bigint | number | string;
+          broken_audit_id: string | null;
+          reason: string;
+        }>
+      >`SELECT * FROM verify_worm_audit_chain(${tenantId}::uuid)`;
+
+      const row = rows[0];
+      if (!row) {
+        return {
+          isValid: false,
+          totalRows: 0,
+          brokenAuditId: null,
+          reason: 'verify_worm_audit_chain returned no rows.',
+        };
+      }
+
+      return {
+        isValid: Boolean(row.is_valid),
+        totalRows: Number(row.total_rows),
+        brokenAuditId:
+          row.broken_audit_id == null ? null : String(row.broken_audit_id),
+        reason: String(row.reason),
+      };
     }, tenantId);
   }
 

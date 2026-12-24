@@ -1,8 +1,14 @@
-import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { FieldEncryptionService } from '../../../../core/crypto/field-encryption.service';
 import {
   CORE_HR_REPOSITORY,
+  type ContractWithPriorTenureRecord,
   type EmployeeRecord,
   type ICoreHrRepository,
   type ListEmployeesQuery,
@@ -13,7 +19,9 @@ import {
 } from '../../data-access/interfaces/core-hr.repository.interface';
 import {
   BiTemporalContractFdcService,
+  buildFdcAlertSummary,
   type DecryptedContractView,
+  type FdcAlertSummary,
   type FdcTenureEvaluation,
 } from './bitemporal-contract-fdc.service';
 
@@ -29,12 +37,18 @@ export interface EmployeeOffboardedEventPayload {
 }
 
 export interface EmployeePublicView
-  extends Omit<EmployeeRecord, 'nationalIdEnc' | 'bankAccountEnc'> {
+  extends Omit<
+    EmployeeRecord,
+    'nationalIdEnc' | 'bankAccountEnc' | 'opening6mWageHistory' | 'devicePin'
+  > {
   nationalIdMasked: string | null;
   bankAccountMasked: string | null;
+  fdcAlert?: FdcAlertSummary;
 }
 
 export interface EmployeeDetailView extends EmployeePublicView {
+  opening6mWageHistory?: unknown | null;
+  devicePin?: string | null;
   activeContract: DecryptedContractView | null;
   fdcTenure: FdcTenureEvaluation;
 }
@@ -74,13 +88,39 @@ export class EmployeeLifecycleService {
     return maskTail(plaintext, 4);
   }
 
-  private toPublicView(row: EmployeeRecord): EmployeePublicView {
-    const { nationalIdEnc, bankAccountEnc, ...rest } = row;
+  private toPublicView(
+    row: EmployeeRecord,
+    fdcAlert?: FdcAlertSummary,
+  ): EmployeePublicView {
+    const {
+      nationalIdEnc,
+      bankAccountEnc,
+      opening6mWageHistory: _opening6mWageHistory,
+      devicePin: _devicePin,
+      ...rest
+    } = row;
     return {
       ...rest,
       nationalIdMasked: this.decryptToMask(nationalIdEnc),
       bankAccountMasked: this.decryptToMask(bankAccountEnc),
+      ...(fdcAlert !== undefined ? { fdcAlert } : {}),
     };
+  }
+
+  private async verifyUserMembershipIfLinked(
+    tenantId: string,
+    userId: string | null | undefined,
+  ): Promise<void> {
+    if (!userId) return;
+    const hasMembership = await this.repository.hasActiveTenantMembership(
+      tenantId,
+      userId,
+    );
+    if (!hasMembership) {
+      throw new BadRequestException(
+        `User ${userId} does not have an active membership in tenant ${tenantId}.`,
+      );
+    }
   }
 
   async listEmployees(
@@ -88,28 +128,75 @@ export class EmployeeLifecycleService {
     query: ListEmployeesQuery,
   ): Promise<EmployeePublicView[]> {
     const rows = await this.repository.listEmployees(tenantId, query);
-    return rows.map((row) => this.toPublicView(row));
+    if (rows.length === 0) {
+      return [];
+    }
+
+    // Batch-fetch contracts in a single query to avoid N+1 on /employees.
+    const employeeIds = rows.map((r) => r.employeeId);
+    const allContracts = await this.repository.listContractsByEmployeeIds(
+      tenantId,
+      employeeIds,
+    );
+    const contractsByEmp = new Map<string, ContractWithPriorTenureRecord[]>();
+    for (const contract of allContracts) {
+      const list = contractsByEmp.get(contract.employeeId);
+      if (list) {
+        list.push(contract);
+      } else {
+        contractsByEmp.set(contract.employeeId, [contract]);
+      }
+    }
+
+    return rows.map((row) =>
+      this.toPublicView(
+        row,
+        buildFdcAlertSummary(contractsByEmp.get(row.employeeId) ?? []),
+      ),
+    );
   }
 
   async getEmployeeById(
     tenantId: string,
     employeeId: string,
+    options?: { includeSensitive?: boolean },
   ): Promise<EmployeeDetailView> {
     const row = await this.repository.findEmployeeById(tenantId, employeeId);
     if (!row) {
       throw new NotFoundException(`Employee ${employeeId} not found`);
     }
 
+    const includeSensitive = options?.includeSensitive ?? false;
+
     const [contracts, fdcTenure] = await Promise.all([
-      this.biTemporalContractFdc.listContracts(tenantId, employeeId),
+      this.biTemporalContractFdc.listContracts(tenantId, employeeId, {
+        includeSalary: includeSensitive,
+      }),
       this.biTemporalContractFdc.evaluateFdcTenure(tenantId, employeeId),
     ]);
 
     const activeContract =
       contracts.find((c) => c.status === 'RUNNING') ?? contracts[0] ?? null;
 
+    const base = this.toPublicView(row, {
+      totalCumulativeFdcMonths: fdcTenure.totalCumulativeFdcMonths,
+      remainingMonths: fdcTenure.remainingMonths,
+      fdcCapAlert: fdcTenure.fdcCapAlert,
+      tacitUdcConversionPending: fdcTenure.tacitUdcConversionPending,
+    });
+
+    if (includeSensitive) {
+      return {
+        ...base,
+        opening6mWageHistory: row.opening6mWageHistory,
+        devicePin: row.devicePin,
+        activeContract,
+        fdcTenure,
+      };
+    }
+
     return {
-      ...this.toPublicView(row),
+      ...base,
       activeContract,
       fdcTenure,
     };
@@ -118,6 +205,7 @@ export class EmployeeLifecycleService {
   async createEmployee(
     input: UpsertEmployeeInput,
   ): Promise<EmployeePublicView> {
+    await this.verifyUserMembershipIfLinked(input.tenantId, input.userId);
     const created = await this.repository.createEmployee({
       ...input,
       nationalIdEnc: this.encryptIfPresent(input.nationalIdEnc),
@@ -139,6 +227,10 @@ export class EmployeeLifecycleService {
       throw new NotFoundException(`Employee ${employeeId} not found`);
     }
 
+    if (input.userId !== undefined) {
+      await this.verifyUserMembershipIfLinked(tenantId, input.userId);
+    }
+
     const updated = await this.repository.updateEmployee(tenantId, employeeId, {
       ...input,
       nationalIdEnc: this.encryptIfPresent(input.nationalIdEnc),
@@ -148,6 +240,7 @@ export class EmployeeLifecycleService {
   }
 
   async upsertEmployee(input: UpsertEmployeeInput): Promise<EmployeeRecord> {
+    await this.verifyUserMembershipIfLinked(input.tenantId, input.userId);
     return this.repository.upsertEmployee({
       ...input,
       nationalIdEnc: this.encryptIfPresent(input.nationalIdEnc),
@@ -157,7 +250,8 @@ export class EmployeeLifecycleService {
 
   /**
    * Single-action atomic offboarding kill switch (EMP-20).
-   * Closes active contracts, suspends linked account/tokens, writes WORM audit log,
+   * Revokes tenant membership/sessions, suspends global account only when no other
+   * active memberships remain, closes active contracts, writes WORM audit log,
    * and emits an event for downstream biometric wipe & Telegram revocation.
    */
   async executeOffboardingBundle(

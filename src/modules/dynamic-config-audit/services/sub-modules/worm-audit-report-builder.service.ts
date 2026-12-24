@@ -117,6 +117,7 @@ export interface ChainVerificationResult {
   entryCount: number;
   headHash: string | null;
   brokenAtId: string | null;
+  reason: string;
 }
 
 @Injectable()
@@ -139,8 +140,17 @@ export class WormAuditReportBuilderService {
   async verifyTenantWormChain(
     tenantId: string,
   ): Promise<ChainVerificationResult> {
-    const entries = await this.repository.listAllWormAuditLogsForVerify(tenantId);
-    return this.verifyChainLinks(entries);
+    const verification = await this.repository.verifyWormAuditChainDb(tenantId);
+    return {
+      valid: verification.isValid,
+      entryCount: verification.totalRows,
+      headHash:
+        verification.isValid && verification.totalRows === 0
+          ? GENESIS_HASH
+          : null,
+      brokenAtId: verification.brokenAuditId,
+      reason: verification.reason,
+    };
   }
 
   async appendAuditEntry(
@@ -162,6 +172,7 @@ export class WormAuditReportBuilderService {
         entryCount: 0,
         headHash: GENESIS_HASH,
         brokenAtId: null,
+        reason: 'Empty audit chain.',
       };
     }
 
@@ -172,6 +183,7 @@ export class WormAuditReportBuilderService {
         entryCount: entries.length,
         headHash: null,
         brokenAtId: entries[0].auditId,
+        reason: `Genesis prevHash mismatch at auditId=${entries[0].auditId}.`,
       };
     }
 
@@ -184,6 +196,7 @@ export class WormAuditReportBuilderService {
           entryCount: entries.length,
           headHash: prevRowHash || null,
           brokenAtId: entries[i].auditId,
+          reason: `prevHash chain break at auditId=${entries[i].auditId}.`,
         };
       }
     }
@@ -194,6 +207,7 @@ export class WormAuditReportBuilderService {
       entryCount: entries.length,
       headHash,
       brokenAtId: null,
+      reason: 'In-memory prevHash links intact.',
     };
   }
 
@@ -203,25 +217,29 @@ export class WormAuditReportBuilderService {
     const allowedFields = ALLOWED_REPORT_FIELDS[input.entity];
     if (!allowedFields) {
       throw new BadRequestException(
-        `Report entity "${String(input.entity)}" is not allowlisted.`,
+        `Report entity "${String(input.entity)}" is not allowlisted. Allowed entities: ${Object.keys(ALLOWED_REPORT_FIELDS).sort().join(', ')}.`,
       );
     }
 
+    const allowedList = Array.from(allowedFields).sort().join(', ');
+
     if (input.selectFields.length === 0) {
-      throw new BadRequestException('selectFields must include at least one field.');
+      throw new BadRequestException(
+        `selectFields must include at least one field. Allowed fields for "${input.entity}": ${allowedList}.`,
+      );
     }
 
     for (const field of input.selectFields) {
       if (!allowedFields.has(field)) {
         throw new BadRequestException(
-          `Field "${field}" is not allowlisted on report entity "${input.entity}".`,
+          `Field "${field}" is not allowlisted on report entity "${input.entity}". Allowed fields: ${allowedList}.`,
         );
       }
     }
 
     if (input.orderBy && !allowedFields.has(input.orderBy.field)) {
       throw new BadRequestException(
-        `orderBy field "${input.orderBy.field}" is not allowlisted on report entity "${input.entity}".`,
+        `orderBy field "${input.orderBy.field}" is not allowlisted on report entity "${input.entity}". Allowed fields: ${allowedList}.`,
       );
     }
 
@@ -229,7 +247,7 @@ export class WormAuditReportBuilderService {
       for (const filterField of Object.keys(input.filters)) {
         if (!allowedFields.has(filterField)) {
           throw new BadRequestException(
-            `Filter field "${filterField}" is not allowlisted on report entity "${input.entity}".`,
+            `Filter field "${filterField}" is not allowlisted on report entity "${input.entity}". Allowed fields: ${allowedList}.`,
           );
         }
       }

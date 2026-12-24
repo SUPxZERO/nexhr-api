@@ -51,12 +51,15 @@ export class JwtAuthGuard implements CanActivate {
       throw new UnauthorizedException('Invalid or expired access token.');
     }
 
-    const account = await this.authIamService.validateAccessTokenAccount(
-      claims.sub,
-      claims.tv,
-    );
+    const [account, sessionActive] = await Promise.all([
+      this.authIamService.validateAccessTokenAccount(claims.sub, claims.tv),
+      this.authIamService.isSessionActive(claims.sid),
+    ]);
     if (!account) {
       throw new UnauthorizedException('Account is inactive or token revoked.');
+    }
+    if (!sessionActive) {
+      throw new UnauthorizedException('Session has been revoked or expired.');
     }
 
     const tenantId = claims.tid ?? null;

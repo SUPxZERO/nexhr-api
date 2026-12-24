@@ -11,8 +11,10 @@ import {
   Res,
 } from '@nestjs/common';
 import {
+  ApiBadRequestResponse,
   ApiBody,
   ApiCreatedResponse,
+  ApiForbiddenResponse,
   ApiNoContentResponse,
   ApiOkResponse,
   ApiOperation,
@@ -24,10 +26,12 @@ import type {
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import {
+  AllowAuthenticated,
   CurrentUser,
   Public,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { AuthIamService } from '../services/auth-iam.service';
 import { LeanNestAuthRtrService } from '../services/sub-modules/lean-nest-auth-rtr.service';
 import {
@@ -57,6 +61,7 @@ import {
 const ACCESS_COOKIE_NAME = 'nexhr_access';
 const REFRESH_COOKIE_NAME = 'nexhr_refresh';
 const CSRF_COOKIE_NAME = 'nexhr_csrf';
+const SESSION_HINT_COOKIE_NAME = 'nexhr_has_session';
 const ACCESS_COOKIE_MAX_AGE_MS = 15 * 60 * 1000;
 const REFRESH_COOKIE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -104,7 +109,8 @@ export class AuthIamController {
   })
   @ApiBody({ type: LoginRequestDto })
   @ApiOkResponse({ type: AuthSessionResponseDto })
-  @ApiUnauthorizedResponse({ description: 'Invalid credentials or TOTP code' })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid login payload' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Invalid credentials or TOTP code' })
   async login(
     @Body() body: unknown,
     @Req() req: AuthRequestLike,
@@ -131,6 +137,10 @@ export class AuthIamController {
     return {
       user: session.user,
       csrfToken: session.csrfToken,
+      activeTenantId: session.activeTenantId,
+      roleKeys: session.roleKeys,
+      permissions: session.permissions,
+      employeeId: session.employeeId,
       memberships: session.memberships,
     };
   }
@@ -140,7 +150,8 @@ export class AuthIamController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Rotate session tokens using CSRF check and RTR' })
   @ApiOkResponse({ type: AuthSessionResponseDto })
-  @ApiUnauthorizedResponse({ description: 'Invalid, expired, or reused token' })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'Invalid or missing CSRF token / origin' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Invalid, expired, or reused token' })
   async refresh(
     @Req() req: AuthRequestLike,
     @Res({ passthrough: true }) res: AuthResponseLike,
@@ -159,10 +170,16 @@ export class AuthIamController {
     }
 
     const refreshToken = req.cookies?.[REFRESH_COOKIE_NAME];
-    const session = await this.authIamService.refresh(
-      refreshToken,
-      this.extractMeta(req),
-    );
+    let session;
+    try {
+      session = await this.authIamService.refresh(
+        refreshToken,
+        this.extractMeta(req),
+      );
+    } catch (error) {
+      this.clearAuthCookies(res);
+      throw error;
+    }
 
     this.setAuthCookies(
       res,
@@ -173,44 +190,60 @@ export class AuthIamController {
     return {
       user: session.user,
       csrfToken: session.csrfToken,
+      activeTenantId: session.activeTenantId,
+      roleKeys: session.roleKeys,
+      permissions: session.permissions,
+      employeeId: session.employeeId,
       memberships: session.memberships,
     };
   }
 
+  @AllowAuthenticated()
   @Post('logout')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({
     summary: 'Revoke active session and clear authentication cookies',
   })
   @ApiNoContentResponse({ description: 'Logged out successfully' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
   async logout(
+    @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: AuthRequestLike,
     @Res({ passthrough: true }) res: AuthResponseLike,
   ): Promise<void> {
-    const token =
-      req.cookies?.[REFRESH_COOKIE_NAME] ?? req.cookies?.[ACCESS_COOKIE_NAME];
-    const sessionId = await this.authIamService.extractSessionIdFromToken(token);
+    let sessionId: string | null = user?.sessionId ?? null;
+    if (!sessionId) {
+      const token =
+        req.cookies?.[REFRESH_COOKIE_NAME] ?? req.cookies?.[ACCESS_COOKIE_NAME];
+      sessionId = await this.authIamService.extractSessionIdFromToken(token);
+    }
     await this.authIamService.logout(sessionId);
     this.clearAuthCookies(res);
   }
 
+  @AllowAuthenticated()
   @Get('me')
   @ApiOperation({
-    summary: 'Return current authenticated user and tenant memberships',
+    summary: 'Return current authenticated user, active tenant context, and memberships',
   })
   @ApiOkResponse({ type: AuthMeUserResponseDto })
-  @ApiUnauthorizedResponse({ description: 'Authentication required' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
   async getMe(
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: AuthRequestLike,
   ): Promise<AuthMeUserResponseDto> {
     if (user?.userId) {
-      return this.authIamService.getMeByUserId(user.userId, user.tokenVersion);
+      return this.authIamService.getMeByUserId(
+        user.userId,
+        user.tokenVersion,
+        user.tenantId,
+      );
     }
     const accessToken = req.cookies?.[ACCESS_COOKIE_NAME];
     return this.authIamService.getMe(accessToken);
   }
 
+  @AllowAuthenticated()
   @Post('switch-tenant')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -218,6 +251,9 @@ export class AuthIamController {
   })
   @ApiBody({ type: SwitchTenantRequestDto })
   @ApiOkResponse({ type: AuthSessionResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid tenant switch payload' })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'User is not an active member of target tenant' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
   async switchTenant(
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: unknown,
@@ -245,24 +281,33 @@ export class AuthIamController {
     return {
       user: session.user,
       csrfToken: session.csrfToken,
+      activeTenantId: session.activeTenantId,
+      roleKeys: session.roleKeys,
+      permissions: session.permissions,
+      employeeId: session.employeeId,
       memberships: session.memberships,
     };
   }
 
   // --- WebAuthn Passkeys ---
 
+  @AllowAuthenticated()
   @Post('webauthn/register/options')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Generate WebAuthn registration options' })
   @ApiOkResponse({ description: 'PublicKeyCredentialCreationOptionsJSON' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
   async webAuthnRegisterOptions(@CurrentUser() user: AuthenticatedUser) {
     return this.authIamService.createWebAuthnRegistrationOptions(user.userId);
   }
 
+  @AllowAuthenticated()
   @Post('webauthn/register/verify')
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Verify WebAuthn registration attestation' })
   @ApiCreatedResponse({ type: WebAuthnVerifyResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid WebAuthn registration payload' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Verification failed' })
   async webAuthnRegisterVerify(
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: unknown,
@@ -283,6 +328,8 @@ export class AuthIamController {
   @ApiOperation({ summary: 'Generate WebAuthn authentication options' })
   @ApiBody({ type: WebAuthnEmailRequestDto })
   @ApiOkResponse({ description: 'PublicKeyCredentialRequestOptionsJSON' })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid email payload' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Account not found or inactive' })
   async webAuthnLoginOptions(@Body() body: unknown) {
     const parsed = webAuthnLoginOptionsSchema.safeParse(body);
     if (!parsed.success) {
@@ -296,11 +343,13 @@ export class AuthIamController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Verify WebAuthn passkey assertion and start session' })
   @ApiOkResponse({ type: AuthSessionResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid WebAuthn login payload' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Assertion invalid or replay detected' })
   async webAuthnLoginVerify(
     @Body() body: unknown,
     @Req() req: AuthRequestLike,
     @Res({ passthrough: true }) res: AuthResponseLike,
-  ): Promise<AuthSessionResponseDto> {
+  ): Promise<AuthSessionResultLike> {
     const parsed = webAuthnLoginVerifySchema.safeParse(body);
     if (!parsed.success) {
       throw new BadRequestException('Invalid WebAuthn login payload.');
@@ -320,27 +369,37 @@ export class AuthIamController {
     return {
       user: session.user,
       csrfToken: session.csrfToken,
+      activeTenantId: session.activeTenantId,
+      roleKeys: session.roleKeys,
+      permissions: session.permissions,
+      employeeId: session.employeeId,
       memberships: session.memberships,
     };
   }
 
   // --- TOTP MFA ---
 
+  @AllowAuthenticated()
   @Post('totp/setup')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Generate and store encrypted TOTP secret' })
+  @ApiOperation({ summary: 'Generate and store pending encrypted TOTP secret' })
   @ApiOkResponse({ type: TotpSetupResponseDto })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'MFA already enabled; step-up required' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
   async totpSetup(
     @CurrentUser() user: AuthenticatedUser,
   ): Promise<TotpSetupResponseDto> {
     return this.authIamService.setupTotp(user.userId);
   }
 
+  @AllowAuthenticated()
   @Post('totp/verify')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Verify TOTP code and enable MFA' })
   @ApiBody({ type: TotpVerifyRequestDto })
   @ApiOkResponse({ type: TotpVerifyResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid TOTP payload or setup not initiated' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Invalid or replayed TOTP code' })
   async totpVerify(
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: unknown,
@@ -360,6 +419,7 @@ export class AuthIamController {
   @ApiOperation({ summary: 'Request password reset OTP via linked Telegram' })
   @ApiBody({ type: TelegramResetRequestDto })
   @ApiOkResponse({ type: OkResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid reset request payload' })
   async telegramResetRequest(@Body() body: unknown): Promise<OkResponseDto> {
     const parsed = telegramResetRequestSchema.safeParse(body);
     if (!parsed.success) {
@@ -374,6 +434,8 @@ export class AuthIamController {
   @ApiOperation({ summary: 'Confirm Telegram OTP and reset password' })
   @ApiBody({ type: TelegramResetConfirmDto })
   @ApiOkResponse({ type: OkResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid reset confirmation payload' })
+  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Invalid or expired reset code' })
   async telegramResetConfirm(@Body() body: unknown): Promise<OkResponseDto> {
     const parsed = telegramResetConfirmSchema.safeParse(body);
     if (!parsed.success) {
@@ -434,6 +496,12 @@ export class AuthIamController {
       path: '/',
       maxAge: REFRESH_COOKIE_MAX_AGE_MS,
     });
+    res.cookie(SESSION_HINT_COOKIE_NAME, '1', {
+      ...base,
+      httpOnly: true,
+      path: '/',
+      maxAge: REFRESH_COOKIE_MAX_AGE_MS,
+    });
   }
 
   private clearAuthCookies(res: AuthResponseLike): void {
@@ -445,5 +513,12 @@ export class AuthIamController {
       path: '/api/v1/auth',
     });
     res.clearCookie(CSRF_COOKIE_NAME, { ...base, httpOnly: false, path: '/' });
+    res.clearCookie(SESSION_HINT_COOKIE_NAME, {
+      ...base,
+      httpOnly: true,
+      path: '/',
+    });
   }
 }
+
+type AuthSessionResultLike = AuthSessionResponseDto;

@@ -136,6 +136,12 @@ export interface CreateUserSessionInput {
   expiresAt: Date;
 }
 
+export interface ActorEmployeeContext {
+  employeeId: string;
+  branchId: string;
+  departmentId: string;
+}
+
 export interface EphemeralChallengeRecord {
   key: string;
   value: string;
@@ -181,6 +187,12 @@ export interface IAuthRbacRepository {
     tenantId: string,
     leaseId: string,
   ): Promise<BreakGlassLeaseRecord | null>;
+
+  findActiveBreakGlassLeasesForUser?(
+    tenantId: string,
+    userId: string,
+    at?: Date,
+  ): Promise<BreakGlassLeaseRecord[]>;
 
   createBreakGlassLease(
     input: BreakGlassLeaseInput,
@@ -231,7 +243,26 @@ export interface IAuthRbacRepository {
 
   revokeSession(sessionId: string): Promise<void>;
 
+  /**
+   * Atomically revokes an active session matching the given sessionId (WHERE revoked_at IS NULL).
+   * Returns true if this caller won the atomic rotation race, false if already revoked/rotated.
+   */
+  atomicRevokeSessionForRefresh?(sessionId: string): Promise<boolean>;
+
   revokeSessionFamily(userId: string, familyId?: string): Promise<void>;
+
+  findActorEmployeeContext?(
+    tenantId: string,
+    userId: string,
+  ): Promise<ActorEmployeeContext | null>;
+
+  enqueueTelegramOtp?(input: {
+    tenantId: string;
+    chatId: string;
+    otp: string;
+    dedupeKey: string;
+    expiresInSeconds: number;
+  }): Promise<void>;
 
   saveEphemeralEntry(key: string, value: string, ttlSeconds: number): Promise<void>;
 

@@ -1,8 +1,8 @@
-# NEXHR 1-Image / 3-Process Railway Deployment Configuration
-# Create 3 services in Railway pointing to this repo + Dockerfile, overriding only the Start Command:
-#   1. nexhr-api            -> node dist/main.js                (public HTTPS domain, healthcheck /api/v1/health)
-#   2. nexhr-worker         -> node dist/worker.main.js         (private worker, no public domain)
-#   3. nexhr-device-gateway -> node dist/device-gateway.main.js (WSS/TLS + TCP endpoint for TM-AI06F devices)
+# NEXHR API — Railway Service Configuration (1 of 3)
+# 1-Image / 3-Process topology:
+#   - nexhr-api            -> railway.toml         (node dist/main.js, healthcheck /api/v1/health)
+#   - nexhr-worker         -> railway.worker.toml  (node dist/worker.main.js, no HTTP healthcheck)
+#   - nexhr-device-gateway -> railway.gateway.toml (node dist/device-gateway.main.js, healthcheck /health)
 
 [build]
 builder = "DOCKERFILE"

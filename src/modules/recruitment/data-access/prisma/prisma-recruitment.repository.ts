@@ -168,8 +168,8 @@ interface RecruitmentTxClient {
 }
 
 const DEFAULT_RUBRIC_WEIGHTS: RubricWeightsRecord = {
-  detWeight: 0.4,
-  bm25Weight: 0.35,
+  detWeight: 0.45,
+  bm25Weight: 0.3,
   semanticWeight: 0.25,
   knockoutSkills: [],
   preferredEducationTier: 'BACHELOR',
@@ -203,18 +203,50 @@ function toRubricWeights(raw: unknown): RubricWeightsRecord {
   if (!raw || typeof raw !== 'object') {
     return DEFAULT_RUBRIC_WEIGHTS;
   }
-  const obj = raw as Partial<RubricWeightsRecord>;
+  const obj = raw as Record<string, unknown>;
+  const nested =
+    obj.weights && typeof obj.weights === 'object'
+      ? (obj.weights as Record<string, unknown>)
+      : undefined;
+
+  const pickWeight = (
+    flatKey: 'detWeight' | 'bm25Weight' | 'semanticWeight',
+    nestedKey: 'det' | 'bm25' | 'sem',
+    fallback: number,
+  ): number => {
+    const flatVal = obj[flatKey];
+    if (typeof flatVal === 'number' && Number.isFinite(flatVal)) {
+      return flatVal;
+    }
+    const nestedVal = nested?.[nestedKey];
+    if (typeof nestedVal === 'number' && Number.isFinite(nestedVal)) {
+      return nestedVal;
+    }
+    return fallback;
+  };
+
+  const preferredRaw = obj.preferredEducationTier;
+  const preferredEducationTier: RubricWeightsRecord['preferredEducationTier'] =
+    preferredRaw === 'HIGH_SCHOOL' ||
+    preferredRaw === 'ASSOCIATE' ||
+    preferredRaw === 'BACHELOR' ||
+    preferredRaw === 'MASTER' ||
+    preferredRaw === 'PHD'
+      ? preferredRaw
+      : 'BACHELOR';
+
   return {
-    detWeight: typeof obj.detWeight === 'number' ? obj.detWeight : DEFAULT_RUBRIC_WEIGHTS.detWeight,
-    bm25Weight:
-      typeof obj.bm25Weight === 'number' ? obj.bm25Weight : DEFAULT_RUBRIC_WEIGHTS.bm25Weight,
-    semanticWeight:
-      typeof obj.semanticWeight === 'number'
-        ? obj.semanticWeight
-        : DEFAULT_RUBRIC_WEIGHTS.semanticWeight,
-    knockoutSkills: Array.isArray(obj.knockoutSkills) ? obj.knockoutSkills : [],
-    preferredEducationTier: obj.preferredEducationTier ?? 'BACHELOR',
-    recencyMultipliers: obj.recencyMultipliers ?? DEFAULT_RUBRIC_WEIGHTS.recencyMultipliers,
+    detWeight: pickWeight('detWeight', 'det', DEFAULT_RUBRIC_WEIGHTS.detWeight),
+    bm25Weight: pickWeight('bm25Weight', 'bm25', DEFAULT_RUBRIC_WEIGHTS.bm25Weight),
+    semanticWeight: pickWeight('semanticWeight', 'sem', DEFAULT_RUBRIC_WEIGHTS.semanticWeight),
+    knockoutSkills: Array.isArray(obj.knockoutSkills)
+      ? obj.knockoutSkills.filter((s): s is string => typeof s === 'string')
+      : [],
+    preferredEducationTier,
+    recencyMultipliers:
+      obj.recencyMultipliers && typeof obj.recencyMultipliers === 'object'
+        ? (obj.recencyMultipliers as RubricWeightsRecord['recencyMultipliers'])
+        : DEFAULT_RUBRIC_WEIGHTS.recencyMultipliers,
   };
 }
 

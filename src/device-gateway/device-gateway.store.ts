@@ -67,10 +67,12 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
       Array<{
         tenant_id: string;
         device_id: string;
+        device_status: string | null;
         field_map_profile: string | null;
         hw_fingerprint: string | null;
+        allowed_cidrs: string[] | null;
       }>
-    >`SELECT tenant_id, device_id, field_map_profile, hw_fingerprint FROM resolve_biometric_device_tenant(${serialNumber})`;
+    >`SELECT tenant_id, device_id, device_status, field_map_profile, hw_fingerprint, allowed_cidrs FROM resolve_biometric_device_tenant(${serialNumber})`;
 
     const row = rows[0];
     if (!row) return null;
@@ -79,8 +81,10 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
       tenantId: row.tenant_id,
       deviceId: row.device_id,
       serialNumber,
+      deviceStatus: row.device_status,
       fieldMapProfile: normalizeProfile(row.field_map_profile),
       hwFingerprint: row.hw_fingerprint,
+      allowedCidrs: row.allowed_cidrs,
     };
   }
 
@@ -165,6 +169,7 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
               payloadRefJson: unknown;
             }>
           >;
+          updateMany: (args: unknown) => Promise<unknown>;
         };
       };
       const rows = await tx.deviceCommandQueue.findMany({
@@ -184,6 +189,18 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
           payloadRefJson: true,
         },
       });
+      if (rows.length > 0) {
+        await tx.deviceCommandQueue.updateMany({
+          where: {
+            commandId: { in: rows.map((r) => r.commandId) },
+            status: 'PENDING',
+          },
+          data: {
+            status: 'IN_FLIGHT',
+            attempts: { increment: 1 },
+          },
+        });
+      }
       return rows.map((row) => ({
         commandId: row.commandId,
         tenantId: row.tenantId,

@@ -3,6 +3,8 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   NotFoundException,
   Param,
   ParseUUIDPipe,
@@ -13,13 +15,18 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import {
+  ApiBadRequestResponse,
   ApiBearerAuth,
   ApiBody,
+  ApiCreatedResponse,
+  ApiForbiddenResponse,
+  ApiNotFoundResponse,
+  ApiOkResponse,
   ApiOperation,
   ApiParam,
   ApiQuery,
-  ApiResponse,
   ApiTags,
+  ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import type { ZodType } from 'zod';
 import {
@@ -31,15 +38,26 @@ import {
 import type { RuleModuleKeyValue } from '../data-access/interfaces/dynamic-config.repository.interface';
 import { DynamicConfigAuditService } from '../services/dynamic-config-audit.service';
 import {
+  ApprovalWorkflowInstanceResponseDto,
+  CustomFieldDefinitionResponseDto,
+  CustomFieldValidationResponseDto,
   DecideApprovalDto,
+  DecideApprovalResponseDto,
   EvaluateWorkflowDto,
+  EvaluateWorkflowResponseDto,
+  FrozenSnapshotResponseDto,
   PrepareRollbackDto,
+  ProblemDetailsDto,
   ReadOnlyReportQueryDto,
+  ReadOnlyReportQueryResponseDto,
   RegisterCustomFieldDto,
+  RuleSnapshotResponseDto,
   RunSandboxDraftDto,
+  SandboxPreviewResponseDto,
   UpdateCustomFieldDto,
   UpsertWorkflowPolicyDto,
   ValidateCustomFieldPayloadDto,
+  WorkflowDagResponseDto,
   decideApprovalSchema,
   evaluateWorkflowSchema,
   prepareRollbackSchema,
@@ -82,6 +100,9 @@ function requireUserId(user: AuthenticatedUser | undefined): string {
 
 @ApiTags('dynamic-config-audit')
 @ApiBearerAuth()
+@ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid request parameters or body' })
+@ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+@ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'Insufficient permissions' })
 @Controller('config')
 export class DynamicConfigAuditController {
   constructor(private readonly service: DynamicConfigAuditService) {}
@@ -90,7 +111,10 @@ export class DynamicConfigAuditController {
   @RequirePermission('config:read')
   @ApiOperation({ summary: 'List tenant custom field definitions' })
   @ApiQuery({ name: 'entityType', required: false })
-  @ApiResponse({ status: 200, description: 'Custom field definitions list' })
+  @ApiOkResponse({
+    type: [CustomFieldDefinitionResponseDto],
+    description: 'Custom field definitions list',
+  })
   listCustomFields(
     @CurrentTenant() tenantId: string | null,
     @Query('entityType') entityType?: string,
@@ -102,7 +126,10 @@ export class DynamicConfigAuditController {
   @RequirePermission('config:write')
   @ApiOperation({ summary: 'Register or update a dynamic JSONB custom field definition' })
   @ApiBody({ type: RegisterCustomFieldDto })
-  @ApiResponse({ status: 201, description: 'Custom field definition saved' })
+  @ApiCreatedResponse({
+    type: CustomFieldDefinitionResponseDto,
+    description: 'Custom field definition saved',
+  })
   registerCustomField(
     @CurrentTenant() tenantId: string | null,
     @Body() body: unknown,
@@ -119,7 +146,11 @@ export class DynamicConfigAuditController {
   @ApiOperation({ summary: 'Update an existing dynamic JSONB custom field definition' })
   @ApiParam({ name: 'id', description: 'Custom field definition UUID' })
   @ApiBody({ type: UpdateCustomFieldDto })
-  @ApiResponse({ status: 200, description: 'Custom field definition updated' })
+  @ApiOkResponse({
+    type: CustomFieldDefinitionResponseDto,
+    description: 'Custom field definition updated',
+  })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto, description: 'Custom field definition not found' })
   updateCustomField(
     @CurrentTenant() tenantId: string | null,
     @Param('id', ParseUUIDPipe) id: string,
@@ -134,16 +165,23 @@ export class DynamicConfigAuditController {
   }
 
   @Post('custom-fields/validate')
+  @HttpCode(HttpStatus.OK)
   @RequirePermission('config:read')
-  @ApiOperation({ summary: 'Validate a JSONB payload against compiled Zod custom field schemas' })
+  @ApiOperation({ summary: 'Validate a JSONB payload against tenant-scoped compiled Zod custom field schemas' })
   @ApiBody({ type: ValidateCustomFieldPayloadDto })
-  @ApiResponse({ status: 200, description: 'Payload validation result' })
-  validateCustomFieldPayload(@Body() body: unknown) {
+  @ApiOkResponse({
+    type: CustomFieldValidationResponseDto,
+    description: 'Payload validation result',
+  })
+  validateCustomFieldPayload(
+    @CurrentTenant() tenantId: string | null,
+    @Body() body: unknown,
+  ) {
     const dto = parseOrThrow(validateCustomFieldPayloadSchema, body);
     return this.service.validateCustomFieldPayload(
+      requireTenant(tenantId),
       dto.definitions,
       dto.payload,
-      dto.cacheKey,
     );
   }
 
@@ -151,8 +189,11 @@ export class DynamicConfigAuditController {
   @RequirePermission('config:read')
   @ApiOperation({ summary: 'Resolve the active multi-stage approval workflow DAG for an actionKey' })
   @ApiParam({ name: 'actionKey', example: 'LEAVE_APPROVAL' })
-  @ApiResponse({ status: 200, description: 'Resolved workflow DAG' })
-  @ApiResponse({ status: 404, description: 'Workflow DAG not found' })
+  @ApiOkResponse({
+    type: WorkflowDagResponseDto,
+    description: 'Resolved workflow DAG',
+  })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto, description: 'Workflow DAG not found' })
   async getWorkflowDag(
     @CurrentTenant() tenantId: string | null,
     @Param('actionKey') actionKey: string,
@@ -174,7 +215,10 @@ export class DynamicConfigAuditController {
   @ApiOperation({ summary: 'Create or replace an approval workflow policy and its stages' })
   @ApiParam({ name: 'actionKey', example: 'LEAVE_APPROVAL' })
   @ApiBody({ type: UpsertWorkflowPolicyDto })
-  @ApiResponse({ status: 200, description: 'Updated workflow DAG' })
+  @ApiOkResponse({
+    type: WorkflowDagResponseDto,
+    description: 'Updated workflow DAG',
+  })
   upsertWorkflowPolicy(
     @CurrentTenant() tenantId: string | null,
     @Param('actionKey') actionKey: string,
@@ -189,10 +233,14 @@ export class DynamicConfigAuditController {
   }
 
   @Post('workflows/evaluate')
+  @HttpCode(HttpStatus.OK)
   @RequirePermission('config:write')
   @ApiOperation({ summary: 'Evaluate an approval stage transition with Four-Eyes SoD and targetVersion checks' })
   @ApiBody({ type: EvaluateWorkflowDto })
-  @ApiResponse({ status: 200, description: 'Stage transition evaluation result' })
+  @ApiOkResponse({
+    type: EvaluateWorkflowResponseDto,
+    description: 'Stage transition evaluation result (or persisted decision when workflowId is provided)',
+  })
   evaluateWorkflow(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
@@ -223,17 +271,25 @@ export class DynamicConfigAuditController {
   @Get('approvals/pending')
   @RequirePermission('approvals:read')
   @ApiOperation({ summary: 'List pending approval workflow instances for the current tenant' })
-  @ApiResponse({ status: 200, description: 'Pending approval workflow instances' })
+  @ApiOkResponse({
+    type: [ApprovalWorkflowInstanceResponseDto],
+    description: 'Pending approval workflow instances',
+  })
   listPendingApprovals(@CurrentTenant() tenantId: string | null) {
     return this.service.listPendingApprovals(requireTenant(tenantId));
   }
 
   @Post('approvals/:id/decide')
+  @HttpCode(HttpStatus.OK)
   @RequirePermission('approvals:write')
   @ApiOperation({ summary: 'Record a persisted approval decision enforcing Four-Eyes SoD and targetVersion checks' })
   @ApiParam({ name: 'id', description: 'Approval workflow instance UUID' })
   @ApiBody({ type: DecideApprovalDto })
-  @ApiResponse({ status: 200, description: 'Persisted decision and action log' })
+  @ApiOkResponse({
+    type: DecideApprovalResponseDto,
+    description: 'Persisted decision and action log',
+  })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto, description: 'Approval workflow instance not found' })
   decideApproval(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
@@ -256,7 +312,10 @@ export class DynamicConfigAuditController {
   @RequirePermission('config:read')
   @ApiOperation({ summary: 'List knowledge rule snapshots for the current tenant' })
   @ApiQuery({ name: 'moduleKey', required: false })
-  @ApiResponse({ status: 200, description: 'Rule snapshots list' })
+  @ApiOkResponse({
+    type: [RuleSnapshotResponseDto],
+    description: 'Rule snapshots list',
+  })
   listSnapshots(
     @CurrentTenant() tenantId: string | null,
     @Query('moduleKey') moduleKey?: string,
@@ -272,7 +331,10 @@ export class DynamicConfigAuditController {
   @RequirePermission('config:write')
   @ApiOperation({ summary: 'Run microdiff Dry-Run Sandbox and persist ChangeRequest + KnowledgeRuleSnapshot' })
   @ApiBody({ type: RunSandboxDraftDto })
-  @ApiResponse({ status: 201, description: 'Sandbox diff and draft snapshot persisted' })
+  @ApiCreatedResponse({
+    type: SandboxPreviewResponseDto,
+    description: 'Sandbox diff and draft snapshot persisted',
+  })
   runSandbox(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
@@ -290,7 +352,11 @@ export class DynamicConfigAuditController {
   @RequirePermission('config:write')
   @ApiOperation({ summary: 'Freeze a snapshot with immutable canonical SHA-256 via KnowledgePrepService' })
   @ApiParam({ name: 'id', description: 'Source snapshot UUID' })
-  @ApiResponse({ status: 201, description: 'Immutable frozen snapshot minted' })
+  @ApiCreatedResponse({
+    type: FrozenSnapshotResponseDto,
+    description: 'Immutable frozen snapshot minted',
+  })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto, description: 'Source snapshot not found' })
   freezeSnapshot(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
@@ -307,7 +373,10 @@ export class DynamicConfigAuditController {
   @RequirePermission('config:write')
   @ApiOperation({ summary: 'Prepare a forward-only rollback snapshot referencing an earlier snapshot ID' })
   @ApiBody({ type: PrepareRollbackDto })
-  @ApiResponse({ status: 201, description: 'Forward-only rollback snapshot created' })
+  @ApiCreatedResponse({
+    type: SandboxPreviewResponseDto,
+    description: 'Forward-only rollback snapshot created',
+  })
   prepareRollback(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
@@ -322,10 +391,14 @@ export class DynamicConfigAuditController {
   }
 
   @Post('reports/query')
+  @HttpCode(HttpStatus.OK)
   @RequirePermission('reports:read')
   @ApiOperation({ summary: 'Execute an allowlisted RLS-scoped read-only dynamic report query' })
   @ApiBody({ type: ReadOnlyReportQueryDto })
-  @ApiResponse({ status: 200, description: 'Allowlisted report rows' })
+  @ApiOkResponse({
+    type: ReadOnlyReportQueryResponseDto,
+    description: 'Allowlisted report rows',
+  })
   runReportQuery(
     @CurrentTenant() tenantId: string | null,
     @Body() body: unknown,

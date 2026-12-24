@@ -20,6 +20,7 @@ export interface NotificationDispatchPort {
     limit: number,
     outboxId?: string,
   ): Promise<TelegramOutboxRow[]>;
+  getBotToken?(tenantId: string): Promise<string | null>;
   markSent(tenantId: string, outboxId: string): Promise<void>;
   markRetryOrFailed(
     tenantId: string,
@@ -82,9 +83,20 @@ export async function processNotificationsDispatchJob(
   let sent = 0;
   let failed = 0;
 
+  const cachedBotToken = port.getBotToken
+    ? await port.getBotToken(tenantId)
+    : null;
+
   for (const row of rows) {
-    const endpointUrl = row.endpointUrl ?? `${DEFAULT_TELEGRAM_API_BASE}/sendMessage`;
+    const endpointUrl =
+      row.endpointUrl ??
+      (cachedBotToken
+        ? `${DEFAULT_TELEGRAM_API_BASE}/bot${cachedBotToken}/sendMessage`
+        : '');
     try {
+      if (!endpointUrl) {
+        throw new Error('Telegram bot token is not configured for tenant.');
+      }
       assertSafeOutboundUrl(endpointUrl);
       await port.sendTelegramMessage({
         endpointUrl,

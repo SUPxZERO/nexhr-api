@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { createHash, randomUUID } from 'node:crypto';
@@ -14,8 +15,10 @@ import {
   type BiometricRawLogRecord,
   type CachedNbcRateRecord,
   type CreateBiometricDeviceInput,
+  type CreateEmployeeDeviceEnrollmentInput,
   type DeliveryAttemptRecord,
   type DeviceCommandRecord,
+  type EmployeeDeviceEnrollmentRecord,
   type IIntegrationsRepository,
   type LogDeliveryAttemptInput,
   type TelegramGroupConfigRecord,
@@ -40,6 +43,17 @@ import {
 } from './sub-modules/sms-email-webhook-adapter.service';
 import { TelegramBotReportingService } from './sub-modules/telegram-bot-reporting.service';
 
+export const NOTIFICATIONS_DISPATCH_QUEUE = Symbol(
+  'NOTIFICATIONS_DISPATCH_QUEUE',
+);
+
+export interface NotificationsDispatchQueue {
+  add(
+    name: string,
+    data: { tenantId: string; outboxId?: string; batchSize?: number },
+  ): Promise<unknown>;
+}
+
 export interface MaskedTelegramGroupConfigRecord
   extends TelegramGroupConfigRecord {
   botTokenMasked: string;
@@ -49,13 +63,20 @@ export interface EmployeeOffboardedEvent {
   tenantId: string;
   employeeId: string;
   terminationDate?: Date | string;
+  departureReason?: string;
   reason?: string;
+  biometricWipeQueued?: boolean;
+  auditId?: string;
 }
 
 export interface OffboardingDeviceQueueResult {
   employeeId: string;
   queuedCommands: number;
   commands: DeviceCommandRecord[];
+}
+
+export interface TelegramTestDispatchResult extends DeliveryAttemptRecord {
+  dispatched: boolean;
 }
 
 @Injectable()
@@ -70,6 +91,9 @@ export class IntegrationsService {
     private readonly smsEmailWebhookAdapter: SmsEmailWebhookAdapterService,
     private readonly egressFirewall: ResilienceEgressFirewallService,
     private readonly fieldEncryption: FieldEncryptionService,
+    @Optional()
+    @Inject(NOTIFICATIONS_DISPATCH_QUEUE)
+    private readonly notificationsQueue?: NotificationsDispatchQueue,
   ) {}
 
   getModuleStatus(): {
@@ -159,6 +183,31 @@ export class IntegrationsService {
     });
   }
 
+  async createDeviceEnrollment(
+    tenantId: string,
+    deviceId: string,
+    input: Omit<CreateEmployeeDeviceEnrollmentInput, 'deviceId'>,
+  ): Promise<EmployeeDeviceEnrollmentRecord> {
+    if (!Number.isInteger(input.enrollId) || input.enrollId <= 0) {
+      throw new BadRequestException(
+        'enrollId must be a positive integer',
+      );
+    }
+    const device = await this.integrationsRepository.findDeviceById(
+      tenantId,
+      deviceId,
+    );
+    if (!device) {
+      throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+    return this.integrationsRepository.createDeviceEnrollment(tenantId, {
+      deviceId,
+      employeeId: input.employeeId,
+      enrollId: input.enrollId,
+      syncSource: input.syncSource ?? 'MANUAL',
+    });
+  }
+
   async listDeviceRawLogs(
     tenantId: string,
     deviceId: string,
@@ -205,6 +254,9 @@ export class IntegrationsService {
       this.biometricAdapter.resolveSafeDeviceCommandType('deleteuser');
     const commands: DeviceCommandRecord[] = [];
 
+    const resolvedReason =
+      event.departureReason ?? event.reason ?? 'EMPLOYEE_OFFBOARDED';
+
     for (const enrollment of enrollments) {
       const dedupeKey = this.toHexDedupeKey(
         `offboard:${event.tenantId}:${event.employeeId}:${enrollment.deviceId}:${enrollment.enrollId}`,
@@ -220,7 +272,9 @@ export class IntegrationsService {
             sn: enrollment.deviceSerialNumber,
             enrollid: enrollment.enrollId,
             backupnum: 12,
-            reason: event.reason ?? 'EMPLOYEE_OFFBOARDED',
+            backupNum: 12,
+            reason: resolvedReason,
+            departureReason: resolvedReason,
           },
           dedupeKey,
         },
@@ -280,7 +334,7 @@ export class IntegrationsService {
     actorUserId: string | undefined,
     chatIdOverride?: string | null,
     message?: string,
-  ): Promise<DeliveryAttemptRecord> {
+  ): Promise<TelegramTestDispatchResult> {
     const config =
       await this.integrationsRepository.getTelegramGroupConfig(tenantId);
     const recipient = chatIdOverride?.trim() || config?.hrGroupChatId || null;
@@ -290,7 +344,7 @@ export class IntegrationsService {
       );
     }
     const dedupeKey = `telegram-test:${tenantId}:${randomUUID()}`;
-    return this.integrationsRepository.logDeliveryAttempt({
+    const attempt = await this.integrationsRepository.logDeliveryAttempt({
       tenantId,
       channel: 'TELEGRAM',
       recipient,
@@ -303,6 +357,27 @@ export class IntegrationsService {
         queuedAt: new Date().toISOString(),
       },
     });
+
+    let dispatched = false;
+    if (this.notificationsQueue) {
+      try {
+        await this.notificationsQueue.add('notifications-dispatch', {
+          tenantId,
+          outboxId: attempt.attemptId,
+          batchSize: 1,
+        });
+        dispatched = true;
+      } catch (err) {
+        this.logger.warn(
+          `BullMQ notifications-dispatch enqueue skipped: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    return {
+      ...attempt,
+      dispatched,
+    };
   }
 
   logDeliveryAttempt(
@@ -343,6 +418,14 @@ export class IntegrationsService {
 
   validateWebhookTarget(url: string): EgressValidationResult {
     return this.egressFirewall.validateOutboundUrl(url);
+  }
+
+  validateWebhookTargetWithDns(url: string): Promise<EgressValidationResult> {
+    return this.egressFirewall.validateOutboundUrlWithDns(url);
+  }
+
+  assertSafeWebhookTarget(url: string) {
+    return this.egressFirewall.assertSafeOutboundUrl(url);
   }
 
   resolveTelegramMigration(chatId: string, migrateToChatId?: string | null) {

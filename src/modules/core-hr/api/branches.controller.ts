@@ -7,17 +7,33 @@ import {
   Param,
   Patch,
   Post,
+  Req,
 } from '@nestjs/common';
 import {
+  ApiBadRequestResponse,
   ApiBody,
   ApiCreatedResponse,
+  ApiForbiddenResponse,
+  ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
   ApiTags,
+  ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
-import { CurrentTenant, RequirePermission } from '../../../common/decorators';
+import {
+  CurrentTenant,
+  CurrentUser,
+  RequirePermission,
+  type AuthenticatedUser,
+} from '../../../common/decorators';
+import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { CoreHrService } from '../services/core-hr.service';
-import { parseBody, requireTenant } from './core-hr-context.util';
+import {
+  parseBody,
+  requireTenant,
+  resolveRbacContext,
+  type CoreHrRequestLike,
+} from './core-hr-context.util';
 import {
   BranchResponseDto,
   CreateBranchDto,
@@ -27,18 +43,31 @@ import {
 } from './dto/core-hr.dto';
 
 @ApiTags('branches')
+@ApiUnauthorizedResponse({ type: ProblemDetailsDto })
+@ApiForbiddenResponse({ type: ProblemDetailsDto })
 @Controller('branches')
 export class BranchesController {
   constructor(private readonly coreHrService: CoreHrService) {}
 
   @Get()
   @RequirePermission('core-hr:branches:read', 'TENANT')
-  @ApiOperation({ summary: 'List all branches in the active tenant' })
+  @ApiOperation({ summary: 'List branches visible to caller scope in the active tenant' })
   @ApiOkResponse({ type: [BranchResponseDto] })
-  listBranches(
+  async listBranches(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
   ): Promise<BranchResponseDto[]> {
-    return this.coreHrService.listBranches(requireTenant(tenantId));
+    const resolvedTenantId = requireTenant(tenantId);
+    const rbac = resolveRbacContext(req, user);
+    const branches = await this.coreHrService.listBranches(resolvedTenantId);
+    if (
+      (rbac.effectiveScope === 'BRANCH' || rbac.effectiveScope === 'SELF') &&
+      rbac.actorBranchId
+    ) {
+      return branches.filter((b) => b.branchId === rbac.actorBranchId);
+    }
+    return branches;
   }
 
   @Post()
@@ -47,6 +76,7 @@ export class BranchesController {
   @ApiOperation({ summary: 'Create a branch in the active tenant' })
   @ApiBody({ type: CreateBranchDto })
   @ApiCreatedResponse({ type: BranchResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   createBranch(
     @CurrentTenant() tenantId: string | null,
     @Body() body: unknown,
@@ -59,6 +89,9 @@ export class BranchesController {
       isPilot: dto.isPilot,
       radiusMeters: dto.radiusMeters,
       deviceIps: dto.deviceIps,
+      latitude: dto.latitude,
+      longitude: dto.longitude,
+      geofencePolygon: dto.geofencePolygon,
     });
   }
 
@@ -67,6 +100,8 @@ export class BranchesController {
   @ApiOperation({ summary: 'Update a branch in the active tenant' })
   @ApiBody({ type: UpdateBranchDto })
   @ApiOkResponse({ type: BranchResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
   updateBranch(
     @CurrentTenant() tenantId: string | null,
     @Param('id') id: string,
@@ -74,6 +109,14 @@ export class BranchesController {
   ): Promise<BranchResponseDto> {
     const resolvedTenantId = requireTenant(tenantId);
     const dto = parseBody(updateBranchSchema, body);
-    return this.coreHrService.updateBranch(resolvedTenantId, id, dto);
+    return this.coreHrService.updateBranch(resolvedTenantId, id, {
+      branchName: dto.branchName,
+      isPilot: dto.isPilot,
+      radiusMeters: dto.radiusMeters,
+      deviceIps: dto.deviceIps,
+      latitude: dto.latitude,
+      longitude: dto.longitude,
+      geofencePolygon: dto.geofencePolygon,
+    });
   }
 }

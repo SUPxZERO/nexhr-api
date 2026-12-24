@@ -30,12 +30,19 @@ psql -v ON_ERROR_STOP=1 \
 
   SELECT format('GRANT CONNECT ON DATABASE %I TO nexhr_app', :'db_name') \gexec
   GRANT USAGE ON SCHEMA public TO nexhr_app;
+  GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO nexhr_app;
+  GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO nexhr_app;
+  GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO nexhr_app;
   SELECT format(
     'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO nexhr_app',
     :'db_owner'
   ) \gexec
   SELECT format(
     'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO nexhr_app',
+    :'db_owner'
+  ) \gexec
+  SELECT format(
+    'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO nexhr_app',
     :'db_owner'
   ) \gexec
 EOSQL

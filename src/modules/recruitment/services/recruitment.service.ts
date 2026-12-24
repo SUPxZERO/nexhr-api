@@ -3,11 +3,39 @@ import {
   ConflictException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
+import type {
+  FrozenRuleContext,
+  RulePipelineStrategies,
+} from '../../../core/rule-engine/rule-engine.interfaces';
+import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
 import { R2StorageService } from '../../../core/storage/r2-storage.service';
+
+export const CV_EVAL_LOCAL_QUEUE = Symbol('CV_EVAL_LOCAL_QUEUE');
+
+export interface CvEvalQueuePort {
+  add(
+    name: string,
+    data: {
+      tenantId: string;
+      applicationId: string;
+      jobId: string;
+      requiredSkills: string[];
+      cvText: string;
+      rubricWeights?: {
+        detWeight: number;
+        bm25Weight: number;
+        semanticWeight: number;
+      };
+    },
+    opts?: Record<string, unknown>,
+  ): Promise<unknown>;
+}
 import {
   CreateJobInput,
   IRecruitmentRepository,
@@ -35,6 +63,7 @@ import {
   EducationTier,
   HybridEvaluationResult,
   HybridScoringTaxonomyService,
+  normalizeRubricConfig,
 } from './sub-modules/hybrid-scoring-taxonomy.service';
 
 export interface EvaluateCandidateCommand {
@@ -116,6 +145,8 @@ function parseStage(raw: string): AtsStage {
   const valid: AtsStage[] = [
     'APPLIED',
     'SCREENING',
+    'SCREENED',
+    'SHORTLISTED',
     'INTERVIEW',
     'OFFER',
     'HIRED',
@@ -128,8 +159,39 @@ function parseStage(raw: string): AtsStage {
   return 'APPLIED';
 }
 
+interface CandidatePipelineFacts {
+  scrubbedText: string;
+  requiredSkills: string[];
+  jobDescriptionText: string;
+  rubric: ReturnType<typeof normalizeRubricConfig>;
+  yearsSinceRelevantExperience?: number;
+  educationTier?: EducationTier;
+  usedOcr: boolean;
+}
+
 @Injectable()
 export class RecruitmentService {
+  private readonly logger = new Logger(RecruitmentService.name);
+  private readonly rulePipelineRunner: RulePipelineRunner<
+    {
+      cvText: string;
+      requiredSkills: string[];
+      jobDescriptionText: string;
+      rubric: unknown;
+      yearsSinceRelevantExperience?: number;
+      educationTier?: EducationTier;
+      usedOcr: boolean;
+    },
+    CandidatePipelineFacts,
+    HybridEvaluationResult,
+    HybridEvaluationResult,
+    {
+      lines: string[];
+      traceId: string;
+      stageTimingsMs: Record<string, number>;
+    }
+  >;
+
   constructor(
     @Inject(RECRUITMENT_REPOSITORY)
     private readonly recruitmentRepo: IRecruitmentRepository,
@@ -138,7 +200,14 @@ export class RecruitmentService {
     private readonly hybridScoringService: HybridScoringTaxonomyService,
     private readonly r2StorageService: R2StorageService,
     private readonly fieldEncryptionService: FieldEncryptionService,
-  ) {}
+    @Optional() rulePipelineRunner?: RulePipelineRunner,
+    @Optional()
+    @Inject(CV_EVAL_LOCAL_QUEUE)
+    private readonly cvEvalQueue?: CvEvalQueuePort,
+  ) {
+    this.rulePipelineRunner =
+      (rulePipelineRunner as typeof this.rulePipelineRunner) ?? new RulePipelineRunner();
+  }
 
   async listJobs(
     tenantId: string,
@@ -227,7 +296,9 @@ export class RecruitmentService {
         }
       }
 
-      const knockoutPassed = row.rankTier !== 'D' || (row.compositeScore ?? 0) < 50;
+      // Knockout failure always forces rankTier 'D'; treat non-null Tier D as knockoutPassed = false
+      // when no separate persisted filterVerdict column is available.
+      const knockoutPassed = row.rankTier === null ? true : row.rankTier !== 'D';
 
       return {
         applicationId: row.applicationId,
@@ -354,14 +425,95 @@ export class RecruitmentService {
       params.candidateName,
     );
 
-    const evaluation = this.hybridScoringService.evaluateCandidate({
-      cvText: blindScreen.scrubbedText,
-      requiredSkills: job.requiredSkills,
-      jobDescriptionText: params.jobDescriptionText ?? job.jobTitle,
-      rubric: job.rubricWeights,
-      yearsSinceRelevantExperience: params.yearsSinceRelevantExperience,
-      educationTier: params.educationTier,
-    });
+    const normalizedRubric = normalizeRubricConfig(job.rubricWeights);
+
+    const ruleCtx: FrozenRuleContext = {
+      snapshotId: job.snapshotId,
+      tenantId: params.tenantId,
+      moduleKey: 'RECRUITMENT',
+      frozenHash: `rec-${job.snapshotId}-${job.jobId}`,
+      validFrom: job.createdAt,
+      validTo: null,
+      rulesPayload: {
+        requiredSkills: job.requiredSkills,
+        rubricWeights: normalizedRubric,
+      },
+    };
+
+    const strategies: RulePipelineStrategies<
+      {
+        cvText: string;
+        requiredSkills: string[];
+        jobDescriptionText: string;
+        rubric: unknown;
+        yearsSinceRelevantExperience?: number;
+        educationTier?: EducationTier;
+        usedOcr: boolean;
+      },
+      CandidatePipelineFacts,
+      HybridEvaluationResult,
+      HybridEvaluationResult,
+      {
+        lines: string[];
+        traceId: string;
+        stageTimingsMs: Record<string, number>;
+      }
+    > = {
+      factNormalizer: {
+        normalize: (input) => ({
+          scrubbedText: input.cvText,
+          requiredSkills: input.requiredSkills,
+          jobDescriptionText: input.jobDescriptionText,
+          rubric: normalizeRubricConfig(input.rubric),
+          yearsSinceRelevantExperience: input.yearsSinceRelevantExperience,
+          educationTier: input.educationTier,
+          usedOcr: input.usedOcr,
+        }),
+      },
+      ruleEvaluator: {
+        evaluate: (facts) => [
+          this.hybridScoringService.evaluateCandidate({
+            cvText: facts.scrubbedText,
+            requiredSkills: facts.requiredSkills,
+            jobDescriptionText: facts.jobDescriptionText,
+            rubric: facts.rubric,
+            yearsSinceRelevantExperience: facts.yearsSinceRelevantExperience,
+            educationTier: facts.educationTier,
+          }),
+        ],
+      },
+      filterStrategy: {
+        // Retain knockout-rejected records so they are persisted as forced Tier D with trace verdict.
+        filter: (items) => items,
+      },
+      rankStrategy: {
+        rank: (items) => items[0],
+      },
+      explainBuilder: {
+        build: (_facts, ranked, _ctx, trace) => ({
+          lines: ranked.explainLines,
+          traceId: trace.traceId,
+          stageTimingsMs: { ...trace.stageTimingsMs },
+        }),
+      },
+    };
+
+    const pipelineResult = await this.rulePipelineRunner.execute(
+      {
+        cvText: blindScreen.scrubbedText,
+        requiredSkills: job.requiredSkills,
+        jobDescriptionText: params.jobDescriptionText ?? job.jobTitle,
+        rubric: normalizedRubric,
+        yearsSinceRelevantExperience: params.yearsSinceRelevantExperience,
+        educationTier: params.educationTier,
+        usedOcr: parsedCv.usedOcr,
+      },
+      ruleCtx,
+      strategies,
+      params.actorUserId,
+    );
+
+    const evaluation = pipelineResult.ranked;
 
     const candidate = await this.recruitmentRepo.saveCandidateAndParsedCv(
       {
@@ -405,10 +557,33 @@ export class RecruitmentService {
           scores: evaluation.scores,
           explainLines: evaluation.explainLines,
           missingKnockoutSkills: evaluation.missingKnockoutSkills,
+          pipelineTraceId: pipelineResult.trace.traceId,
+          stageTimingsMs: pipelineResult.trace.stageTimingsMs,
         },
       },
       params.tenantId,
     );
+
+    if (this.cvEvalQueue) {
+      try {
+        await this.cvEvalQueue.add('cv-eval-local', {
+          tenantId: params.tenantId,
+          applicationId: candidate.applicationId,
+          jobId: job.jobId,
+          requiredSkills: job.requiredSkills,
+          cvText: blindScreen.scrubbedText,
+          rubricWeights: {
+            detWeight: normalizedRubric.detWeight,
+            bm25Weight: normalizedRubric.bm25Weight,
+            semanticWeight: normalizedRubric.semanticWeight,
+          },
+        });
+      } catch (err) {
+        this.logger.warn(
+          `BullMQ cv-eval-local enqueue skipped for ${candidate.applicationId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
     await this.recruitmentRepo.appendWormAuditLog(
       {

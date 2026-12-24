@@ -87,6 +87,93 @@ export const BM25_PLUS_DEFAULTS: Bm25PlusParams = {
   avgDocLength: 350,
 };
 
+export const DEFAULT_RUBRIC_WEIGHTS: RubricConfig = {
+  detWeight: 0.45,
+  bm25Weight: 0.3,
+  semanticWeight: 0.25,
+  knockoutSkills: [],
+  preferredEducationTier: 'BACHELOR',
+  recencyMultipliers: {
+    current: 1.2,
+    recent: 1.0,
+    older: 0.8,
+  },
+};
+
+export const DETERMINISTIC_EMBEDDING_LABEL =
+  'Deterministic 384d bilingual hash embedding (pluggable ONNX_MODEL_PATH hook)';
+
+/**
+ * Normalizes rubric weights from either flat keys (`detWeight`/`bm25Weight`/`semanticWeight`)
+ * or nested keys (`weights.{det,bm25,sem}`), defaulting to 0.45 / 0.30 / 0.25.
+ */
+export function normalizeRubricConfig(raw: unknown): RubricConfig {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_RUBRIC_WEIGHTS };
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const nested =
+    obj.weights && typeof obj.weights === 'object'
+      ? (obj.weights as Record<string, unknown>)
+      : undefined;
+
+  const pickWeight = (
+    flatKey: 'detWeight' | 'bm25Weight' | 'semanticWeight',
+    nestedKey: 'det' | 'bm25' | 'sem',
+    fallback: number,
+  ): number => {
+    const flatVal = obj[flatKey];
+    if (typeof flatVal === 'number' && Number.isFinite(flatVal)) {
+      return flatVal;
+    }
+    const nestedVal = nested?.[nestedKey];
+    if (typeof nestedVal === 'number' && Number.isFinite(nestedVal)) {
+      return nestedVal;
+    }
+    return fallback;
+  };
+
+  const preferredRaw = obj.preferredEducationTier;
+  const preferredEducationTier: EducationTier =
+    preferredRaw === 'HIGH_SCHOOL' ||
+    preferredRaw === 'ASSOCIATE' ||
+    preferredRaw === 'BACHELOR' ||
+    preferredRaw === 'MASTER' ||
+    preferredRaw === 'PHD'
+      ? preferredRaw
+      : 'BACHELOR';
+
+  const recencyRaw =
+    obj.recencyMultipliers && typeof obj.recencyMultipliers === 'object'
+      ? (obj.recencyMultipliers as Partial<RecencyMultipliers>)
+      : undefined;
+
+  return {
+    detWeight: pickWeight('detWeight', 'det', DEFAULT_RUBRIC_WEIGHTS.detWeight),
+    bm25Weight: pickWeight('bm25Weight', 'bm25', DEFAULT_RUBRIC_WEIGHTS.bm25Weight),
+    semanticWeight: pickWeight('semanticWeight', 'sem', DEFAULT_RUBRIC_WEIGHTS.semanticWeight),
+    knockoutSkills: Array.isArray(obj.knockoutSkills)
+      ? obj.knockoutSkills.filter((s): s is string => typeof s === 'string')
+      : [],
+    preferredEducationTier,
+    recencyMultipliers: {
+      current:
+        typeof recencyRaw?.current === 'number' && Number.isFinite(recencyRaw.current)
+          ? recencyRaw.current
+          : DEFAULT_RECENCY.current,
+      recent:
+        typeof recencyRaw?.recent === 'number' && Number.isFinite(recencyRaw.recent)
+          ? recencyRaw.recent
+          : DEFAULT_RECENCY.recent,
+      older:
+        typeof recencyRaw?.older === 'number' && Number.isFinite(recencyRaw.older)
+          ? recencyRaw.older
+          : DEFAULT_RECENCY.older,
+    },
+  };
+}
+
 export const OFFLINE_MINILM_CONFIG: OfflineMiniLmConfig = {
   modelId: 'paraphrase-multilingual-MiniLM-L12-v2',
   quantization: 'INT8',
@@ -393,13 +480,14 @@ export class HybridScoringTaxonomyService {
 
   evaluateCandidate(input: HybridEvaluationInput): HybridEvaluationResult {
     const startedAt = Date.now();
+    const rubric = normalizeRubricConfig(input.rubric);
     const skillMatch = this.matchSkillsWithTrie(
       input.cvText,
       input.requiredSkills,
       input.skillAliases,
     );
 
-    const knockoutList = (input.rubric.knockoutSkills ?? [])
+    const knockoutList = (rubric.knockoutSkills ?? [])
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
     const missingKnockoutSkills = knockoutList.filter(
@@ -409,10 +497,10 @@ export class HybridScoringTaxonomyService {
 
     const recencyMultiplier = this.resolveRecencyMultiplier(
       input.yearsSinceRelevantExperience,
-      input.rubric.recencyMultipliers ?? DEFAULT_RECENCY,
+      rubric.recencyMultipliers ?? DEFAULT_RECENCY,
     );
 
-    const preferredEdu = input.rubric.preferredEducationTier ?? 'BACHELOR';
+    const preferredEdu = rubric.preferredEducationTier ?? 'BACHELOR';
     const candidateEdu = input.educationTier ?? 'BACHELOR';
     const educationScore =
       EDUCATION_RANK[candidateEdu] >= EDUCATION_RANK[preferredEdu]
@@ -437,25 +525,30 @@ export class HybridScoringTaxonomyService {
     const semanticScore = clampScore(this.computeCosineSimilarity(cvEmbedding, jobEmbedding) * 100);
 
     const totalWeight =
-      Math.max(0, input.rubric.detWeight) +
-      Math.max(0, input.rubric.bm25Weight) +
-      Math.max(0, input.rubric.semanticWeight);
+      Math.max(0, rubric.detWeight) +
+      Math.max(0, rubric.bm25Weight) +
+      Math.max(0, rubric.semanticWeight);
     const safeWeight = totalWeight > 0 ? totalWeight : 1;
 
     const compositeScore = clampScore(
-      (detScore * input.rubric.detWeight +
-        bm25Score * input.rubric.bm25Weight +
-        semanticScore * input.rubric.semanticWeight) /
+      (detScore * rubric.detWeight +
+        bm25Score * rubric.bm25Weight +
+        semanticScore * rubric.semanticWeight) /
         safeWeight,
     );
 
     const rankTier = this.assignRankTier(compositeScore, knockoutPassed);
 
+    const onnxLoaded = Boolean(process.env.ONNX_MODEL_PATH && input.cvEmbedding && input.jobEmbedding);
+    const embeddingLabel = onnxLoaded
+      ? `ONNX MiniLM-L12-v2 (${process.env.ONNX_MODEL_PATH})`
+      : DETERMINISTIC_EMBEDDING_LABEL;
+
     const explainLines = [
       `Aho-Corasick (EN/KM) matched ${skillMatch.matchCount}/${input.requiredSkills.length} required skills.`,
       `Deterministic S_det=${detScore} (recency=${recencyMultiplier}x, education=${candidateEdu}).`,
       `BM25+ (k1=${BM25_PLUS_DEFAULTS.k1}, b=${BM25_PLUS_DEFAULTS.b}, delta=${BM25_PLUS_DEFAULTS.delta}, Intl.Segmenter('km'))=${bm25Score}.`,
-      `Offline INT8 MiniLM-L12-v2 (384-dim, allowRemoteModels=false) semantic=${semanticScore}.`,
+      `${embeddingLabel} semantic=${semanticScore}.`,
       knockoutPassed
         ? `Knockout filter passed -> Composite=${compositeScore} -> Tier ${rankTier}.`
         : `Knockout filter failed (missing: ${missingKnockoutSkills.join(', ')}) -> Forced Tier D.`,

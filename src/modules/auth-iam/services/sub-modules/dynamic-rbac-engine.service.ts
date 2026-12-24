@@ -1,8 +1,18 @@
-import { Inject, Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, OnModuleDestroy, Optional } from '@nestjs/common';
 import Redis from 'ioredis';
+import type {
+  ExplainBuilder,
+  FactNormalizer,
+  FilterStrategy,
+  FrozenRuleContext,
+  RankStrategy,
+  RuleEvaluator,
+} from '../../../../core/rule-engine/rule-engine.interfaces';
+import { RulePipelineRunner } from '../../../../core/rule-engine/rule-pipeline.runner';
 import {
   AUTH_RBAC_REPOSITORY,
   type ActiveUserRoleRecord,
+  type BreakGlassLeaseRecord,
   type FieldSensitivityTier,
   type IAuthRbacRepository,
   type RoleGrantRecord,
@@ -15,6 +25,7 @@ export interface PermissionEvaluationRequest {
   permissionTarget: string;
   requestedScope: ScopeTierType;
   fieldSensitivity?: FieldSensitivityTier;
+  context?: Record<string, unknown>;
 }
 
 export interface PermissionEvaluationExplanation {
@@ -23,13 +34,44 @@ export interface PermissionEvaluationExplanation {
   roleVersion: number;
   decisionCode:
     | 'ALLOWED'
+    | 'ALLOWED_BREAK_GLASS'
     | 'DENIED_EXPLICIT_RULE'
     | 'DENIED_SENSITIVE_WILDCARD'
     | 'DENIED_SCOPE_INSUFFICIENT'
+    | 'DENIED_CONDITION_FAILED'
     | 'DENIED_NO_MATCHING_GRANT';
   matchedAllowGrantIds: string[];
   matchedDenyGrantIds: string[];
   evaluatedRoles: string[];
+  matchedBreakGlassLeaseIds?: string[];
+  traceId?: string;
+}
+
+interface RbacPipelineFacts {
+  request: PermissionEvaluationRequest;
+  roleVersion: number;
+  activeRoles: ActiveUserRoleRecord[];
+  grants: RoleGrantRecord[];
+  breakGlassLeases: BreakGlassLeaseRecord[];
+}
+
+interface RbacRuleCandidate {
+  kind: 'GRANT' | 'BREAK_GLASS';
+  id: string;
+  effect: 'ALLOW' | 'DENY';
+  permissionTarget: string;
+  scopeTier: ScopeTierType;
+  conditionsJson: Record<string, unknown> | null;
+  conditionPassed: boolean;
+}
+
+interface RbacRankedDecision {
+  allowed: boolean;
+  effectiveScope: ScopeTierType | null;
+  decisionCode: PermissionEvaluationExplanation['decisionCode'];
+  matchedAllowGrantIds: string[];
+  matchedDenyGrantIds: string[];
+  matchedBreakGlassLeaseIds: string[];
 }
 
 const SCOPE_ORDER: Record<ScopeTierType, number> = {
@@ -41,15 +83,130 @@ const SCOPE_ORDER: Record<ScopeTierType, number> = {
 
 const ROLE_VER_CACHE_TTL_SECONDS = 300;
 
+export function roleVerRedisKey(tenantId: string): string {
+  return `rbac:tenant:${tenantId}:role_ver`;
+}
+
+function matchesPermissionPattern(pattern: string, target: string): boolean {
+  if (
+    pattern === '*' ||
+    pattern === '*:*' ||
+    pattern === '*:*:*' ||
+    pattern === target
+  ) {
+    return true;
+  }
+
+  if (pattern.endsWith(':*')) {
+    const prefix = pattern.slice(0, -1);
+    return target.startsWith(prefix);
+  }
+
+  return false;
+}
+
+function pickHighestScope(scopes: ScopeTierType[]): ScopeTierType {
+  let highest: ScopeTierType = 'SELF';
+  for (const scope of scopes) {
+    if (SCOPE_ORDER[scope] > SCOPE_ORDER[highest]) {
+      highest = scope;
+    }
+  }
+  return highest;
+}
+
+/**
+ * Step 5 ABAC `conditionsJson` evaluator.
+ * Supports:
+ * - null / empty object => true (unconditional)
+ * - `{ key: primitive }` => strict equality against context[key]
+ * - `{ key: { eq, neq, in, notIn, gte, lte } }` => operator checks
+ * Fails closed (returns false) if a declared condition key is missing or unsatisfied.
+ */
+export function evaluateConditionsJson(
+  conditions: Record<string, unknown> | null,
+  context: Record<string, unknown>,
+): boolean {
+  if (!conditions || Object.keys(conditions).length === 0) {
+    return true;
+  }
+
+  const now = new Date();
+  const effectiveContext: Record<string, unknown> = {
+    hourUtc: now.getUTCHours(),
+    dayOfWeekUtc: now.getUTCDay(),
+    ...context,
+  };
+
+  for (const [key, expected] of Object.entries(conditions)) {
+    const actual = effectiveContext[key];
+
+    if (
+      expected !== null &&
+      typeof expected === 'object' &&
+      !Array.isArray(expected)
+    ) {
+      const ops = expected as Record<string, unknown>;
+      if ('eq' in ops && actual !== ops.eq) return false;
+      if ('neq' in ops && actual === ops.neq) return false;
+      if ('in' in ops) {
+        if (!Array.isArray(ops.in) || !ops.in.includes(actual)) return false;
+      }
+      if ('notIn' in ops) {
+        if (!Array.isArray(ops.notIn) || ops.notIn.includes(actual)) return false;
+      }
+      if ('gte' in ops) {
+        if (typeof actual !== 'number' || typeof ops.gte !== 'number' || actual < ops.gte) {
+          return false;
+        }
+      }
+      if ('lte' in ops) {
+        if (typeof actual !== 'number' || typeof ops.lte !== 'number' || actual > ops.lte) {
+          return false;
+        }
+      }
+      continue;
+    }
+
+    if (Array.isArray(expected)) {
+      if (!expected.includes(actual)) return false;
+      continue;
+    }
+
+    if (actual !== expected) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 @Injectable()
 export class DynamicRbacEngineService implements OnModuleDestroy {
   private redis: Redis | null = null;
   private redisAttempted = false;
+  private readonly pipeline: RulePipelineRunner<
+    PermissionEvaluationRequest,
+    RbacPipelineFacts,
+    RbacRuleCandidate,
+    RbacRankedDecision,
+    PermissionEvaluationExplanation
+  >;
 
   constructor(
     @Inject(AUTH_RBAC_REPOSITORY)
     private readonly authRbacRepo: IAuthRbacRepository,
-  ) {}
+    @Optional()
+    rulePipeline?: RulePipelineRunner,
+  ) {
+    this.pipeline = (rulePipeline ?? new RulePipelineRunner()) as RulePipelineRunner<
+      PermissionEvaluationRequest,
+      RbacPipelineFacts,
+      RbacRuleCandidate,
+      RbacRankedDecision,
+      PermissionEvaluationExplanation
+    >;
+  }
 
   async onModuleDestroy(): Promise<void> {
     if (this.redis) {
@@ -85,7 +242,7 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
 
   private async getCachedRoleVersion(tenantId: string): Promise<number> {
     const client = this.getRedis();
-    const key = `rbac:role_ver:${tenantId}`;
+    const key = roleVerRedisKey(tenantId);
     if (client) {
       try {
         const cached = await client.get(key);
@@ -160,101 +317,335 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
     return { activeRoles, grants };
   }
 
+  async getEffectivePermissions(
+    tenantId: string,
+    userId: string,
+  ): Promise<{ roleKeys: string[]; permissions: string[] }> {
+    const roleVersion = await this.getCachedRoleVersion(tenantId);
+    const { activeRoles, grants } = await this.getCachedRolesAndGrants(
+      tenantId,
+      userId,
+      roleVersion,
+    );
+
+    const roleKeys = Array.from(new Set(activeRoles.map((r) => r.roleName)));
+    const denied = new Set(
+      grants.filter((g) => g.effect === 'DENY').map((g) => g.permissionTarget),
+    );
+    const allowed = new Set<string>();
+    for (const grant of grants) {
+      if (grant.effect === 'ALLOW' && !denied.has(grant.permissionTarget)) {
+        allowed.add(grant.permissionTarget);
+      }
+    }
+
+    // Include active break-glass scopes
+    const activeLeases = await this.getActiveBreakGlassLeases(tenantId, userId);
+    for (const lease of activeLeases) {
+      for (const scope of lease.grantedScopes) {
+        if (!denied.has(scope)) {
+          allowed.add(scope);
+        }
+      }
+    }
+
+    return { roleKeys, permissions: Array.from(allowed).sort() };
+  }
+
+  private async getActiveBreakGlassLeases(
+    tenantId: string,
+    userId: string,
+  ): Promise<BreakGlassLeaseRecord[]> {
+    const now = new Date();
+    if (this.authRbacRepo.findActiveBreakGlassLeasesForUser) {
+      return this.authRbacRepo.findActiveBreakGlassLeasesForUser(
+        tenantId,
+        userId,
+        now,
+      );
+    }
+    const all = await this.authRbacRepo.listBreakGlassLeases(tenantId);
+    return all.filter(
+      (lease) =>
+        lease.status === 'APPROVED' &&
+        lease.requesterUserId === userId &&
+        lease.expiresAt.getTime() > now.getTime(),
+    );
+  }
+
   async evaluatePermission(
     request: PermissionEvaluationRequest,
   ): Promise<PermissionEvaluationExplanation> {
     const roleVersion = await this.getCachedRoleVersion(request.tenantId);
-    const { activeRoles, grants } = await this.getCachedRolesAndGrants(
-      request.tenantId,
-      request.userId,
-      roleVersion,
-    );
-
-    const matchedGrants = grants.filter((grant) =>
-      this.matchesPermissionPattern(
-        grant.permissionTarget,
-        request.permissionTarget,
+    const [{ activeRoles, grants }, breakGlassLeases] = await Promise.all([
+      this.getCachedRolesAndGrants(
+        request.tenantId,
+        request.userId,
+        roleVersion,
       ),
-    );
-    const allowGrants = matchedGrants.filter((g) => g.effect === 'ALLOW');
-    const denyGrants = matchedGrants.filter((g) => g.effect === 'DENY');
-    const evaluatedRoles = activeRoles.map((r) => r.roleName);
+      this.getActiveBreakGlassLeases(request.tenantId, request.userId),
+    ]);
 
-    // Explicit !DENY always takes precedence (8-step AuthRbac Rule Engine)
-    if (denyGrants.length > 0) {
+    const frozenCtx: FrozenRuleContext = {
+      snapshotId: `auth-rbac:v${roleVersion}`,
+      tenantId: request.tenantId,
+      moduleKey: 'AUTH_RBAC',
+      frozenHash: `role_ver:${roleVersion}`,
+      validFrom: new Date(0),
+      validTo: null,
+      rulesPayload: {
+        roleVersion,
+        requestedScope: request.requestedScope,
+        fieldSensitivity: request.fieldSensitivity ?? 'Basic',
+      },
+    };
+
+    const factNormalizer: FactNormalizer<
+      PermissionEvaluationRequest,
+      RbacPipelineFacts
+    > = {
+      normalize: (input) => ({
+        request: input,
+        roleVersion,
+        activeRoles,
+        grants,
+        breakGlassLeases,
+      }),
+    };
+
+    const ruleEvaluator: RuleEvaluator<RbacPipelineFacts, RbacRuleCandidate> = {
+      evaluate: (facts) => {
+        const candidates: RbacRuleCandidate[] = [];
+        const evalContext: Record<string, unknown> = {
+          tenantId: facts.request.tenantId,
+          userId: facts.request.userId,
+          scope: facts.request.requestedScope,
+          sensitivity: facts.request.fieldSensitivity ?? 'Basic',
+          ...(facts.request.context ?? {}),
+        };
+
+        for (const grant of facts.grants) {
+          if (
+            matchesPermissionPattern(
+              grant.permissionTarget,
+              facts.request.permissionTarget,
+            )
+          ) {
+            candidates.push({
+              kind: 'GRANT',
+              id: grant.grantId,
+              effect: grant.effect,
+              permissionTarget: grant.permissionTarget,
+              scopeTier: grant.scopeTier,
+              conditionsJson: grant.conditionsJson,
+              conditionPassed: evaluateConditionsJson(
+                grant.conditionsJson,
+                evalContext,
+              ),
+            });
+          }
+        }
+
+        for (const lease of facts.breakGlassLeases) {
+          for (const scopePattern of lease.grantedScopes) {
+            if (
+              matchesPermissionPattern(
+                scopePattern,
+                facts.request.permissionTarget,
+              )
+            ) {
+              candidates.push({
+                kind: 'BREAK_GLASS',
+                id: lease.leaseId,
+                effect: 'ALLOW',
+                permissionTarget: scopePattern,
+                scopeTier: 'TENANT',
+                conditionsJson: null,
+                conditionPassed: true,
+              });
+            }
+          }
+        }
+
+        return candidates;
+      },
+    };
+
+    // Filter stage keeps all DENY candidates (deny always evaluates) and ALLOW candidates
+    const filterStrategy: FilterStrategy<RbacRuleCandidate> = {
+      filter: (items) => items,
+    };
+
+    // Rank stage implements the 8-step AuthRbac decision precedence
+    const rankStrategy: RankStrategy<RbacRuleCandidate, RbacRankedDecision> = {
+      rank: (items) => {
+        const grantAllows = items.filter(
+          (i) => i.kind === 'GRANT' && i.effect === 'ALLOW',
+        );
+        const grantDenies = items.filter(
+          (i) => i.kind === 'GRANT' && i.effect === 'DENY' && i.conditionPassed,
+        );
+        const breakGlassAllows = items.filter(
+          (i) => i.kind === 'BREAK_GLASS' && i.effect === 'ALLOW',
+        );
+
+        const matchedAllowGrantIds = grantAllows.map((i) => i.id);
+        const matchedDenyGrantIds = grantDenies.map((i) => i.id);
+        const matchedBreakGlassLeaseIds = Array.from(
+          new Set(breakGlassAllows.map((i) => i.id)),
+        );
+
+        // Step 1: Explicit !DENY always takes precedence
+        if (grantDenies.length > 0) {
+          return {
+            allowed: false,
+            effectiveScope: null,
+            decisionCode: 'DENIED_EXPLICIT_RULE',
+            matchedAllowGrantIds,
+            matchedDenyGrantIds,
+            matchedBreakGlassLeaseIds,
+          };
+        }
+
+        // Step 2: Check active Break-Glass JIT lease (dual-custody approved, unexpired)
+        if (breakGlassAllows.length > 0) {
+          return {
+            allowed: true,
+            effectiveScope: 'TENANT',
+            decisionCode: 'ALLOWED_BREAK_GLASS',
+            matchedAllowGrantIds,
+            matchedDenyGrantIds: [],
+            matchedBreakGlassLeaseIds,
+          };
+        }
+
+        // Step 3: No matching ALLOW grant
+        if (grantAllows.length === 0) {
+          return {
+            allowed: false,
+            effectiveScope: null,
+            decisionCode: 'DENIED_NO_MATCHING_GRANT',
+            matchedAllowGrantIds: [],
+            matchedDenyGrantIds: [],
+            matchedBreakGlassLeaseIds: [],
+          };
+        }
+
+        // Step 4: Wildcards (*) MUST never grant access to Sensitive fields (ADM-15)
+        const nonWildcardAllows = grantAllows.filter(
+          (g) => !g.permissionTarget.includes('*'),
+        );
+        let eligibleAllows = grantAllows;
+        if (request.fieldSensitivity === 'Sensitive') {
+          if (nonWildcardAllows.length === 0) {
+            return {
+              allowed: false,
+              effectiveScope: null,
+              decisionCode: 'DENIED_SENSITIVE_WILDCARD',
+              matchedAllowGrantIds,
+              matchedDenyGrantIds: [],
+              matchedBreakGlassLeaseIds: [],
+            };
+          }
+          eligibleAllows = nonWildcardAllows;
+        }
+
+        // Step 5: Evaluate ABAC conditionsJson on eligible ALLOW grants
+        const conditionedAllows = eligibleAllows.filter((g) => g.conditionPassed);
+        if (conditionedAllows.length === 0) {
+          return {
+            allowed: false,
+            effectiveScope: null,
+            decisionCode: 'DENIED_CONDITION_FAILED',
+            matchedAllowGrantIds,
+            matchedDenyGrantIds: [],
+            matchedBreakGlassLeaseIds: [],
+          };
+        }
+
+        // Step 6: Scope sufficiency check
+        const bestScope = pickHighestScope(
+          conditionedAllows.map((g) => g.scopeTier),
+        );
+        if (SCOPE_ORDER[bestScope] < SCOPE_ORDER[request.requestedScope]) {
+          return {
+            allowed: false,
+            effectiveScope: bestScope,
+            decisionCode: 'DENIED_SCOPE_INSUFFICIENT',
+            matchedAllowGrantIds,
+            matchedDenyGrantIds: [],
+            matchedBreakGlassLeaseIds: [],
+          };
+        }
+
+        return {
+          allowed: true,
+          effectiveScope: bestScope,
+          decisionCode: 'ALLOWED',
+          matchedAllowGrantIds,
+          matchedDenyGrantIds: [],
+          matchedBreakGlassLeaseIds: [],
+        };
+      },
+    };
+
+    const explainBuilder: ExplainBuilder<
+      RbacPipelineFacts,
+      RbacRankedDecision,
+      PermissionEvaluationExplanation
+    > = {
+      build: (facts, ranked, _ctx, trace) => ({
+        allowed: ranked.allowed,
+        effectiveScope: ranked.effectiveScope,
+        roleVersion: facts.roleVersion,
+        decisionCode: ranked.decisionCode,
+        matchedAllowGrantIds: ranked.matchedAllowGrantIds,
+        matchedDenyGrantIds: ranked.matchedDenyGrantIds,
+        evaluatedRoles: facts.activeRoles.map((r) => r.roleName),
+        ...(ranked.matchedBreakGlassLeaseIds.length > 0
+          ? { matchedBreakGlassLeaseIds: ranked.matchedBreakGlassLeaseIds }
+          : {}),
+        traceId: trace.traceId,
+      }),
+    };
+
+    const result = await this.pipeline.execute(
+      request,
+      frozenCtx,
+      {
+        factNormalizer,
+        ruleEvaluator,
+        filterStrategy,
+        rankStrategy,
+        explainBuilder,
+      },
+      request.userId,
+    );
+
+    const explanation = result.explain;
+
+    // Log explicit DENY and ALL Sensitive field denials to WORM audit log
+    const shouldAuditDenial =
+      !explanation.allowed &&
+      (explanation.decisionCode === 'DENIED_EXPLICIT_RULE' ||
+        request.fieldSensitivity === 'Sensitive');
+
+    if (shouldAuditDenial) {
       await this.authRbacRepo.savePermissionDenial({
         tenantId: request.tenantId,
         userId: request.userId,
         permissionTarget: request.permissionTarget,
         scopeTier: request.requestedScope,
-        reason: 'DENIED_EXPLICIT_RULE',
-        matchedGrantIds: denyGrants.map((g) => g.grantId),
+        reason: explanation.decisionCode,
+        matchedGrantIds:
+          explanation.matchedDenyGrantIds.length > 0
+            ? explanation.matchedDenyGrantIds
+            : explanation.matchedAllowGrantIds,
         occurredAt: new Date(),
       });
-
-      return {
-        allowed: false,
-        effectiveScope: null,
-        roleVersion,
-        decisionCode: 'DENIED_EXPLICIT_RULE',
-        matchedAllowGrantIds: allowGrants.map((g) => g.grantId),
-        matchedDenyGrantIds: denyGrants.map((g) => g.grantId),
-        evaluatedRoles,
-      };
     }
 
-    if (allowGrants.length === 0) {
-      return {
-        allowed: false,
-        effectiveScope: null,
-        roleVersion,
-        decisionCode: 'DENIED_NO_MATCHING_GRANT',
-        matchedAllowGrantIds: [],
-        matchedDenyGrantIds: [],
-        evaluatedRoles,
-      };
-    }
-
-    // Wildcards (*) MUST never grant access to Sensitive fields (ADM-15)
-    if (request.fieldSensitivity === 'Sensitive') {
-      const hasExactNonWildcardGrant = allowGrants.some(
-        (g) => !g.permissionTarget.includes('*'),
-      );
-      if (!hasExactNonWildcardGrant) {
-        return {
-          allowed: false,
-          effectiveScope: null,
-          roleVersion,
-          decisionCode: 'DENIED_SENSITIVE_WILDCARD',
-          matchedAllowGrantIds: allowGrants.map((g) => g.grantId),
-          matchedDenyGrantIds: [],
-          evaluatedRoles,
-        };
-      }
-    }
-
-    const bestScope = this.pickHighestScope(allowGrants);
-    if (SCOPE_ORDER[bestScope] < SCOPE_ORDER[request.requestedScope]) {
-      return {
-        allowed: false,
-        effectiveScope: bestScope,
-        roleVersion,
-        decisionCode: 'DENIED_SCOPE_INSUFFICIENT',
-        matchedAllowGrantIds: allowGrants.map((g) => g.grantId),
-        matchedDenyGrantIds: [],
-        evaluatedRoles,
-      };
-    }
-
-    return {
-      allowed: true,
-      effectiveScope: bestScope,
-      roleVersion,
-      decisionCode: 'ALLOWED',
-      matchedAllowGrantIds: allowGrants.map((g) => g.grantId),
-      matchedDenyGrantIds: [],
-      evaluatedRoles,
-    };
+    return explanation;
   }
 
   async bumpTenantRoleVersion(tenantId: string): Promise<number> {
@@ -264,7 +655,7 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
     if (client) {
       await client
         .set(
-          `rbac:role_ver:${tenantId}`,
+          roleVerRedisKey(tenantId),
           String(nextVersion),
           'EX',
           ROLE_VER_CACHE_TTL_SECONDS,
@@ -272,33 +663,5 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
         .catch(() => {});
     }
     return nextVersion;
-  }
-
-  private matchesPermissionPattern(pattern: string, target: string): boolean {
-    if (
-      pattern === '*' ||
-      pattern === '*:*' ||
-      pattern === '*:*:*' ||
-      pattern === target
-    ) {
-      return true;
-    }
-
-    if (pattern.endsWith(':*')) {
-      const prefix = pattern.slice(0, -1);
-      return target.startsWith(prefix);
-    }
-
-    return false;
-  }
-
-  private pickHighestScope(grants: RoleGrantRecord[]): ScopeTierType {
-    let highest: ScopeTierType = 'SELF';
-    for (const grant of grants) {
-      if (SCOPE_ORDER[grant.scopeTier] > SCOPE_ORDER[highest]) {
-        highest = grant.scopeTier;
-      }
-    }
-    return highest;
   }
 }

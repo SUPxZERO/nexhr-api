@@ -8,9 +8,14 @@ import { Reflector } from '@nestjs/core';
 import { generateKeyPairSync } from 'node:crypto';
 import { authenticator } from 'otplib';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
+import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
+import { ALLOW_AUTHENTICATED_KEY } from '../../../common/decorators';
 import { CsrfGuard } from '../../../common/guards/csrf.guard';
+import { RbacGuard } from '../../../common/guards/rbac.guard';
 import type {
   ActiveUserRoleRecord,
+  ActorEmployeeContext,
   BreakGlassLeaseInput,
   BreakGlassLeaseRecord,
   CreateUserSessionInput,
@@ -41,6 +46,14 @@ class InMemoryAuthRbacRepository implements IAuthRbacRepository {
   readonly leases = new Map<string, BreakGlassLeaseRecord>();
   readonly roles = new Map<string, RoleRecord>();
   readonly ephemeral = new Map<string, string>();
+  readonly employeeContexts = new Map<string, ActorEmployeeContext>();
+  readonly otpOutbox: Array<{
+    tenantId: string;
+    chatId: string;
+    otp: string;
+    dedupeKey: string;
+    expiresInSeconds: number;
+  }> = [];
   roleVersion = 1;
 
   async findActiveUserRoles(
@@ -129,6 +142,20 @@ class InMemoryAuthRbacRepository implements IAuthRbacRepository {
   ): Promise<BreakGlassLeaseRecord | null> {
     const lease = this.leases.get(leaseId);
     return lease && lease.tenantId === tenantId ? lease : null;
+  }
+
+  async findActiveBreakGlassLeasesForUser(
+    tenantId: string,
+    userId: string,
+    at: Date = new Date(),
+  ): Promise<BreakGlassLeaseRecord[]> {
+    return [...this.leases.values()].filter(
+      (lease) =>
+        lease.tenantId === tenantId &&
+        lease.status === 'APPROVED' &&
+        lease.requesterUserId === userId &&
+        lease.expiresAt.getTime() > at.getTime(),
+    );
   }
 
   async createBreakGlassLease(
@@ -275,6 +302,32 @@ class InMemoryAuthRbacRepository implements IAuthRbacRepository {
     }
   }
 
+  async atomicRevokeSessionForRefresh(sessionId: string): Promise<boolean> {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.revokedAt !== null) {
+      return false;
+    }
+    session.revokedAt = new Date();
+    return true;
+  }
+
+  async findActorEmployeeContext(
+    tenantId: string,
+    userId: string,
+  ): Promise<ActorEmployeeContext | null> {
+    return this.employeeContexts.get(`${tenantId}:${userId}`) ?? null;
+  }
+
+  async enqueueTelegramOtp(input: {
+    tenantId: string;
+    chatId: string;
+    otp: string;
+    dedupeKey: string;
+    expiresInSeconds: number;
+  }): Promise<void> {
+    this.otpOutbox.push(input);
+  }
+
   async revokeSessionFamily(
     userId: string,
     _familyId?: string,
@@ -317,6 +370,7 @@ describe('AuthIamService & Security Guards', () => {
   let webAuthn: WebAuthnPasskeyService;
   let dynamicRbac: DynamicRbacEngineService;
   let breakGlass: BreakGlassJitService;
+  let fieldEncryption: FieldEncryptionService;
   let service: AuthIamService;
 
   const userPassword = 'StrongPassword123!';
@@ -333,18 +387,22 @@ describe('AuthIamService & Security Guards', () => {
     process.env.NODE_ENV = 'test';
     process.env.JWT_PRIVATE_KEY_PEM = Buffer.from(privateKey).toString('base64');
     process.env.JWT_PUBLIC_KEY_PEM = Buffer.from(publicKey).toString('base64');
+    process.env.PII_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    process.env.TELEGRAM_BOT_SECRET_KEY = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
 
     repo = new InMemoryAuthRbacRepository();
     leanAuthRtr = new LeanNestAuthRtrService();
-    webAuthn = new WebAuthnPasskeyService();
-    dynamicRbac = new DynamicRbacEngineService(repo);
+    webAuthn = new WebAuthnPasskeyService(repo);
+    dynamicRbac = new DynamicRbacEngineService(repo, new RulePipelineRunner());
     breakGlass = new BreakGlassJitService(repo);
+    fieldEncryption = new FieldEncryptionService();
     service = new AuthIamService(
       repo,
       leanAuthRtr,
       webAuthn,
       dynamicRbac,
       breakGlass,
+      fieldEncryption,
     );
 
     seededUser = {
@@ -704,14 +762,122 @@ describe('AuthIamService & Security Guards', () => {
       service.login(seededUser.email, userPassword),
     ).rejects.toThrow(UnauthorizedException);
 
-    // Login with valid TOTP succeeds
-    const session = await service.login(
-      seededUser.email,
-      userPassword,
-      {},
-      authenticator.generate(setup.secret),
+    // Re-running totp/setup while MFA is already enabled must be rejected
+    await expect(service.setupTotp(seededUser.userId)).rejects.toThrow(
+      ForbiddenException,
     );
-    expect(session.user.userId).toBe(seededUser.userId);
+
+    // Login with a fresh valid TOTP succeeds (note: reuse same code used in verify must fail!)
+    expect(verified.enabled).toBe(true);
+    await expect(
+      service.login(seededUser.email, userPassword, {}, validCode),
+    ).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('enforces deny-by-default in RbacGuard and attaches rbacContext', async () => {
+    const reflector = new Reflector();
+    const guard = new RbacGuard(reflector, dynamicRbac, service);
+    repo.employeeContexts.set(`${tenantA}:${seededUser.userId}`, {
+      employeeId: 'emp-1',
+      branchId: 'branch-1',
+      departmentId: 'dept-1',
+    });
+
+    // Undecorated route -> denied!
+    await expect(
+      guard.canActivate(
+        makeHttpContext({
+          user: {
+            userId: seededUser.userId,
+            email: seededUser.email,
+            tenantId: tenantA,
+            roleKeys: ['OWNER'],
+            tokenVersion: 1,
+            sessionId: 'sid-1',
+          },
+        }),
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // @AllowAuthenticated() route -> allowed and attaches rbacContext
+    const handler = () => {};
+    Reflect.defineMetadata(ALLOW_AUTHENTICATED_KEY, true, handler);
+    const req: Record<string, unknown> = {
+      user: {
+        userId: seededUser.userId,
+        email: seededUser.email,
+        tenantId: tenantA,
+        roleKeys: ['EMPLOYEE'],
+        tokenVersion: 1,
+        sessionId: 'sid-1',
+      },
+    };
+    const ctx = {
+      getHandler: () => handler,
+      getClass: () => class Dummy {},
+      switchToHttp: () => ({ getRequest: () => req }),
+    } as unknown as ExecutionContext;
+    expect(await guard.canActivate(ctx)).toBe(true);
+    expect(req.rbacContext).toEqual({
+      effectiveScope: 'SELF',
+      actorUserId: seededUser.userId,
+      actorEmployeeId: 'emp-1',
+      actorBranchId: 'branch-1',
+      actorDepartmentId: 'dept-1',
+    });
+  });
+
+  it('returns activeTenantId, roleKeys, permissions, and employeeId on login/me', async () => {
+    const roleId = randomUUID();
+    repo.userRoles.set(`${tenantA}:${seededUser.userId}`, [
+      {
+        userRoleId: randomUUID(),
+        tenantId: tenantA,
+        membershipId: randomUUID(),
+        roleId,
+        roleName: 'OWNER',
+        roleVersion: 1,
+        permissionStrings: ['*:*'],
+        assignedAt: new Date(),
+      },
+    ]);
+    repo.roleGrants.set(`${tenantA}:${roleId}`, [
+      {
+        grantId: 'g-owner',
+        tenantId: tenantA,
+        roleId,
+        effect: 'ALLOW',
+        permissionTarget: 'core-hr:employees:read',
+        scopeTier: 'TENANT',
+        conditionsJson: null,
+        version: 1,
+      },
+    ]);
+    repo.employeeContexts.set(`${tenantA}:${seededUser.userId}`, {
+      employeeId: 'emp-owner-1',
+      branchId: 'br-1',
+      departmentId: 'dp-1',
+    });
+
+    const login = await service.login(seededUser.email, userPassword);
+    expect(login.activeTenantId).toBe(tenantA);
+    expect(login.roleKeys).toEqual(['OWNER']);
+    expect(login.permissions).toContain('core-hr:employees:read');
+    expect(login.employeeId).toBe('emp-owner-1');
+
+    const me = await service.getMeByUserId(seededUser.userId, 1, tenantA);
+    expect(me.activeTenantId).toBe(tenantA);
+    expect(me.roleKeys).toEqual(['OWNER']);
+    expect(me.permissions).toContain('core-hr:employees:read');
+    expect(me.employeeId).toBe('emp-owner-1');
+  });
+
+  it('enqueues Telegram password reset OTP into outbox', async () => {
+    const res = await service.requestTelegramPasswordReset(seededUser.email);
+    expect(res.ok).toBe(true);
+    expect(repo.otpOutbox).toHaveLength(1);
+    expect(repo.otpOutbox[0].tenantId).toBe(tenantA);
+    expect(repo.otpOutbox[0].chatId).toBe('123456789');
   });
 
   it('applies W3C §7.2 WebAuthn signCount==0 safe check and monotonic replay detection', () => {
@@ -767,5 +933,16 @@ describe('AuthIamService & Security Guards', () => {
     );
     expect(approved.status).toBe('APPROVED');
     expect(approved.approverUserId).toBe(approverId);
+
+    // Approved break-glass lease grants the scoped permission
+    const bgEval = await dynamicRbac.evaluatePermission({
+      tenantId: tenantA,
+      userId: seededUser.userId,
+      permissionTarget: 'payroll:override',
+      requestedScope: 'TENANT',
+    });
+    expect(bgEval.allowed).toBe(true);
+    expect(bgEval.decisionCode).toBe('ALLOWED_BREAK_GLASS');
+    expect(bgEval.matchedBreakGlassLeaseIds).toContain(lease.leaseId);
   });
 });

@@ -333,6 +333,13 @@ export interface WormAuditEntryRecord {
   createdAt: Date;
 }
 
+export interface WormChainDbVerificationRow {
+  isValid: boolean;
+  totalRows: number;
+  brokenAuditId: string | null;
+  reason: string;
+}
+
 export interface ListWormAuditLogsQuery {
   tenantId: string;
   entityType?: string;
@@ -449,6 +456,10 @@ export interface IDynamicConfigRepository {
   listAllWormAuditLogsForVerify(
     tenantId: string,
   ): Promise<WormAuditEntryRecord[]>;
+
+  verifyWormAuditChainDb(
+    tenantId: string,
+  ): Promise<WormChainDbVerificationRow>;
 
   appendWormAuditEntry(
     input: AppendWormAuditEntryInput,

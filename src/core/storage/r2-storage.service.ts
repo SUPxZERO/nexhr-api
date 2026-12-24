@@ -109,7 +109,17 @@ export class R2StorageService implements OnModuleDestroy {
     const endpoint = process.env.R2_ENDPOINT?.trim();
     const accessKeyId = process.env.R2_ACCESS_KEY_ID?.trim();
     const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY?.trim();
-    this.bucket = process.env.R2_BUCKET?.trim() || 'nexhr-storage';
+    const configuredBucket =
+      process.env.R2_BUCKET_NAME?.trim() || process.env.R2_BUCKET?.trim();
+    const isProd = process.env.NODE_ENV === 'production';
+
+    if (isProd && (!endpoint || !accessKeyId || !secretAccessKey || !configuredBucket)) {
+      throw new Error(
+        'FATAL R2 CONFIG: In NODE_ENV=production, R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, and R2_BUCKET_NAME (or R2_BUCKET) are strictly required.',
+      );
+    }
+
+    this.bucket = configuredBucket || 'nexhr-storage';
     this.localRootDir = path.resolve(
       process.env.LOCAL_R2_DIR?.trim() || path.join(process.cwd(), '.local-r2'),
     );

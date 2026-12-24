@@ -15,6 +15,9 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 interface CsrfRequestLike {
   method?: string;
+  originalUrl?: string;
+  url?: string;
+  path?: string;
   cookies?: Record<string, string | undefined>;
   headers?: Record<string, string | string[] | undefined>;
 }
@@ -27,17 +30,32 @@ export class CsrfGuard implements CanActivate {
   ) {}
 
   canActivate(context: ExecutionContext): boolean {
+    const request = context.switchToHttp().getRequest<CsrfRequestLike>();
+    const method = (request.method ?? 'GET').toUpperCase();
+    const requestPath = (
+      request.path ??
+      request.originalUrl ??
+      request.url ??
+      ''
+    ).split('?')[0];
+    const isRefreshRoute = requestPath.endsWith('/auth/refresh');
+
     const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
       context.getHandler(),
       context.getClass(),
     ]);
-    if (isPublic) {
+
+    if (isPublic && !isRefreshRoute) {
       return true;
     }
 
-    const request = context.switchToHttp().getRequest<CsrfRequestLike>();
-    const method = (request.method ?? 'GET').toUpperCase();
     if (SAFE_METHODS.has(method)) {
+      return true;
+    }
+
+    // Always enforce Origin check on /auth/refresh (even though it is @Public())
+    if (isRefreshRoute) {
+      this.assertOriginAllowed(request, true);
       return true;
     }
 
@@ -58,17 +76,7 @@ export class CsrfGuard implements CanActivate {
       return true;
     }
 
-    const origin = this.getHeader(request, 'origin');
-    const allowedOrigins = this.getAllowedOrigins();
-    if (origin && allowedOrigins.length > 0) {
-      const originValid = this.leanAuthRtr.validateCsrfOrigin({
-        origin,
-        allowedOrigins,
-      });
-      if (!originValid) {
-        throw new ForbiddenException('CSRF origin check failed.');
-      }
-    }
+    this.assertOriginAllowed(request, process.env.NODE_ENV === 'production');
 
     const csrfCookie = request.cookies?.[CSRF_COOKIE_NAME];
     const csrfHeader = this.getHeader(request, 'x-csrf-token');
@@ -84,6 +92,41 @@ export class CsrfGuard implements CanActivate {
     return true;
   }
 
+  private assertOriginAllowed(
+    request: CsrfRequestLike,
+    requireOriginHeader: boolean,
+  ): void {
+    const allowedOrigins = this.getAllowedOrigins();
+    const isProduction = process.env.NODE_ENV === 'production';
+
+    if (isProduction && allowedOrigins.length === 0) {
+      throw new ForbiddenException(
+        'CSRF origin validation failed: no allowed origins configured in production.',
+      );
+    }
+
+    const origin = this.getHeader(request, 'origin');
+    const referer = this.getHeader(request, 'referer');
+
+    if (!origin && !referer) {
+      if (requireOriginHeader && isProduction) {
+        throw new ForbiddenException('Origin header is required.');
+      }
+      return;
+    }
+
+    if (allowedOrigins.length > 0) {
+      const originValid = this.leanAuthRtr.validateCsrfOrigin({
+        origin,
+        referer,
+        allowedOrigins,
+      });
+      if (!originValid) {
+        throw new ForbiddenException('CSRF origin check failed.');
+      }
+    }
+  }
+
   private getHeader(req: CsrfRequestLike, name: string): string | undefined {
     const val = req.headers?.[name];
     return typeof val === 'string' ? val : undefined;
@@ -91,6 +134,7 @@ export class CsrfGuard implements CanActivate {
 
   private getAllowedOrigins(): string[] {
     const raw =
+      process.env.CORS_ORIGIN ??
       process.env.ALLOWED_ORIGINS ??
       process.env.WEB_ORIGIN ??
       process.env.APP_ORIGIN ??

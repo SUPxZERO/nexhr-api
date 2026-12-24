@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { Queue } from 'bullmq';
-import { AppModule } from './app.module';
+import { DeviceGatewayModule } from './device-gateway/device-gateway.module';
 import { TenantPrismaService } from './core/prisma/tenant-prisma.service';
 import { parseRedisConnectionOptions } from './worker/worker-queues';
 import {
@@ -23,7 +23,7 @@ export {
 
 export async function bootstrapDeviceGateway(): Promise<DeviceGatewayHandle> {
   const cfg = loadGatewayConfig();
-  const app = await NestFactory.createApplicationContext(AppModule, {
+  const app = await NestFactory.createApplicationContext(DeviceGatewayModule, {
     logger: ['error', 'warn', 'log'],
   });
   app.enableShutdownHooks();
