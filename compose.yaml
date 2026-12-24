@@ -1,0 +1,4 @@
+# Local development convenience entrypoint so `docker compose up -d` and `docker compose down` work without `-f`.
+# Delegates to docker-compose.dev.yml (local dev only — production uses Railway Managed PostgreSQL 16 + Redis + R2).
+include:
+  - docker-compose.dev.yml

@@ -37,7 +37,8 @@ UI (nexhr-web)
 
 ```bash
 # 1. Start local PostgreSQL 16 (PostGIS + pgvector) and Redis
-docker compose -f docker-compose.dev.yml up -d
+docker compose up -d
+# (or: pnpm db:up — stop later with: docker compose down / pnpm db:down)
 
 # 2. Copy environment template and adjust values if needed
 cp .env.example .env
@@ -45,19 +46,21 @@ cp .env.example .env
 # 3. Install dependencies
 pnpm install
 
-# 4. Generate Prisma client, apply migrations, and seed dev data
-pnpm prisma:generate
-pnpm prisma migrate deploy
-pnpm prisma db seed
+# 4. First time only: generate Prisma client, apply migrations, and seed dev data
+pnpm db:setup
 
 # 5. Start the API in watch mode
-pnpm start:dev
+pnpm dev
 ```
 
 ## Available Scripts
 
 | Script | Description |
 | --- | --- |
+| `pnpm dev` | Run the API server in development watch mode (alias for `pnpm start:dev`) |
+| `pnpm db:up` | Start local PostgreSQL 16 and Redis containers (`docker compose up -d`) |
+| `pnpm db:down` | Stop local PostgreSQL 16 and Redis containers (`docker compose down`) |
+| `pnpm db:setup` | Generate Prisma client, apply migrations, and seed dev data |
 | `pnpm start:dev` | Run the API server in development watch mode |
 | `pnpm start:prod` | Run the compiled API server (`dist/main.js`) |
 | `pnpm start:worker` | Run the BullMQ background worker (`dist/worker.main.js`) |
