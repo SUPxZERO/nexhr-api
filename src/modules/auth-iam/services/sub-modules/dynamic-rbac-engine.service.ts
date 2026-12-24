@@ -1,5 +1,12 @@
-import { Inject, Injectable, OnModuleDestroy, Optional } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Inject,
+  Injectable,
+  OnModuleDestroy,
+  Optional,
+} from '@nestjs/common';
 import Redis from 'ioredis';
+import { ROLE_DEFAULT_GRANTS } from '../../../../common/constants/permissions.catalog';
 import type {
   ExplainBuilder,
   FactNormalizer,
@@ -15,6 +22,7 @@ import {
   type BreakGlassLeaseRecord,
   type FieldSensitivityTier,
   type IAuthRbacRepository,
+  type RoleGrantInput,
   type RoleGrantRecord,
   type ScopeTierType,
 } from '../../data-access/interfaces/auth-rbac.repository.interface';
@@ -74,12 +82,21 @@ interface RbacRankedDecision {
   matchedBreakGlassLeaseIds: string[];
 }
 
-const SCOPE_ORDER: Record<ScopeTierType, number> = {
+export const SCOPE_ORDER: Readonly<Record<ScopeTierType, number>> = {
   SELF: 1,
   GROUP: 2,
   BRANCH: 3,
   TENANT: 4,
 };
+
+/**
+ * Canonical Sensitive permission targets requiring explicit non-wildcard grants (ADM-15).
+ */
+const SENSITIVE_PERMISSION_TARGETS: ReadonlySet<string> = new Set(
+  ROLE_DEFAULT_GRANTS.OWNER.filter(
+    (g) => g.effect === 'ALLOW' && !g.permissionTarget.includes('*'),
+  ).map((g) => g.permissionTarget),
+);
 
 const ROLE_VER_CACHE_TTL_SECONDS = 300;
 
@@ -87,7 +104,10 @@ export function roleVerRedisKey(tenantId: string): string {
   return `rbac:tenant:${tenantId}:role_ver`;
 }
 
-function matchesPermissionPattern(pattern: string, target: string): boolean {
+export function matchesPermissionPattern(
+  pattern: string,
+  target: string,
+): boolean {
   if (
     pattern === '*' ||
     pattern === '*:*' ||
@@ -103,6 +123,38 @@ function matchesPermissionPattern(pattern: string, target: string): boolean {
   }
 
   return false;
+}
+
+function isGlobalWildcardTarget(target: string): boolean {
+  return target === '*' || target === '*:*' || target === '*:*:*';
+}
+
+function hasNonEmptyConditions(
+  conditions: Record<string, unknown> | null | undefined,
+): boolean {
+  return Boolean(conditions && Object.keys(conditions).length > 0);
+}
+
+function stableStringifyRecord(
+  value: Record<string, unknown> | null | undefined,
+): string {
+  if (!value || Object.keys(value).length === 0) {
+    return '{}';
+  }
+  const sortValue = (v: unknown): unknown => {
+    if (Array.isArray(v)) {
+      return v.map(sortValue);
+    }
+    if (v !== null && typeof v === 'object') {
+      const sorted: Record<string, unknown> = {};
+      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+        sorted[k] = sortValue((v as Record<string, unknown>)[k]);
+      }
+      return sorted;
+    }
+    return v;
+  };
+  return JSON.stringify(sortValue(value));
 }
 
 function pickHighestScope(scopes: ScopeTierType[]): ScopeTierType {
@@ -153,15 +205,23 @@ export function evaluateConditionsJson(
         if (!Array.isArray(ops.in) || !ops.in.includes(actual)) return false;
       }
       if ('notIn' in ops) {
-        if (!Array.isArray(ops.notIn) || ops.notIn.includes(actual)) return false;
+        if (Array.isArray(ops.notIn) && ops.notIn.includes(actual)) return false;
       }
       if ('gte' in ops) {
-        if (typeof actual !== 'number' || typeof ops.gte !== 'number' || actual < ops.gte) {
+        if (
+          typeof actual !== 'number' ||
+          typeof ops.gte !== 'number' ||
+          actual < ops.gte
+        ) {
           return false;
         }
       }
       if ('lte' in ops) {
-        if (typeof actual !== 'number' || typeof ops.lte !== 'number' || actual > ops.lte) {
+        if (
+          typeof actual !== 'number' ||
+          typeof ops.lte !== 'number' ||
+          actual > ops.lte
+        ) {
           return false;
         }
       }
@@ -199,7 +259,8 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
     @Optional()
     rulePipeline?: RulePipelineRunner,
   ) {
-    this.pipeline = (rulePipeline ?? new RulePipelineRunner()) as RulePipelineRunner<
+    this.pipeline = (rulePipeline ??
+      new RulePipelineRunner()) as RulePipelineRunner<
       PermissionEvaluationRequest,
       RbacPipelineFacts,
       RbacRuleCandidate,
@@ -317,6 +378,118 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
     return { activeRoles, grants };
   }
 
+  /**
+   * PRM-13 Privilege-Escalation Prevention:
+   * Non-`OWNER` callers cannot grant `*:*` or any permission/scope/condition broader
+   * than their own effective permanent role grants, nor escalate past any caller `DENY`.
+   */
+  async assertCallerCanAssignGrants(
+    tenantId: string,
+    actorUserId: string,
+    requestedGrants: RoleGrantInput[],
+  ): Promise<void> {
+    const callerRoles = await this.authRbacRepo.findActiveUserRoles(
+      tenantId,
+      actorUserId,
+    );
+    const isCallerOwner = callerRoles.some(
+      (r) => r.roleName.trim().toUpperCase() === 'OWNER',
+    );
+    if (isCallerOwner) {
+      return;
+    }
+
+    const callerGrants = await this.authRbacRepo.findRoleGrants(
+      tenantId,
+      callerRoles.map((r) => r.roleId),
+    );
+    const callerAllows = callerGrants.filter((g) => g.effect === 'ALLOW');
+    const callerDenies = callerGrants.filter((g) => g.effect === 'DENY');
+
+    for (const reqGrant of requestedGrants) {
+      const target = reqGrant.permissionTarget.trim();
+
+      if (isGlobalWildcardTarget(target)) {
+        throw new ForbiddenException(
+          `PRM-13 violation: non-OWNER callers cannot grant global wildcard '${target}'.`,
+        );
+      }
+
+      if (reqGrant.effect === 'ALLOW') {
+        // 1. Caller must not be explicitly denied this target (or allow a wildcard spanning a caller DENY without carrying that DENY)
+        for (const deny of callerDenies) {
+          if (matchesPermissionPattern(deny.permissionTarget, target)) {
+            throw new ForbiddenException(
+              `PRM-13 violation: caller is explicitly denied '${target}' and cannot grant it.`,
+            );
+          }
+          if (matchesPermissionPattern(target, deny.permissionTarget)) {
+            const preservesDeny = requestedGrants.some(
+              (candidate) =>
+                candidate.effect === 'DENY' &&
+                !hasNonEmptyConditions(candidate.conditionsJson) &&
+                matchesPermissionPattern(
+                  candidate.permissionTarget.trim(),
+                  deny.permissionTarget,
+                ),
+            );
+            if (!preservesDeny) {
+              throw new ForbiddenException(
+                `PRM-13 violation: wildcard '${target}' would escalate past caller DENY '${deny.permissionTarget}'.`,
+              );
+            }
+          }
+        }
+
+        // 2. Caller must hold at least one covering ALLOW grant with >= scopeTier and compatible conditions/sensitivity
+        const requiresExplicitSensitiveGrant =
+          !target.includes('*') && SENSITIVE_PERMISSION_TARGETS.has(target);
+
+        const covered = callerAllows.some((allow) => {
+          if (!matchesPermissionPattern(allow.permissionTarget, target)) {
+            return false;
+          }
+          if (
+            requiresExplicitSensitiveGrant &&
+            allow.permissionTarget.includes('*')
+          ) {
+            return false;
+          }
+          if (SCOPE_ORDER[allow.scopeTier] < SCOPE_ORDER[reqGrant.scopeTier]) {
+            return false;
+          }
+          if (hasNonEmptyConditions(allow.conditionsJson)) {
+            return (
+              stableStringifyRecord(allow.conditionsJson) ===
+              stableStringifyRecord(reqGrant.conditionsJson)
+            );
+          }
+          return true;
+        });
+
+        if (!covered) {
+          throw new ForbiddenException(
+            `PRM-13 violation: caller cannot grant '${target}' at scope '${reqGrant.scopeTier}' beyond caller's own permissions.`,
+          );
+        }
+      } else {
+        // DENY grant: caller must at least hold coverage in that domain/target
+        const hasDomainAuthority =
+          callerAllows.some((allow) =>
+            matchesPermissionPattern(allow.permissionTarget, target),
+          ) ||
+          callerDenies.some((deny) =>
+            matchesPermissionPattern(deny.permissionTarget, target),
+          );
+        if (!hasDomainAuthority) {
+          throw new ForbiddenException(
+            `PRM-13 violation: caller lacks authority over '${target}'.`,
+          );
+        }
+      }
+    }
+  }
+
   async getEffectivePermissions(
     tenantId: string,
     userId: string,
@@ -339,11 +512,11 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
       }
     }
 
-    // Include active break-glass scopes
+    // Include active non-wildcard break-glass scopes
     const activeLeases = await this.getActiveBreakGlassLeases(tenantId, userId);
     for (const lease of activeLeases) {
       for (const scope of lease.grantedScopes) {
-        if (!denied.has(scope)) {
+        if (!scope.includes('*') && !denied.has(scope)) {
           allowed.add(scope);
         }
       }
@@ -447,6 +620,9 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
         }
 
         for (const lease of facts.breakGlassLeases) {
+          if (lease.status !== 'APPROVED') {
+            continue;
+          }
           for (const scopePattern of lease.grantedScopes) {
             if (
               matchesPermissionPattern(
@@ -508,15 +684,40 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
         }
 
         // Step 2: Check active Break-Glass JIT lease (dual-custody approved, unexpired)
+        // Enforces Step 4 (ADM-15): wildcards (*) NEVER grant access to Sensitive fields even via Break-Glass!
         if (breakGlassAllows.length > 0) {
-          return {
-            allowed: true,
-            effectiveScope: 'TENANT',
-            decisionCode: 'ALLOWED_BREAK_GLASS',
-            matchedAllowGrantIds,
-            matchedDenyGrantIds: [],
-            matchedBreakGlassLeaseIds,
-          };
+          const eligibleBreakGlass =
+            request.fieldSensitivity === 'Sensitive'
+              ? breakGlassAllows.filter(
+                  (b) => !b.permissionTarget.includes('*'),
+                )
+              : breakGlassAllows;
+
+          if (eligibleBreakGlass.length > 0) {
+            return {
+              allowed: true,
+              effectiveScope: 'TENANT',
+              decisionCode: 'ALLOWED_BREAK_GLASS',
+              matchedAllowGrantIds,
+              matchedDenyGrantIds: [],
+              matchedBreakGlassLeaseIds: Array.from(
+                new Set(eligibleBreakGlass.map((i) => i.id)),
+              ),
+            };
+          }
+
+          // Only wildcard break-glass matched a Sensitive field; fall through to check explicit non-wildcard role grants,
+          // and if none exist, return DENIED_SENSITIVE_WILDCARD.
+          if (grantAllows.length === 0) {
+            return {
+              allowed: false,
+              effectiveScope: null,
+              decisionCode: 'DENIED_SENSITIVE_WILDCARD',
+              matchedAllowGrantIds,
+              matchedDenyGrantIds: [],
+              matchedBreakGlassLeaseIds,
+            };
+          }
         }
 
         // Step 3: No matching ALLOW grant
@@ -544,14 +745,16 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
               decisionCode: 'DENIED_SENSITIVE_WILDCARD',
               matchedAllowGrantIds,
               matchedDenyGrantIds: [],
-              matchedBreakGlassLeaseIds: [],
+              matchedBreakGlassLeaseIds,
             };
           }
           eligibleAllows = nonWildcardAllows;
         }
 
         // Step 5: Evaluate ABAC conditionsJson on eligible ALLOW grants
-        const conditionedAllows = eligibleAllows.filter((g) => g.conditionPassed);
+        const conditionedAllows = eligibleAllows.filter(
+          (g) => g.conditionPassed,
+        );
         if (conditionedAllows.length === 0) {
           return {
             allowed: false,

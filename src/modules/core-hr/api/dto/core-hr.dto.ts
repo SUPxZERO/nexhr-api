@@ -1,31 +1,81 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { z } from 'zod';
-import type {
-  ContractTypeValue,
-  DepartureReasonValue,
-  OpeningLeaveBalanceEntry,
-  OpeningWageHistoryEntry,
-  PayBasisValue,
+import {
+  CONTRACT_STATUSES,
+  CONTRACT_TYPES,
+  DEPARTURE_REASONS,
+  EMPLOYEE_STATUSES,
+  PAY_BASES,
+  RESIDENCY_STATUSES,
+  type ContractStatusValue,
+  type ContractTypeValue,
+  type DepartureReasonValue,
+  type EmployeeStatusValue,
+  type PayBasisValue,
+  type ResidencyStatusValue,
 } from '../../data-access/interfaces/core-hr.repository.interface';
 
-export const CONTRACT_TYPES = ['UDC', 'FDC'] as const;
-export const PAY_BASES = [
-  'MONTHLY_FIXED',
-  'DAILY_RATE',
-  'HOURLY_RATE',
-  'PIECE_UNIT_RATE',
-  'COMMISSION_KPI',
-  'HYBRID',
-] as const;
-export const DEPARTURE_REASONS = [
-  'RESIGNATION',
-  'TERMINATION_CAUSE',
-  'TERMINATION_NO_CAUSE',
-  'FDC_EXPIRY',
-  'RETIREMENT',
-  'MUTUAL_AGREEMENT',
-  'PROBATION_FAIL',
-] as const;
+export {
+  CONTRACT_STATUSES,
+  CONTRACT_TYPES,
+  DEPARTURE_REASONS,
+  EMPLOYEE_STATUSES,
+  PAY_BASES,
+  RESIDENCY_STATUSES,
+};
+
+export const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+export const ISO_MONTH_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
+export const DEVICE_PIN_REGEX = /^[0-9]{1,9}$/;
+
+export function isValidIsoDateString(value: string): boolean {
+  if (!ISO_DATE_REGEX.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+export const isoDateSchema = z
+  .string()
+  .regex(ISO_DATE_REGEX, 'Expected ISO date in YYYY-MM-DD format')
+  .refine(isValidIsoDateString, 'Invalid calendar date in YYYY-MM-DD format');
+
+export const nullableIsoDateSchema = z
+  .union([isoDateSchema, z.literal(''), z.null()])
+  .optional()
+  .transform((val): string | null | undefined => (val === '' ? null : val));
+
+export const isoMonthOrDateSchema = z
+  .string()
+  .refine(
+    (val) => ISO_MONTH_REGEX.test(val) || isValidIsoDateString(val),
+    'Expected ISO period in YYYY-MM or YYYY-MM-DD format',
+  );
+
+export const nullableDevicePinSchema = z
+  .union([
+    z
+      .string()
+      .regex(DEVICE_PIN_REGEX, 'devicePin must be 1 to 9 numeric digits'),
+    z.literal(''),
+    z.null(),
+  ])
+  .optional()
+  .transform((val): string | null | undefined => (val === '' ? null : val));
+
+/**
+ * Canonical contract status schema (`RUNNING | SUPERSEDED | TERMINATED | EXPIRED | CANCELLED`).
+ * Maps legacy incoming `'ACTIVE'` -> `'RUNNING'` cleanly while rejecting bogus values.
+ */
+export const contractStatusInputSchema = z
+  .enum([...CONTRACT_STATUSES, 'ACTIVE'] as const)
+  .transform(
+    (val): ContractStatusValue => (val === 'ACTIVE' ? 'RUNNING' : val),
+  );
 
 // ---------------------------------------------------------------------------
 // Tenants
@@ -48,13 +98,21 @@ export class UpdateTenantDto {
   @ApiPropertyOptional({ example: 'សិប្បកម្ម ជេអិល' })
   khmerName?: string;
 
-  @ApiPropertyOptional({ type: String, example: 'K001-901234567', nullable: true })
+  @ApiPropertyOptional({
+    type: String,
+    example: 'K001-901234567',
+    nullable: true,
+  })
   taxId?: string | null;
 
   @ApiPropertyOptional({ example: 'USD' })
   defaultCurrency?: string;
 
-  @ApiPropertyOptional({ type: 'object', additionalProperties: true, nullable: true })
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
   retentionPolicyJson?: Record<string, unknown> | null;
 }
 
@@ -80,7 +138,11 @@ export class TenantResponseDto {
   @ApiProperty()
   defaultCurrency!: string;
 
-  @ApiPropertyOptional({ type: 'object', additionalProperties: true, nullable: true })
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
   retentionPolicyJson!: unknown | null;
 
   @ApiProperty({ type: Date })
@@ -349,6 +411,80 @@ export class DepartmentResponseDto {
 }
 
 // ---------------------------------------------------------------------------
+// Initial Contract & Contracts Schemas (shared by Employee atomic create)
+// ---------------------------------------------------------------------------
+
+export const initialContractSchema = z
+  .object({
+    contractType: z.enum(CONTRACT_TYPES),
+    payBasis: z.enum(PAY_BASES).default('MONTHLY_FIXED'),
+    baseSalary: z.union([z.string().min(1), z.number().nonnegative()]),
+    salaryCurrency: z.string().min(3).max(8).optional(),
+    validFrom: isoDateSchema,
+    validTo: nullableIsoDateSchema,
+    cumulativeFdcMonths: z.number().min(0).optional(),
+    priorCumulativeFdcMonths: z.number().min(0).optional(),
+    priorFdcStartDate: nullableIsoDateSchema,
+    priorFdcGrossWagesTotal: z.number().min(0).optional(),
+    probationMonths: z.number().int().min(0).max(3).optional(),
+    status: contractStatusInputSchema.optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.contractType === 'FDC' && !data.validTo) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['validTo'],
+        message:
+          'Fixed-Duration Contracts (FDC) require an explicit validTo date (YYYY-MM-DD).',
+      });
+    }
+  });
+
+export class InitialContractDto {
+  @ApiProperty({ enum: CONTRACT_TYPES })
+  contractType!: ContractTypeValue;
+
+  @ApiPropertyOptional({ enum: PAY_BASES, default: 'MONTHLY_FIXED' })
+  payBasis?: PayBasisValue;
+
+  @ApiProperty({
+    example: '450.00',
+    description: 'Encrypted server-side with AES-256-GCM',
+  })
+  baseSalary!: string;
+
+  @ApiPropertyOptional({ default: 'USD' })
+  salaryCurrency?: string;
+
+  @ApiProperty({ format: 'date', example: '2026-01-01' })
+  validFrom!: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'date',
+    example: '2026-12-31',
+    nullable: true,
+  })
+  validTo?: string | null;
+
+  @ApiPropertyOptional({ example: 0 })
+  priorCumulativeFdcMonths?: number;
+
+  @ApiPropertyOptional({ type: String, format: 'date', nullable: true })
+  priorFdcStartDate?: string | null;
+
+  @ApiPropertyOptional({ example: 0 })
+  priorFdcGrossWagesTotal?: number;
+
+  @ApiPropertyOptional({ default: 3, minimum: 0, maximum: 3 })
+  probationMonths?: number;
+
+  @ApiPropertyOptional({ enum: CONTRACT_STATUSES, default: 'RUNNING' })
+  status?: ContractStatusValue;
+}
+
+// ---------------------------------------------------------------------------
 // Employees
 // ---------------------------------------------------------------------------
 
@@ -356,7 +492,7 @@ export const listEmployeesQuerySchema = z
   .object({
     branchId: z.string().uuid().optional(),
     departmentId: z.string().uuid().optional(),
-    status: z.string().max(32).optional(),
+    status: z.enum(EMPLOYEE_STATUSES).optional(),
     search: z.string().max(120).optional(),
   })
   .strict();
@@ -368,8 +504,8 @@ export class ListEmployeesQueryDto {
   @ApiPropertyOptional({ format: 'uuid' })
   departmentId?: string;
 
-  @ApiPropertyOptional({ example: 'ACTIVE' })
-  status?: string;
+  @ApiPropertyOptional({ enum: EMPLOYEE_STATUSES, example: 'ACTIVE' })
+  status?: EmployeeStatusValue;
 
   @ApiPropertyOptional({ example: 'Sok' })
   search?: string;
@@ -391,14 +527,15 @@ export const createEmployeeSchema = z
     bankAccount: z.string().max(128).nullable().optional(),
     bankAccountEnc: z.string().max(1024).nullable().optional(),
     dependentsCount: z.number().int().min(0).max(20).optional(),
-    residencyStatus: z.string().max(32).optional(),
+    residencyStatus: z.enum(RESIDENCY_STATUSES).optional(),
     enableSalaryTax: z.boolean().optional(),
     enableSeniority: z.boolean().optional(),
     payGroupId: z.string().uuid().nullable().optional(),
-    devicePin: z.string().max(32).nullable().optional(),
-    hireDate: z.string().min(1),
-    status: z.string().max(32).optional(),
+    devicePin: nullableDevicePinSchema,
+    hireDate: isoDateSchema,
+    status: z.enum(EMPLOYEE_STATUSES).optional(),
     customFields: z.record(z.unknown()).nullable().optional(),
+    initialContract: initialContractSchema.nullable().optional(),
   })
   .strict();
 
@@ -417,12 +554,12 @@ export const updateEmployeeSchema = z
     bankAccount: z.string().max(128).nullable().optional(),
     bankAccountEnc: z.string().max(1024).nullable().optional(),
     dependentsCount: z.number().int().min(0).max(20).optional(),
-    residencyStatus: z.string().max(32).optional(),
+    residencyStatus: z.enum(RESIDENCY_STATUSES).optional(),
     enableSalaryTax: z.boolean().optional(),
     enableSeniority: z.boolean().optional(),
     payGroupId: z.string().uuid().nullable().optional(),
-    devicePin: z.string().max(32).nullable().optional(),
-    status: z.string().max(32).optional(),
+    devicePin: nullableDevicePinSchema,
+    status: z.enum(EMPLOYEE_STATUSES).optional(),
     customFields: z.record(z.unknown()).nullable().optional(),
   })
   .strict();
@@ -434,10 +571,10 @@ export class CreateEmployeeDto {
   @ApiProperty({ format: 'uuid' })
   departmentId!: string;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   managerId?: string | null;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   userId?: string | null;
 
   @ApiProperty({ example: 'EMP-0001' })
@@ -449,29 +586,49 @@ export class CreateEmployeeDto {
   @ApiProperty({ example: 'សុខ ដារ៉ា' })
   fullNameKh!: string;
 
-  @ApiPropertyOptional({ description: 'Plaintext national ID (encrypted server-side via AES-256-GCM)' })
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description:
+      'Plaintext national ID (encrypted server-side via AES-256-GCM with AAD)',
+  })
   nationalId?: string | null;
 
-  @ApiPropertyOptional({ description: 'Legacy alias for nationalId (encrypted server-side if plaintext)' })
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description:
+      'Legacy alias for nationalId (encrypted server-side if plaintext)',
+  })
   nationalIdEnc?: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   nssfId?: string | null;
 
-  @ApiPropertyOptional({ example: 'ABA' })
+  @ApiPropertyOptional({ type: String, example: 'ABA', nullable: true })
   bankCode?: string | null;
 
-  @ApiPropertyOptional({ description: 'Plaintext bank account number (encrypted server-side via AES-256-GCM)' })
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description:
+      'Plaintext bank account number (encrypted server-side via AES-256-GCM with AAD)',
+  })
   bankAccount?: string | null;
 
-  @ApiPropertyOptional({ description: 'Legacy alias for bankAccount (encrypted server-side if plaintext)' })
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description:
+      'Legacy alias for bankAccount (encrypted server-side if plaintext)',
+  })
   bankAccountEnc?: string | null;
 
-  @ApiPropertyOptional({ default: 0 })
+  @ApiPropertyOptional({ default: 0, minimum: 0, maximum: 20 })
   dependentsCount?: number;
 
-  @ApiPropertyOptional({ default: 'RESIDENT' })
-  residencyStatus?: string;
+  @ApiPropertyOptional({ enum: RESIDENCY_STATUSES, default: 'RESIDENT' })
+  residencyStatus?: ResidencyStatusValue;
 
   @ApiPropertyOptional({ default: true })
   enableSalaryTax?: boolean;
@@ -479,20 +636,36 @@ export class CreateEmployeeDto {
   @ApiPropertyOptional({ default: true })
   enableSeniority?: boolean;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   payGroupId?: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({
+    type: String,
+    pattern: '^[0-9]{1,9}$',
+    nullable: true,
+  })
   devicePin?: string | null;
 
-  @ApiProperty({ example: '2026-01-01' })
+  @ApiProperty({ format: 'date', example: '2026-01-01' })
   hireDate!: string;
 
-  @ApiPropertyOptional({ default: 'ACTIVE' })
-  status?: string;
+  @ApiPropertyOptional({ enum: EMPLOYEE_STATUSES, default: 'ACTIVE' })
+  status?: EmployeeStatusValue;
 
-  @ApiPropertyOptional({ type: 'object', additionalProperties: true, nullable: true })
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
   customFields?: Record<string, unknown> | null;
+
+  @ApiPropertyOptional({
+    type: () => InitialContractDto,
+    nullable: true,
+    description:
+      'Optional initial RUNNING contract created atomically in the same transaction',
+  })
+  initialContract?: InitialContractDto | null;
 }
 
 export class UpdateEmployeeDto {
@@ -502,10 +675,10 @@ export class UpdateEmployeeDto {
   @ApiPropertyOptional({ format: 'uuid' })
   departmentId?: string;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   managerId?: string | null;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   userId?: string | null;
 
   @ApiPropertyOptional()
@@ -514,29 +687,29 @@ export class UpdateEmployeeDto {
   @ApiPropertyOptional()
   fullNameKh?: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   nationalId?: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   nationalIdEnc?: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   nssfId?: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   bankCode?: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   bankAccount?: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   bankAccountEnc?: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ minimum: 0, maximum: 20 })
   dependentsCount?: number;
 
-  @ApiPropertyOptional()
-  residencyStatus?: string;
+  @ApiPropertyOptional({ enum: RESIDENCY_STATUSES })
+  residencyStatus?: ResidencyStatusValue;
 
   @ApiPropertyOptional()
   enableSalaryTax?: boolean;
@@ -544,16 +717,24 @@ export class UpdateEmployeeDto {
   @ApiPropertyOptional()
   enableSeniority?: boolean;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   payGroupId?: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({
+    type: String,
+    pattern: '^[0-9]{1,9}$',
+    nullable: true,
+  })
   devicePin?: string | null;
 
-  @ApiPropertyOptional()
-  status?: string;
+  @ApiPropertyOptional({ enum: EMPLOYEE_STATUSES })
+  status?: EmployeeStatusValue;
 
-  @ApiPropertyOptional({ type: 'object', additionalProperties: true, nullable: true })
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
   customFields?: Record<string, unknown> | null;
 }
 
@@ -629,7 +810,7 @@ export class EmployeePublicResponseDto {
   @ApiProperty()
   dependentsCount!: number;
 
-  @ApiProperty()
+  @ApiProperty({ enum: RESIDENCY_STATUSES })
   residencyStatus!: string;
 
   @ApiProperty()
@@ -657,11 +838,18 @@ export class EmployeePublicResponseDto {
   })
   departureReason!: DepartureReasonValue | null;
 
-  @ApiProperty()
+  @ApiProperty({ enum: EMPLOYEE_STATUSES })
   status!: string;
 
   @ApiProperty()
   openingWorkedDaysInSemester!: number;
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
+  customFields!: unknown | null;
 
   @ApiPropertyOptional({ type: FdcAlertSummaryDto })
   fdcAlert?: FdcAlertSummaryDto;
@@ -674,21 +862,253 @@ export class EmployeePublicResponseDto {
 }
 
 // ---------------------------------------------------------------------------
+// Org Tree (PEO-08: GET /api/v1/employees/org-tree)
+// ---------------------------------------------------------------------------
+
+export class OrgTreeNodeDto {
+  @ApiProperty({ format: 'uuid' })
+  employeeId!: string;
+
+  @ApiProperty({ example: 'JL-001' })
+  employeeCode!: string;
+
+  @ApiProperty({ example: 'Sok Dara' })
+  fullNameEn!: string;
+
+  @ApiProperty({ example: 'សុខ ដារ៉ា' })
+  fullNameKh!: string;
+
+  @ApiProperty({ enum: EMPLOYEE_STATUSES })
+  status!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  branchId!: string;
+
+  @ApiProperty()
+  branchName!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  departmentId!: string;
+
+  @ApiProperty()
+  deptName!: string;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  managerId!: string | null;
+
+  @ApiPropertyOptional({ type: () => FdcAlertSummaryDto, nullable: true })
+  fdcAlert!: FdcAlertSummaryDto | null;
+
+  @ApiProperty({ type: () => [OrgTreeNodeDto] })
+  directReports!: OrgTreeNodeDto[];
+}
+
+export class OrgTreeDepartmentNodeDto {
+  @ApiProperty({ format: 'uuid' })
+  departmentId!: string;
+
+  @ApiProperty()
+  deptName!: string;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  costCenterCode!: string | null;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  branchId!: string | null;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  parentDeptId!: string | null;
+
+  @ApiProperty()
+  employeeCount!: number;
+
+  @ApiProperty({ type: () => [OrgTreeNodeDto] })
+  employees!: OrgTreeNodeDto[];
+
+  @ApiProperty({ type: () => [OrgTreeDepartmentNodeDto] })
+  childDepartments!: OrgTreeDepartmentNodeDto[];
+}
+
+export class OrgTreeBranchNodeDto {
+  @ApiProperty({ format: 'uuid' })
+  branchId!: string;
+
+  @ApiProperty()
+  branchName!: string;
+
+  @ApiProperty()
+  isPilot!: boolean;
+
+  @ApiProperty()
+  employeeCount!: number;
+
+  @ApiProperty({ type: () => [OrgTreeDepartmentNodeDto] })
+  departments!: OrgTreeDepartmentNodeDto[];
+}
+
+export class OrgTreeStatusSummaryDto {
+  @ApiProperty()
+  totalCount!: number;
+
+  @ApiProperty()
+  activeCount!: number;
+
+  @ApiProperty()
+  probationCount!: number;
+
+  @ApiProperty()
+  onLeaveCount!: number;
+
+  @ApiProperty()
+  suspendedCount!: number;
+
+  @ApiProperty()
+  terminatedCount!: number;
+
+  @ApiProperty()
+  fdcWarningCount!: number;
+}
+
+export class OrgTreeResponseDto extends OrgTreeStatusSummaryDto {
+  @ApiProperty({ format: 'uuid' })
+  tenantId!: string;
+
+  @ApiProperty({ type: () => OrgTreeStatusSummaryDto })
+  summary!: OrgTreeStatusSummaryDto;
+
+  @ApiProperty({ type: () => [OrgTreeBranchNodeDto] })
+  branches!: OrgTreeBranchNodeDto[];
+
+  @ApiProperty({ type: () => [OrgTreeNodeDto] })
+  nodes!: OrgTreeNodeDto[];
+}
+
+// ---------------------------------------------------------------------------
+// CSV Bulk Import (PEO-05: POST /api/v1/employees/import-csv)
+// ---------------------------------------------------------------------------
+
+export const importEmployeesCsvSchema = z
+  .object({
+    csvText: z.string().min(1).max(2_000_000),
+    dryRun: z.boolean().optional(),
+  })
+  .strict();
+
+export class ImportEmployeesCsvDto {
+  @ApiProperty({
+    description:
+      'UTF-8 CSV text with header: employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency',
+    example:
+      'employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency\nJL-101,សុខ ដារ៉ា,Sok Dara,M,2026-01-01,JL-PP-HQ,CC-PRODUCTION,FDC,2026-01-01,2026-12-31,450.00,USD',
+  })
+  csvText!: string;
+
+  @ApiPropertyOptional({ default: false })
+  dryRun?: boolean;
+}
+
+export class CsvImportRowPreviewDto {
+  @ApiProperty({ example: 2 })
+  rowNumber!: number;
+
+  @ApiProperty({ example: 'JL-101' })
+  employeeCode!: string;
+
+  @ApiProperty({ example: 'សុខ ដារ៉ា' })
+  fullNameKh!: string;
+
+  @ApiProperty({ example: 'Sok Dara' })
+  fullNameEn!: string;
+
+  @ApiPropertyOptional({ type: String, nullable: true, example: 'MALE' })
+  gender!: string | null;
+
+  @ApiProperty({ example: '2026-01-01' })
+  hireDate!: string;
+
+  @ApiProperty({ example: 'JL-PP-HQ' })
+  branchCode!: string;
+
+  @ApiProperty({ example: 'CC-PRODUCTION' })
+  departmentCode!: string;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  resolvedBranchId!: string | null;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  resolvedDepartmentId!: string | null;
+
+  @ApiProperty({ example: 'FDC' })
+  contractType!: string;
+
+  @ApiProperty({ example: '2026-01-01' })
+  validFrom!: string;
+
+  @ApiPropertyOptional({ type: String, nullable: true, example: '2026-12-31' })
+  validTo!: string | null;
+
+  @ApiProperty({ example: '450.00' })
+  baseSalary!: string;
+
+  @ApiProperty({ example: 'USD' })
+  salaryCurrency!: string;
+
+  @ApiProperty({ example: 12 })
+  computedFdcMonths!: number;
+
+  @ApiProperty({ example: true })
+  valid!: boolean;
+
+  @ApiProperty({ type: [String] })
+  errors!: string[];
+}
+
+export class ImportEmployeesCsvResponseDto {
+  @ApiProperty()
+  dryRun!: boolean;
+
+  @ApiProperty()
+  valid!: boolean;
+
+  @ApiProperty()
+  totalRows!: number;
+
+  @ApiProperty()
+  validRows!: number;
+
+  @ApiProperty()
+  invalidRows!: number;
+
+  @ApiProperty()
+  createdCount!: number;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  auditId!: string | null;
+
+  @ApiProperty({ type: [CsvImportRowPreviewDto] })
+  rows!: CsvImportRowPreviewDto[];
+}
+
+// ---------------------------------------------------------------------------
 // Opening Balances & Offboarding
 // ---------------------------------------------------------------------------
 
-const wageEntrySchema = z.object({
-  period: z.string().min(1),
-  grossWage: z.number().nonnegative(),
-  currency: z.string().min(3).max(8),
-  workedDays: z.number().nonnegative(),
-});
+const wageEntrySchema = z
+  .object({
+    period: isoMonthOrDateSchema,
+    grossWage: z.number().nonnegative(),
+    currency: z.string().min(3).max(8),
+    workedDays: z.number().nonnegative(),
+  })
+  .strict();
 
-const leaveEntrySchema = z.object({
-  leaveTypeCode: z.string().min(1),
-  balanceDays: z.number(),
-  asOfDate: z.string().min(1),
-});
+const leaveEntrySchema = z
+  .object({
+    leaveTypeCode: z.string().min(1).max(32),
+    balanceDays: z.number(),
+    asOfDate: isoDateSchema,
+  })
+  .strict();
 
 export const saveOpeningBalancesSchema = z
   .object({
@@ -696,38 +1116,77 @@ export const saveOpeningBalancesSchema = z
     openingWorkedDaysInSemester: z.number().min(0).max(156),
     openingLeaveBalances: z.array(leaveEntrySchema),
     priorCumulativeFdcMonths: z.number().min(0).optional(),
-    priorFdcStartDate: z.string().nullable().optional(),
+    priorFdcStartDate: nullableIsoDateSchema,
     priorFdcGrossWagesTotal: z.number().min(0).optional(),
   })
   .strict();
 
+export const importOpeningBalanceItemSchema = saveOpeningBalancesSchema
+  .extend({
+    employeeId: z.string().uuid().optional(),
+    employeeCode: z.string().min(1).max(64).optional(),
+  })
+  .strict()
+  .refine(
+    (item) =>
+      Boolean(item.employeeId) ||
+      Boolean(item.employeeCode && item.employeeCode.trim().length > 0),
+    {
+      message: 'Either employeeId or employeeCode must be provided.',
+      path: ['employeeCode'],
+    },
+  );
+
 export const importOpeningBalancesSchema = z
   .object({
-    items: z
-      .array(
-        saveOpeningBalancesSchema.extend({
-          employeeId: z.string().uuid(),
-        }),
-      )
-      .min(1)
-      .max(500),
+    items: z.array(importOpeningBalanceItemSchema).min(1).max(500),
   })
   .strict();
 
+export class OpeningWageHistoryEntryDto {
+  @ApiProperty({ example: '2025-12' })
+  period!: string;
+
+  @ApiProperty({ example: 500 })
+  grossWage!: number;
+
+  @ApiProperty({ example: 'USD' })
+  currency!: string;
+
+  @ApiProperty({ example: 26 })
+  workedDays!: number;
+}
+
+export class OpeningLeaveBalanceEntryDto {
+  @ApiProperty({ example: 'AL' })
+  leaveTypeCode!: string;
+
+  @ApiProperty({ example: 18 })
+  balanceDays!: number;
+
+  @ApiProperty({ format: 'date', example: '2026-01-01' })
+  asOfDate!: string;
+}
+
 export class SaveOpeningBalancesDto {
-  @ApiProperty({ type: [Object] })
-  opening6mWageHistory!: OpeningWageHistoryEntry[];
+  @ApiProperty({ type: [OpeningWageHistoryEntryDto] })
+  opening6mWageHistory!: OpeningWageHistoryEntryDto[];
 
   @ApiProperty({ example: 156, minimum: 0, maximum: 156 })
   openingWorkedDaysInSemester!: number;
 
-  @ApiProperty({ type: [Object] })
-  openingLeaveBalances!: OpeningLeaveBalanceEntry[];
+  @ApiProperty({ type: [OpeningLeaveBalanceEntryDto] })
+  openingLeaveBalances!: OpeningLeaveBalanceEntryDto[];
 
   @ApiPropertyOptional({ example: 6 })
   priorCumulativeFdcMonths?: number;
 
-  @ApiPropertyOptional({ example: '2025-07-01', nullable: true })
+  @ApiPropertyOptional({
+    type: String,
+    format: 'date',
+    example: '2025-07-01',
+    nullable: true,
+  })
   priorFdcStartDate?: string | null;
 
   @ApiPropertyOptional({ example: 1800 })
@@ -735,13 +1194,30 @@ export class SaveOpeningBalancesDto {
 }
 
 export class ImportOpeningBalanceItemDto extends SaveOpeningBalancesDto {
-  @ApiProperty({ format: 'uuid' })
-  employeeId!: string;
+  @ApiPropertyOptional({ format: 'uuid' })
+  employeeId?: string;
+
+  @ApiPropertyOptional({ example: 'JL-001' })
+  employeeCode?: string;
 }
 
 export class ImportOpeningBalancesDto {
   @ApiProperty({ type: [ImportOpeningBalanceItemDto] })
   items!: ImportOpeningBalanceItemDto[];
+}
+
+export class ImportOpeningBalanceResultItemDto {
+  @ApiProperty({ format: 'uuid' })
+  employeeId!: string;
+
+  @ApiPropertyOptional({ example: 'JL-001' })
+  employeeCode?: string;
+
+  @ApiProperty()
+  ok!: boolean;
+
+  @ApiPropertyOptional()
+  error?: string;
 }
 
 export class ImportOpeningBalancesResponseDto {
@@ -757,20 +1233,20 @@ export class ImportOpeningBalancesResponseDto {
   @ApiProperty({ format: 'uuid' })
   auditId!: string;
 
-  @ApiProperty({ type: [Object] })
-  results!: Array<{ employeeId: string; ok: boolean; error?: string }>;
+  @ApiProperty({ type: [ImportOpeningBalanceResultItemDto] })
+  results!: ImportOpeningBalanceResultItemDto[];
 }
 
 export const executeOffboardingBundleSchema = z
   .object({
-    terminationDate: z.string().min(1),
+    terminationDate: isoDateSchema,
     departureReason: z.enum(DEPARTURE_REASONS),
     reasonNote: z.string().max(1000).optional(),
   })
   .strict();
 
 export class ExecuteOffboardingBundleDto {
-  @ApiProperty({ example: '2026-12-31' })
+  @ApiProperty({ format: 'date', example: '2026-12-31' })
   terminationDate!: string;
 
   @ApiProperty({ enum: DEPARTURE_REASONS })
@@ -787,10 +1263,10 @@ export class OffboardingBundleResponseDto {
   @ApiProperty({ format: 'uuid' })
   tenantId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ enum: EMPLOYEE_STATUSES })
   status!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Date })
   terminationDate!: Date;
 
   @ApiProperty({ enum: DEPARTURE_REASONS })
@@ -819,33 +1295,45 @@ export const createContractSchema = z
     payBasis: z.enum(PAY_BASES).default('MONTHLY_FIXED'),
     baseSalary: z.union([z.string().min(1), z.number().nonnegative()]),
     salaryCurrency: z.string().min(3).max(8).optional(),
-    validFrom: z.string().min(1),
-    validTo: z.string().nullable().optional(),
+    validFrom: isoDateSchema,
+    validTo: nullableIsoDateSchema,
     supersedesContractId: z.string().uuid().nullable().optional(),
     cumulativeFdcMonths: z.number().min(0).optional(),
     priorCumulativeFdcMonths: z.number().min(0).optional(),
-    priorFdcStartDate: z.string().nullable().optional(),
+    priorFdcStartDate: nullableIsoDateSchema,
     priorFdcGrossWagesTotal: z.number().min(0).optional(),
-    probationMonths: z.number().int().min(0).max(6).optional(),
-    status: z.string().max(32).optional(),
+    probationMonths: z.number().int().min(0).max(3).optional(),
+    status: contractStatusInputSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.contractType === 'FDC' && !data.validTo) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['validTo'],
+        message:
+          'Fixed-Duration Contracts (FDC) require an explicit validTo date (YYYY-MM-DD).',
+      });
+    }
+  });
 
 export const updateContractSchema = z
   .object({
     contractType: z.enum(CONTRACT_TYPES).optional(),
     payBasis: z.enum(PAY_BASES).optional(),
-    baseSalary: z.union([z.string().min(1), z.number().nonnegative()]).optional(),
+    baseSalary: z
+      .union([z.string().min(1), z.number().nonnegative()])
+      .optional(),
     salaryCurrency: z.string().min(3).max(8).optional(),
-    validFrom: z.string().min(1).optional(),
-    validTo: z.string().nullable().optional(),
+    validFrom: isoDateSchema.optional(),
+    validTo: nullableIsoDateSchema,
     cumulativeFdcMonths: z.number().min(0).optional(),
     priorCumulativeFdcMonths: z.number().min(0).optional(),
-    priorFdcStartDate: z.string().nullable().optional(),
+    priorFdcStartDate: nullableIsoDateSchema,
     priorFdcGrossWagesTotal: z.number().min(0).optional(),
-    probationMonths: z.number().int().min(0).max(6).optional(),
+    probationMonths: z.number().int().min(0).max(3).optional(),
     tacitUdcConversionPending: z.boolean().optional(),
-    status: z.string().max(32).optional(),
+    status: contractStatusInputSchema.optional(),
   })
   .strict();
 
@@ -856,38 +1344,49 @@ export class CreateContractDto {
   @ApiProperty({ enum: PAY_BASES, default: 'MONTHLY_FIXED' })
   payBasis!: PayBasisValue;
 
-  @ApiProperty({ example: '450.00', description: 'Encrypted server-side with AES-256-GCM' })
+  @ApiProperty({
+    example: '450.00',
+    description: 'Encrypted server-side with AES-256-GCM',
+  })
   baseSalary!: string;
 
   @ApiPropertyOptional({ default: 'USD' })
   salaryCurrency?: string;
 
-  @ApiProperty({ example: '2026-01-01' })
+  @ApiProperty({ format: 'date', example: '2026-01-01' })
   validFrom!: string;
 
-  @ApiPropertyOptional({ example: '2026-12-31', nullable: true })
+  @ApiPropertyOptional({
+    type: String,
+    format: 'date',
+    example: '2026-12-31',
+    nullable: true,
+  })
   validTo?: string | null;
 
-  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   supersedesContractId?: string | null;
 
-  @ApiPropertyOptional({ example: 12 })
+  @ApiPropertyOptional({
+    example: 12,
+    description: 'Server-computed from validFrom..validTo for FDC contracts',
+  })
   cumulativeFdcMonths?: number;
 
   @ApiPropertyOptional({ example: 0 })
   priorCumulativeFdcMonths?: number;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'date', nullable: true })
   priorFdcStartDate?: string | null;
 
   @ApiPropertyOptional({ example: 0 })
   priorFdcGrossWagesTotal?: number;
 
-  @ApiPropertyOptional({ default: 3 })
+  @ApiPropertyOptional({ default: 3, minimum: 0, maximum: 3 })
   probationMonths?: number;
 
-  @ApiPropertyOptional({ default: 'RUNNING' })
-  status?: string;
+  @ApiPropertyOptional({ enum: CONTRACT_STATUSES, default: 'RUNNING' })
+  status?: ContractStatusValue;
 }
 
 export class UpdateContractDto {
@@ -903,10 +1402,10 @@ export class UpdateContractDto {
   @ApiPropertyOptional()
   salaryCurrency?: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ format: 'date' })
   validFrom?: string;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'date', nullable: true })
   validTo?: string | null;
 
   @ApiPropertyOptional()
@@ -915,20 +1414,20 @@ export class UpdateContractDto {
   @ApiPropertyOptional()
   priorCumulativeFdcMonths?: number;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'date', nullable: true })
   priorFdcStartDate?: string | null;
 
   @ApiPropertyOptional()
   priorFdcGrossWagesTotal?: number;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ minimum: 0, maximum: 3 })
   probationMonths?: number;
 
   @ApiPropertyOptional()
   tacitUdcConversionPending?: boolean;
 
-  @ApiPropertyOptional()
-  status?: string;
+  @ApiPropertyOptional({ enum: CONTRACT_STATUSES })
+  status?: ContractStatusValue;
 }
 
 export class ContractResponseDto {
@@ -977,8 +1476,8 @@ export class ContractResponseDto {
   @ApiProperty()
   tacitUdcConversionPending!: boolean;
 
-  @ApiProperty()
-  status!: string;
+  @ApiProperty({ enum: CONTRACT_STATUSES })
+  status!: ContractStatusValue;
 }
 
 export class FdcTenureEvaluationResponseDto {
@@ -1025,9 +1524,9 @@ export class EmployeeDetailResponseDto extends EmployeePublicResponseDto {
   @ApiPropertyOptional({ type: String, nullable: true })
   devicePin?: string | null;
 
-  @ApiPropertyOptional({ type: ContractResponseDto, nullable: true })
+  @ApiPropertyOptional({ type: () => ContractResponseDto, nullable: true })
   activeContract!: ContractResponseDto | null;
 
-  @ApiProperty({ type: FdcTenureEvaluationResponseDto })
+  @ApiProperty({ type: () => FdcTenureEvaluationResponseDto })
   fdcTenure!: FdcTenureEvaluationResponseDto;
 }

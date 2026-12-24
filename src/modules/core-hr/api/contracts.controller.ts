@@ -1,7 +1,6 @@
 import {
   Body,
   Controller,
-  ForbiddenException,
   Get,
   HttpCode,
   HttpStatus,
@@ -32,6 +31,7 @@ import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { CoreHrService } from '../services/core-hr.service';
 import type { DecryptedContractView } from '../services/sub-modules/bitemporal-contract-fdc.service';
 import {
+  assertEmployeeInRbacScope,
   canViewSensitiveSalary,
   parseBody,
   requireTenant,
@@ -65,32 +65,12 @@ export class ContractsController {
       employeeId,
       { includeSensitive: false },
     );
-    if (
-      rbac.effectiveScope === 'SELF' &&
-      employee.employeeId !== rbac.actorEmployeeId &&
-      employee.userId !== rbac.actorUserId
-    ) {
-      throw new ForbiddenException('Access denied outside SELF scope.');
-    }
-    if (
-      rbac.effectiveScope === 'BRANCH' &&
-      rbac.actorBranchId &&
-      employee.branchId !== rbac.actorBranchId
-    ) {
-      throw new ForbiddenException('Access denied outside BRANCH scope.');
-    }
-    if (
-      rbac.effectiveScope === 'DEPARTMENT' &&
-      rbac.actorDepartmentId &&
-      employee.departmentId !== rbac.actorDepartmentId
-    ) {
-      throw new ForbiddenException('Access denied outside DEPARTMENT scope.');
-    }
+    assertEmployeeInRbacScope(rbac, employee);
     return rbac;
   }
 
   @Get()
-  @RequirePermission('core-hr:contracts:read', 'TENANT', 'Sensitive')
+  @RequirePermission('core-hr:contracts:read', 'SELF', 'Personal')
   @ApiOperation({
     summary: 'List bi-temporal UDC/FDC contracts for an employee',
   })
@@ -119,18 +99,24 @@ export class ContractsController {
   @HttpCode(HttpStatus.CREATED)
   @RequirePermission('core-hr:contracts:write', 'TENANT', 'Sensitive')
   @ApiOperation({
-    summary: 'Create a bi-temporal UDC/FDC contract (salary encrypted server-side)',
+    summary:
+      'Create a bi-temporal UDC/FDC contract (salary encrypted server-side)',
   })
   @ApiBody({ type: CreateContractDto })
   @ApiCreatedResponse({ type: ContractResponseDto })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiConflictResponse({ type: ProblemDetailsDto })
-  createContract(
+  async createContract(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
     @Param('employeeId') employeeId: string,
     @Body() body: unknown,
   ): Promise<DecryptedContractView> {
     const resolvedTenantId = requireTenant(tenantId);
+    if (req?.rbacContext && req.rbacContext.effectiveScope !== 'TENANT') {
+      await this.assertEmployeeInScope(resolvedTenantId, employeeId, req, user);
+    }
     const dto = parseBody(createContractSchema, body);
     return this.coreHrService.createContract({
       tenantId: resolvedTenantId,
@@ -139,13 +125,13 @@ export class ContractsController {
       payBasis: dto.payBasis ?? 'MONTHLY_FIXED',
       baseSalary: String(dto.baseSalary),
       salaryCurrency: dto.salaryCurrency,
-      validFrom: new Date(dto.validFrom),
-      validTo: dto.validTo ? new Date(dto.validTo) : null,
+      validFrom: new Date(`${dto.validFrom}T00:00:00.000Z`),
+      validTo: dto.validTo ? new Date(`${dto.validTo}T00:00:00.000Z`) : null,
       supersedesContractId: dto.supersedesContractId ?? null,
       cumulativeFdcMonths: dto.cumulativeFdcMonths,
       priorCumulativeFdcMonths: dto.priorCumulativeFdcMonths,
       priorFdcStartDate: dto.priorFdcStartDate
-        ? new Date(dto.priorFdcStartDate)
+        ? new Date(`${dto.priorFdcStartDate}T00:00:00.000Z`)
         : null,
       priorFdcGrossWagesTotal: dto.priorFdcGrossWagesTotal,
       probationMonths: dto.probationMonths,
@@ -163,13 +149,18 @@ export class ContractsController {
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiNotFoundResponse({ type: ProblemDetailsDto })
   @ApiConflictResponse({ type: ProblemDetailsDto })
-  updateContract(
+  async updateContract(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
     @Param('employeeId') employeeId: string,
     @Param('contractId') contractId: string,
     @Body() body: unknown,
   ): Promise<DecryptedContractView> {
     const resolvedTenantId = requireTenant(tenantId);
+    if (req?.rbacContext && req.rbacContext.effectiveScope !== 'TENANT') {
+      await this.assertEmployeeInScope(resolvedTenantId, employeeId, req, user);
+    }
     const dto = parseBody(updateContractSchema, body);
     return this.coreHrService.updateContract(
       resolvedTenantId,
@@ -181,13 +172,15 @@ export class ContractsController {
         baseSalary:
           dto.baseSalary !== undefined ? String(dto.baseSalary) : undefined,
         salaryCurrency: dto.salaryCurrency,
-        validFrom: dto.validFrom ? new Date(dto.validFrom) : undefined,
+        validFrom: dto.validFrom
+          ? new Date(`${dto.validFrom}T00:00:00.000Z`)
+          : undefined,
         validTo:
           dto.validTo === undefined
             ? undefined
             : dto.validTo === null
               ? null
-              : new Date(dto.validTo),
+              : new Date(`${dto.validTo}T00:00:00.000Z`),
         cumulativeFdcMonths: dto.cumulativeFdcMonths,
         priorCumulativeFdcMonths: dto.priorCumulativeFdcMonths,
         priorFdcStartDate:
@@ -195,7 +188,7 @@ export class ContractsController {
             ? undefined
             : dto.priorFdcStartDate === null
               ? null
-              : new Date(dto.priorFdcStartDate),
+              : new Date(`${dto.priorFdcStartDate}T00:00:00.000Z`),
         priorFdcGrossWagesTotal: dto.priorFdcGrossWagesTotal,
         probationMonths: dto.probationMonths,
         tacitUdcConversionPending: dto.tacitUdcConversionPending,

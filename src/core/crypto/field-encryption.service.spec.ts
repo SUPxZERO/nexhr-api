@@ -1,13 +1,16 @@
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { FieldEncryptionService } from './field-encryption.service';
+import {
+  FieldEncryptionService,
+  buildFieldAad,
+} from './field-encryption.service';
 
 describe('FieldEncryptionService', () => {
   const piiKey = randomBytes(32).toString('base64');
   const telegramKey = randomBytes(32).toString('base64');
   const service = new FieldEncryptionService({ piiKey, telegramKey });
 
-  it('encrypts and decrypts PII values with v1:<iv>:<tag>:<ciphertext> format', () => {
+  it('encrypts and decrypts PII values with v1:<iv>:<tag>:<ciphertext> format when AAD is omitted', () => {
     const plaintext = '123-456-7890-KH';
     const encrypted = service.encrypt(plaintext);
 
@@ -15,6 +18,50 @@ describe('FieldEncryptionService', () => {
     expect(encrypted).not.toContain(plaintext);
     expect(service.isEncrypted(encrypted)).toBe(true);
     expect(service.decrypt(encrypted)).toBe(plaintext);
+  });
+
+  it('binds AES-256-GCM AAD (tenantId:table:column) in v2: envelope and blocks cross-column/cross-tenant transplant', () => {
+    const aad = buildFieldAad('tenant-jl', 'employees', 'bank_account_enc');
+    expect(aad).toBe('tenant-jl:employees:bank_account_enc');
+
+    const secret = '001-234-567-ABA';
+    const v2Cipher = service.encrypt(secret, aad);
+
+    expect(v2Cipher).toMatch(/^v2:[^:]+:[^:]+:[^:]*$/);
+    expect(service.isEncrypted(v2Cipher)).toBe(true);
+    expect(service.decrypt(v2Cipher, aad)).toBe(secret);
+
+    // Missing AAD on v2 envelope -> fails closed
+    expect(() => service.decrypt(v2Cipher)).toThrow(/AAD is required/);
+
+    // Cross-column transplant in same tenant -> fails GCM auth tag verification
+    expect(() =>
+      service.decrypt(
+        v2Cipher,
+        buildFieldAad('tenant-jl', 'employees', 'national_id_enc'),
+      ),
+    ).toThrow();
+
+    // Cross-tenant transplant on same column -> fails GCM auth tag verification
+    expect(() =>
+      service.decrypt(
+        v2Cipher,
+        buildFieldAad('tenant-other', 'employees', 'bank_account_enc'),
+      ),
+    ).toThrow();
+  });
+
+  it('remains 100% backwards-compatible when decrypting existing seeded v1 ciphertexts even if caller passes AAD', () => {
+    const seededV1 = service.encrypt('KH-NID-99887766');
+    expect(seededV1.startsWith('v1:')).toBe(true);
+
+    const aad = FieldEncryptionService.formatAad(
+      'tenant-jl',
+      'employees',
+      'national_id_enc',
+    );
+    expect(service.decrypt(seededV1, aad)).toBe('KH-NID-99887766');
+    expect(service.decrypt('legacy-plaintext', aad)).toBe('legacy-plaintext');
   });
 
   it('produces distinct IVs and ciphertexts for identical plaintexts', () => {
@@ -34,12 +81,24 @@ describe('FieldEncryptionService', () => {
     );
   });
 
-  it('uses a separate key for Telegram bot tokens', () => {
+  it('uses a separate key for Telegram bot tokens (including v2 AAD binding)', () => {
     const token = '123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11';
-    const encryptedToken = service.encryptTelegramToken(token);
+    const aad = buildFieldAad(
+      'tenant-jl',
+      'telegram_bot_configs',
+      'bot_token_enc',
+    );
+    const encryptedToken = service.encryptTelegramToken(token, aad);
 
-    expect(service.decryptTelegramToken(encryptedToken)).toBe(token);
-    expect(() => service.decrypt(encryptedToken)).toThrow();
+    expect(encryptedToken.startsWith('v2:')).toBe(true);
+    expect(service.decryptTelegramToken(encryptedToken, aad)).toBe(token);
+    expect(() => service.decrypt(encryptedToken, aad)).toThrow();
+    expect(() =>
+      service.decryptTelegramToken(
+        encryptedToken,
+        buildFieldAad('tenant-other', 'telegram_bot_configs', 'bot_token_enc'),
+      ),
+    ).toThrow();
   });
 
   it('fails closed on tampered ciphertext or auth tag', () => {

@@ -44,10 +44,22 @@ export type ApprovalDecisionValue =
   | 'INVALIDATED'
   | 'EDITED_AND_APPROVED';
 
+export type ReportScopeTier = 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT';
+
+export interface ReportScopeContext {
+  effectiveScope: ReportScopeTier;
+  actorUserId: string;
+  actorEmployeeId: string | null;
+  actorBranchId: string | null;
+  actorDepartmentId: string | null;
+}
+
 export interface CustomFieldValidationRules {
   required?: boolean;
   min?: number;
   max?: number;
+  minLength?: number;
+  maxLength?: number;
   pattern?: string;
   enumValues?: string[];
   defaultValue?: unknown;
@@ -230,6 +242,29 @@ export interface RecordWorkflowDecisionResult {
   actionLog: ApprovalActionLogRecord;
 }
 
+export interface ActorApprovalRoles {
+  roleNames: string[];
+  roleIds: string[];
+}
+
+export interface StageVoteSummary {
+  distinctApprovalCount: number;
+  votedActorIds: string[];
+  votedOnBehalfOfIds: string[];
+}
+
+export interface LockedApprovalDecisionPort {
+  readonly instance: ApprovalWorkflowInstanceRecord | null;
+  readonly actorRoles: ActorApprovalRoles;
+  getStageVoteSummary(stageOrder: number): Promise<StageVoteSummary>;
+  findWorkflowDag(actionKey: string): Promise<WorkflowDagRecord | null>;
+  getUserRoles(userId: string): Promise<ActorApprovalRoles>;
+  persistDecisionAndWorm(params: {
+    worm: AppendWormAuditEntryInput;
+    decision: Omit<RecordWorkflowDecisionInput, 'wormAuditId'>;
+  }): Promise<RecordWorkflowDecisionResult>;
+}
+
 export interface SaveSnapshotAndDiffInput {
   tenantId: string;
   moduleKey: RuleModuleKeyValue;
@@ -277,6 +312,7 @@ export interface RuleSnapshotRecord {
   snapshotId: string;
   tenantId: string;
   moduleKey: RuleModuleKeyValue;
+  entityType?: string;
   versionTag: string;
   rulePayload: Record<string, unknown>;
   validFrom: Date;
@@ -289,6 +325,10 @@ export interface RuleSnapshotRecord {
   sandboxDiffJson: unknown[] | null;
   version: number;
   createdAt: Date;
+  createdByUserId?: string | null;
+  approvedByUserId?: string | null;
+  approvalWorkflowId?: string | null;
+  changeRequestId?: string | null;
 }
 
 export interface SaveSnapshotAndDiffResult {
@@ -336,6 +376,7 @@ export interface WormAuditEntryRecord {
 export interface WormChainDbVerificationRow {
   isValid: boolean;
   totalRows: number;
+  headHash?: string | null;
   brokenAuditId: string | null;
   reason: string;
 }
@@ -370,10 +411,11 @@ export interface ReadOnlyReportQueryInput {
   tenantId: string;
   entity: AllowedReportEntity;
   selectFields: string[];
-  filters?: Record<string, string | number | boolean | null>;
+  filters?: Record<string, unknown>;
   orderBy?: { field: string; direction: 'asc' | 'desc' };
   limit: number;
   offset: number;
+  scopeContext?: ReportScopeContext;
 }
 
 export interface ReadOnlyReportQueryResult {
@@ -431,6 +473,24 @@ export interface IDynamicConfigRepository {
     stageOrder: number,
   ): Promise<number>;
 
+  getStageVoteSummary?(
+    tenantId: string,
+    workflowId: string,
+    stageOrder: number,
+  ): Promise<StageVoteSummary>;
+
+  getActorApprovalContext?(
+    tenantId: string,
+    userId: string,
+  ): Promise<ActorApprovalRoles>;
+
+  executeLockedApprovalDecision?<T>(
+    tenantId: string,
+    workflowId: string,
+    actorUserId: string,
+    work: (port: LockedApprovalDecisionPort) => Promise<T>,
+  ): Promise<T>;
+
   recordWorkflowDecision(
     input: RecordWorkflowDecisionInput,
   ): Promise<RecordWorkflowDecisionResult>;
@@ -444,6 +504,12 @@ export interface IDynamicConfigRepository {
     tenantId: string,
     snapshotId: string,
   ): Promise<RuleSnapshotRecord | null>;
+
+  findRulePublishWorkflowsForSnapshot?(
+    tenantId: string,
+    snapshotId: string,
+    changeRequestId?: string | null,
+  ): Promise<ApprovalWorkflowInstanceRecord[]>;
 
   saveSnapshotAndDiff(
     input: SaveSnapshotAndDiffInput,

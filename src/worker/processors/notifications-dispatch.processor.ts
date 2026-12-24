@@ -1,8 +1,12 @@
+import { createHmac } from 'node:crypto';
+
 export interface NotificationDispatchJobData {
   tenantId: string;
   outboxId?: string;
   batchSize?: number;
 }
+
+export type OutboxRetryStatus = 'PENDING' | 'DEAD_LETTER';
 
 export interface TelegramOutboxRow {
   outboxId: string;
@@ -14,6 +18,27 @@ export interface TelegramOutboxRow {
   endpointUrl?: string;
 }
 
+export interface OutboundDnsValidationResult {
+  allowed: boolean;
+  reason?: string;
+}
+
+export interface ScheduleOutboxRetryInput {
+  tenantId: string;
+  outboxId: string;
+  retryCount: number;
+  delayMs: number;
+  nextAttemptAt: Date;
+}
+
+export interface WebhookDispatchInput {
+  endpointUrl: string;
+  messageType: string;
+  payload: Record<string, unknown>;
+  rawBody: string;
+  headers: Record<string, string>;
+}
+
 export interface NotificationDispatchPort {
   claimPendingOutbox(
     tenantId: string,
@@ -21,19 +46,33 @@ export interface NotificationDispatchPort {
     outboxId?: string,
   ): Promise<TelegramOutboxRow[]>;
   getBotToken?(tenantId: string): Promise<string | null>;
-  markSent(tenantId: string, outboxId: string): Promise<void>;
+  validateOutboundUrl?(url: string): Promise<OutboundDnsValidationResult>;
+  markSent(
+    tenantId: string,
+    outboxId: string,
+    scrubbedPayloadJson: Record<string, unknown>,
+  ): Promise<void>;
   markRetryOrFailed(
     tenantId: string,
     outboxId: string,
     nextRetryCount: number,
     safeError: string,
+    nextStatus: OutboxRetryStatus,
+    nextAttemptAt: Date,
   ): Promise<void>;
+  scheduleRetryJob?(input: ScheduleOutboxRetryInput): Promise<void>;
   sendTelegramMessage(input: {
     endpointUrl: string;
     chatId: string;
     messageType: string;
     payload: Record<string, unknown>;
+    formattedText: string;
   }): Promise<void>;
+  sendWebhook?(input: WebhookDispatchInput): Promise<void>;
+  resolveWebhookSigningSecret?(
+    tenantId: string,
+    payload: Record<string, unknown>,
+  ): string;
 }
 
 export interface NotificationDispatchResult {
@@ -43,7 +82,11 @@ export interface NotificationDispatchResult {
   processed: number;
   sent: number;
   failed: number;
+  deadLettered: number;
+  retriesScheduled: number;
 }
+
+export const MAX_OUTBOX_RETRIES = 5;
 
 const TELEGRAM_TOKEN_RE = /bot\d+:[A-Za-z0-9_-]+/gi;
 const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
@@ -58,7 +101,7 @@ export function redactSecrets(message: string): string {
 }
 
 /**
- * SSRF guard for outbound webhook/Telegram dispatch (OWASP A01:2025).
+ * Static SSRF guard fallback when DNS-aware firewall port is not injected.
  */
 export function assertSafeOutboundUrl(rawUrl: string): URL {
   const parsed = new URL(rawUrl);
@@ -66,10 +109,139 @@ export function assertSafeOutboundUrl(rawUrl: string): URL {
     throw new Error(`Blocked non-HTTPS outbound URL scheme: "${parsed.protocol}"`);
   }
   const host = parsed.hostname.toLowerCase();
-  if (BLOCKED_HOST_RE.test(host) || host.endsWith('.local') || host.endsWith('.internal')) {
+  if (
+    BLOCKED_HOST_RE.test(host) ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
     throw new Error(`Blocked SSRF target host: "${host}"`);
   }
   return parsed;
+}
+
+/**
+ * Computes exponential backoff delay (1m -> 2m -> 4m -> ..., capped at 60m) for outbox retries.
+ */
+export function computeOutboxBackoffMs(nextRetryCount: number): number {
+  return Math.min(60_000 * 2 ** Math.max(0, nextRetryCount), 3_600_000);
+}
+
+/**
+ * Resolves tenant Telegram bot token securely:
+ * - Returns null if tenant explicitly disabled Telegram (`isEnabled === false`).
+ * - Fails closed if tenant `botTokenEnc` is present while `decryptToken` (`FieldEncryptionService`) is missing.
+ * - Falls back to `platformBotToken` (`TELEGRAM_PLATFORM_BOT_TOKEN`) ONLY when tenant `botTokenEnc` is null/empty.
+ */
+export function resolveTenantTelegramBotToken(input: {
+  config: { botTokenEnc: string | null; isEnabled: boolean } | null;
+  decryptToken?: ((ciphertext: string) => string) | null;
+  platformBotToken?: string | null;
+}): string | null {
+  const { config, decryptToken, platformBotToken } = input;
+  if (config && config.isEnabled === false) {
+    return null;
+  }
+  const enc = config?.botTokenEnc?.trim() ?? '';
+  if (enc.length > 0) {
+    if (!decryptToken) {
+      throw new Error(
+        'FieldEncryptionService is required to decrypt tenant Telegram botTokenEnc.',
+      );
+    }
+    return decryptToken(enc);
+  }
+  const fallback = platformBotToken?.trim() ?? '';
+  return fallback.length > 0 ? fallback : null;
+}
+
+/**
+ * Scrubs one-time secrets (`payloadJson.otp`) from outbox payloads immediately upon `SENT`.
+ */
+export function scrubOutboxPayload(
+  payload: Record<string, unknown>,
+): Record<string, unknown> {
+  const scrubbed: Record<string, unknown> = { ...payload };
+  const rawOtp =
+    typeof scrubbed.otp === 'string' && scrubbed.otp.length > 0
+      ? scrubbed.otp
+      : null;
+
+  if ('otp' in scrubbed) {
+    delete scrubbed.otp;
+    scrubbed.otpRedacted = true;
+  }
+  if ('webhookSecret' in scrubbed) {
+    delete scrubbed.webhookSecret;
+  }
+  if ('signingSecret' in scrubbed) {
+    delete scrubbed.signingSecret;
+  }
+  if (rawOtp && typeof scrubbed.text === 'string' && scrubbed.text.includes(rawOtp)) {
+    scrubbed.text = scrubbed.text.split(rawOtp).join('[REDACTED]');
+  }
+  return scrubbed;
+}
+
+/**
+ * Computes canonical HMAC-SHA256 webhook signature (`sha256=<hex>`) over `<timestamp>.<rawBody>`.
+ */
+export function computeWebhookHmacSignature(
+  secret: string,
+  timestampSec: number | string,
+  rawBody: string,
+): string {
+  const trimmed = secret.trim();
+  if (!trimmed) {
+    throw new Error('Webhook HMAC signing secret must not be empty.');
+  }
+  const digest = createHmac('sha256', trimmed)
+    .update(`${timestampSec}.${rawBody}`, 'utf8')
+    .digest('hex');
+  return `sha256=${digest}`;
+}
+
+export function formatTelegramMessageText(
+  messageType: string,
+  payload: Record<string, unknown>,
+): string {
+  if (typeof payload.text === 'string' && payload.text.trim().length > 0) {
+    return payload.text;
+  }
+  if (typeof payload.otp === 'string' && payload.otp.trim().length > 0) {
+    const ttl =
+      typeof payload.expiresInSeconds === 'number'
+        ? payload.expiresInSeconds
+        : 300;
+    return `NEXHR verification code: ${payload.otp.trim()} (expires in ${ttl}s)`;
+  }
+  if (typeof payload.body === 'string' && payload.body.trim().length > 0) {
+    return payload.body;
+  }
+  return `[${messageType}]`;
+}
+
+function isWebhookOutboxRow(row: TelegramOutboxRow): boolean {
+  const channel = String(row.payloadJson.channel ?? '').trim().toUpperCase();
+  if (channel === 'WEBHOOK') return true;
+  if (row.messageType.toUpperCase().startsWith('WEBHOOK:')) return true;
+  if (typeof row.payloadJson.webhookUrl === 'string') return true;
+  return false;
+}
+
+async function assertUrlAllowed(
+  url: string,
+  port: NotificationDispatchPort,
+): Promise<void> {
+  if (port.validateOutboundUrl) {
+    const res = await port.validateOutboundUrl(url);
+    if (!res.allowed) {
+      throw new Error(
+        res.reason ?? `Blocked SSRF target URL by egress firewall: "${url}"`,
+      );
+    }
+    return;
+  }
+  assertSafeOutboundUrl(url);
 }
 
 export async function processNotificationsDispatchJob(
@@ -82,39 +254,140 @@ export async function processNotificationsDispatchJob(
 
   let sent = 0;
   let failed = 0;
+  let deadLettered = 0;
+  let retriesScheduled = 0;
 
-  const cachedBotToken = port.getBotToken
-    ? await port.getBotToken(tenantId)
-    : null;
+  let cachedBotToken: string | null | undefined;
+  let botTokenLookupError: Error | null = null;
+
+  const ensureBotToken = async (): Promise<string | null> => {
+    if (botTokenLookupError) {
+      throw botTokenLookupError;
+    }
+    if (cachedBotToken !== undefined) {
+      return cachedBotToken;
+    }
+    try {
+      cachedBotToken = port.getBotToken
+        ? await port.getBotToken(tenantId)
+        : null;
+      return cachedBotToken;
+    } catch (err) {
+      botTokenLookupError =
+        err instanceof Error ? err : new Error(String(err));
+      throw botTokenLookupError;
+    }
+  };
 
   for (const row of rows) {
-    const endpointUrl =
-      row.endpointUrl ??
-      (cachedBotToken
-        ? `${DEFAULT_TELEGRAM_API_BASE}/bot${cachedBotToken}/sendMessage`
-        : '');
     try {
-      if (!endpointUrl) {
-        throw new Error('Telegram bot token is not configured for tenant.');
+      if (isWebhookOutboxRow(row)) {
+        const endpointUrl = String(
+          row.endpointUrl ?? row.payloadJson.webhookUrl ?? row.chatId ?? '',
+        ).trim();
+        if (!endpointUrl) {
+          throw new Error('Webhook endpoint URL is missing on outbox row.');
+        }
+        await assertUrlAllowed(endpointUrl, port);
+
+        if (!port.sendWebhook) {
+          throw new Error('Webhook transport handler is not configured.');
+        }
+
+        const secret = port.resolveWebhookSigningSecret
+          ? port.resolveWebhookSigningSecret(row.tenantId, row.payloadJson)
+          : String(
+              row.payloadJson.webhookSecret ??
+                row.payloadJson.signingSecret ??
+                process.env.WEBHOOK_SIGNING_SECRET ??
+                (process.env.NODE_ENV === 'production'
+                  ? ''
+                  : 'nexhr-dev-webhook-secret'),
+            );
+        const timestampSec = Math.floor(Date.now() / 1000);
+        const sanitizedBodyPayload = scrubOutboxPayload(row.payloadJson);
+        const rawBody = JSON.stringify({
+          outboxId: row.outboxId,
+          tenantId: row.tenantId,
+          eventType: row.messageType,
+          timestamp: timestampSec,
+          data: sanitizedBodyPayload,
+        });
+        const signature = computeWebhookHmacSignature(
+          secret,
+          timestampSec,
+          rawBody,
+        );
+
+        await port.sendWebhook({
+          endpointUrl,
+          messageType: row.messageType,
+          payload: sanitizedBodyPayload,
+          rawBody,
+          headers: {
+            'content-type': 'application/json',
+            'X-Nexhr-Signature-256': signature,
+            'X-Nexhr-Timestamp': String(timestampSec),
+          },
+        });
+      } else {
+        const token = row.endpointUrl ? null : await ensureBotToken();
+        const endpointUrl =
+          row.endpointUrl ??
+          (token
+            ? `${DEFAULT_TELEGRAM_API_BASE}/bot${token}/sendMessage`
+            : '');
+        if (!endpointUrl) {
+          throw new Error('Telegram bot token is not configured for tenant.');
+        }
+        await assertUrlAllowed(endpointUrl, port);
+
+        const formattedText = formatTelegramMessageText(
+          row.messageType,
+          row.payloadJson,
+        );
+        await port.sendTelegramMessage({
+          endpointUrl,
+          chatId: row.chatId,
+          messageType: row.messageType,
+          payload: row.payloadJson,
+          formattedText,
+        });
       }
-      assertSafeOutboundUrl(endpointUrl);
-      await port.sendTelegramMessage({
-        endpointUrl,
-        chatId: row.chatId,
-        messageType: row.messageType,
-        payload: row.payloadJson,
-      });
-      await port.markSent(row.tenantId, row.outboxId);
+
+      const scrubbedPayload = scrubOutboxPayload(row.payloadJson);
+      await port.markSent(row.tenantId, row.outboxId, scrubbedPayload);
       sent += 1;
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       const safeError = redactSecrets(rawMsg).slice(0, 500);
+      const nextRetryCount = row.retryCount + 1;
+      const delayMs = computeOutboxBackoffMs(nextRetryCount);
+      const nextAttemptAt = new Date(Date.now() + delayMs);
+      const nextStatus: OutboxRetryStatus =
+        nextRetryCount >= MAX_OUTBOX_RETRIES ? 'DEAD_LETTER' : 'PENDING';
+
       await port.markRetryOrFailed(
         row.tenantId,
         row.outboxId,
-        row.retryCount + 1,
+        nextRetryCount,
         safeError,
+        nextStatus,
+        nextAttemptAt,
       );
+
+      if (nextStatus === 'DEAD_LETTER') {
+        deadLettered += 1;
+      } else if (port.scheduleRetryJob) {
+        await port.scheduleRetryJob({
+          tenantId: row.tenantId,
+          outboxId: row.outboxId,
+          retryCount: nextRetryCount,
+          delayMs,
+          nextAttemptAt,
+        });
+        retriesScheduled += 1;
+      }
       failed += 1;
     }
   }
@@ -126,5 +399,7 @@ export async function processNotificationsDispatchJob(
     processed: rows.length,
     sent,
     failed,
+    deadLettered,
+    retriesScheduled,
   };
 }

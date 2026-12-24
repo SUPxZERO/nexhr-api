@@ -1,4 +1,10 @@
-import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import {
+  Inject,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  Optional,
+} from '@nestjs/common';
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -20,6 +26,11 @@ export interface GetObjectRangeResult {
   readonly data: Buffer;
   readonly contentRange?: string;
   readonly totalLength: number;
+}
+
+export interface PresignedDownloadOptions {
+  readonly tenantId?: string;
+  readonly filename?: string;
 }
 
 interface ParsedByteRange {
@@ -53,7 +64,39 @@ function sanitizeObjectKey(rawKey: string): string {
   return segments.join('/');
 }
 
-function parseByteRange(rangeHeader: string, totalLength: number): ParsedByteRange {
+/**
+ * Enforces strict multi-tenant Cloudflare R2 key isolation (`tenants/${tenantId}/...`).
+ * Sanitizes path traversal vectors and returns the canonical normalized key.
+ */
+export function assertTenantKeyPrefix(tenantId: string, key: string): string {
+  if (typeof tenantId !== 'string') {
+    throw new Error('Invalid tenantId for storage key isolation.');
+  }
+  const cleanTenantId = tenantId.trim();
+  if (
+    !cleanTenantId ||
+    cleanTenantId === '.' ||
+    cleanTenantId === '..' ||
+    /[\\/\0]/.test(cleanTenantId)
+  ) {
+    throw new Error('Invalid tenantId for storage key isolation.');
+  }
+
+  const safeKey = sanitizeObjectKey(key);
+  const expectedPrefix = `tenants/${cleanTenantId}/`;
+  if (!safeKey.startsWith(expectedPrefix) || safeKey.length <= expectedPrefix.length) {
+    throw new Error(
+      `Cross-tenant storage key violation: key "${safeKey}" must start with "${expectedPrefix}".`,
+    );
+  }
+
+  return safeKey;
+}
+
+function parseByteRange(
+  rangeHeader: string,
+  totalLength: number,
+): ParsedByteRange {
   const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
   if (!match) {
     throw new Error(`Invalid Range header: "${rangeHeader}".`);
@@ -79,8 +122,16 @@ function parseByteRange(rangeHeader: string, totalLength: number): ParsedByteRan
       ? totalLength - 1
       : Math.min(totalLength - 1, Number.parseInt(endStr, 10));
 
-  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalLength) {
-    throw new Error(`Range not satisfiable: "${rangeHeader}" for length ${totalLength}.`);
+  if (
+    !Number.isFinite(start) ||
+    !Number.isFinite(end) ||
+    start < 0 ||
+    start > end ||
+    start >= totalLength
+  ) {
+    throw new Error(
+      `Range not satisfiable: "${rangeHeader}" for length ${totalLength}.`,
+    );
   }
 
   return { start, end };
@@ -105,15 +156,25 @@ export class R2StorageService implements OnModuleDestroy {
   private readonly localRootDir: string;
   private readonly useLocalFallback: boolean;
 
-  constructor() {
+  constructor(
+    @Optional()
+    @Inject('R2_STORAGE_OPTIONS')
+    options?: { client?: S3Client; bucket?: string },
+  ) {
     const endpoint = process.env.R2_ENDPOINT?.trim();
     const accessKeyId = process.env.R2_ACCESS_KEY_ID?.trim();
     const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY?.trim();
     const configuredBucket =
-      process.env.R2_BUCKET_NAME?.trim() || process.env.R2_BUCKET?.trim();
+      options?.bucket?.trim() ||
+      process.env.R2_BUCKET_NAME?.trim() ||
+      process.env.R2_BUCKET?.trim();
     const isProd = process.env.NODE_ENV === 'production';
 
-    if (isProd && (!endpoint || !accessKeyId || !secretAccessKey || !configuredBucket)) {
+    if (
+      !options?.client &&
+      isProd &&
+      (!endpoint || !accessKeyId || !secretAccessKey || !configuredBucket)
+    ) {
       throw new Error(
         'FATAL R2 CONFIG: In NODE_ENV=production, R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, and R2_BUCKET_NAME (or R2_BUCKET) are strictly required.',
       );
@@ -124,7 +185,10 @@ export class R2StorageService implements OnModuleDestroy {
       process.env.LOCAL_R2_DIR?.trim() || path.join(process.cwd(), '.local-r2'),
     );
 
-    if (endpoint && accessKeyId && secretAccessKey) {
+    if (options?.client) {
+      this.client = options.client;
+      this.useLocalFallback = false;
+    } else if (endpoint && accessKeyId && secretAccessKey) {
       this.client = new S3Client({
         region: 'auto',
         endpoint,
@@ -153,6 +217,16 @@ export class R2StorageService implements OnModuleDestroy {
     return this.useLocalFallback;
   }
 
+  assertTenantKeyPrefix(tenantId: string, key: string): string {
+    return assertTenantKeyPrefix(tenantId, key);
+  }
+
+  private resolveSafeKey(key: string, tenantId?: string): string {
+    return tenantId
+      ? assertTenantKeyPrefix(tenantId, key)
+      : sanitizeObjectKey(key);
+  }
+
   private resolveLocalPath(safeKey: string): string {
     const target = path.resolve(this.localRootDir, safeKey);
     const rootWithSep = this.localRootDir.endsWith(path.sep)
@@ -169,8 +243,9 @@ export class R2StorageService implements OnModuleDestroy {
     key: string,
     buffer: Buffer,
     contentType: string,
+    tenantId?: string,
   ): Promise<PutObjectResult> {
-    const safeKey = sanitizeObjectKey(key);
+    const safeKey = this.resolveSafeKey(key, tenantId);
 
     if (this.useLocalFallback || !this.client) {
       const targetPath = this.resolveLocalPath(safeKey);
@@ -201,8 +276,8 @@ export class R2StorageService implements OnModuleDestroy {
     };
   }
 
-  async getObject(key: string): Promise<Buffer> {
-    const safeKey = sanitizeObjectKey(key);
+  async getObject(key: string, tenantId?: string): Promise<Buffer> {
+    const safeKey = this.resolveSafeKey(key, tenantId);
 
     if (this.useLocalFallback || !this.client) {
       const targetPath = this.resolveLocalPath(safeKey);
@@ -223,8 +298,12 @@ export class R2StorageService implements OnModuleDestroy {
     return Buffer.from(bytes);
   }
 
-  async getObjectRange(key: string, range: string): Promise<GetObjectRangeResult> {
-    const safeKey = sanitizeObjectKey(key);
+  async getObjectRange(
+    key: string,
+    range: string,
+    tenantId?: string,
+  ): Promise<GetObjectRangeResult> {
+    const safeKey = this.resolveSafeKey(key, tenantId);
 
     if (this.useLocalFallback || !this.client) {
       const targetPath = this.resolveLocalPath(safeKey);
@@ -267,12 +346,14 @@ export class R2StorageService implements OnModuleDestroy {
     return {
       data: Buffer.from(bytes),
       contentRange,
-      totalLength: Number.isFinite(parsedTotal) ? parsedTotal : bytes.byteLength,
+      totalLength: Number.isFinite(parsedTotal)
+        ? parsedTotal
+        : bytes.byteLength,
     };
   }
 
-  async deleteObject(key: string): Promise<void> {
-    const safeKey = sanitizeObjectKey(key);
+  async deleteObject(key: string, tenantId?: string): Promise<void> {
+    const safeKey = this.resolveSafeKey(key, tenantId);
 
     if (this.useLocalFallback || !this.client) {
       const targetPath = this.resolveLocalPath(safeKey);
@@ -288,9 +369,19 @@ export class R2StorageService implements OnModuleDestroy {
     );
   }
 
-  async getPresignedDownloadUrl(key: string, ttlSeconds = 300): Promise<string> {
-    const safeKey = sanitizeObjectKey(key);
+  async getPresignedDownloadUrl(
+    key: string,
+    ttlSeconds = 300,
+    options?: PresignedDownloadOptions,
+  ): Promise<string> {
+    const safeKey = this.resolveSafeKey(key, options?.tenantId);
     const boundedTtl = Math.max(1, Math.min(3600, Math.floor(ttlSeconds)));
+    const sanitizedFilename = options?.filename
+      ?.trim()
+      .replace(/["\\\r\n]/g, '_');
+    const responseContentDisposition = sanitizedFilename
+      ? `attachment; filename="${sanitizedFilename}"`
+      : 'attachment';
 
     if (this.useLocalFallback || !this.client) {
       const expiresAt = Math.floor(Date.now() / 1000) + boundedTtl;
@@ -298,12 +389,13 @@ export class R2StorageService implements OnModuleDestroy {
         .split('/')
         .map((segment) => encodeURIComponent(segment))
         .join('/');
-      return `local-r2://${encodedKey}?expires=${expiresAt}`;
+      return `local-r2://${encodedKey}?expires=${expiresAt}&response-content-disposition=${encodeURIComponent(responseContentDisposition)}`;
     }
 
     const command = new GetObjectCommand({
       Bucket: this.bucket,
       Key: safeKey,
+      ResponseContentDisposition: responseContentDisposition,
     });
     return getSignedUrl(this.client, command, { expiresIn: boundedTtl });
   }

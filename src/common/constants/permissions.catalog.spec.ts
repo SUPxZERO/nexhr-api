@@ -1,0 +1,125 @@
+import { describe, expect, it } from 'vitest';
+import {
+  ALL_PERMISSION_TARGETS,
+  PERMISSIONS,
+  ROLE_DEFAULT_GRANTS,
+} from './permissions.catalog';
+
+describe('Canonical RBAC permissions catalog', () => {
+  const requiredCanonicalTargets = [
+    'core-hr:employees:read',
+    'core-hr:employees:write',
+    'core-hr:employees:offboard',
+    'core-hr:contracts:read',
+    'core-hr:contracts:write',
+    'core-hr:branches:read',
+    'core-hr:branches:write',
+    'core-hr:departments:read',
+    'core-hr:departments:write',
+    'attendance:punches:read',
+    'attendance:punches:write',
+    'attendance:schedules:read',
+    'attendance:schedules:write',
+    'attendance:holidays:read',
+    'attendance:holidays:write',
+    'attendance:exceptions:read',
+    'attendance:exceptions:write',
+    'leave:requests:read',
+    'leave:requests:write',
+    'leave:requests:approve',
+    'leave:types:read',
+    'leave:types:write',
+    'payroll:cycles:read',
+    'payroll:cycles:calculate',
+    'payroll:cycles:approve',
+    'payroll:components:read',
+    'payroll:components:write',
+    'payroll:payslips:read',
+    'payroll:exports:read',
+    'recruitment:jobs:read',
+    'recruitment:jobs:write',
+    'recruitment:candidates:read',
+    'recruitment:candidates:write',
+    'recruitment:pii:unmask',
+    'recruitment:analytics:read',
+    'integrations:devices:read',
+    'integrations:devices:write',
+    'integrations:devices:approve',
+    'integrations:telegram:read',
+    'integrations:telegram:write',
+    'integrations:webhooks:read',
+    'integrations:webhooks:write',
+    'integrations:fx:read',
+    'integrations:fx:write',
+    'config:read',
+    'config:write',
+    'config:custom-fields:read',
+    'config:custom-fields:write',
+    'config:snapshots:read',
+    'config:snapshots:write',
+    'config:snapshots:freeze',
+    'approvals:read',
+    'approvals:decide',
+    'audit:worm:read',
+    'audit:worm:write',
+    'reports:read',
+    'rbac:roles:read',
+    'rbac:roles:write',
+    'rbac:grants:write',
+    'rbac:evaluate',
+    'rbac:break-glass:read',
+    'rbac:break-glass:request',
+    'rbac:break-glass:approve',
+    'rbac:break-glass:revoke',
+  ] as const;
+
+  it('includes every canonical colon-segmented permission target across all modules', () => {
+    const catalogValues = new Set<string>(Object.values(PERMISSIONS));
+    for (const target of requiredCanonicalTargets) {
+      expect(catalogValues.has(target), `Missing PERMISSIONS value: ${target}`).toBe(true);
+      expect(ALL_PERMISSION_TARGETS).toContain(target);
+    }
+  });
+
+  it('grants explicit non-wildcard Sensitive targets to OWNER and HR_ADMIN while enforcing Four-Eyes SoD', () => {
+    const sensitiveHrTargets = [
+      'core-hr:employees:read',
+      'core-hr:employees:write',
+      'core-hr:employees:offboard',
+      'core-hr:contracts:read',
+      'core-hr:contracts:write',
+      'recruitment:candidates:read',
+      'recruitment:candidates:write',
+      'recruitment:pii:unmask',
+      'payroll:payslips:read',
+      'payroll:exports:read',
+    ];
+
+    const ownerAllows = new Set(
+      ROLE_DEFAULT_GRANTS.OWNER.filter((g) => g.effect === 'ALLOW').map(
+        (g) => g.permissionTarget,
+      ),
+    );
+    const hrAdminAllows = new Set(
+      ROLE_DEFAULT_GRANTS.HR_ADMIN.filter((g) => g.effect === 'ALLOW').map(
+        (g) => g.permissionTarget,
+      ),
+    );
+    const hrAdminDenies = new Set(
+      ROLE_DEFAULT_GRANTS.HR_ADMIN.filter((g) => g.effect === 'DENY').map(
+        (g) => g.permissionTarget,
+      ),
+    );
+
+    for (const target of sensitiveHrTargets) {
+      expect(ownerAllows.has(target), `OWNER missing explicit ${target}`).toBe(true);
+      expect(hrAdminAllows.has(target), `HR_ADMIN missing explicit ${target}`).toBe(true);
+    }
+
+    expect(ownerAllows.has('payroll:cycles:approve')).toBe(true);
+    expect(ownerAllows.has('rbac:grants:write')).toBe(true);
+    expect(ownerAllows.has('rbac:break-glass:revoke')).toBe(true);
+    expect(hrAdminDenies.has('payroll:cycles:approve')).toBe(true);
+    expect(hrAdminAllows.has('rbac:break-glass:request')).toBe(true);
+  });
+});

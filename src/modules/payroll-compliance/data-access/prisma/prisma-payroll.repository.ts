@@ -1,27 +1,49 @@
-import { ConflictException, Injectable, Logger } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import Decimal from 'decimal.js';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import { FieldEncryptionService } from '../../../../core/crypto/field-encryption.service';
 import {
   parseOpening6mWageHistory,
+  type ApprovedPayrollAdjustmentFact,
   type ApproveCyclePersistInput,
-  BankExportArtifactInput,
-  CreatePayGroupInput,
-  CreatePayrollComponentInput,
-  CreatePayrollCycleInput,
-  IPayrollRepository,
-  PayGroupRecord,
-  PayrollComponentRecord,
-  PayrollCycleSummary,
-  PayrollEmployeeFact,
-  PayslipDetailRecord,
-  PayslipLineItemPersistRecord,
-  PreviousCycleTotals,
-  RuleTraceRecord,
-  SavePayrollRunInput,
-  StatutorySnapshotRecord,
+  type BankExportArtifactInput,
+  type CreatePayGroupInput,
+  type CreatePayrollComponentInput,
+  type CreatePayrollCycleInput,
+  type DynamicContractComponentFact,
+  type EmployeeDisbursementAccountRecord,
+  type GlAccountMappingRecord,
+  type IPayrollRepository,
+  type MarkCyclePaidPersistInput,
+  type MarkCyclePaidPersistResult,
+  type PayGroupRecord,
+  type PayrollComponentRecord,
+  type PayrollCycleSummary,
+  type PayrollEmployeeFact,
+  type PayslipDetailRecord,
+  type PayslipLineItemPersistRecord,
+  type PreviousCycleTotals,
+  type RuleTraceRecord,
+  type SaveFinalSettlementInput,
+  type SavePayrollRunInput,
+  type StatutorySnapshotRecord,
 } from '../interfaces/payroll.repository.interface';
 
 interface PrismaLikeClient {
+  $queryRaw?: <T = unknown>(
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ) => Promise<T>;
+  $executeRaw?: (
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ) => Promise<number>;
   knowledgeRuleSnapshot: {
     findFirst: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
   };
@@ -37,6 +59,45 @@ interface PrismaLikeClient {
     findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
     create: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   };
+  contractComponentAssignment?: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+  };
+  countableMetricDefinition?: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+  };
+  employeeMetricEntry?: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+  };
+  payrollAdjustment?: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+  };
+  deductionCarryForward?: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+  };
+  dailyAttendanceSummary?: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+  };
+  leaveRequest?: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+  };
+  leaveBalance?: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+  };
+  staffAdvance?: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+    update: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  };
+  staffAdvanceDeduction?: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+    deleteMany: (args: Record<string, unknown>) => Promise<{ count: number }>;
+    create: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  };
+  glAccountMapping?: {
+    findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+  };
+  glExportBatch?: {
+    upsert: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  };
   payrollCycle: {
     findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
     findFirst: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
@@ -47,6 +108,7 @@ interface PrismaLikeClient {
     findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
     findFirst: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
     deleteMany: (args: Record<string, unknown>) => Promise<{ count: number }>;
+    create: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
     createMany: (args: Record<string, unknown>) => Promise<{ count: number }>;
     update: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
     updateMany: (args: Record<string, unknown>) => Promise<{ count: number }>;
@@ -59,6 +121,8 @@ interface PrismaLikeClient {
   };
   ruleExecutionTrace: {
     findFirst: (args: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
+    findMany?: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+    deleteMany?: (args: Record<string, unknown>) => Promise<{ count: number }>;
     createMany: (args: Record<string, unknown>) => Promise<{ count: number }>;
   };
   wormAuditLog: {
@@ -66,22 +130,180 @@ interface PrismaLikeClient {
   };
 }
 
-function getCycleStartDate(periodMonth: string): Date {
+function getPeriodBoundsUtc(periodMonth: string): { start: Date; end: Date } {
   const match = /^(\d{4})-(\d{2})$/.exec(periodMonth.trim());
   if (!match) {
-    return new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1));
+    const now = new Date();
+    return {
+      start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)),
+      end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)),
+    };
   }
   const year = Number.parseInt(match[1], 10);
   const month = Number.parseInt(match[2], 10);
-  return new Date(Date.UTC(year, month - 1, 1));
+  return {
+    start: new Date(Date.UTC(year, month - 1, 1)),
+    end: new Date(Date.UTC(year, month, 0)),
+  };
+}
+
+function toUtcDateOnly(value: Date | string): Date {
+  const d = value instanceof Date ? value : new Date(value);
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+}
+
+function toUtcEndOfDay(dateOnly: Date): Date {
+  return new Date(
+    Date.UTC(
+      dateOnly.getUTCFullYear(),
+      dateOnly.getUTCMonth(),
+      dateOnly.getUTCDate(),
+      23,
+      59,
+      59,
+      999,
+    ),
+  );
+}
+
+function countCalendarDaysInclusive(start: Date, end: Date): number {
+  const diffMs = end.getTime() - start.getTime();
+  if (diffMs < 0) return 0;
+  return Math.floor(diffMs / 86_400_000) + 1;
+}
+
+/**
+ * Counts Monday..Saturday working days (excluding Sunday = 0) in `[start, end]`,
+ * matching Cambodia Labor Law Art. 115 6-day / 26-day monthly payroll schedule.
+ */
+function countMonSatWorkingDaysInclusive(start: Date, end: Date): number {
+  if (end.getTime() < start.getTime()) return 0;
+  let count = 0;
+  const cursor = new Date(start.getTime());
+  while (cursor.getTime() <= end.getTime()) {
+    if (cursor.getUTCDay() !== 0) {
+      count += 1;
+    }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return count;
+}
+
+/**
+ * Computes completed whole months of service between `hireDate` and `referenceEndDate`
+ * (treating the end of a month, e.g. `2026-08-01` .. `2026-11-30`, as 4 full months).
+ */
+export function computeTenureMonthsUtc(hireDate: Date, referenceEndDate: Date): number {
+  const hire = toUtcDateOnly(hireDate);
+  const endPlusOne = new Date(toUtcDateOnly(referenceEndDate).getTime() + 86_400_000);
+  if (endPlusOne.getTime() <= hire.getTime()) {
+    return 0;
+  }
+  let months =
+    (endPlusOne.getUTCFullYear() - hire.getUTCFullYear()) * 12 +
+    (endPlusOne.getUTCMonth() - hire.getUTCMonth());
+  if (endPlusOne.getUTCDate() < hire.getUTCDate()) {
+    months -= 1;
+  }
+  return Math.max(0, months);
+}
+
+export function computeMidPeriodProration(params: {
+  periodStart: Date;
+  periodEnd: Date;
+  hireDate: Date;
+  terminationDate: Date | null;
+  divisorMode: string;
+}): {
+  prorated: boolean;
+  ratio: Decimal;
+  activeDays: number;
+  divisorDays: number;
+} {
+  const pStart = toUtcDateOnly(params.periodStart);
+  const pEnd = toUtcDateOnly(params.periodEnd);
+  const hire = toUtcDateOnly(params.hireDate);
+  const term = params.terminationDate ? toUtcDateOnly(params.terminationDate) : null;
+
+  const isMidHire = hire.getTime() > pStart.getTime();
+  const isMidExit = term !== null && term.getTime() <= pEnd.getTime();
+
+  const mode = params.divisorMode || 'FIXED_26';
+  const resolveDivisor = (): number => {
+    if (mode === 'CALENDAR_DAYS') {
+      return Math.max(1, countCalendarDaysInclusive(pStart, pEnd));
+    }
+    if (mode === 'SCHEDULED_WORKING_DAYS') {
+      return Math.max(1, countMonSatWorkingDaysInclusive(pStart, pEnd));
+    }
+    return 26;
+  };
+
+  const divisorDays = resolveDivisor();
+  if (!isMidHire && !isMidExit) {
+    return {
+      prorated: false,
+      ratio: new Decimal('1'),
+      activeDays: divisorDays,
+      divisorDays,
+    };
+  }
+
+  const activeStart = isMidHire ? hire : pStart;
+  const activeEnd = term && term.getTime() < pEnd.getTime() ? term : pEnd;
+
+  // If active window covers the full [pStart, pEnd] (e.g. terminated on last day of month with hire <= start)
+  if (
+    activeStart.getTime() === pStart.getTime() &&
+    activeEnd.getTime() === pEnd.getTime()
+  ) {
+    return {
+      prorated: false,
+      ratio: new Decimal('1'),
+      activeDays: divisorDays,
+      divisorDays,
+    };
+  }
+
+  if (activeStart.getTime() > activeEnd.getTime()) {
+    return {
+      prorated: true,
+      ratio: new Decimal('0'),
+      activeDays: 0,
+      divisorDays,
+    };
+  }
+
+  let activeDays: number;
+  if (mode === 'CALENDAR_DAYS') {
+    activeDays = countCalendarDaysInclusive(activeStart, activeEnd);
+  } else if (mode === 'SCHEDULED_WORKING_DAYS') {
+    activeDays = countMonSatWorkingDaysInclusive(activeStart, activeEnd);
+  } else {
+    activeDays = Math.min(26, countMonSatWorkingDaysInclusive(activeStart, activeEnd));
+  }
+
+  const ratio = Decimal.min(
+    new Decimal('1'),
+    new Decimal(activeDays).div(divisorDays),
+  );
+  return {
+    prorated: true,
+    ratio,
+    activeDays,
+    divisorDays,
+  };
 }
 
 function maskAccountNumber(raw: string | null): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
+  if (!trimmed) return null;
   if (trimmed.length <= 4) return '****';
   return `${'*'.repeat(Math.max(4, trimmed.length - 4))}${trimmed.slice(-4)}`;
 }
+
+const ROUND0 = (d: Decimal) => d.toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
 
 @Injectable()
 export class PrismaPayrollRepository implements IPayrollRepository {
@@ -92,18 +314,44 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     private readonly encryption: FieldEncryptionService,
   ) {}
 
-  private decryptField(value: unknown, fallback = '0'): string {
+  private decryptField(
+    value: unknown,
+    fallback = '0',
+    aadContext?: { tenantId: string; table: string; column: string },
+  ): string {
     if (typeof value !== 'string' || value.trim() === '') {
       return fallback;
     }
     try {
-      return this.encryption.decrypt(value);
+      const aad = aadContext
+        ? FieldEncryptionService.formatAad(
+            aadContext.tenantId,
+            aadContext.table,
+            aadContext.column,
+          )
+        : undefined;
+      return this.encryption.decrypt(value, aad);
     } catch (err) {
       this.logger.warn(
         `Field decryption failed; returning fallback (${err instanceof Error ? err.message : String(err)})`,
       );
       return fallback;
     }
+  }
+
+  private mapSnapshot(row: Record<string, unknown>): StatutorySnapshotRecord {
+    return {
+      snapshotId: String(row.snapshotId),
+      tenantId: String(row.tenantId),
+      moduleKey: String(row.moduleKey),
+      versionTag: String(row.versionTag),
+      rulePayload: (row.rulePayload as Record<string, unknown>) ?? {},
+      validFrom: row.validFrom as Date,
+      validTo: (row.validTo as Date | null) ?? null,
+      frozenHash: String(row.frozenHash),
+      isStatutoryOverride: Boolean(row.isStatutoryOverride),
+      status: String(row.status),
+    };
   }
 
   private mapPayGroup(row: Record<string, unknown>): PayGroupRecord {
@@ -182,21 +430,27 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     row: Record<string, unknown>,
     lineItems: PayslipLineItemPersistRecord[] = [],
   ): PayslipDetailRecord {
+    const tenantId = String(row.tenantId);
     const tenant = (row.tenant as Record<string, unknown> | undefined) ?? {};
     const employee = (row.employee as Record<string, unknown> | undefined) ?? {};
     const department = (employee.department as Record<string, unknown> | undefined) ?? {};
     const contracts = (employee.contracts as Array<Record<string, unknown>> | undefined) ?? [];
-    const activeContract = contracts[0];
+    const activeContract =
+      contracts.find((c) => c.status === 'RUNNING') ?? contracts[0];
     const cycle = (row.payrollCycle as Record<string, unknown> | undefined) ?? {};
     const bankAccountPlain = employee.bankAccountEnc
-      ? this.decryptField(employee.bankAccountEnc, '')
+      ? this.decryptField(employee.bankAccountEnc, '', {
+          tenantId,
+          table: 'employees',
+          column: 'bank_account_enc',
+        })
       : null;
 
     return {
       payslipId: `${String(row.cycleId)}:${Number(row.payslipSeq)}`,
       cycleId: String(row.cycleId),
       payslipSeq: Number(row.payslipSeq),
-      tenantId: String(row.tenantId),
+      tenantId,
       companyNameEn: tenant.companyName ? String(tenant.companyName) : null,
       companyNameKh: tenant.khmerName ? String(tenant.khmerName) : null,
       employeeId: String(row.employeeId),
@@ -213,7 +467,11 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       periodMonth: String(cycle.periodMonth ?? ''),
       nbcUsdKhrRate: String(cycle.nbcUsdKhrRate ?? '0'),
       currency: String(row.currency ?? 'KHR'),
-      grossPayKhr: this.decryptField(row.grossPayEnc, '0'),
+      grossPayKhr: this.decryptField(row.grossPayEnc, '0', {
+        tenantId,
+        table: 'payslips',
+        column: 'gross_pay_enc',
+      }),
       nssfContributions: (row.nssfContributions as Record<string, unknown>) ?? {},
       gdtTosTax: String(row.gdtTosTax ?? '0'),
       fbtEmployerTax: String(row.fbtEmployerTax ?? '0'),
@@ -227,6 +485,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       status: String(row.status ?? 'CALCULATED'),
       pdfObjectKey: row.pdfObjectKey ? String(row.pdfObjectKey) : null,
       isReversed: Boolean(row.isReversed),
+      lockedAt: (cycle.lockedAt as Date | null) ?? null,
       createdAt: row.createdAt as Date,
       lineItems,
     };
@@ -246,6 +505,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       amountKhr: String(row.amountKhr ?? '0'),
       fxRate: String(row.fxRate ?? '0'),
       explainText: row.explainText ? String(row.explainText) : null,
+      adjustmentId: row.adjustmentId ? String(row.adjustmentId) : null,
     };
   }
 
@@ -266,42 +526,83 @@ export class PrismaPayrollRepository implements IPayrollRepository {
         orderBy: { validFrom: 'desc' },
       });
 
-      if (!row) {
-        return null;
-      }
+      return row ? this.mapSnapshot(row) : null;
+    }, tenantId);
+  }
 
-      return {
-        snapshotId: String(row.snapshotId),
-        tenantId: String(row.tenantId),
-        moduleKey: String(row.moduleKey),
-        versionTag: String(row.versionTag),
-        rulePayload: (row.rulePayload as Record<string, unknown>) ?? {},
-        validFrom: row.validFrom as Date,
-        validTo: (row.validTo as Date | null) ?? null,
-        frozenHash: String(row.frozenHash),
-        isStatutoryOverride: Boolean(row.isStatutoryOverride),
-        status: String(row.status),
-      };
+  async findSnapshotById(
+    tenantId: string,
+    snapshotId: string,
+  ): Promise<StatutorySnapshotRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as PrismaLikeClient;
+      const row = await db.knowledgeRuleSnapshot.findFirst({
+        where: {
+          tenantId,
+          snapshotId,
+          moduleKey: 'PAYROLL',
+          status: { in: ['PUBLISHED', 'FROZEN', 'SUPERSEDED'] },
+        },
+      });
+      return row ? this.mapSnapshot(row) : null;
     }, tenantId);
   }
 
   async loadPayrollFacts(
     tenantId: string,
-    _cycleId: string,
+    cycleId: string,
     periodMonth: string,
+    fxRateKhr?: string,
   ): Promise<PayrollEmployeeFact[]> {
-    const cycleStartDate = getCycleStartDate(periodMonth);
+    const fallbackBounds = getPeriodBoundsUtc(periodMonth);
 
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as PrismaLikeClient;
+      const cycle = cycleId
+        ? await db.payrollCycle.findFirst({ where: { tenantId, cycleId } })
+        : null;
+
+      const periodStart = cycle?.serviceStartDate
+        ? toUtcDateOnly(cycle.serviceStartDate as Date)
+        : fallbackBounds.start;
+      const periodEnd = cycle?.serviceEndDate
+        ? toUtcDateOnly(cycle.serviceEndDate as Date)
+        : fallbackBounds.end;
+      const periodEndEod = toUtcEndOfDay(periodEnd);
+
+      const fxDec = new Decimal(
+        fxRateKhr || String(cycle?.nbcUsdKhrRate ?? '4050'),
+      );
+      const safeFx = fxDec.isFinite() && fxDec.gt(0) ? fxDec : new Decimal('4050');
+
+      const payGroups = await db.payGroup.findMany({ where: { tenantId } });
+      const payGroupById = new Map<string, PayGroupRecord>();
+      for (const pg of payGroups) {
+        const mapped = this.mapPayGroup(pg);
+        payGroupById.set(mapped.payGroupId, mapped);
+      }
+
+      const cycleBranchId = cycle?.branchId ? String(cycle.branchId) : null;
+      const cyclePayGroupId = cycle?.payGroupId ? String(cycle.payGroupId) : null;
+
       const employees = await db.employee.findMany({
         where: {
           tenantId,
+          ...(cycleBranchId ? { branchId: cycleBranchId } : {}),
+          ...(cyclePayGroupId ? { payGroupId: cyclePayGroupId } : {}),
+          hireDate: { lte: periodEnd },
           OR: [
-            { status: { in: ['ACTIVE', 'PROBATION', 'OFFBOARDING'] } },
+            {
+              status: { in: ['ACTIVE', 'PROBATION', 'OFFBOARDING'] },
+              terminationDate: null,
+            },
+            {
+              status: { in: ['ACTIVE', 'PROBATION', 'OFFBOARDING'] },
+              terminationDate: { gte: periodStart },
+            },
             {
               status: 'TERMINATED',
-              terminationDate: { gte: cycleStartDate },
+              terminationDate: { gte: periodStart },
             },
           ],
         },
@@ -310,52 +611,765 @@ export class PrismaPayrollRepository implements IPayrollRepository {
             select: { deptName: true },
           },
           contracts: {
-            where: { status: 'RUNNING' },
+            where: {
+              status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] },
+              validFrom: { lte: periodEnd },
+              OR: [{ validTo: null }, { validTo: { gte: periodStart } }],
+            },
             orderBy: { validFrom: 'desc' },
-            take: 1,
           },
         },
       });
 
-      return employees.map((emp) => {
+      const employeeIds = employees.map((e) => String(e.employeeId));
+      if (employeeIds.length === 0) {
+        return [];
+      }
+
+      // 1. Period-scoped finalized/approved DailyAttendanceSummary rows
+      const attendanceByEmp = new Map<
+        string,
+        {
+          dayOtMin: number;
+          nightOtMin: number;
+          nightDiffMin: number;
+          holidayOtMin: number;
+        }
+      >();
+      if (db.dailyAttendanceSummary) {
+        const summaryRows = await db.dailyAttendanceSummary.findMany({
+          where: {
+            tenantId,
+            employeeId: { in: employeeIds },
+            workDate: { gte: periodStart, lte: periodEnd },
+            status: { in: ['FINALIZED', 'APPROVED', 'LOCKED'] },
+          },
+          orderBy: [{ workDate: 'asc' }, { version: 'desc' }],
+        });
+        const seenEmpDate = new Set<string>();
+        for (const s of summaryRows) {
+          const empId = String(s.employeeId);
+          const dateKey = `${empId}|${toUtcDateOnly(s.workDate as Date).toISOString().slice(0, 10)}`;
+          if (seenEmpDate.has(dateKey)) continue;
+          seenEmpDate.add(dateKey);
+
+          const agg = attendanceByEmp.get(empId) ?? {
+            dayOtMin: 0,
+            nightOtMin: 0,
+            nightDiffMin: 0,
+            holidayOtMin: 0,
+          };
+          agg.dayOtMin += Number(s.dayOtMinutes ?? 0);
+          agg.nightOtMin += Number(s.nightOt2205Minutes ?? 0);
+          agg.nightDiffMin += Number(s.night2205NormalMinutes ?? 0);
+          agg.holidayOtMin += Number(s.holidayOtMinutes ?? 0);
+          attendanceByEmp.set(empId, agg);
+        }
+      }
+
+      // 2. Period-scoped approved LeaveRequests (Unpaid & 3-tier Sick Leave) + LeaveBalance (AL encashment)
+      const unpaidDaysByEmp = new Map<string, Decimal>();
+      const sickTierWeightByEmp = new Map<string, Decimal>();
+      if (db.leaveRequest) {
+        const leaveRows = await db.leaveRequest.findMany({
+          where: {
+            tenantId,
+            employeeId: { in: employeeIds },
+            status: 'APPROVED',
+            startDate: { lte: periodEndEod },
+            endDate: { gte: periodStart },
+          },
+          include: {
+            leaveTypeRef: { select: { code: true, isPaid: true } },
+          },
+          orderBy: { startDate: 'asc' },
+        });
+
+        const sickEmpIds = Array.from(
+          new Set(
+            leaveRows
+              .filter((lr) => {
+                const lt = (lr.leaveTypeRef as Record<string, unknown> | undefined) ?? {};
+                return String(lt.code ?? lr.leaveType) === 'SL';
+              })
+              .map((lr) => String(lr.employeeId)),
+          ),
+        );
+
+        const priorSickDaysByEmp = new Map<string, number>();
+        if (sickEmpIds.length > 0) {
+          const yearStart = new Date(Date.UTC(periodStart.getUTCFullYear(), 0, 1));
+          const priorSickRows = await db.leaveRequest.findMany({
+            where: {
+              tenantId,
+              employeeId: { in: sickEmpIds },
+              leaveType: 'SL',
+              status: 'APPROVED',
+              startDate: { gte: yearStart, lt: periodStart },
+            },
+          });
+          for (const ps of priorSickRows) {
+            const empId = String(ps.employeeId);
+            priorSickDaysByEmp.set(
+              empId,
+              (priorSickDaysByEmp.get(empId) ?? 0) +
+                Math.round(Number(ps.totalDays ?? 0)),
+            );
+          }
+        }
+
+        for (const lr of leaveRows) {
+          const empId = String(lr.employeeId);
+          const lt = (lr.leaveTypeRef as Record<string, unknown> | undefined) ?? {};
+          const code = String(lt.code ?? lr.leaveType);
+          const isPaid = lt.isPaid !== undefined ? Boolean(lt.isPaid) : code !== 'UL';
+
+          const reqStart = toUtcDateOnly(lr.startDate as Date);
+          const reqEnd = toUtcDateOnly(lr.endDate as Date);
+          const reqSpanDays = Math.max(1, countCalendarDaysInclusive(reqStart, reqEnd));
+          const overlapStart = reqStart.getTime() > periodStart.getTime() ? reqStart : periodStart;
+          const overlapEnd = reqEnd.getTime() < periodEnd.getTime() ? reqEnd : periodEnd;
+          const overlapSpanDays = countCalendarDaysInclusive(overlapStart, overlapEnd);
+          if (overlapSpanDays <= 0) continue;
+
+          const totalDaysDec = new Decimal(String(lr.totalDays ?? '0'));
+          const periodLeaveDays =
+            overlapSpanDays >= reqSpanDays
+              ? totalDaysDec
+              : totalDaysDec.mul(overlapSpanDays).div(reqSpanDays);
+
+          if (!isPaid || code === 'UL') {
+            unpaidDaysByEmp.set(
+              empId,
+              (unpaidDaysByEmp.get(empId) ?? new Decimal('0')).plus(periodLeaveDays),
+            );
+          } else if (code === 'SL') {
+            const explicitTier =
+              lr.sickMonthTier === null || lr.sickMonthTier === undefined
+                ? null
+                : Number(lr.sickMonthTier);
+            if (explicitTier === 2) {
+              sickTierWeightByEmp.set(
+                empId,
+                (sickTierWeightByEmp.get(empId) ?? new Decimal('0')).plus(
+                  periodLeaveDays.mul('0.4'),
+                ),
+              );
+            } else if (explicitTier && explicitTier >= 3) {
+              sickTierWeightByEmp.set(
+                empId,
+                (sickTierWeightByEmp.get(empId) ?? new Decimal('0')).plus(periodLeaveDays),
+              );
+            } else {
+              const wholeDays = Math.round(periodLeaveDays.toNumber());
+              const priorUsed = priorSickDaysByEmp.get(empId) ?? 0;
+              let tier2 = 0;
+              let tier3 = 0;
+              for (let d = priorUsed + 1; d <= priorUsed + wholeDays; d += 1) {
+                if (d >= 31 && d <= 90) tier2 += 1;
+                else if (d >= 91) tier3 += 1;
+              }
+              priorSickDaysByEmp.set(empId, priorUsed + wholeDays);
+              if (tier2 > 0 || tier3 > 0) {
+                sickTierWeightByEmp.set(
+                  empId,
+                  (sickTierWeightByEmp.get(empId) ?? new Decimal('0')).plus(
+                    new Decimal(tier2).mul('0.4').plus(tier3),
+                  ),
+                );
+              }
+            }
+          }
+        }
+      }
+
+      const unusedAlDaysByEmp = new Map<string, Decimal>();
+      if (db.leaveBalance) {
+        const balances = await db.leaveBalance.findMany({
+          where: {
+            tenantId,
+            employeeId: { in: employeeIds },
+            year: periodStart.getUTCFullYear(),
+          },
+          include: {
+            leaveType: { select: { code: true } },
+          },
+        });
+        for (const b of balances) {
+          const lt = (b.leaveType as Record<string, unknown> | undefined) ?? {};
+          if (String(lt.code ?? '') !== 'AL') continue;
+          const remaining = Decimal.max(
+            new Decimal('0'),
+            new Decimal(String(b.openingDays ?? '0'))
+              .plus(String(b.accruedDays ?? '0'))
+              .plus(String(b.carriedDays ?? '0'))
+              .minus(String(b.usedDays ?? '0')),
+          );
+          unusedAlDaysByEmp.set(String(b.employeeId), remaining);
+        }
+      }
+
+      // 3. Period-scoped StaffAdvance FIFO balances (including any draft deductions already linked to this cycleId)
+      const advanceKhrByEmp = new Map<string, Decimal>();
+      if (db.staffAdvance) {
+        const priorCycleDeductionByAdvance = new Map<string, Decimal>();
+        if (cycleId && db.staffAdvanceDeduction) {
+          const existingDeds = await db.staffAdvanceDeduction.findMany({
+            where: { tenantId, cycleId },
+          });
+          for (const d of existingDeds) {
+            const advId = String(d.advanceId);
+            priorCycleDeductionByAdvance.set(
+              advId,
+              (priorCycleDeductionByAdvance.get(advId) ?? new Decimal('0')).plus(
+                String(d.amount ?? '0'),
+              ),
+            );
+          }
+        }
+
+        const advances = await db.staffAdvance.findMany({
+          where: {
+            tenantId,
+            employeeId: { in: employeeIds },
+            issuedDate: { lte: periodEnd },
+            status: { in: ['ACTIVE', 'SETTLED'] },
+          },
+          orderBy: [{ issuedDate: 'asc' }, { createdAt: 'asc' }],
+        });
+
+        for (const adv of advances) {
+          const advId = String(adv.advanceId);
+          const restoredNative = new Decimal(String(adv.remainingAmt ?? '0')).plus(
+            priorCycleDeductionByAdvance.get(advId) ?? new Decimal('0'),
+          );
+          if (restoredNative.lte(0)) continue;
+          const currency = String(adv.currency ?? 'USD').toUpperCase();
+          const balKhr =
+            currency === 'USD'
+              ? ROUND0(restoredNative.mul(safeFx))
+              : ROUND0(restoredNative);
+          const empId = String(adv.employeeId);
+          advanceKhrByEmp.set(
+            empId,
+            (advanceKhrByEmp.get(empId) ?? new Decimal('0')).plus(balKhr),
+          );
+        }
+      }
+
+      // 4. Open DeductionCarryForward rows from prior cycles
+      const carryForwardKhrByEmp = new Map<string, Decimal>();
+      if (db.deductionCarryForward) {
+        const carryRows = await db.deductionCarryForward.findMany({
+          where: {
+            tenantId,
+            employeeId: { in: employeeIds },
+            status: 'OPEN',
+            ...(cycleId ? { originCycleId: { not: cycleId } } : {}),
+            createdAt: { lte: periodEndEod },
+          },
+        });
+        for (const c of carryRows) {
+          const empId = String(c.employeeId);
+          carryForwardKhrByEmp.set(
+            empId,
+            (carryForwardKhrByEmp.get(empId) ?? new Decimal('0')).plus(
+              String(c.remainingKhr ?? '0'),
+            ),
+          );
+        }
+      }
+
+      // 5. Dynamic ContractComponentAssignments, EmployeeMetricEntries, and approved PayrollAdjustments
+      const effectiveContractByEmp = new Map<string, Record<string, unknown> | undefined>();
+      const contractIds: string[] = [];
+      for (const emp of employees) {
         const contracts = (emp.contracts as Array<Record<string, unknown>> | undefined) ?? [];
-        const activeContract = contracts[0];
+        const chosen = contracts.find((c) => c.status === 'RUNNING') ?? contracts[0];
+        effectiveContractByEmp.set(String(emp.employeeId), chosen);
+        if (chosen?.contractId) {
+          contractIds.push(String(chosen.contractId));
+        }
+      }
+
+      const assignmentsByContract = new Map<string, DynamicContractComponentFact[]>();
+      if (contractIds.length > 0 && db.contractComponentAssignment) {
+        const assignRows = await db.contractComponentAssignment.findMany({
+          where: {
+            tenantId,
+            contractId: { in: contractIds },
+            validFrom: { lte: periodEnd },
+            OR: [{ validTo: null }, { validTo: { gte: periodStart } }],
+          },
+        });
+        for (const a of assignRows) {
+          const cId = String(a.contractId);
+          const list = assignmentsByContract.get(cId) ?? [];
+          list.push({
+            componentCode: String(a.componentCode),
+            rateOrAmount: String(a.rateOrAmount ?? '0'),
+            currency: String(a.currency ?? 'USD'),
+          });
+          assignmentsByContract.set(cId, list);
+        }
+      }
+
+      const metricsByEmp = new Map<string, Record<string, string>>();
+      if (db.employeeMetricEntry && db.countableMetricDefinition) {
+        const metricDefs = await db.countableMetricDefinition.findMany({
+          where: { tenantId },
+        });
+        const keyByDefId = new Map<string, string>();
+        for (const md of metricDefs) {
+          keyByDefId.set(String(md.metricDefId), String(md.metricKey));
+        }
+        const entries = await db.employeeMetricEntry.findMany({
+          where: {
+            tenantId,
+            employeeId: { in: employeeIds },
+            status: 'APPROVED',
+            OR: [
+              ...(cycleId ? [{ cycleId }] : []),
+              { cycleId: null, metricDate: { gte: periodStart, lte: periodEnd } },
+            ],
+          },
+        });
+        for (const entry of entries) {
+          const metricKey = keyByDefId.get(String(entry.metricDefId));
+          if (!metricKey) continue;
+          const empId = String(entry.employeeId);
+          const map = metricsByEmp.get(empId) ?? {};
+          const prev = new Decimal(map[metricKey] ?? '0');
+          map[metricKey] = prev.plus(String(entry.value ?? '0')).toFixed(4);
+          metricsByEmp.set(empId, map);
+        }
+      }
+
+      const adjustmentsByEmp = new Map<string, ApprovedPayrollAdjustmentFact[]>();
+      if (cycleId && db.payrollAdjustment) {
+        const adjRows = await db.payrollAdjustment.findMany({
+          where: {
+            tenantId,
+            employeeId: { in: employeeIds },
+            targetCycleId: cycleId,
+            status: 'APPROVED',
+          },
+        });
+        for (const adj of adjRows) {
+          const empId = String(adj.employeeId);
+          const list = adjustmentsByEmp.get(empId) ?? [];
+          list.push({
+            adjustmentId: String(adj.adjustmentId),
+            componentCode: String(adj.componentCode),
+            deltaAmountKhr: String(adj.deltaAmountKhr ?? '0'),
+            sourceType: String(adj.sourceType ?? 'MANUAL'),
+          });
+          adjustmentsByEmp.set(empId, list);
+        }
+      }
+
+      // 6. Prior LOCKED/PAID Payslips for cumulative FDC gross wages & rolling 6m Prakas 443 history
+      const priorPayslipsByEmp = new Map<
+        string,
+        Array<{ periodMonth: string; serviceEndDate: Date | null; grossKhr: Decimal }>
+      >();
+      const priorSlips = await db.payslip.findMany({
+        where: {
+          tenantId,
+          employeeId: { in: employeeIds },
+          status: { in: ['LOCKED', 'PAID'] },
+          ...(cycleId ? { cycleId: { not: cycleId } } : {}),
+        },
+        include: {
+          payrollCycle: {
+            select: {
+              periodMonth: true,
+              serviceStartDate: true,
+              serviceEndDate: true,
+            },
+          },
+        },
+      });
+      for (const ps of priorSlips) {
+        const psCycle = (ps.payrollCycle as Record<string, unknown> | undefined) ?? {};
+        const psPeriod = String(psCycle.periodMonth ?? '');
+        if (psPeriod && psPeriod >= periodMonth) continue;
+        const psEnd = psCycle.serviceEndDate
+          ? toUtcDateOnly(psCycle.serviceEndDate as Date)
+          : null;
+        if (psEnd && psEnd.getTime() >= periodStart.getTime()) continue;
+        const empId = String(ps.employeeId);
+        const grossStr = this.decryptField(ps.grossPayEnc, '0', {
+          tenantId,
+          table: 'payslips',
+          column: 'gross_pay_enc',
+        });
+        const list = priorPayslipsByEmp.get(empId) ?? [];
+        list.push({
+          periodMonth: psPeriod,
+          serviceEndDate: psEnd,
+          grossKhr: new Decimal(grossStr || '0'),
+        });
+        priorPayslipsByEmp.set(empId, list);
+      }
+
+      return employees.map((emp) => {
+        const empId = String(emp.employeeId);
+        const activeContract = effectiveContractByEmp.get(empId);
         const department = (emp.department as Record<string, unknown> | undefined) ?? {};
-        const openingWages = parseOpening6mWageHistory(emp.opening6mWageHistory);
-        const decryptedBaseSalary = this.decryptField(activeContract?.baseSalaryEnc, '0');
+        const salaryCurrency: 'USD' | 'KHR' =
+          activeContract?.salaryCurrency === 'KHR' ? 'KHR' : 'USD';
+        const fullContractBaseStr = this.decryptField(
+          activeContract?.baseSalaryEnc,
+          '0',
+          {
+            tenantId,
+            table: 'employment_contracts',
+            column: 'base_salary_enc',
+          },
+        );
+        const fullContractBaseDec = new Decimal(fullContractBaseStr || '0');
+        const fullContractBaseKhr =
+          salaryCurrency === 'USD'
+            ? ROUND0(fullContractBaseDec.mul(safeFx))
+            : ROUND0(fullContractBaseDec);
+
+        const empPayGroup =
+          (cyclePayGroupId ? payGroupById.get(cyclePayGroupId) : undefined) ??
+          (emp.payGroupId ? payGroupById.get(String(emp.payGroupId)) : undefined);
+        const divisorMode = empPayGroup?.divisorMode ?? 'FIXED_26';
+
+        const hireDate = emp.hireDate as Date;
+        const terminationDate = (emp.terminationDate as Date | null) ?? null;
+        const proration = computeMidPeriodProration({
+          periodStart,
+          periodEnd,
+          hireDate,
+          terminationDate,
+          divisorMode,
+        });
+
+        const proratedBaseAmount = proration.prorated
+          ? salaryCurrency === 'KHR'
+            ? ROUND0(fullContractBaseDec.mul(proration.ratio)).toFixed(0)
+            : fullContractBaseDec
+                .mul(proration.ratio)
+                .toDecimalPlaces(4, Decimal.ROUND_HALF_EVEN)
+                .toString()
+          : fullContractBaseStr;
+
+        const referenceEnd =
+          terminationDate &&
+          toUtcDateOnly(terminationDate).getTime() < periodEnd.getTime()
+            ? toUtcDateOnly(terminationDate)
+            : periodEnd;
+        const tenureMonths = computeTenureMonthsUtc(hireDate, referenceEnd);
+
+        // Overtime from period DailyAttendanceSummary rows (208h/month statutory divisor)
+        const att = attendanceByEmp.get(empId);
+        const hourlyRateKhr = fullContractBaseKhr.div(208);
+        const dayOtHoursDec = new Decimal(att?.dayOtMin ?? 0).div(60);
+        const nightOtHoursDec = new Decimal(att?.nightOtMin ?? 0).div(60);
+        const nightDiffHoursDec = new Decimal(att?.nightDiffMin ?? 0).div(60);
+        const holidayOtHoursDec = new Decimal(att?.holidayOtMin ?? 0).div(60);
+
+        const dayOtPayKhr = ROUND0(hourlyRateKhr.mul(dayOtHoursDec).mul('1.5'));
+        const nightDiffPayKhr = ROUND0(hourlyRateKhr.mul(nightDiffHoursDec).mul('0.3'));
+        const nightOtPayKhr = ROUND0(hourlyRateKhr.mul(nightOtHoursDec).mul('2.0'));
+        const holidayOtPayKhr = ROUND0(hourlyRateKhr.mul(holidayOtHoursDec).mul('2.0'));
+
+        // Unpaid & Sick Leave deductions from period approved LeaveRequests
+        const dailyRateKhr = fullContractBaseKhr.div(proration.divisorDays || 26);
+        const unpaidDays = unpaidDaysByEmp.get(empId) ?? new Decimal('0');
+        const unpaidDedKhr = ROUND0(dailyRateKhr.mul(unpaidDays));
+        const sickWeightDays = sickTierWeightByEmp.get(empId) ?? new Decimal('0');
+        const sickDedKhr = ROUND0(dailyRateKhr.mul(sickWeightDays));
+
+        const netOvertimeAndLeaveAdjKhr = dayOtPayKhr
+          .plus(nightDiffPayKhr)
+          .plus(nightOtPayKhr)
+          .plus(holidayOtPayKhr)
+          .minus(unpaidDedKhr)
+          .minus(sickDedKhr);
+
+        // Rolling 6m wage history for Prakas 443
+        const rawOpening = emp.opening6mWageHistory;
+        const openingPeriods = new Set<string>();
+        if (Array.isArray(rawOpening)) {
+          for (const item of rawOpening) {
+            if (item && typeof item === 'object' && !Array.isArray(item)) {
+              const p = (item as Record<string, unknown>).period;
+              if (typeof p === 'string' && p.trim()) openingPeriods.add(p.trim());
+            }
+          }
+        }
+        const openingWages = parseOpening6mWageHistory(rawOpening);
+        const priorEmpSlips = (priorPayslipsByEmp.get(empId) ?? []).sort((a, b) =>
+          a.periodMonth.localeCompare(b.periodMonth),
+        );
+        const extraLockedWages = priorEmpSlips
+          .filter((ps) => !ps.periodMonth || !openingPeriods.has(ps.periodMonth))
+          .map((ps) => ps.grossKhr.toFixed(0));
+        const merged6mWages = [...openingWages, ...extraLockedWages].slice(-6);
+
+        // FDC cumulative locked wages & contract expiry detection
+        const contractType: 'UDC' | 'FDC' =
+          activeContract?.contractType === 'FDC' ? 'FDC' : 'UDC';
+        const contractValidFrom = activeContract?.validFrom
+          ? toUtcDateOnly(activeContract.validFrom as Date)
+          : null;
+        const contractValidTo = activeContract?.validTo
+          ? toUtcDateOnly(activeContract.validTo as Date)
+          : null;
+        const priorLockedNexhrFdcGross =
+          contractType === 'FDC'
+            ? priorEmpSlips
+                .filter(
+                  (ps) =>
+                    !contractValidFrom ||
+                    !ps.serviceEndDate ||
+                    ps.serviceEndDate.getTime() >= contractValidFrom.getTime(),
+                )
+                .reduce((acc, ps) => acc.plus(ps.grossKhr), new Decimal('0'))
+            : new Decimal('0');
+
+        const customFields =
+          emp.customFields && typeof emp.customFields === 'object' && !Array.isArray(emp.customFields)
+            ? (emp.customFields as Record<string, unknown>)
+            : {};
+        const isFdcExpiryInPeriod =
+          contractType === 'FDC' &&
+          (Boolean(
+            contractValidTo &&
+              contractValidTo.getTime() >= periodStart.getTime() &&
+              contractValidTo.getTime() <= periodEnd.getTime(),
+          ) ||
+            Boolean(
+              terminationDate &&
+                toUtcDateOnly(terminationDate).getTime() >= periodStart.getTime() &&
+                toUtcDateOnly(terminationDate).getTime() <= periodEnd.getTime(),
+            ) ||
+            Boolean(customFields.is_fdc_expiry_month === true && cycle?.cycleType === 'OFF_CYCLE'));
+
+        const totalActiveAdvanceKhr = advanceKhrByEmp.get(empId) ?? new Decimal('0');
+        const carryForwardLoanKhr = carryForwardKhrByEmp.get(empId) ?? new Decimal('0');
+
         const bankAccountPlain = emp.bankAccountEnc
-          ? this.decryptField(emp.bankAccountEnc, '')
+          ? this.decryptField(emp.bankAccountEnc, '', {
+              tenantId,
+              table: 'employees',
+              column: 'bank_account_enc',
+            })
+          : null;
+
+        const contractIdStr = activeContract?.contractId
+          ? String(activeContract.contractId)
           : null;
 
         return {
-          employeeId: String(emp.employeeId),
+          employeeId: empId,
           employeeCode: String(emp.employeeCode),
           fullNameEn: String(emp.fullNameEn),
           fullNameKh: String(emp.fullNameKh),
           departmentName: department.deptName ? String(department.deptName) : undefined,
-          contractType: activeContract?.contractType === 'FDC' ? 'FDC' : 'UDC',
-          residencyStatus: emp.residencyStatus === 'NON_RESIDENT' ? 'NON_RESIDENT' : 'RESIDENT',
+          positionTitle: emp.positionTitle ? String(emp.positionTitle) : undefined,
+          contractId: contractIdStr,
+          contractType,
+          residencyStatus:
+            emp.residencyStatus === 'NON_RESIDENT' ? 'NON_RESIDENT' : 'RESIDENT',
           dependentsCount: Number(emp.dependentsCount ?? 0),
           enableSalaryTax: Boolean(emp.enableSalaryTax ?? true),
           enableSeniority: Boolean(emp.enableSeniority ?? true),
-          baseSalaryAmount: decryptedBaseSalary,
-          salaryCurrency: activeContract?.salaryCurrency === 'KHR' ? 'KHR' : 'USD',
+          baseSalaryAmount: proratedBaseAmount,
+          fullContractBaseSalaryAmount: fullContractBaseStr,
+          salaryCurrency,
+          prorationFactor: proration.ratio.toDecimalPlaces(6, Decimal.ROUND_HALF_EVEN).toFixed(6),
+          activeServiceDays: proration.activeDays,
+          divisorDays: proration.divisorDays,
+          divisorMode,
+          hireDate,
+          terminationDate,
+          departureReason: emp.departureReason ? String(emp.departureReason) : null,
+          isFdcExpiryInPeriod,
+          priorLockedNexhrFdcGrossKhr: priorLockedNexhrFdcGross.toFixed(0),
           workedDaysInSemester: Number(emp.openingWorkedDaysInSemester ?? 0),
-          opening6mWageHistoryKhr: openingWages,
-          priorFdcGrossWagesTotalKhr: String(activeContract?.priorFdcGrossWagesTotal ?? '0'),
+          tenureMonths,
+          opening6mWageHistoryKhr: merged6mWages,
+          priorFdcGrossWagesTotalKhr: String(
+            activeContract?.priorFdcGrossWagesTotal ?? '0',
+          ),
           currentFdcGrossWagesTotalKhr: '0',
           fringeBenefitAmountKhr: '0',
-          loanDeductionKhr: '0',
-          advanceDeductionKhr: '0',
+          loanDeductionKhr: carryForwardLoanKhr.toFixed(0),
+          advanceDeductionKhr: totalActiveAdvanceKhr.toFixed(0),
           allowancesKhr: '0',
-          overtimePayKhr: '0',
+          overtimePayKhr: netOvertimeAndLeaveAdjKhr.toFixed(0),
           bonusKhr: '0',
+          dayOtHours: dayOtHoursDec.toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toFixed(2),
+          dayOtPayKhr: dayOtPayKhr.toFixed(0),
+          nightOtHours: nightOtHoursDec.toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toFixed(2),
+          nightOtPayKhr: nightOtPayKhr.plus(nightDiffPayKhr).toFixed(0),
+          nightShiftDiffKhr: nightDiffPayKhr.toFixed(0),
+          holidayOtPayKhr: holidayOtPayKhr.toFixed(0),
+          unpaidLeaveDays: unpaidDays.toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toFixed(2),
+          unpaidLeaveDeductionKhr: unpaidDedKhr.toFixed(0),
+          sickLeaveDeductionKhr: sickDedKhr.toFixed(0),
+          unusedAnnualLeaveDays: (unusedAlDaysByEmp.get(empId) ?? new Decimal('0')).toFixed(2),
+          totalActiveAdvanceBalanceKhr: totalActiveAdvanceKhr.toFixed(0),
+          dynamicComponentAssignments: contractIdStr
+            ? (assignmentsByContract.get(contractIdStr) ?? [])
+            : [],
+          metricValues: metricsByEmp.get(empId) ?? {},
+          approvedAdjustments: adjustmentsByEmp.get(empId) ?? [],
           bankCode: emp.bankCode ? String(emp.bankCode) : null,
           bankAccountMasked: maskAccountNumber(bankAccountPlain),
           nssfId: emp.nssfId ? String(emp.nssfId) : null,
         };
       });
     }, tenantId);
+  }
+
+  private async restorePriorCycleAdvanceDeductionsInTx(
+    db: PrismaLikeClient,
+    tenantId: string,
+    cycleId: string,
+  ): Promise<void> {
+    if (!db.staffAdvanceDeduction || !db.staffAdvance) {
+      return;
+    }
+    const existingDeds = await db.staffAdvanceDeduction.findMany({
+      where: { tenantId, cycleId },
+    });
+    if (existingDeds.length === 0) {
+      return;
+    }
+
+    const advanceIds = Array.from(new Set(existingDeds.map((d) => String(d.advanceId))));
+    if (typeof db.$queryRaw === 'function') {
+      await db.$queryRaw`
+        SELECT advance_id
+          FROM staff_advances
+         WHERE tenant_id = ${tenantId}::uuid
+           AND advance_id = ANY(${advanceIds}::uuid[])
+         FOR UPDATE
+      `;
+    }
+
+    const advances = await db.staffAdvance.findMany({
+      where: { tenantId, advanceId: { in: advanceIds } },
+    });
+    const remainingByAdvId = new Map<string, Decimal>();
+    for (const a of advances) {
+      remainingByAdvId.set(
+        String(a.advanceId),
+        new Decimal(String(a.remainingAmt ?? '0')),
+      );
+    }
+
+    for (const d of existingDeds) {
+      const advId = String(d.advanceId);
+      const nextRemaining = (remainingByAdvId.get(advId) ?? new Decimal('0')).plus(
+        String(d.amount ?? '0'),
+      );
+      remainingByAdvId.set(advId, nextRemaining);
+    }
+
+    for (const [advId, nextRemaining] of remainingByAdvId.entries()) {
+      await db.staffAdvance.update({
+        where: { advanceId: advId },
+        data: {
+          remainingAmt: nextRemaining.toFixed(2),
+          status: nextRemaining.gt(0) ? 'ACTIVE' : 'SETTLED',
+        },
+      });
+    }
+
+    await db.staffAdvanceDeduction.deleteMany({
+      where: { tenantId, cycleId },
+    });
+  }
+
+  private async allocateFifoAdvanceDeductionsInTx(
+    db: PrismaLikeClient,
+    tenantId: string,
+    cycleId: string,
+    fxRate: Decimal,
+    employeeDeductionsKhr: Array<{ employeeId: string; advanceDeductionKhr: Decimal }>,
+  ): Promise<void> {
+    if (!db.staffAdvance || !db.staffAdvanceDeduction) {
+      return;
+    }
+    const nonZero = employeeDeductionsKhr.filter((item) => item.advanceDeductionKhr.gt(0));
+    if (nonZero.length === 0) {
+      return;
+    }
+
+    const empIds = nonZero.map((n) => n.employeeId);
+    if (typeof db.$queryRaw === 'function') {
+      await db.$queryRaw`
+        SELECT advance_id
+          FROM staff_advances
+         WHERE tenant_id = ${tenantId}::uuid
+           AND employee_id = ANY(${empIds}::uuid[])
+           AND status = 'ACTIVE'
+         ORDER BY issued_date ASC, created_at ASC
+         FOR UPDATE
+      `;
+    }
+
+    for (const { employeeId, advanceDeductionKhr } of nonZero) {
+      let remainingToAllocateKhr = advanceDeductionKhr;
+      const empAdvances = await db.staffAdvance.findMany({
+        where: {
+          tenantId,
+          employeeId,
+          status: 'ACTIVE',
+        },
+        orderBy: [{ issuedDate: 'asc' }, { createdAt: 'asc' }],
+      });
+
+      for (const adv of empAdvances) {
+        if (remainingToAllocateKhr.lte(0)) break;
+        const advId = String(adv.advanceId);
+        const currency = String(adv.currency ?? 'USD').toUpperCase();
+        const advRemNative = new Decimal(String(adv.remainingAmt ?? '0'));
+        if (advRemNative.lte(0)) continue;
+
+        const advRemKhr =
+          currency === 'USD' ? ROUND0(advRemNative.mul(fxRate)) : ROUND0(advRemNative);
+        const allocKhr = Decimal.min(remainingToAllocateKhr, advRemKhr);
+        if (allocKhr.lte(0)) continue;
+
+        const allocNative =
+          currency === 'USD'
+            ? allocKhr.eq(advRemKhr)
+              ? advRemNative
+              : Decimal.min(
+                  advRemNative,
+                  allocKhr.div(fxRate).toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN),
+                )
+            : allocKhr;
+
+        const newRemNative = Decimal.max(new Decimal('0'), advRemNative.minus(allocNative));
+        await db.staffAdvance.update({
+          where: { advanceId: advId },
+          data: {
+            remainingAmt: newRemNative.toFixed(2),
+            status: newRemNative.lte(0) ? 'SETTLED' : 'ACTIVE',
+          },
+        });
+        await db.staffAdvanceDeduction.create({
+          data: {
+            tenantId,
+            advanceId: advId,
+            cycleId,
+            amount: allocNative.toFixed(2),
+          },
+        });
+
+        remainingToAllocateKhr = remainingToAllocateKhr.minus(allocKhr);
+      }
+    }
   }
 
   async savePayrollRunAndTraces(
@@ -368,6 +1382,35 @@ export class PrismaPayrollRepository implements IPayrollRepository {
   }> {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as PrismaLikeClient;
+
+      // 1. Lock payroll_cycles row via SELECT ... FOR UPDATE & re-verify mutable status
+      if (typeof db.$queryRaw === 'function') {
+        const lockedRows = await db.$queryRaw<
+          Array<{ cycle_id: string; cycle_status: string }>
+        >`
+          SELECT cycle_id, cycle_status
+            FROM payroll_cycles
+           WHERE tenant_id = ${input.tenantId}::uuid
+             AND cycle_id = ${input.cycleId}::uuid
+           FOR UPDATE
+        `;
+        const locked = lockedRows[0];
+        if (!locked) {
+          throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
+        }
+        if (locked.cycle_status !== 'DRAFT' && locked.cycle_status !== 'CALCULATED') {
+          throw new ConflictException(
+            `Payroll cycle ${input.cycleId} is in status ${locked.cycle_status} and cannot be recalculated (only DRAFT or CALCULATED allowed).`,
+          );
+        }
+      }
+
+      // 2. Restore any prior draft FIFO StaffAdvanceDeductions for this cycle before re-allocating
+      await this.restorePriorCycleAdvanceDeductionsInTx(
+        db,
+        input.tenantId,
+        input.cycleId,
+      );
 
       await db.payslipLineItem.deleteMany({
         where: { tenantId: input.tenantId, cycleId: input.cycleId },
@@ -422,25 +1465,86 @@ export class PrismaPayrollRepository implements IPayrollRepository {
                 amountKhr: li.amountKhr,
                 fxRate: li.fxRate,
                 explainText: li.explainText,
+                adjustmentId: li.adjustmentId ?? null,
               })),
             })
           : { count: 0 };
 
+      // 3. Allocate FIFO StaffAdvance installments atomically under FOR UPDATE
+      const fxRate = new Decimal(input.nbcUsdKhrRate || '4050');
+      await this.allocateFifoAdvanceDeductionsInTx(
+        db,
+        input.tenantId,
+        input.cycleId,
+        fxRate,
+        input.payslips.map((p) => ({
+          employeeId: p.employeeId,
+          advanceDeductionKhr: new Decimal(p.advanceDeduction || '0'),
+        })),
+      );
+
+      // 4. Delete stale rule_execution_traces for this cycle before createMany (zero stale traces!)
+      const targetIds = input.traces.map((t) => t.targetRecordId);
+      let baseTraceSeq = 0;
+      if (typeof db.$executeRaw === 'function' && typeof db.$queryRaw === 'function') {
+        if (targetIds.length > 0) {
+          await db.$executeRaw`
+            DELETE FROM rule_execution_traces
+             WHERE tenant_id = ${input.tenantId}::uuid
+               AND snapshot_id = ${input.snapshotId}::uuid
+               AND module_key = 'PAYROLL'
+               AND (
+                 facts_summary->>'cycleId' = ${input.cycleId}
+                 OR (
+                   facts_summary->>'cycleId' IS NULL
+                   AND target_record_id = ANY(${targetIds}::uuid[])
+                 )
+               )
+          `;
+        } else {
+          await db.$executeRaw`
+            DELETE FROM rule_execution_traces
+             WHERE tenant_id = ${input.tenantId}::uuid
+               AND snapshot_id = ${input.snapshotId}::uuid
+               AND module_key = 'PAYROLL'
+               AND facts_summary->>'cycleId' = ${input.cycleId}
+          `;
+        }
+        const seqRows = await db.$queryRaw<Array<{ max_seq: number }>>`
+          SELECT COALESCE(MAX(trace_seq), 0)::int AS max_seq
+            FROM rule_execution_traces
+           WHERE tenant_id = ${input.tenantId}::uuid
+             AND snapshot_id = ${input.snapshotId}::uuid
+        `;
+        baseTraceSeq = Number(seqRows[0]?.max_seq ?? 0);
+      } else if (typeof db.ruleExecutionTrace.deleteMany === 'function' && targetIds.length > 0) {
+        await db.ruleExecutionTrace.deleteMany({
+          where: {
+            tenantId: input.tenantId,
+            snapshotId: input.snapshotId,
+            moduleKey: 'PAYROLL',
+            targetRecordId: { in: targetIds },
+          },
+        });
+      }
+
       const traceResult =
         input.traces.length > 0
           ? await db.ruleExecutionTrace.createMany({
-              data: input.traces.map((t) => ({
+              data: input.traces.map((t, idx) => ({
                 snapshotId: t.snapshotId,
-                traceSeq: t.traceSeq,
+                traceSeq: baseTraceSeq + idx + 1,
                 tenantId: input.tenantId,
                 moduleKey: 'PAYROLL',
                 targetRecordId: t.targetRecordId,
-                factsSummary: t.factsSummary,
+                factsSummary: {
+                  ...t.factsSummary,
+                  cycleId: input.cycleId,
+                },
                 filterVerdict: t.filterVerdict,
                 rankPosition: t.rankPosition,
                 explainJson: t.explainJson,
               })),
-              skipDuplicates: true,
             })
           : { count: 0 };
 
@@ -460,6 +1564,179 @@ export class PrismaPayrollRepository implements IPayrollRepository {
         savedPayslipCount: payslipResult.count,
         savedTraceCount: traceResult.count,
         savedLineItemCount: lineItemResult.count,
+      };
+    }, input.tenantId);
+  }
+
+  async upsertFinalSettlementPayslip(
+    input: SaveFinalSettlementInput,
+  ): Promise<{ cycleId: string; payslipSeq: number; totalDisbursementKhr: string }> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as PrismaLikeClient;
+
+      if (typeof db.$queryRaw === 'function') {
+        const lockedRows = await db.$queryRaw<
+          Array<{ cycle_id: string; cycle_status: string }>
+        >`
+          SELECT cycle_id, cycle_status
+            FROM payroll_cycles
+           WHERE tenant_id = ${input.tenantId}::uuid
+             AND cycle_id = ${input.cycleId}::uuid
+           FOR UPDATE
+        `;
+        const locked = lockedRows[0];
+        if (!locked) {
+          throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
+        }
+        if (locked.cycle_status !== 'DRAFT' && locked.cycle_status !== 'CALCULATED') {
+          throw new ConflictException(
+            `Payroll cycle ${input.cycleId} is in status ${locked.cycle_status} and cannot accept final settlement mutations.`,
+          );
+        }
+      }
+
+      const existingPayslip = await db.payslip.findFirst({
+        where: {
+          tenantId: input.tenantId,
+          cycleId: input.cycleId,
+          employeeId: input.employeeId,
+        },
+      });
+
+      let payslipSeq: number;
+      if (existingPayslip) {
+        payslipSeq = Number(existingPayslip.payslipSeq);
+        await db.payslipLineItem.deleteMany({
+          where: { tenantId: input.tenantId, cycleId: input.cycleId, payslipSeq },
+        });
+        await db.payslip.deleteMany({
+          where: { tenantId: input.tenantId, cycleId: input.cycleId, payslipSeq },
+        });
+      } else {
+        const allSlips = await db.payslip.findMany({
+          where: { tenantId: input.tenantId, cycleId: input.cycleId },
+          orderBy: { payslipSeq: 'desc' },
+          take: 1,
+        });
+        payslipSeq = Number(allSlips[0]?.payslipSeq ?? 0) + 1;
+      }
+
+      await db.payslip.create({
+        data: {
+          cycleId: input.cycleId,
+          payslipSeq,
+          tenantId: input.tenantId,
+          employeeId: input.payslip.employeeId,
+          currency: input.payslip.currency,
+          grossPayEnc: input.payslip.grossPayEnc,
+          nssfContributions: input.payslip.nssfContributions,
+          gdtTosTax: input.payslip.gdtTosTax,
+          fbtEmployerTax: input.payslip.fbtEmployerTax,
+          seniorityIndemnity: input.payslip.seniorityIndemnity,
+          fdcSeverance: input.payslip.fdcSeverance,
+          loanDeduction: input.payslip.loanDeduction,
+          advanceDeduction: input.payslip.advanceDeduction,
+          netPay: input.payslip.netPay,
+          netPayEnc: input.payslip.netPayEnc,
+          netPayRoundedKhr: input.payslip.netPayRoundedKhr,
+          snapshotSetHash: input.payslip.snapshotSetHash,
+          status: input.payslip.status,
+        },
+      });
+
+      if (input.lineItems.length > 0) {
+        await db.payslipLineItem.createMany({
+          data: input.lineItems.map((li) => ({
+            tenantId: input.tenantId,
+            cycleId: input.cycleId,
+            payslipSeq,
+            lineSeq: li.lineSeq,
+            componentCode: li.componentCode,
+            componentVer: li.componentVer,
+            phase: li.phase,
+            qty: li.qty,
+            rate: li.rate,
+            currency: li.currency,
+            amountNative: li.amountNative,
+            amountKhr: li.amountKhr,
+            fxRate: li.fxRate,
+            explainText: li.explainText,
+            adjustmentId: li.adjustmentId ?? null,
+          })),
+        });
+      }
+
+      const fxRate = new Decimal(input.nbcUsdKhrRate || '4050');
+      const advanceKhr = new Decimal(input.appliedAdvanceDeductionKhr || '0');
+      if (advanceKhr.gt(0)) {
+        await this.allocateFifoAdvanceDeductionsInTx(
+          db,
+          input.tenantId,
+          input.cycleId,
+          fxRate,
+          [{ employeeId: input.employeeId, advanceDeductionKhr: advanceKhr }],
+        );
+      }
+
+      let baseTraceSeq = 0;
+      if (typeof db.$executeRaw === 'function' && typeof db.$queryRaw === 'function') {
+        await db.$executeRaw`
+          DELETE FROM rule_execution_traces
+           WHERE tenant_id = ${input.tenantId}::uuid
+             AND snapshot_id = ${input.snapshotId}::uuid
+             AND module_key = 'PAYROLL'
+             AND target_record_id = ${input.employeeId}::uuid
+             AND (facts_summary->>'cycleId' = ${input.cycleId} OR facts_summary->>'cycleId' IS NULL)
+        `;
+        const seqRows = await db.$queryRaw<Array<{ max_seq: number }>>`
+          SELECT COALESCE(MAX(trace_seq), 0)::int AS max_seq
+            FROM rule_execution_traces
+           WHERE tenant_id = ${input.tenantId}::uuid
+             AND snapshot_id = ${input.snapshotId}::uuid
+        `;
+        baseTraceSeq = Number(seqRows[0]?.max_seq ?? 0);
+      }
+
+      await db.ruleExecutionTrace.createMany({
+        data: [
+          {
+            snapshotId: input.trace.snapshotId,
+            traceSeq: baseTraceSeq + 1,
+            tenantId: input.tenantId,
+            moduleKey: 'PAYROLL',
+            targetRecordId: input.trace.targetRecordId,
+            factsSummary: {
+              ...input.trace.factsSummary,
+              cycleId: input.cycleId,
+            },
+            filterVerdict: input.trace.filterVerdict,
+            rankPosition: payslipSeq,
+            explainJson: input.trace.explainJson,
+          },
+        ],
+      });
+
+      const allCycleSlips = await db.payslip.findMany({
+        where: { tenantId: input.tenantId, cycleId: input.cycleId },
+      });
+      const totalDisbursement = allCycleSlips.reduce(
+        (acc, p) => acc.plus(String(p.netPayRoundedKhr ?? '0')),
+        new Decimal('0'),
+      );
+
+      await db.payrollCycle.update({
+        where: { cycleId: input.cycleId },
+        data: {
+          cycleStatus: 'CALCULATED',
+          totalDisbursement: totalDisbursement.toFixed(2),
+          nbcUsdKhrRate: fxRate.toFixed(2),
+        },
+      });
+
+      return {
+        cycleId: input.cycleId,
+        payslipSeq,
+        totalDisbursementKhr: totalDisbursement.toFixed(0),
       };
     }, input.tenantId);
   }
@@ -510,6 +1787,71 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     }, tenantId);
   }
 
+  async findEmployeeDisbursementAccounts(
+    tenantId: string,
+    employeeIds: string[],
+  ): Promise<Map<string, EmployeeDisbursementAccountRecord>> {
+    if (employeeIds.length === 0) {
+      return new Map();
+    }
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as PrismaLikeClient;
+      const rows = await db.employee.findMany({
+        where: {
+          tenantId,
+          employeeId: { in: employeeIds },
+        },
+        select: {
+          employeeId: true,
+          employeeCode: true,
+          bankCode: true,
+          bankAccountEnc: true,
+          customFields: true,
+        },
+      });
+
+      const map = new Map<string, EmployeeDisbursementAccountRecord>();
+      for (const r of rows) {
+        const cf =
+          r.customFields && typeof r.customFields === 'object' && !Array.isArray(r.customFields)
+            ? (r.customFields as Record<string, unknown>)
+            : {};
+        const bakongId =
+          typeof cf.bakong_account_id === 'string'
+            ? cf.bakong_account_id
+            : typeof cf.bakongAccountId === 'string'
+              ? cf.bakongAccountId
+              : null;
+        map.set(String(r.employeeId), {
+          employeeId: String(r.employeeId),
+          employeeCode: String(r.employeeCode ?? ''),
+          bankCode: r.bankCode ? String(r.bankCode) : null,
+          bankAccountEnc: r.bankAccountEnc ? String(r.bankAccountEnc) : null,
+          bakongAccountId: bakongId,
+        });
+      }
+      return map;
+    }, tenantId);
+  }
+
+  async findGlAccountMappings(tenantId: string): Promise<GlAccountMappingRecord[]> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as PrismaLikeClient;
+      if (!db.glAccountMapping) {
+        return [];
+      }
+      const rows = await db.glAccountMapping.findMany({
+        where: { tenantId },
+      });
+      return rows.map((r) => ({
+        componentCode: String(r.componentCode),
+        debitAccount: String(r.debitAccount),
+        creditAccount: String(r.creditAccount),
+        costCenter: r.costCenter ? String(r.costCenter) : null,
+      }));
+    }, tenantId);
+  }
+
   async recordBankExportArtifact(
     input: BankExportArtifactInput,
   ): Promise<{ artifactId: string; batchId: string }> {
@@ -517,6 +1859,22 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       const db = tx as PrismaLikeClient;
 
       if (input.exportType === 'GL_JOURNAL') {
+        if (db.glExportBatch) {
+          await db.glExportBatch.upsert({
+            where: { batchCode: input.batchId },
+            update: {
+              journalJson: input.journalPayload ?? {},
+              exportedAt: new Date(),
+            },
+            create: {
+              tenantId: input.tenantId,
+              cycleId: input.cycleId,
+              batchCode: input.batchId,
+              isReversal: false,
+              journalJson: input.journalPayload ?? {},
+            },
+          });
+        }
         await db.payrollCycle.update({
           where: { cycleId: input.cycleId },
           data: { glExportBatchId: input.batchId },
@@ -532,11 +1890,15 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           entityType: 'PayrollCycle',
           entityId: input.cycleId,
           isStatutoryOverride: false,
-          summaryEn: `Exported ${input.exportType} batch ${input.batchId} (${input.recordCount} records)`,
+          summaryEn:
+            input.exportType === 'BANK_CSV'
+              ? `Exported sensitive bank disbursement CSV batch ${input.batchId} (${input.bankCode ?? 'BANK'}, ${input.recordCount} beneficiaries)`
+              : `Exported ${input.exportType} batch ${input.batchId} (${input.recordCount} records)`,
           beforeAfterJson: {
             batchId: input.batchId,
             exportType: input.exportType,
             bankCode: input.bankCode ?? null,
+            sensitiveDisbursement: input.exportType === 'BANK_CSV',
             objectKey: input.objectKey,
             recordCount: input.recordCount,
             totalAmountKhr: input.totalAmountKhr,
@@ -699,6 +2061,37 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     const lockedAt = new Date();
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as PrismaLikeClient;
+
+      if (typeof db.$queryRaw === 'function') {
+        const lockedRows = await db.$queryRaw<
+          Array<{ cycle_id: string; cycle_status: string; preparer_id: string }>
+        >`
+          SELECT cycle_id, cycle_status, preparer_id
+            FROM payroll_cycles
+           WHERE tenant_id = ${input.tenantId}::uuid
+             AND cycle_id = ${input.cycleId}::uuid
+           FOR UPDATE
+        `;
+        const locked = lockedRows[0];
+        if (!locked) {
+          throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
+        }
+        if (
+          locked.cycle_status !== 'CALCULATED' &&
+          locked.cycle_status !== 'RECONCILED' &&
+          locked.cycle_status !== 'APPROVED'
+        ) {
+          throw new ConflictException(
+            `Invalid payroll cycle transition from ${locked.cycle_status} to LOCKED`,
+          );
+        }
+        if (locked.preparer_id === input.approverId) {
+          throw new ForbiddenException(
+            'Four-Eyes Segregation of Duties violation: preparer cannot approve their own payroll cycle',
+          );
+        }
+      }
+
       await db.payrollCycle.update({
         where: { cycleId: input.cycleId },
         data: {
@@ -742,6 +2135,102 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     }, input.tenantId);
   }
 
+  async markCyclePaidAndAudit(
+    input: MarkCyclePaidPersistInput,
+  ): Promise<MarkCyclePaidPersistResult> {
+    const paidAt = new Date();
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as PrismaLikeClient;
+
+      let totalDisbursementKhr = '0';
+      let periodMonth = '';
+      let cycleCode = '';
+
+      if (typeof db.$queryRaw === 'function') {
+        const lockedRows = await db.$queryRaw<
+          Array<{
+            cycle_id: string;
+            cycle_status: string;
+            period_month: string;
+            cycle_code: string;
+            total_disbursement: string | number;
+          }>
+        >`
+          SELECT cycle_id, cycle_status, period_month, cycle_code, total_disbursement
+            FROM payroll_cycles
+           WHERE tenant_id = ${input.tenantId}::uuid
+             AND cycle_id = ${input.cycleId}::uuid
+           FOR UPDATE
+        `;
+        const locked = lockedRows[0];
+        if (!locked) {
+          throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
+        }
+        if (locked.cycle_status !== 'LOCKED') {
+          throw new ConflictException(
+            `Invalid payroll cycle transition from ${locked.cycle_status} to PAID (cycle must be LOCKED first).`,
+          );
+        }
+        totalDisbursementKhr = new Decimal(String(locked.total_disbursement ?? '0')).toFixed(0);
+        periodMonth = String(locked.period_month ?? '');
+        cycleCode = String(locked.cycle_code ?? '');
+      } else {
+        const existing = await db.payrollCycle.findFirst({
+          where: { tenantId: input.tenantId, cycleId: input.cycleId },
+        });
+        if (!existing) {
+          throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
+        }
+        if (String(existing.cycleStatus) !== 'LOCKED') {
+          throw new ConflictException(
+            `Invalid payroll cycle transition from ${String(existing.cycleStatus)} to PAID (cycle must be LOCKED first).`,
+          );
+        }
+        totalDisbursementKhr = new Decimal(String(existing.totalDisbursement ?? '0')).toFixed(0);
+        periodMonth = String(existing.periodMonth ?? '');
+        cycleCode = String(existing.cycleCode ?? '');
+      }
+
+      // Strictly mutate ONLY cycleStatus -> 'PAID' (respecting migration 0004 trigger!)
+      await db.payrollCycle.update({
+        where: { cycleId: input.cycleId },
+        data: {
+          cycleStatus: 'PAID',
+        },
+      });
+
+      const audit = await db.wormAuditLog.create({
+        data: {
+          tenantId: input.tenantId,
+          actorUserId: input.paidByUserId,
+          actorKind: 'HUMAN',
+          action: 'PAYROLL_CYCLE_MARKED_PAID',
+          entityType: 'PayrollCycle',
+          entityId: input.cycleId,
+          isStatutoryOverride: false,
+          summaryEn: `Payroll cycle ${periodMonth} (${cycleCode}) marked PAID (${totalDisbursementKhr} KHR)`,
+          beforeAfterJson: {
+            previousStatus: 'LOCKED',
+            cycleStatus: 'PAID',
+            totalDisbursementKhr,
+            paymentReference: input.paymentReference ?? null,
+            paidNote: input.paidNote ?? null,
+            paidAt: paidAt.toISOString(),
+          },
+        },
+      });
+
+      return {
+        cycleId: input.cycleId,
+        cycleStatus: 'PAID',
+        paidByUserId: input.paidByUserId,
+        paidAt,
+        totalDisbursementKhr,
+        auditId: String(audit.auditId),
+      };
+    }, input.tenantId);
+  }
+
   async listPayslipsForCycle(tenantId: string, cycleId: string): Promise<PayslipDetailRecord[]> {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as PrismaLikeClient;
@@ -763,15 +2252,15 @@ export class PrismaPayrollRepository implements IPayrollRepository {
               bankAccountEnc: true,
               department: { select: { deptName: true } },
               contracts: {
-                where: { status: 'RUNNING' },
+                where: { status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] } },
                 orderBy: { validFrom: 'desc' },
                 take: 1,
-                select: { contractType: true },
+                select: { contractType: true, status: true },
               },
             },
           },
           payrollCycle: {
-            select: { periodMonth: true, nbcUsdKhrRate: true },
+            select: { periodMonth: true, nbcUsdKhrRate: true, lockedAt: true },
           },
         },
       });
@@ -821,19 +2310,41 @@ export class PrismaPayrollRepository implements IPayrollRepository {
               bankAccountEnc: true,
               department: { select: { deptName: true } },
               contracts: {
-                where: { status: 'RUNNING' },
+                where: { status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] } },
                 orderBy: { validFrom: 'desc' },
                 take: 1,
-                select: { contractType: true },
+                select: { contractType: true, status: true },
               },
             },
           },
           payrollCycle: {
-            select: { periodMonth: true, nbcUsdKhrRate: true },
+            select: { periodMonth: true, nbcUsdKhrRate: true, lockedAt: true },
           },
         },
       });
-      return rows.map((r) => this.mapPayslipDetail(r, []));
+      if (rows.length === 0) {
+        return [];
+      }
+      const cycleIds = Array.from(new Set(rows.map((r) => String(r.cycleId))));
+      const allLines = await db.payslipLineItem.findMany({
+        where: { tenantId, cycleId: { in: cycleIds } },
+        orderBy: [{ payslipSeq: 'asc' }, { lineSeq: 'asc' }],
+      });
+      const linesByComposite = new Map<string, PayslipLineItemPersistRecord[]>();
+      for (const lineRow of allLines) {
+        const mapped = this.mapLineItem(lineRow);
+        const key = `${String(lineRow.cycleId)}:${mapped.payslipSeq}`;
+        const list = linesByComposite.get(key) ?? [];
+        list.push(mapped);
+        linesByComposite.set(key, list);
+      }
+
+      return rows.map((r) =>
+        this.mapPayslipDetail(
+          r,
+          linesByComposite.get(`${String(r.cycleId)}:${Number(r.payslipSeq)}`) ?? [],
+        ),
+      );
     }, tenantId);
   }
 
@@ -861,15 +2372,15 @@ export class PrismaPayrollRepository implements IPayrollRepository {
               bankAccountEnc: true,
               department: { select: { deptName: true } },
               contracts: {
-                where: { status: 'RUNNING' },
+                where: { status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] } },
                 orderBy: { validFrom: 'desc' },
                 take: 1,
-                select: { contractType: true },
+                select: { contractType: true, status: true },
               },
             },
           },
           payrollCycle: {
-            select: { periodMonth: true, nbcUsdKhrRate: true },
+            select: { periodMonth: true, nbcUsdKhrRate: true, lockedAt: true },
           },
         },
       });
@@ -891,9 +2402,44 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     tenantId: string,
     snapshotId: string | null,
     employeeId: string,
+    cycleId?: string,
   ): Promise<RuleTraceRecord | null> {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as PrismaLikeClient;
+      if (cycleId && typeof db.ruleExecutionTrace.findMany === 'function') {
+        const candidates = await db.ruleExecutionTrace.findMany({
+          where: {
+            tenantId,
+            moduleKey: 'PAYROLL',
+            targetRecordId: employeeId,
+            ...(snapshotId ? { snapshotId } : {}),
+          },
+          orderBy: { executedAt: 'desc' },
+          take: 20,
+        });
+        const matched =
+          candidates.find((r) => {
+            const fs = (r.factsSummary as Record<string, unknown> | undefined) ?? {};
+            return fs.cycleId === cycleId;
+          }) ?? candidates[0];
+        if (!matched) {
+          return null;
+        }
+        return {
+          snapshotId: String(matched.snapshotId),
+          traceSeq: Number(matched.traceSeq),
+          targetRecordId: String(matched.targetRecordId),
+          factsSummary: (matched.factsSummary as Record<string, unknown>) ?? {},
+          filterVerdict: String(matched.filterVerdict),
+          rankPosition:
+            matched.rankPosition === null || matched.rankPosition === undefined
+              ? null
+              : Number(matched.rankPosition),
+          explainJson: (matched.explainJson as Record<string, unknown>) ?? {},
+          executedAt: matched.executedAt as Date,
+        };
+      }
+
       const row = await db.ruleExecutionTrace.findFirst({
         where: {
           tenantId,
@@ -912,7 +2458,10 @@ export class PrismaPayrollRepository implements IPayrollRepository {
         targetRecordId: String(row.targetRecordId),
         factsSummary: (row.factsSummary as Record<string, unknown>) ?? {},
         filterVerdict: String(row.filterVerdict),
-        rankPosition: row.rankPosition === null || row.rankPosition === undefined ? null : Number(row.rankPosition),
+        rankPosition:
+          row.rankPosition === null || row.rankPosition === undefined
+            ? null
+            : Number(row.rankPosition),
         explainJson: (row.explainJson as Record<string, unknown>) ?? {},
         executedAt: row.executedAt as Date,
       };

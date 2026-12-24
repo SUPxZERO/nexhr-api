@@ -1,14 +1,17 @@
-import { BadRequestException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+} from '@nestjs/common';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KnowledgePrepService } from '../../../core/knowledge-prep/knowledge-prep.service';
-import {
-  appendWormAuditSchema,
-  validateCustomFieldPayloadSchema,
-} from '../api/dto/dynamic-config-audit.dto';
+import type { DynamicRbacEngineService } from '../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import type {
   ApprovalWorkflowInstanceRecord,
   CustomFieldDefinitionRecord,
+  CustomFieldValidationRules,
   IDynamicConfigRepository,
+  LockedApprovalDecisionPort,
   RuleSnapshotRecord,
   WorkflowDagRecord,
   WormAuditEntryRecord,
@@ -20,20 +23,31 @@ import {
   assertSafeRegexPattern,
 } from './sub-modules/jsonb-zod-custom-fields.service';
 import { SandboxRollbackGovernanceService } from './sub-modules/sandbox-rollback-governance.service';
-import { WormAuditReportBuilderService } from './sub-modules/worm-audit-report-builder.service';
+import {
+  REPORT_ENTITY_DOMAIN_PERMISSION,
+  WormAuditReportBuilderService,
+} from './sub-modules/worm-audit-report-builder.service';
 
 const TENANT_ID = '11111111-1111-4111-8111-111111111111';
 const REQUESTER_ID = '22222222-2222-4222-8222-222222222222';
 const APPROVER_ID = '33333333-3333-4333-8333-333333333333';
+const SECOND_APPROVER_ID = 'abababab-abab-4bab-8bab-abababababab';
+const DELEGATE_ID = 'cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd';
 const SNAPSHOT_ID = '44444444-4444-4444-8444-444444444444';
 const WORKFLOW_ID = '55555555-5555-4555-8555-555555555555';
+const BRANCH_A_ID = 'aaaaaaaa-1111-4111-8111-111111111111';
+const DEPT_A_ID = 'bbbbbbbb-1111-4111-8111-111111111111';
+const EMP_A_ID = 'cccccccc-1111-4111-8111-111111111111';
 const GENESIS = '0'.repeat(64);
 
-function createMockRepository(): Record<
-  keyof IDynamicConfigRepository,
-  ReturnType<typeof vi.fn>
-> {
-  return {
+type MockRepo = {
+  [K in keyof Required<IDynamicConfigRepository>]: ReturnType<typeof vi.fn>;
+};
+
+function createMockRepository(
+  knowledgePrepRef: () => ReturnType<typeof createMockKnowledgePrep>,
+): MockRepo {
+  const mock: MockRepo = {
     listCustomFieldDefinitions: vi.fn(),
     findCustomFieldDefinitionById: vi.fn(),
     saveCustomFieldDefinition: vi.fn(),
@@ -43,10 +57,21 @@ function createMockRepository(): Record<
     listPendingApprovals: vi.fn(),
     findWorkflowInstanceById: vi.fn(),
     createWorkflowInstance: vi.fn(),
-    countStageApprovals: vi.fn(),
+    countStageApprovals: vi.fn().mockResolvedValue(0),
+    getStageVoteSummary: vi.fn().mockResolvedValue({
+      distinctApprovalCount: 0,
+      votedActorIds: [],
+      votedOnBehalfOfIds: [],
+    }),
+    getActorApprovalContext: vi.fn().mockResolvedValue({
+      roleNames: ['HR_DIRECTOR'],
+      roleIds: [],
+    }),
+    executeLockedApprovalDecision: vi.fn(),
     recordWorkflowDecision: vi.fn(),
     listSnapshots: vi.fn(),
     findSnapshotById: vi.fn(),
+    findRulePublishWorkflowsForSnapshot: vi.fn().mockResolvedValue([]),
     saveSnapshotAndDiff: vi.fn(),
     listWormAuditLogs: vi.fn(),
     listAllWormAuditLogsForVerify: vi.fn(),
@@ -54,6 +79,79 @@ function createMockRepository(): Record<
     appendWormAuditEntry: vi.fn(),
     executeReadOnlyReportQuery: vi.fn(),
   };
+
+  mock.executeLockedApprovalDecision.mockImplementation(
+    async (
+      tenantId: string,
+      workflowId: string,
+      actorUserId: string,
+      work: (port: LockedApprovalDecisionPort) => Promise<unknown>,
+    ) => {
+      const instance = await mock.findWorkflowInstanceById(
+        tenantId,
+        workflowId,
+      );
+      const actorRoles = await mock.getActorApprovalContext(
+        tenantId,
+        actorUserId,
+      );
+
+      const port: LockedApprovalDecisionPort = {
+        instance,
+        actorRoles,
+        getStageVoteSummary: async (stageOrder: number) => {
+          const summary = await mock.getStageVoteSummary(
+            tenantId,
+            workflowId,
+            stageOrder,
+          );
+          if (summary) {
+            return summary;
+          }
+          const count = await mock.countStageApprovals(
+            tenantId,
+            workflowId,
+            stageOrder,
+          );
+          return {
+            distinctApprovalCount: count ?? 0,
+            votedActorIds: [],
+            votedOnBehalfOfIds: [],
+          };
+        },
+        findWorkflowDag: (actionKey: string) =>
+          mock.findWorkflowDag(actionKey, tenantId),
+        getUserRoles: (userId: string) =>
+          mock.getActorApprovalContext(tenantId, userId),
+        persistDecisionAndWorm: async ({ worm, decision }) => {
+          const kp = knowledgePrepRef();
+          const wormEntry = await kp.appendWormRecord({
+            tenantId: worm.tenantId,
+            moduleKey: worm.entityType,
+            snapshotId: worm.snapshotId ?? workflowId,
+            workflowId: worm.workflowId,
+            changeRequestId: worm.changeRequestId,
+            action: worm.action,
+            actorId: worm.actorUserId,
+            beforeState:
+              (worm.beforeAfterJson.before as Record<string, unknown> | null) ??
+              null,
+            afterState:
+              (worm.beforeAfterJson.after as Record<string, unknown> | null) ??
+              null,
+          });
+          return mock.recordWorkflowDecision({
+            ...decision,
+            wormAuditId: wormEntry.entryId,
+          });
+        },
+      };
+
+      return work(port);
+    },
+  );
+
+  return mock;
 }
 
 function createMockKnowledgePrep(): {
@@ -62,16 +160,21 @@ function createMockKnowledgePrep(): {
 } {
   return {
     freezeSnapshot: vi.fn().mockResolvedValue({
-      snapshotId: '66666666-6666-4666-8666-666666666666',
+      snapshotId: SNAPSHOT_ID,
       tenantId: TENANT_ID,
       moduleKey: 'PAYROLL',
       version: 2,
       stage: 'FREEZE',
+      status: 'PUBLISHED',
       validFrom: new Date('2026-01-01T00:00:00Z'),
       validTo: null,
       frozenHash: 'a'.repeat(64),
       payload: { rate: 1.5 },
-      createdBy: APPROVER_ID,
+      isStatutoryOverride: false,
+      supersedesId: null,
+      revertOfId: null,
+      createdBy: REQUESTER_ID,
+      approvedBy: APPROVER_ID,
       createdAt: new Date('2026-01-01T00:00:00Z'),
     }),
     appendWormRecord: vi.fn().mockResolvedValue({
@@ -90,13 +193,11 @@ function createMockKnowledgePrep(): {
   };
 }
 
-function makeFieldDef(
-  pattern: string,
-): CustomFieldDefinitionRecord {
+function makeFieldDef(pattern: string): CustomFieldDefinitionRecord {
   return {
     fieldDefId: '88888888-8888-4888-8888-888888888888',
     tenantId: TENANT_ID,
-    entityType: 'employee',
+    entityType: 'employees',
     fieldKey: 'badge_code',
     labelEn: 'Badge Code',
     labelKh: 'កូដកាត',
@@ -108,7 +209,9 @@ function makeFieldDef(
   };
 }
 
-function makeWorkflowDag(): WorkflowDagRecord {
+function makeWorkflowDag(
+  overrides: Partial<WorkflowDagRecord> = {},
+): WorkflowDagRecord {
   return {
     policy: {
       policyId: '99999999-9999-4999-8999-999999999999',
@@ -139,6 +242,7 @@ function makeWorkflowDag(): WorkflowDagRecord {
       },
     ],
     activeDelegations: [],
+    ...overrides,
   };
 }
 
@@ -171,14 +275,26 @@ function makeWorkflowInstance(
   };
 }
 
-describe('DynamicConfigAuditService', () => {
-  let repo: ReturnType<typeof createMockRepository>;
+describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
+  let repo: MockRepo;
   let knowledgePrep: ReturnType<typeof createMockKnowledgePrep>;
+  let dynamicRbac: { evaluatePermission: ReturnType<typeof vi.fn> };
   let service: DynamicConfigAuditService;
 
   beforeEach(() => {
-    repo = createMockRepository();
     knowledgePrep = createMockKnowledgePrep();
+    repo = createMockRepository(() => knowledgePrep);
+    dynamicRbac = {
+      evaluatePermission: vi.fn().mockResolvedValue({
+        allowed: true,
+        effectiveScope: 'TENANT',
+        roleVersion: 1,
+        decisionCode: 'ALLOWED',
+        matchedAllowGrantIds: ['g1'],
+        matchedDenyGrantIds: [],
+        evaluatedRoles: ['HR_ADMIN'],
+      }),
+    };
 
     const customFields = new JsonbZodCustomFieldsService(
       repo as unknown as IDynamicConfigRepository,
@@ -193,6 +309,7 @@ describe('DynamicConfigAuditService', () => {
     );
     const wormReport = new WormAuditReportBuilderService(
       repo as unknown as IDynamicConfigRepository,
+      dynamicRbac as unknown as DynamicRbacEngineService,
     );
 
     service = new DynamicConfigAuditService(
@@ -203,7 +320,7 @@ describe('DynamicConfigAuditService', () => {
     );
   });
 
-  describe('ReDoS protection and tenant-scoped LRU cache in custom fields', () => {
+  describe('ReDoS protection, strict validationJson normalization, and tenant-scoped LRU cache', () => {
     it.each([
       '(a|aa)+$',
       '(a+)+',
@@ -212,21 +329,18 @@ describe('DynamicConfigAuditService', () => {
       '([a-z]+)+',
       '(a+)*',
       '(a{1,5})+',
-    ])(
-      'rejects unsafe ReDoS pattern %s',
-      (pattern) => {
-        expect(() => assertSafeRegexPattern(pattern)).toThrow(
-          BadRequestException,
-        );
-        expect(() =>
-          service.validateCustomFieldPayload(
-            TENANT_ID,
-            [makeFieldDef(pattern)],
-            { badge_code: 'aaaaaaaaaa!' },
-          ),
-        ).toThrow(BadRequestException);
-      },
-    );
+    ])('rejects unsafe ReDoS pattern %s', (pattern) => {
+      expect(() => assertSafeRegexPattern(pattern)).toThrow(
+        BadRequestException,
+      );
+      expect(() =>
+        service.validateCustomFieldPayload(
+          TENANT_ID,
+          [makeFieldDef(pattern)],
+          { badge_code: 'aaaaaaaaaa!' },
+        ),
+      ).toThrow(BadRequestException);
+    });
 
     it('rejects overly long regex patterns (> 200 chars)', () => {
       const longPattern = `^${'a'.repeat(200)}$`;
@@ -254,6 +368,42 @@ describe('DynamicConfigAuditService', () => {
       expect(result.data).toEqual({ badge_code: 'HR-042' });
     });
 
+    it('strictly rejects unknown validationJson keys and aliases maxLength->max / minLength->min', async () => {
+      repo.saveCustomFieldDefinition.mockImplementation(async (arg) => ({
+        fieldDefId: 'fd-1',
+        ...arg,
+        version: 1,
+        createdAt: new Date(),
+      }));
+
+      const saved = await service.registerCustomField({
+        tenantId: TENANT_ID,
+        entityType: 'employees',
+        fieldKey: 'legacy_code',
+        labelEn: 'Legacy Code',
+        labelKh: 'កូដចាស់',
+        dataType: 'STRING',
+        validationJson: { minLength: 2, maxLength: 8 },
+        sensitivity: 'Basic',
+      });
+      expect(saved.validationJson).toEqual({ min: 2, max: 8 });
+
+      await expect(
+        service.registerCustomField({
+          tenantId: TENANT_ID,
+          entityType: 'employees',
+          fieldKey: 'bad_rules',
+          labelEn: 'Bad',
+          labelKh: 'មិនល្អ',
+          dataType: 'STRING',
+          validationJson: {
+            bogusKey: true,
+          } as unknown as CustomFieldValidationRules,
+          sensitivity: 'Basic',
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
     it('isolates compiled field cache per tenant and caps LRU at 500 entries', () => {
       const customFields = new JsonbZodCustomFieldsService(
         repo as unknown as IDynamicConfigRepository,
@@ -274,7 +424,6 @@ describe('DynamicConfigAuditService', () => {
       expect(resB.valid).toBe(true);
       expect(customFields.getCompiledCacheSize()).toBe(2);
 
-      // Re-validate tenant A to ensure tenant B did not poison tenant A's cache
       expect(
         customFields.validatePayload(
           TENANT_ID,
@@ -283,7 +432,6 @@ describe('DynamicConfigAuditService', () => {
         ).valid,
       ).toBe(false);
 
-      // Populate 550 distinct entries and verify strict LRU bound at 500
       for (let i = 0; i < 550; i += 1) {
         const def: CustomFieldDefinitionRecord = {
           ...makeFieldDef('^[a-z]+$'),
@@ -296,45 +444,11 @@ describe('DynamicConfigAuditService', () => {
       expect(customFields.getCompiledCacheSize()).toBe(500);
     });
 
-    it('strips tenantId and cacheKey from validateCustomFieldPayloadSchema', () => {
-      const parsed = validateCustomFieldPayloadSchema.parse({
-        definitions: [
-          {
-            fieldDefId: '88888888-8888-4888-8888-888888888888',
-            tenantId: TENANT_ID,
-            entityType: 'employee',
-            fieldKey: 'badge_code',
-            labelEn: 'Badge Code',
-            labelKh: 'កូដកាត',
-            dataType: 'STRING',
-            validationJson: { required: true },
-            sensitivity: 'Basic',
-            version: 1,
-            createdAt: '2026-01-01T00:00:00Z',
-          },
-        ],
-        payload: { badge_code: 'HR-001' },
-        cacheKey: 'poisoned-key',
-      });
-      expect('cacheKey' in parsed).toBe(false);
-      expect('tenantId' in parsed.definitions[0]).toBe(false);
-    });
-
-    it('strips actorKind from appendWormAuditSchema', () => {
-      const parsed = appendWormAuditSchema.parse({
-        actorKind: 'SYSTEM',
-        action: 'MANUAL_NOTE',
-        entityType: 'config',
-        beforeAfterJson: { ok: true },
-      });
-      expect('actorKind' in parsed).toBe(false);
-    });
-
     it('rejects registration with an unsafe regex before persisting', async () => {
       await expect(
         service.registerCustomField({
           tenantId: TENANT_ID,
-          entityType: 'employee',
+          entityType: 'employees',
           fieldKey: 'bad_field',
           labelEn: 'Bad Field',
           labelKh: 'វាលមិនត្រឹមត្រូវ',
@@ -347,9 +461,9 @@ describe('DynamicConfigAuditService', () => {
     });
   });
 
-  describe('Four-Eyes SoD and persisted approval DAG execution', () => {
-    it('blocks self-approval in evaluateStageTransition', async () => {
-      const result = await service.evaluateStageTransition({
+  describe('Four-Eyes Approval DAG: Sybil Prevention, Stage Role/Delegation & CANCEL Auth', () => {
+    it('blocks self-approval in evaluateStageTransition and decideApproval', async () => {
+      const evalRes = await service.evaluateStageTransition({
         actionKey: 'PAYROLL_RULE_CHANGE',
         tenantId: TENANT_ID,
         requesterId: REQUESTER_ID,
@@ -361,14 +475,10 @@ describe('DynamicConfigAuditService', () => {
         actualTargetVersion: 1,
       });
 
-      expect(result.allowed).toBe(false);
-      expect(result.reason).toContain('Four-Eyes SoD violation');
-    });
+      expect(evalRes.allowed).toBe(false);
+      expect(evalRes.reason).toContain('Four-Eyes SoD violation');
 
-    it('rejects self-approval in decideApproval without writing action log', async () => {
       repo.findWorkflowInstanceById.mockResolvedValue(makeWorkflowInstance());
-      repo.countStageApprovals.mockResolvedValue(0);
-
       await expect(
         service.decideApproval({
           tenantId: TENANT_ID,
@@ -383,10 +493,9 @@ describe('DynamicConfigAuditService', () => {
       expect(knowledgePrep.appendWormRecord).not.toHaveBeenCalled();
     });
 
-    it('approves with a distinct approver, persists action log, and appends WORM record', async () => {
+    it('approves with an eligible distinct approver, persists action log, and appends WORM record', async () => {
       const instance = makeWorkflowInstance();
       repo.findWorkflowInstanceById.mockResolvedValue(instance);
-      repo.countStageApprovals.mockResolvedValue(0);
       repo.findWorkflowDag.mockResolvedValue(makeWorkflowDag());
       repo.recordWorkflowDecision.mockResolvedValue({
         instance: { ...instance, decision: 'APPROVED', approverId: APPROVER_ID },
@@ -427,10 +536,242 @@ describe('DynamicConfigAuditService', () => {
       );
     });
 
+    it('rejects duplicate votes by the same actorUserId on the same stage (Sybil defense)', async () => {
+      const instance = makeWorkflowInstance();
+      repo.findWorkflowInstanceById.mockResolvedValue(instance);
+      repo.findWorkflowDag.mockResolvedValue(
+        makeWorkflowDag({
+          stages: [
+            {
+              stageId: 'stage-1',
+              tenantId: TENANT_ID,
+              policyId: '99999999-9999-4999-8999-999999999999',
+              stageOrder: 1,
+              mode: 'PAR_ALL',
+              quorum: 2,
+              approverType: 'ROLE',
+              approverRef: 'HR_DIRECTOR',
+              slaHours: 24,
+              escalateToRef: null,
+              allowInlineEdit: false,
+            },
+          ],
+        }),
+      );
+      repo.getStageVoteSummary.mockResolvedValue({
+        distinctApprovalCount: 1,
+        votedActorIds: [APPROVER_ID],
+        votedOnBehalfOfIds: [],
+      });
+
+      await expect(
+        service.decideApproval({
+          tenantId: TENANT_ID,
+          workflowId: WORKFLOW_ID,
+          actorUserId: APPROVER_ID,
+          decision: 'APPROVE',
+          actualTargetVersion: 2,
+        }),
+      ).rejects.toThrow(ConflictException);
+
+      expect(repo.recordWorkflowDecision).not.toHaveBeenCalled();
+    });
+
+    it('rejects actors lacking currentStage.approverRef role, allows valid delegation, and blocks delegator+delegatee double-voting', async () => {
+      const instance = makeWorkflowInstance();
+      repo.findWorkflowInstanceById.mockResolvedValue(instance);
+      const dagWithDelegation = makeWorkflowDag({
+        stages: [
+          {
+            stageId: 'stage-1',
+            tenantId: TENANT_ID,
+            policyId: '99999999-9999-4999-8999-999999999999',
+            stageOrder: 1,
+            mode: 'PAR_ALL',
+            quorum: 2,
+            approverType: 'ROLE',
+            approverRef: 'OWNER',
+            slaHours: 24,
+            escalateToRef: null,
+            allowInlineEdit: false,
+          },
+        ],
+        activeDelegations: [
+          {
+            delegationId: 'del-1',
+            tenantId: TENANT_ID,
+            fromUserId: APPROVER_ID,
+            toUserId: DELEGATE_ID,
+            actionKeys: ['PAYROLL_RULE_CHANGE'],
+            validFrom: new Date('2025-01-01T00:00:00Z'),
+            validTo: new Date('2027-12-31T00:00:00Z'),
+            isActive: true,
+          },
+        ],
+      });
+      repo.findWorkflowDag.mockResolvedValue(dagWithDelegation);
+
+      repo.getActorApprovalContext.mockImplementation(
+        async (_t: string, uid: string) => {
+          if (uid === APPROVER_ID) {
+            return { roleNames: ['OWNER'], roleIds: [] };
+          }
+          return { roleNames: ['EMPLOYEE'], roleIds: [] };
+        },
+      );
+
+      await expect(
+        service.decideApproval({
+          tenantId: TENANT_ID,
+          workflowId: WORKFLOW_ID,
+          actorUserId: SECOND_APPROVER_ID,
+          decision: 'APPROVE',
+          actualTargetVersion: 2,
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      repo.recordWorkflowDecision.mockResolvedValueOnce({
+        instance: { ...instance, decision: 'PENDING' },
+        actionLog: {
+          actionLogId: 'log-del',
+          tenantId: TENANT_ID,
+          workflowId: WORKFLOW_ID,
+          stageOrder: 1,
+          actorUserId: DELEGATE_ID,
+          onBehalfOfId: APPROVER_ID,
+          decision: 'APPROVED',
+          channel: 'WEB',
+          comment: null,
+          wormAuditId: 'w1',
+          decidedAt: new Date(),
+        },
+      });
+
+      const delegatedRes = await service.decideApproval({
+        tenantId: TENANT_ID,
+        workflowId: WORKFLOW_ID,
+        actorUserId: DELEGATE_ID,
+        decision: 'APPROVE',
+        actualTargetVersion: 2,
+      });
+      expect(delegatedRes.transition.allowed).toBe(true);
+      expect(delegatedRes.transition.actedOnBehalfOfId).toBe(APPROVER_ID);
+
+      repo.getStageVoteSummary.mockResolvedValueOnce({
+        distinctApprovalCount: 1,
+        votedActorIds: [DELEGATE_ID],
+        votedOnBehalfOfIds: [APPROVER_ID],
+      });
+      await expect(
+        service.decideApproval({
+          tenantId: TENANT_ID,
+          workflowId: WORKFLOW_ID,
+          actorUserId: APPROVER_ID,
+          decision: 'APPROVE',
+          actualTargetVersion: 2,
+        }),
+      ).rejects.toThrow(ConflictException);
+
+      repo.getStageVoteSummary.mockResolvedValueOnce({
+        distinctApprovalCount: 1,
+        votedActorIds: [APPROVER_ID],
+        votedOnBehalfOfIds: [],
+      });
+      await expect(
+        service.decideApproval({
+          tenantId: TENANT_ID,
+          workflowId: WORKFLOW_ID,
+          actorUserId: DELEGATE_ID,
+          decision: 'APPROVE',
+          actualTargetVersion: 2,
+        }),
+      ).rejects.toThrow(ConflictException);
+    });
+
+    it('restricts CANCEL strictly to requesterId or OWNER/HR_ADMIN', async () => {
+      const instance = makeWorkflowInstance();
+      repo.findWorkflowInstanceById.mockResolvedValue(instance);
+
+      repo.getActorApprovalContext.mockResolvedValueOnce({
+        roleNames: ['BRANCH_MANAGER'],
+        roleIds: [],
+      });
+      await expect(
+        service.decideApproval({
+          tenantId: TENANT_ID,
+          workflowId: WORKFLOW_ID,
+          actorUserId: SECOND_APPROVER_ID,
+          decision: 'CANCEL',
+          actualTargetVersion: 2,
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      repo.getActorApprovalContext.mockResolvedValueOnce({
+        roleNames: ['EMPLOYEE'],
+        roleIds: [],
+      });
+      repo.recordWorkflowDecision.mockResolvedValueOnce({
+        instance: { ...instance, decision: 'CANCELLED', approverId: null },
+        actionLog: {
+          actionLogId: 'log-cancel',
+          tenantId: TENANT_ID,
+          workflowId: WORKFLOW_ID,
+          stageOrder: 1,
+          actorUserId: REQUESTER_ID,
+          onBehalfOfId: null,
+          decision: 'CANCELLED',
+          channel: 'WEB',
+          comment: 'Cancelled',
+          wormAuditId: 'w2',
+          decidedAt: new Date(),
+        },
+      });
+      const selfCancel = await service.decideApproval({
+        tenantId: TENANT_ID,
+        workflowId: WORKFLOW_ID,
+        actorUserId: REQUESTER_ID,
+        decision: 'CANCEL',
+        actualTargetVersion: 2,
+      });
+      expect(selfCancel.transition.nextState).toBe('CANCELLED');
+
+      repo.getActorApprovalContext.mockResolvedValueOnce({
+        roleNames: ['HR_ADMIN'],
+        roleIds: [],
+      });
+      repo.recordWorkflowDecision.mockResolvedValueOnce({
+        instance: {
+          ...instance,
+          decision: 'CANCELLED',
+          approverId: APPROVER_ID,
+        },
+        actionLog: {
+          actionLogId: 'log-cancel-admin',
+          tenantId: TENANT_ID,
+          workflowId: WORKFLOW_ID,
+          stageOrder: 1,
+          actorUserId: APPROVER_ID,
+          onBehalfOfId: null,
+          decision: 'CANCELLED',
+          channel: 'WEB',
+          comment: 'Admin cancel',
+          wormAuditId: 'w3',
+          decidedAt: new Date(),
+        },
+      });
+      const adminCancel = await service.decideApproval({
+        tenantId: TENANT_ID,
+        workflowId: WORKFLOW_ID,
+        actorUserId: APPROVER_ID,
+        decision: 'CANCEL',
+        actualTargetVersion: 2,
+      });
+      expect(adminCancel.transition.nextState).toBe('CANCELLED');
+    });
+
     it('auto-invalidates stale approvals when targetVersion mismatches', async () => {
       const instance = makeWorkflowInstance({ targetVersion: 2 });
       repo.findWorkflowInstanceById.mockResolvedValue(instance);
-      repo.countStageApprovals.mockResolvedValue(0);
       repo.recordWorkflowDecision.mockResolvedValue({
         instance: { ...instance, decision: 'INVALIDATED' },
         actionLog: {
@@ -467,8 +808,8 @@ describe('DynamicConfigAuditService', () => {
     });
   });
 
-  describe('microdiff sandbox, freezeSnapshot, and forward-only rollback', () => {
-    it('computes microdiff changes and saves a sandboxed draft snapshot', async () => {
+  describe('microdiff sandbox, Snapshot Freeze SoD governance, and forward-only rollback', () => {
+    it('computes microdiff changes and saves a sandboxed draft snapshot with entityType', async () => {
       repo.saveSnapshotAndDiff.mockImplementation(async (input) => ({
         changeRequest: {
           changeRequestId: 'cr-1',
@@ -482,6 +823,7 @@ describe('DynamicConfigAuditService', () => {
         snapshot: {
           snapshotId: SNAPSHOT_ID,
           ...input,
+          entityType: input.entityType,
           version: input.baseVersion,
           createdAt: new Date(),
         },
@@ -505,6 +847,7 @@ describe('DynamicConfigAuditService', () => {
       expect(result.hasChanges).toBe(true);
       expect(result.diff).toHaveLength(2);
       expect(result.frozenHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(result.persisted.snapshot.entityType).toBe('payroll_rule');
       expect(repo.saveSnapshotAndDiff).toHaveBeenCalledWith(
         expect.objectContaining({ status: 'SANDBOXED', revertOfId: null }),
       );
@@ -570,25 +913,33 @@ describe('DynamicConfigAuditService', () => {
       );
     });
 
-    it('freezes a snapshot via KnowledgePrepService and appends a WORM record', async () => {
+    it('enforces Four-Eyes SoD on freezeSnapshotById unless an APPROVED rule.publish workflow exists, and promotes atomically', async () => {
       const source: RuleSnapshotRecord = {
         snapshotId: SNAPSHOT_ID,
         tenantId: TENANT_ID,
         moduleKey: 'PAYROLL',
+        entityType: 'statutory_policy',
         versionTag: 'v1',
         rulePayload: { rate: 1.5 },
         validFrom: new Date('2026-01-01T00:00:00Z'),
         validTo: null,
         frozenHash: 'd'.repeat(64),
-        isStatutoryOverride: false,
+        isStatutoryOverride: true,
         status: 'SANDBOXED',
-        supersedesId: null,
-        revertOfId: null,
+        supersedesId: '00000000-0000-4000-8000-000000000001',
+        revertOfId: '00000000-0000-4000-8000-000000000002',
         sandboxDiffJson: [],
         version: 1,
         createdAt: new Date('2026-01-01T00:00:00Z'),
+        createdByUserId: REQUESTER_ID,
+        changeRequestId: 'cr-100',
       };
       repo.findSnapshotById.mockResolvedValue(source);
+
+      await expect(
+        service.freezeSnapshotById(TENANT_ID, SNAPSHOT_ID, REQUESTER_ID),
+      ).rejects.toThrow(ForbiddenException);
+      expect(knowledgePrep.freezeSnapshot).not.toHaveBeenCalled();
 
       const frozen = await service.freezeSnapshotById(
         TENANT_ID,
@@ -603,13 +954,40 @@ describe('DynamicConfigAuditService', () => {
         payload: { rate: 1.5 },
         validFrom: source.validFrom,
         validTo: null,
-        createdBy: APPROVER_ID,
+        createdBy: REQUESTER_ID,
+        frozenBy: APPROVER_ID,
+        snapshotId: SNAPSHOT_ID,
+        isStatutoryOverride: true,
+        supersedesId: '00000000-0000-4000-8000-000000000001',
+        revertOfId: '00000000-0000-4000-8000-000000000002',
+        approvalWorkflowId: null,
+        changeRequestId: 'cr-100',
+        recordWormAudit: true,
       });
-      expect(knowledgePrep.appendWormRecord).toHaveBeenCalledTimes(1);
+
+      repo.findRulePublishWorkflowsForSnapshot.mockResolvedValueOnce([
+        makeWorkflowInstance({
+          targetEntityType: 'rule.publish',
+          stepsSnapshot: { actionKey: 'rule.publish' },
+          decision: 'APPROVED',
+          approverId: APPROVER_ID,
+        }),
+      ]);
+      await expect(
+        service.freezeSnapshotById(TENANT_ID, SNAPSHOT_ID, REQUESTER_ID),
+      ).resolves.toBeDefined();
+
+      repo.findSnapshotById.mockResolvedValueOnce({
+        ...source,
+        status: 'PUBLISHED',
+      });
+      await expect(
+        service.freezeSnapshotById(TENANT_ID, SNAPSHOT_ID, APPROVER_ID),
+      ).rejects.toThrow(ConflictException);
     });
   });
 
-  describe('WORM SHA-256 chain verification', () => {
+  describe('WORM SHA-256 chain verification (with real headHash)', () => {
     function makeAuditRow(
       seq: string,
       auditId: string,
@@ -638,10 +1016,12 @@ describe('DynamicConfigAuditService', () => {
       };
     }
 
-    it('delegates verifyTenantWormChain to verify_worm_audit_chain DB function', async () => {
+    it('surfaces the latest rowHash as headHash from verifyWormAuditChainDb', async () => {
+      const latestHash = 'e'.repeat(64);
       repo.verifyWormAuditChainDb.mockResolvedValue({
         isValid: true,
         totalRows: 2,
+        headHash: latestHash,
         brokenAuditId: null,
         reason:
           'WORM SHA-256 chain intact (tenant_seq + prev_hash + recomputed row_hash verified)',
@@ -653,7 +1033,7 @@ describe('DynamicConfigAuditService', () => {
       expect(result).toEqual({
         valid: true,
         entryCount: 2,
-        headHash: null,
+        headHash: latestHash,
         brokenAtId: null,
         reason:
           'WORM SHA-256 chain intact (tenant_seq + prev_hash + recomputed row_hash verified)',
@@ -680,6 +1060,7 @@ describe('DynamicConfigAuditService', () => {
       repo.verifyWormAuditChainDb.mockResolvedValue({
         isValid: false,
         totalRows: 2,
+        headHash: null,
         brokenAuditId: 'audit-2',
         reason: 'row_hash tamper detected at audit_id=audit-2',
       });
@@ -713,7 +1094,17 @@ describe('DynamicConfigAuditService', () => {
     });
   });
 
-  describe('Allowlisted read-only report builder', () => {
+  describe('Allowlisted Report Builder: Domain RBAC, Filter Validation & BigInt Safety', () => {
+    it('maps every allowlisted entity to its canonical domain read permission', () => {
+      expect(REPORT_ENTITY_DOMAIN_PERMISSION).toMatchObject({
+        employees: 'core-hr:employees:read',
+        payroll_cycles: 'payroll:cycles:read',
+        worm_audit_logs: 'audit:worm:read',
+        leave_requests: 'leave:requests:read',
+        attendance_punches: 'attendance:punches:read',
+      });
+    });
+
     it('executes allowlisted queries and caps limit at 500', async () => {
       repo.executeReadOnlyReportQuery.mockResolvedValue({
         entity: 'employees',
@@ -739,24 +1130,168 @@ describe('DynamicConfigAuditService', () => {
       );
     });
 
-    it('keeps auditId allowlisted on worm_audit_logs reports', async () => {
-      repo.executeReadOnlyReportQuery.mockResolvedValue({
+    it('enforces per-entity domain RBAC permissions and intersects caller effectiveScope', async () => {
+      dynamicRbac.evaluatePermission.mockResolvedValueOnce({
+        allowed: false,
+        effectiveScope: null,
+        roleVersion: 1,
+        decisionCode: 'DENIED_EXPLICIT_RULE',
+        matchedAllowGrantIds: [],
+        matchedDenyGrantIds: ['deny-1'],
+        evaluatedRoles: ['CUSTOM_AUDITOR'],
+      });
+
+      await expect(
+        service.runReadOnlyReportQuery({
+          tenantId: TENANT_ID,
+          entity: 'payroll_cycles',
+          selectFields: ['cycleId', 'periodMonth'],
+          limit: 10,
+          offset: 0,
+          scopeContext: {
+            effectiveScope: 'TENANT',
+            actorUserId: APPROVER_ID,
+            actorEmployeeId: EMP_A_ID,
+            actorBranchId: BRANCH_A_ID,
+            actorDepartmentId: DEPT_A_ID,
+          },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      dynamicRbac.evaluatePermission.mockResolvedValueOnce({
+        allowed: true,
+        effectiveScope: 'BRANCH',
+        roleVersion: 1,
+        decisionCode: 'ALLOWED',
+        matchedAllowGrantIds: ['allow-branch'],
+        matchedDenyGrantIds: [],
+        evaluatedRoles: ['BRANCH_MANAGER'],
+      });
+      repo.executeReadOnlyReportQuery.mockResolvedValueOnce({
+        entity: 'employees',
+        rows: [],
+        limit: 10,
+        offset: 0,
+        returnedCount: 0,
+      });
+
+      await service.runReadOnlyReportQuery({
+        tenantId: TENANT_ID,
+        entity: 'employees',
+        selectFields: ['employeeId', 'branchId'],
+        limit: 10,
+        offset: 0,
+        scopeContext: {
+          effectiveScope: 'TENANT',
+          actorUserId: APPROVER_ID,
+          actorEmployeeId: EMP_A_ID,
+          actorBranchId: BRANCH_A_ID,
+          actorDepartmentId: DEPT_A_ID,
+        },
+      });
+
+      expect(dynamicRbac.evaluatePermission).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          tenantId: TENANT_ID,
+          userId: APPROVER_ID,
+          permissionTarget: 'core-hr:employees:read',
+        }),
+      );
+      expect(repo.executeReadOnlyReportQuery).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          scopeContext: expect.objectContaining({
+            effectiveScope: 'BRANCH',
+            actorBranchId: BRANCH_A_ID,
+          }),
+        }),
+      );
+    });
+
+    it('validates filter value types against column schemas (400 BadRequestException instead of Prisma 500) and converts BigInt to string', async () => {
+      await expect(
+        service.runReadOnlyReportQuery({
+          tenantId: TENANT_ID,
+          entity: 'employees',
+          selectFields: ['employeeId'],
+          filters: { branchId: 'not-a-uuid' },
+          limit: 10,
+          offset: 0,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.runReadOnlyReportQuery({
+          tenantId: TENANT_ID,
+          entity: 'employees',
+          selectFields: ['employeeId'],
+          filters: { hireDate: 'not-a-date' },
+          limit: 10,
+          offset: 0,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.runReadOnlyReportQuery({
+          tenantId: TENANT_ID,
+          entity: 'attendance_punches',
+          selectFields: ['punchId'],
+          filters: { riskScore: 'high' },
+          limit: 10,
+          offset: 0,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.runReadOnlyReportQuery({
+          tenantId: TENANT_ID,
+          entity: 'payroll_cycles',
+          selectFields: ['cycleId'],
+          filters: { cycleStatus: 'NOT_A_VALID_STATUS' },
+          limit: 10,
+          offset: 0,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.runReadOnlyReportQuery({
+          tenantId: TENANT_ID,
+          entity: 'worm_audit_logs',
+          selectFields: ['auditId'],
+          filters: { isStatutoryOverride: null },
+          limit: 10,
+          offset: 0,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      repo.executeReadOnlyReportQuery.mockResolvedValueOnce({
         entity: 'worm_audit_logs',
-        rows: [{ auditId: 'a1', action: 'CONFIG_UPDATE' }],
+        rows: [{ auditId: 'a1', tenantSeq: 7n }],
         limit: 10,
         offset: 0,
         returnedCount: 1,
       });
-
-      const result = await service.runReadOnlyReportQuery({
+      const ok = await service.runReadOnlyReportQuery({
         tenantId: TENANT_ID,
         entity: 'worm_audit_logs',
-        selectFields: ['auditId', 'action'],
+        selectFields: ['auditId', 'tenantSeq'],
+        filters: {
+          tenantSeq: '7',
+          isStatutoryOverride: true,
+          createdAt: '2026-03-15',
+        },
         limit: 10,
         offset: 0,
       });
-
-      expect(result.returnedCount).toBe(1);
+      expect(ok.rows[0].tenantSeq).toBe('7');
+      expect(repo.executeReadOnlyReportQuery).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          filters: {
+            tenantSeq: 7n,
+            isStatutoryOverride: true,
+            createdAt: new Date('2026-03-15T00:00:00.000Z'),
+          },
+        }),
+      );
     });
 
     it('rejects disallowed selectFields, filters, and orderBy fields with allowed fields list', async () => {

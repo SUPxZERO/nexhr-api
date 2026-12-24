@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { Injectable, OnModuleDestroy, Optional } from '@nestjs/common';
+import Redis from 'ioredis';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import type {
   AppendPunchInput,
@@ -7,9 +8,12 @@ import type {
   ApproveLeaveRequestInput,
   ApproveLeaveRequestResult,
   AttendanceExceptionRecord,
+  AttendanceExceptionScopeTargetRecord,
   AttendancePunchRecord,
   BranchGeofencePostgisQuery,
   BranchGeofencePostgisResult,
+  CancelLeaveRequestInput,
+  CancelLeaveRequestResult,
   CreateAttendanceExceptionInput,
   CreateHolidayCalendarInput,
   CreateLeaveRequestInput,
@@ -17,7 +21,9 @@ import type {
   DailyAttendanceSummaryRecord,
   DailyScheduleListQuery,
   DeductLeaveBalanceInput,
+  EmployeeScopeTargetRecord,
   ExceptionListQuery,
+  FsmStateKey,
   HolidayCalendarRecord,
   IAttendanceRepository,
   LeaveBalanceDeductionResult,
@@ -26,12 +32,15 @@ import type {
   LeaveOverlapQuery,
   LeaveRequestListQuery,
   LeaveRequestRecord,
+  LeaveRequestScopeTargetRecord,
   LeaveTypeRecord,
   OverlappingLeaveRecord,
   PolicyHierarchyQuery,
   PolicyOverrideRecord,
   PunchListQuery,
   RejectLeaveRequestInput,
+  ResolveAttendanceExceptionInput,
+  ResolveAttendanceExceptionResult,
   SavedDailyScheduleInput,
   SavedDailyScheduleRecord,
   ShiftScheduleTemplateRecord,
@@ -39,6 +48,26 @@ import type {
   UpsertDailyAttendanceSummaryInput,
   UserEmployeeScopeRecord,
 } from '../interfaces/attendance.repository.interface';
+
+export interface RedisNxClientLike {
+  status?: string;
+  connect?(): Promise<unknown>;
+  set(
+    key: string,
+    value: string,
+    expiryMode: 'EX',
+    time: number,
+    setMode: 'NX',
+  ): Promise<'OK' | null>;
+  quit?(): Promise<unknown>;
+  disconnect?(): void;
+}
+
+interface EmployeeNameFields {
+  employeeCode: string | null;
+  fullNameEn: string | null;
+  fullNameKh: string | null;
+}
 
 interface TxLike {
   policyOverride: {
@@ -58,18 +87,23 @@ interface TxLike {
     findFirst(args: unknown): Promise<Record<string, unknown> | null>;
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
     create(args: unknown): Promise<Record<string, unknown>>;
+    update?(args: unknown): Promise<Record<string, unknown>>;
   };
   dailyAttendanceSummary: {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
     upsert(args: unknown): Promise<Record<string, unknown>>;
   };
   attendanceException: {
+    findFirst?(args: unknown): Promise<Record<string, unknown> | null>;
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
     create(args: unknown): Promise<Record<string, unknown>>;
+    update?(args: unknown): Promise<Record<string, unknown>>;
+    updateMany?(args: unknown): Promise<{ count: number }>;
   };
   leaveType: {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
     findUnique(args: unknown): Promise<Record<string, unknown> | null>;
+    findFirst?(args: unknown): Promise<Record<string, unknown> | null>;
   };
   leaveBalance: {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
@@ -79,18 +113,24 @@ interface TxLike {
     findFirst(args: unknown): Promise<Record<string, unknown> | null>;
     create(args: unknown): Promise<Record<string, unknown>>;
     update(args: unknown): Promise<Record<string, unknown>>;
+    updateMany?(args: unknown): Promise<{ count: number }>;
   };
   approvalWorkflowInstance?: {
+    findFirst?(args: unknown): Promise<Record<string, unknown> | null>;
     create(args: unknown): Promise<Record<string, unknown>>;
     updateMany(args: unknown): Promise<unknown>;
   };
+  approvalActionLog?: {
+    create(args: unknown): Promise<Record<string, unknown>>;
+  };
   employee: {
     findFirst(args: unknown): Promise<Record<string, unknown> | null>;
+    findMany?(args: unknown): Promise<Array<Record<string, unknown>>>;
   };
   wormAuditLog: {
     create(args: unknown): Promise<Record<string, unknown>>;
   };
-  holidayCalendar: {
+  holidayCalendar?: {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
     create(args: unknown): Promise<Record<string, unknown>>;
   };
@@ -104,14 +144,149 @@ interface TxLike {
   ): Promise<number>;
 }
 
+const LEAVE_ALIAS_MAP: Readonly<Record<string, string>> = {
+  ANNUAL: 'AL',
+  ANNUAL_LEAVE: 'AL',
+  SICK: 'SL',
+  SICK_LEAVE: 'SL',
+  SPECIAL: 'SP',
+  SPECIAL_LEAVE: 'SP',
+  MATERNITY: 'ML',
+  MATERNITY_LEAVE: 'ML',
+  PATERNITY: 'PL',
+  PATERNITY_LEAVE: 'PL',
+  COMPENSATORY: 'HL',
+  COMP_OFF: 'HL',
+  UNPAID: 'UL',
+  UNPAID_LEAVE: 'UL',
+  TRAVEL: 'TL',
+  BUSINESS: 'TL',
+};
+
+const QUARANTINE_EXCEPTION_TYPES = new Set([
+  'MISSING_GPS',
+  'OUTSIDE_GEOFENCE',
+  'MOCK_LOCATION_FLAG',
+  'ELEVATED_SPOOF_RISK',
+]);
+
+function normalizeLeaveCode(raw: string): string {
+  const upper = raw.trim().toUpperCase();
+  return LEAVE_ALIAS_MAP[upper] ?? upper;
+}
+
+function toUtcDayDate(date: Date): Date {
+  return new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()),
+  );
+}
+
 /**
  * Layer 4 Prisma implementation of IAttendanceRepository.
  * Every query executes inside TenantPrismaService.runInTenantTransaction()
  * to enforce PostgreSQL FORCE ROW LEVEL SECURITY.
  */
 @Injectable()
-export class PrismaAttendanceRepository implements IAttendanceRepository {
-  constructor(private readonly tenantPrisma: TenantPrismaService) {}
+export class PrismaAttendanceRepository
+  implements IAttendanceRepository, OnModuleDestroy
+{
+  private redisClient: RedisNxClientLike | null = null;
+  private redisInitUrl: string | null = null;
+  private readonly injectedRedis: RedisNxClientLike | null;
+  private readonly localQrNonces = new Map<string, number>();
+
+  constructor(
+    private readonly tenantPrisma: TenantPrismaService,
+    @Optional() redisOverride?: RedisNxClientLike,
+  ) {
+    this.injectedRedis = redisOverride ?? null;
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    if (this.redisClient && typeof this.redisClient.quit === 'function') {
+      await this.redisClient.quit().catch(() => {});
+      this.redisClient = null;
+      this.redisInitUrl = null;
+    }
+  }
+
+  private getRedisClient(): RedisNxClientLike | null {
+    if (this.injectedRedis) {
+      return this.injectedRedis;
+    }
+    const redisUrl = process.env.REDIS_URL?.trim();
+    if (!redisUrl) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error(
+          'REDIS_URL is required in production for atomic 15s QR anti-replay protection.',
+        );
+      }
+      return null;
+    }
+    if (this.redisClient && this.redisInitUrl === redisUrl) {
+      return this.redisClient;
+    }
+    if (this.redisClient && typeof this.redisClient.disconnect === 'function') {
+      this.redisClient.disconnect();
+    }
+    const client = new Redis(redisUrl, {
+      lazyConnect: true,
+      maxRetriesPerRequest: 1,
+      connectTimeout: 2000,
+      enableOfflineQueue: false,
+    });
+    client.on('error', () => {
+      // Handled per-call without crashing EventEmitter
+    });
+    this.redisClient = client as unknown as RedisNxClientLike;
+    this.redisInitUrl = redisUrl;
+    return this.redisClient;
+  }
+
+  /**
+   * Atomically consumes `(tenantId, branchId, employeeId, stepCounter)` in Redis
+   * via `SET qr:nonce:... 1 EX 60 NX` (S5-02).
+   */
+  async consumeQrStepNonce(
+    tenantId: string,
+    branchId: string,
+    employeeId: string,
+    stepCounter: number,
+    ttlSeconds = 60,
+  ): Promise<boolean> {
+    const key = `qr:nonce:${tenantId}:${branchId}:${employeeId}:${stepCounter}`;
+    const client = this.getRedisClient();
+    if (client) {
+      try {
+        if (
+          client.status === 'wait' &&
+          typeof client.connect === 'function'
+        ) {
+          await client.connect();
+        }
+        const setResult = await client.set(key, '1', 'EX', ttlSeconds, 'NX');
+        return setResult === 'OK';
+      } catch (err) {
+        if (process.env.NODE_ENV === 'production') {
+          throw err;
+        }
+        // Non-production offline Redis fallback to local atomic NX map
+      }
+    }
+
+    const nowMs = Date.now();
+    if (this.localQrNonces.size >= 10_000) {
+      for (const [k, exp] of this.localQrNonces) {
+        if (exp <= nowMs) this.localQrNonces.delete(k);
+      }
+    }
+    const existingExpiry = this.localQrNonces.get(key);
+    if (existingExpiry !== undefined && existingExpiry > nowMs) {
+      return false;
+    }
+    this.localQrNonces.set(key, nowMs + ttlSeconds * 1000);
+    return true;
+  }
 
   async resolvePolicyHierarchy(
     query: PolicyHierarchyQuery,
@@ -173,12 +348,13 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
   ): Promise<SavedDailyScheduleRecord> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
+      const workDate = toUtcDayDate(input.workDate);
       const existing = await tx.savedDailySchedule.findUnique({
         where: {
           tenantId_employeeId_workDate: {
             tenantId: input.tenantId,
             employeeId: input.employeeId,
-            workDate: input.workDate,
+            workDate,
           },
         },
         select: { dailySchedId: true, isLocked: true },
@@ -195,13 +371,13 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
           tenantId_employeeId_workDate: {
             tenantId: input.tenantId,
             employeeId: input.employeeId,
-            workDate: input.workDate,
+            workDate,
           },
         },
         create: {
           tenantId: input.tenantId,
           employeeId: input.employeeId,
-          workDate: input.workDate,
+          workDate,
           shiftId: input.shiftId ?? null,
           holidayId: input.holidayId ?? null,
           dutyInstanceId: input.dutyInstanceId ?? null,
@@ -224,6 +400,27 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
 
       return this.mapDailyScheduleRow(row);
     }, input.tenantId);
+  }
+
+  async findDailyScheduleForDate(
+    tenantId: string,
+    employeeId: string,
+    workDate: Date,
+  ): Promise<SavedDailyScheduleRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const day = toUtcDayDate(workDate);
+      const row = await tx.savedDailySchedule.findUnique({
+        where: {
+          tenantId_employeeId_workDate: {
+            tenantId,
+            employeeId,
+            workDate: day,
+          },
+        },
+      });
+      return row ? this.mapDailyScheduleRow(row) : null;
+    }, tenantId);
   }
 
   async listDailySchedules(
@@ -291,6 +488,24 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
     }, input.tenantId);
   }
 
+  async findPunchByIdempotencyKey(
+    tenantId: string,
+    idempotencyKey: string,
+  ): Promise<AttendancePunchRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const existing = await tx.attendancePunch.findUnique({
+        where: {
+          tenantId_idempotencyKey: {
+            tenantId,
+            idempotencyKey,
+          },
+        },
+      });
+      return existing ? this.mapPunchRow(existing) : null;
+    }, tenantId);
+  }
+
   async appendPunchWithIdempotency(
     input: AppendPunchInput,
   ): Promise<AppendPunchResult> {
@@ -339,7 +554,9 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
 
       if (
         typeof input.latitude === 'number' &&
-        typeof input.longitude === 'number'
+        Number.isFinite(input.latitude) &&
+        typeof input.longitude === 'number' &&
+        Number.isFinite(input.longitude)
       ) {
         const punchId = String(created.punchId);
         if (typeof tx.$executeRaw === 'function') {
@@ -366,14 +583,24 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
     }, input.tenantId);
   }
 
+  /**
+   * Finds the latest non-quarantined punch anchored chronologically `<= beforeOrAt` (when provided).
+   */
   async findLatestPunch(
     tenantId: string,
     employeeId: string,
+    beforeOrAt?: Date,
   ): Promise<AttendancePunchRecord | null> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
+      const where: Record<string, unknown> = {
+        tenantId,
+        employeeId,
+        fsmState: { not: null },
+        ...(beforeOrAt ? { punchedAt: { lte: beforeOrAt } } : {}),
+      };
       const row = await tx.attendancePunch.findFirst({
-        where: { tenantId, employeeId },
+        where,
         orderBy: [{ punchedAt: 'desc' }],
       });
       return row ? this.mapPunchRow(row) : null;
@@ -385,13 +612,7 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
     employeeId: string,
     workDate: Date,
   ): Promise<AttendancePunchRecord[]> {
-    const startOfDay = new Date(
-      Date.UTC(
-        workDate.getUTCFullYear(),
-        workDate.getUTCMonth(),
-        workDate.getUTCDate(),
-      ),
-    );
+    const startOfDay = toUtcDayDate(workDate);
     const endOfDay = new Date(startOfDay.getTime() + 86400000 - 1);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
@@ -415,12 +636,138 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
       const tx = rawTx as TxLike;
       const emp = await tx.employee.findFirst({
         where: { tenantId, userId },
-        select: { employeeId: true, branchId: true },
+        select: { employeeId: true, branchId: true, departmentId: true },
       });
       if (!emp) return null;
       return {
         employeeId: String(emp.employeeId),
         branchId: String(emp.branchId),
+        departmentId: emp.departmentId ? String(emp.departmentId) : null,
+      };
+    }, tenantId);
+  }
+
+  async findEmployeeScopeTarget(
+    tenantId: string,
+    employeeId: string,
+  ): Promise<EmployeeScopeTargetRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const emp = await tx.employee.findFirst({
+        where: { tenantId, employeeId },
+        select: {
+          employeeId: true,
+          userId: true,
+          branchId: true,
+          departmentId: true,
+          managerId: true,
+        },
+      });
+      if (!emp) return null;
+      return {
+        employeeId: String(emp.employeeId),
+        userId: emp.userId ? String(emp.userId) : null,
+        branchId: String(emp.branchId),
+        departmentId: String(emp.departmentId),
+        managerId: emp.managerId ? String(emp.managerId) : null,
+      };
+    }, tenantId);
+  }
+
+  async findLeaveRequestScopeTarget(
+    tenantId: string,
+    leaveId: string,
+  ): Promise<LeaveRequestScopeTargetRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const leave = await tx.leaveRequest.findFirst({
+        where: { tenantId, leaveId },
+      });
+      if (!leave) return null;
+
+      const employeeId = String(leave.employeeId);
+      const emp = await tx.employee.findFirst({
+        where: { tenantId, employeeId },
+        select: {
+          userId: true,
+          branchId: true,
+          departmentId: true,
+          managerId: true,
+        },
+      });
+
+      const workflow =
+        typeof tx.approvalWorkflowInstance?.findFirst === 'function'
+          ? await tx.approvalWorkflowInstance.findFirst({
+              where: {
+                tenantId,
+                targetEntityType: 'LeaveRequest',
+                targetEntityId: leaveId,
+              },
+              orderBy: [{ createdAt: 'desc' }],
+            })
+          : null;
+
+      return {
+        leaveId: String(leave.leaveId),
+        status: leave.status as LeaveRequestScopeTargetRecord['status'],
+        employeeId,
+        userId: emp?.userId ? String(emp.userId) : null,
+        branchId: emp?.branchId ? String(emp.branchId) : null,
+        departmentId: emp?.departmentId ? String(emp.departmentId) : null,
+        managerId: emp?.managerId ? String(emp.managerId) : null,
+        requesterId: workflow?.requesterId
+          ? String(workflow.requesterId)
+          : null,
+      };
+    }, tenantId);
+  }
+
+  async findAttendanceExceptionScopeTarget(
+    tenantId: string,
+    exceptionId: string,
+  ): Promise<AttendanceExceptionScopeTargetRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const row =
+        typeof tx.attendanceException.findFirst === 'function'
+          ? await tx.attendanceException.findFirst({
+              where: { tenantId, exceptionId },
+            })
+          : (
+              await tx.attendanceException.findMany({
+                where: { tenantId, exceptionId },
+                take: 1,
+              })
+            )[0] ?? null;
+
+      if (!row) return null;
+
+      const employeeId = (row.employeeId as string | null) ?? null;
+      const emp = employeeId
+        ? await tx.employee.findFirst({
+            where: { tenantId, employeeId },
+            select: {
+              userId: true,
+              branchId: true,
+              departmentId: true,
+              managerId: true,
+            },
+          })
+        : null;
+
+      const details = (row.detailsJson as Record<string, unknown>) ?? {};
+      const detailBranchId =
+        typeof details.branchId === 'string' ? details.branchId : null;
+
+      return {
+        exceptionId: String(row.exceptionId),
+        status: String(row.status),
+        employeeId,
+        userId: emp?.userId ? String(emp.userId) : null,
+        branchId: emp?.branchId ? String(emp.branchId) : detailBranchId,
+        departmentId: emp?.departmentId ? String(emp.departmentId) : null,
+        managerId: emp?.managerId ? String(emp.managerId) : null,
       };
     }, tenantId);
   }
@@ -429,7 +776,12 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
       const where: Record<string, unknown> = { tenantId: query.tenantId };
-      if (query.employeeId) where.employeeId = query.employeeId;
+      if (query.employeeId) {
+        where.employeeId = query.employeeId;
+      } else if (query.departmentId || query.managerEmployeeId) {
+        const scopedIds = await this.resolveScopedEmployeeIds(tx, query);
+        if (scopedIds) where.employeeId = { in: scopedIds };
+      }
       if (query.branchId) where.branchId = query.branchId;
       if (query.fromDate || query.toDate) {
         where.punchedAt = {
@@ -447,7 +799,7 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
   }
 
   /**
-   * Real PostGIS ST_DWithin + geofence_polygon ST_Covers geofence check against branches.
+   * Real PostGIS ST_DWithin + spheroidal SRID 4326 geography ST_Covers geofence check against branches (S5-14).
    * When both center_point and geofence_polygon are null, returns geofenceConfigured: false.
    */
   async checkBranchGeofencePostgis(
@@ -469,8 +821,8 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
           ) AS distance_meters,
           CASE
             WHEN geofence_polygon IS NOT NULL THEN ST_Covers(
-              geofence_polygon,
-              ST_SetSRID(ST_MakePoint(${query.longitude}::double precision, ${query.latitude}::double precision), 4326)
+              geofence_polygon::geography,
+              ST_SetSRID(ST_MakePoint(${query.longitude}::double precision, ${query.latitude}::double precision), 4326)::geography
             )
             WHEN center_point IS NOT NULL THEN ST_DWithin(
               center_point,
@@ -498,8 +850,11 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         branchId: String(row.branch_id),
         withinGeofence: Boolean(row.within_geofence),
         geofenceConfigured,
-        distanceMeters: Math.round(Number(row.distance_meters ?? 0) * 100) / 100,
-        radiusMeters: Number(query.radiusOverrideMeters ?? row.radius_meters ?? 150),
+        distanceMeters:
+          Math.round(Number(row.distance_meters ?? 0) * 100) / 100,
+        radiusMeters: Number(
+          query.radiusOverrideMeters ?? row.radius_meters ?? 150,
+        ),
       };
     }, query.tenantId);
   }
@@ -509,13 +864,8 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
   ): Promise<DailyAttendanceSummaryRecord> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
-      const workDate = new Date(
-        Date.UTC(
-          input.workDate.getUTCFullYear(),
-          input.workDate.getUTCMonth(),
-          input.workDate.getUTCDate(),
-        ),
-      );
+      const workDate = toUtcDayDate(input.workDate);
+      const status = input.status ?? 'DRAFT';
       const row = await tx.dailyAttendanceSummary.upsert({
         where: {
           tenantId_employeeId_workDate_version: {
@@ -530,7 +880,7 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
           employeeId: input.employeeId,
           workDate,
           version: 1,
-          status: 'DRAFT',
+          status,
           attendanceMode: input.attendanceMode,
           scanCount: input.scanCount,
           presentDayFraction: input.presentDayFraction,
@@ -543,6 +893,7 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
           anomaliesJson: input.anomaliesJson ?? null,
         },
         update: {
+          status,
           attendanceMode: input.attendanceMode,
           scanCount: input.scanCount,
           presentDayFraction: input.presentDayFraction,
@@ -555,7 +906,10 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
           anomaliesJson: input.anomaliesJson ?? null,
         },
       });
-      return this.mapSummaryRow(row);
+      const empMap = await this.loadEmployeeNamesMap(tx, input.tenantId, [
+        input.employeeId,
+      ]);
+      return this.mapSummaryRow(row, empMap.get(input.employeeId));
     }, input.tenantId);
   }
 
@@ -564,13 +918,7 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
   ): Promise<AttendanceExceptionRecord> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
-      const workDate = new Date(
-        Date.UTC(
-          input.workDate.getUTCFullYear(),
-          input.workDate.getUTCMonth(),
-          input.workDate.getUTCDate(),
-        ),
-      );
+      const workDate = toUtcDayDate(input.workDate);
       const row = await tx.attendanceException.create({
         data: {
           tenantId: input.tenantId,
@@ -582,16 +930,339 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
           status: 'OPEN',
         },
       });
+      const empMap = input.employeeId
+        ? await this.loadEmployeeNamesMap(tx, input.tenantId, [
+            input.employeeId,
+          ])
+        : new Map<string, EmployeeNameFields>();
+      return this.mapExceptionRow(
+        row,
+        input.employeeId ? empMap.get(input.employeeId) : undefined,
+      );
+    }, input.tenantId);
+  }
+
+  /**
+   * Atomically resolves an OPEN attendance exception (`APPROVE` | `REJECT`),
+   * un-quarantining or excluding the associated punch, recomputing `DailyAttendanceSummary`,
+   * and appending an immutable `WormAuditLog` entry (S5-14).
+   */
+  async resolveAttendanceExceptionAtomic(
+    input: ResolveAttendanceExceptionInput,
+  ): Promise<ResolveAttendanceExceptionResult> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const existing =
+        typeof tx.attendanceException.findFirst === 'function'
+          ? await tx.attendanceException.findFirst({
+              where: {
+                tenantId: input.tenantId,
+                exceptionId: input.exceptionId,
+              },
+            })
+          : (
+              await tx.attendanceException.findMany({
+                where: {
+                  tenantId: input.tenantId,
+                  exceptionId: input.exceptionId,
+                },
+                take: 1,
+              })
+            )[0] ?? null;
+
+      if (!existing) {
+        throw new Error(`EXCEPTION_NOT_FOUND:${input.exceptionId}`);
+      }
+      if (String(existing.status) !== 'OPEN') {
+        throw new Error(`EXCEPTION_INVALID_STATUS:${String(existing.status)}`);
+      }
+
+      const employeeId = (existing.employeeId as string | null) ?? null;
+      const emp = employeeId
+        ? await tx.employee.findFirst({
+            where: { tenantId: input.tenantId, employeeId },
+            select: {
+              userId: true,
+              employeeCode: true,
+              fullNameEn: true,
+              fullNameKh: true,
+            },
+          })
+        : null;
+
+      if (emp?.userId && String(emp.userId) === input.actorUserId) {
+        throw new Error(
+          'FOUR_EYES_VIOLATION:Employees cannot resolve their own attendance exceptions.',
+        );
+      }
+
+      const nextStatus = input.action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
+      const resolvedAtIso = new Date().toISOString();
+      const prevDetails =
+        (existing.detailsJson as Record<string, unknown>) ?? {};
+      const updatedDetails: Record<string, unknown> = {
+        ...prevDetails,
+        resolution: {
+          action: input.action,
+          resolutionNote: input.resolutionNote,
+          resolvedByUserId: input.actorUserId,
+          resolvedAt: resolvedAtIso,
+        },
+      };
+
+      if (typeof tx.attendanceException.updateMany === 'function') {
+        const claimed = await tx.attendanceException.updateMany({
+          where: {
+            tenantId: input.tenantId,
+            exceptionId: input.exceptionId,
+            status: 'OPEN',
+          },
+          data: {
+            status: nextStatus,
+            detailsJson: updatedDetails,
+          },
+        });
+        if (claimed.count === 0) {
+          throw new Error('EXCEPTION_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
+        }
+      } else if (typeof tx.attendanceException.update === 'function') {
+        await tx.attendanceException.update({
+          where: { exceptionId: input.exceptionId },
+          data: {
+            status: nextStatus,
+            detailsJson: updatedDetails,
+          },
+        });
+      }
+
+      const punchId =
+        typeof prevDetails.punchId === 'string' ? prevDetails.punchId : null;
+      const suggestedFsmState =
+        typeof prevDetails.nextFsmState === 'string'
+          ? (prevDetails.nextFsmState as FsmStateKey)
+          : 'CHECKED_IN';
+
+      if (
+        punchId &&
+        input.action === 'APPROVE' &&
+        typeof tx.attendancePunch.update === 'function'
+      ) {
+        await tx.attendancePunch.update({
+          where: { punchId },
+          data: {
+            fsmState: suggestedFsmState,
+          },
+        });
+      }
+
+      let updatedSummary: DailyAttendanceSummaryRecord | null = null;
+      const workDate = toUtcDayDate(new Date(existing.workDate as string | Date));
+
+      if (employeeId) {
+        const startOfDay = workDate;
+        const endOfDay = new Date(startOfDay.getTime() + 86400000 - 1);
+
+        const dayPunchRows = await tx.attendancePunch.findMany({
+          where: {
+            tenantId: input.tenantId,
+            employeeId,
+            punchedAt: { gte: startOfDay, lte: endOfDay },
+          },
+          orderBy: [{ punchedAt: 'asc' }],
+        });
+
+        const dayExceptionRows = await tx.attendanceException.findMany({
+          where: {
+            tenantId: input.tenantId,
+            employeeId,
+            workDate,
+          },
+        });
+
+        // Build quarantine / approval sets by punchId across all exceptions on that workDate
+        const blockedPunchIds = new Set<string>();
+        const approvedPunchIds = new Set<string>();
+        for (const exRow of dayExceptionRows) {
+          const exId = String(exRow.exceptionId);
+          const exStatus =
+            exId === input.exceptionId ? nextStatus : String(exRow.status);
+          const exType = String(exRow.exceptionType);
+          const exDetails =
+            (exRow.detailsJson as Record<string, unknown>) ?? {};
+          const exPunchId =
+            typeof exDetails.punchId === 'string' ? exDetails.punchId : null;
+          if (!exPunchId) continue;
+
+          if (exStatus === 'REJECTED') {
+            blockedPunchIds.add(exPunchId);
+          } else if (
+            exStatus === 'OPEN' &&
+            (Boolean(exDetails.quarantined) ||
+              QUARANTINE_EXCEPTION_TYPES.has(exType))
+          ) {
+            blockedPunchIds.add(exPunchId);
+          } else if (exStatus === 'APPROVED') {
+            approvedPunchIds.add(exPunchId);
+          }
+        }
+
+        const eligiblePunches = dayPunchRows
+          .map((r) => this.mapPunchRow(r))
+          .filter((p) => {
+            if (blockedPunchIds.has(p.punchId)) return false;
+            if (approvedPunchIds.has(p.punchId)) return true;
+            return !(p.riskScore >= 40 && p.fsmState === null);
+          });
+
+        const schedRow = await tx.savedDailySchedule.findUnique({
+          where: {
+            tenantId_employeeId_workDate: {
+              tenantId: input.tenantId,
+              employeeId,
+              workDate,
+            },
+          },
+        });
+        const attendanceMode =
+          (schedRow?.attendanceMode as DailyAttendanceSummaryRecord['attendanceMode']) ??
+          'FIXED_SHIFT';
+
+        const scanCount = eligiblePunches.length;
+        let presentFractionNum = 0;
+        let workedMinutes = 0;
+        if (attendanceMode === 'SINGLE_SCAN_PRESENCE') {
+          presentFractionNum = scanCount >= 1 ? 1 : 0;
+          workedMinutes = scanCount >= 1 ? 480 : 0;
+        } else if (attendanceMode === 'EXEMPT_AUTO_PRESENT') {
+          presentFractionNum = 1;
+          workedMinutes = 480;
+        } else {
+          if (scanCount === 1) {
+            presentFractionNum = 0.5;
+            workedMinutes = 0;
+          } else if (scanCount >= 2) {
+            presentFractionNum = 1;
+            workedMinutes = Math.max(
+              0,
+              Math.round(
+                (eligiblePunches[scanCount - 1].punchedAt.getTime() -
+                  eligiblePunches[0].punchedAt.getTime()) /
+                  60000,
+              ),
+            );
+          }
+        }
+
+        const summaryStatus =
+          scanCount > 0
+            ? 'DRAFT'
+            : blockedPunchIds.size > 0
+              ? 'QUARANTINED'
+              : 'DRAFT';
+
+        const summaryRow = await tx.dailyAttendanceSummary.upsert({
+          where: {
+            tenantId_employeeId_workDate_version: {
+              tenantId: input.tenantId,
+              employeeId,
+              workDate,
+              version: 1,
+            },
+          },
+          create: {
+            tenantId: input.tenantId,
+            employeeId,
+            workDate,
+            version: 1,
+            status: summaryStatus,
+            attendanceMode,
+            scanCount,
+            presentDayFraction: presentFractionNum.toFixed(2),
+            halfDayFlag: presentFractionNum === 0.5,
+            workedMinutes,
+            dayNormalMinutes: Math.min(workedMinutes, 480),
+            night2205NormalMinutes: 0,
+            dayOtMinutes: Math.max(0, workedMinutes - 480),
+            nightOt2205Minutes: 0,
+            anomaliesJson: {
+              resolvedExceptionId: input.exceptionId,
+              resolutionAction: input.action,
+            },
+          },
+          update: {
+            status: summaryStatus,
+            attendanceMode,
+            scanCount,
+            presentDayFraction: presentFractionNum.toFixed(2),
+            halfDayFlag: presentFractionNum === 0.5,
+            workedMinutes,
+            dayNormalMinutes: Math.min(workedMinutes, 480),
+            dayOtMinutes: Math.max(0, workedMinutes - 480),
+            anomaliesJson: {
+              resolvedExceptionId: input.exceptionId,
+              resolutionAction: input.action,
+            },
+          },
+        });
+
+        const empNames: EmployeeNameFields | undefined = emp
+          ? {
+              employeeCode: emp.employeeCode ? String(emp.employeeCode) : null,
+              fullNameEn: emp.fullNameEn ? String(emp.fullNameEn) : null,
+              fullNameKh: emp.fullNameKh ? String(emp.fullNameKh) : null,
+            }
+          : undefined;
+        updatedSummary = this.mapSummaryRow(summaryRow, empNames);
+      }
+
+      const auditAction =
+        input.action === 'APPROVE'
+          ? 'ATTENDANCE_EXCEPTION_APPROVED'
+          : 'ATTENDANCE_EXCEPTION_REJECTED';
+
+      await tx.wormAuditLog.create({
+        data: {
+          tenantId: input.tenantId,
+          actorUserId: input.actorUserId,
+          actorKind: 'HUMAN',
+          action: auditAction,
+          entityType: 'AttendanceException',
+          entityId: input.exceptionId,
+          isStatutoryOverride: false,
+          summaryEn: `${input.action === 'APPROVE' ? 'Approved' : 'Rejected'} attendance exception ${input.exceptionId} (${String(existing.exceptionType)}).`,
+          summaryKh: `បានដោះស្រាយករណីលើកលែងវត្តមាន ${input.exceptionId} (${nextStatus})។`,
+          beforeAfterJson: {
+            before: { status: 'OPEN' },
+            after: {
+              status: nextStatus,
+              action: input.action,
+              resolutionNote: input.resolutionNote,
+              punchId,
+              presentDayFraction: updatedSummary?.presentDayFraction ?? null,
+            },
+          },
+        },
+      });
+
+      const empNames: EmployeeNameFields | undefined = emp
+        ? {
+            employeeCode: emp.employeeCode ? String(emp.employeeCode) : null,
+            fullNameEn: emp.fullNameEn ? String(emp.fullNameEn) : null,
+            fullNameKh: emp.fullNameKh ? String(emp.fullNameKh) : null,
+          }
+        : undefined;
+
       return {
-        exceptionId: String(row.exceptionId),
-        tenantId: String(row.tenantId),
-        employeeId: (row.employeeId as string | null) ?? null,
-        rawLogId: (row.rawLogId as string | null) ?? null,
-        workDate: new Date(row.workDate as string | Date),
-        exceptionType: String(row.exceptionType),
-        detailsJson: (row.detailsJson as Record<string, unknown>) ?? {},
-        status: String(row.status),
-        createdAt: new Date(row.createdAt as string | Date),
+        exception: this.mapExceptionRow(
+          {
+            ...existing,
+            status: nextStatus,
+            detailsJson: updatedDetails,
+          },
+          empNames,
+        ),
+        summary: updatedSummary,
+        auditAction,
       };
     }, input.tenantId);
   }
@@ -602,7 +1273,12 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
       const where: Record<string, unknown> = { tenantId: query.tenantId };
-      if (query.employeeId) where.employeeId = query.employeeId;
+      if (query.employeeId) {
+        where.employeeId = query.employeeId;
+      } else if (query.branchId || query.departmentId || query.managerEmployeeId) {
+        const scopedIds = await this.resolveScopedEmployeeIds(tx, query);
+        if (scopedIds) where.employeeId = { in: scopedIds };
+      }
       if (query.status) where.status = query.status;
       if (query.fromDate || query.toDate) {
         where.workDate = {
@@ -615,7 +1291,17 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         orderBy: [{ workDate: 'desc' }, { version: 'desc' }],
         take: Math.min(query.limit ?? 100, 500),
       });
-      return rows.map((row) => this.mapSummaryRow(row));
+      const employeeIds = rows
+        .map((r) => (r.employeeId ? String(r.employeeId) : ''))
+        .filter(Boolean);
+      const empMap = await this.loadEmployeeNamesMap(
+        tx,
+        query.tenantId,
+        employeeIds,
+      );
+      return rows.map((row) =>
+        this.mapSummaryRow(row, empMap.get(String(row.employeeId))),
+      );
     }, query.tenantId);
   }
 
@@ -625,7 +1311,12 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
       const where: Record<string, unknown> = { tenantId: query.tenantId };
-      if (query.employeeId) where.employeeId = query.employeeId;
+      if (query.employeeId) {
+        where.employeeId = query.employeeId;
+      } else if (query.branchId || query.departmentId || query.managerEmployeeId) {
+        const scopedIds = await this.resolveScopedEmployeeIds(tx, query);
+        if (scopedIds) where.employeeId = { in: scopedIds };
+      }
       if (query.status) where.status = query.status;
       if (query.exceptionType) where.exceptionType = query.exceptionType;
       const rows = await tx.attendanceException.findMany({
@@ -633,17 +1324,20 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         orderBy: [{ createdAt: 'desc' }],
         take: Math.min(query.limit ?? 100, 500),
       });
-      return rows.map((row) => ({
-        exceptionId: String(row.exceptionId),
-        tenantId: String(row.tenantId),
-        employeeId: (row.employeeId as string | null) ?? null,
-        rawLogId: (row.rawLogId as string | null) ?? null,
-        workDate: new Date(row.workDate as string | Date),
-        exceptionType: String(row.exceptionType),
-        detailsJson: (row.detailsJson as Record<string, unknown>) ?? {},
-        status: String(row.status),
-        createdAt: new Date(row.createdAt as string | Date),
-      }));
+      const employeeIds = rows
+        .map((r) => (r.employeeId ? String(r.employeeId) : ''))
+        .filter(Boolean);
+      const empMap = await this.loadEmployeeNamesMap(
+        tx,
+        query.tenantId,
+        employeeIds,
+      );
+      return rows.map((row) =>
+        this.mapExceptionRow(
+          row,
+          row.employeeId ? empMap.get(String(row.employeeId)) : undefined,
+        ),
+      );
     }, query.tenantId);
   }
 
@@ -754,7 +1448,11 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
       const where: Record<string, unknown> = { tenantId: query.tenantId };
-      if (query.employeeId) where.employeeId = query.employeeId;
+      if (query.employeeId) {
+        where.employeeId = query.employeeId;
+      } else if (query.branchId || query.departmentId || query.managerEmployeeId) {
+        where.employee = this.buildEmployeeScopeRelationFilter(query);
+      }
       if (query.leaveTypeId) where.leaveTypeId = query.leaveTypeId;
       if (query.year) where.year = query.year;
 
@@ -776,16 +1474,23 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         const accrued = Number(row.accruedDays ?? 0);
         const carried = Number(row.carriedDays ?? 0);
         const used = Number(row.usedDays ?? 0);
-        const remaining = Math.round((opening + accrued + carried - used) * 100) / 100;
+        const remaining =
+          Math.round((opening + accrued + carried - used) * 100) / 100;
         const leaveType = row.leaveType as Record<string, unknown> | undefined;
         const employee = row.employee as Record<string, unknown> | undefined;
         return {
           balanceId: String(row.balanceId),
           tenantId: String(row.tenantId),
           employeeId: String(row.employeeId),
-          employeeCode: employee?.employeeCode ? String(employee.employeeCode) : null,
-          employeeNameEn: employee?.fullNameEn ? String(employee.fullNameEn) : null,
-          employeeNameKh: employee?.fullNameKh ? String(employee.fullNameKh) : null,
+          employeeCode: employee?.employeeCode
+            ? String(employee.employeeCode)
+            : null,
+          employeeNameEn: employee?.fullNameEn
+            ? String(employee.fullNameEn)
+            : null,
+          employeeNameKh: employee?.fullNameKh
+            ? String(employee.fullNameKh)
+            : null,
           leaveTypeId: String(row.leaveTypeId),
           leaveTypeCode: leaveType?.code ? String(leaveType.code) : null,
           leaveTypeNameEn: leaveType?.nameEn ? String(leaveType.nameEn) : null,
@@ -807,7 +1512,11 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
       const where: Record<string, unknown> = { tenantId: query.tenantId };
-      if (query.employeeId) where.employeeId = query.employeeId;
+      if (query.employeeId) {
+        where.employeeId = query.employeeId;
+      } else if (query.branchId || query.departmentId || query.managerEmployeeId) {
+        where.employee = this.buildEmployeeScopeRelationFilter(query);
+      }
       if (query.status) where.status = query.status;
 
       const rows = await tx.leaveRequest.findMany({
@@ -824,11 +1533,26 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
   ): Promise<LeaveRequestRecord> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
+      let resolvedLeaveTypeId = input.leaveTypeId ?? null;
+      if (!resolvedLeaveTypeId && typeof tx.leaveType?.findFirst === 'function') {
+        const code = normalizeLeaveCode(input.leaveType);
+        const lt = await tx.leaveType.findFirst({
+          where: {
+            tenantId: input.tenantId,
+            code: { in: [code, input.leaveType.trim().toUpperCase()] },
+          },
+          select: { leaveTypeId: true },
+        });
+        if (lt?.leaveTypeId) {
+          resolvedLeaveTypeId = String(lt.leaveTypeId);
+        }
+      }
+
       const created = await tx.leaveRequest.create({
         data: {
           tenantId: input.tenantId,
           employeeId: input.employeeId,
-          leaveTypeId: input.leaveTypeId ?? null,
+          leaveTypeId: resolvedLeaveTypeId,
           leaveType: input.leaveType,
           startDate: input.startDate,
           endDate: input.endDate,
@@ -905,11 +1629,76 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
   }
 
   /**
+   * Computes holiday-excluded deductible totalDays inside an active DB transaction (S5-18).
+   */
+  private async resolveTxHolidayAdjustedDays(
+    tx: TxLike,
+    tenantId: string,
+    startDate: Date,
+    endDate: Date,
+    rawTotalDays: string,
+  ): Promise<string> {
+    if (!tx.holidayCalendar) {
+      return rawTotalDays;
+    }
+
+    const startYear = startDate.getUTCFullYear();
+    const endYear = endDate.getUTCFullYear();
+    const years =
+      startYear === endYear ? [startYear] : [startYear, endYear];
+    const holidayRows = await tx.holidayCalendar.findMany({
+      where: { tenantId, year: { in: years } },
+    });
+    if (!holidayRows || holidayRows.length === 0) {
+      return rawTotalDays;
+    }
+
+    const observedSet = new Set(
+      holidayRows.map((h) =>
+        new Date(h.observedDate as string | Date).toISOString().slice(0, 10),
+      ),
+    );
+    const startDayMs = Date.UTC(
+      startDate.getUTCFullYear(),
+      startDate.getUTCMonth(),
+      startDate.getUTCDate(),
+    );
+    const endDayMs = Date.UTC(
+      endDate.getUTCFullYear(),
+      endDate.getUTCMonth(),
+      endDate.getUTCDate(),
+    );
+    const calendarSpanDays = Math.floor((endDayMs - startDayMs) / 86400000) + 1;
+    let holidayCount = 0;
+    for (let ms = startDayMs; ms <= endDayMs; ms += 86400000) {
+      if (observedSet.has(new Date(ms).toISOString().slice(0, 10))) {
+        holidayCount += 1;
+      }
+    }
+    if (holidayCount === 0) {
+      return rawTotalDays;
+    }
+
+    const requested = Number(rawTotalDays);
+    const nonHolidayDays = Math.max(0, calendarSpanDays - holidayCount);
+    const adjusted = Math.min(requested, nonHolidayDays);
+    if (adjusted <= 0) {
+      return '0';
+    }
+    if (adjusted === requested) {
+      return rawTotalDays;
+    }
+    const rounded = Math.round(adjusted * 100) / 100;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
+  }
+
+  /**
    * Atomically approves a PENDING leave request with:
-   * 1. Four-Eyes Segregation of Duties (approverUserId != requester's userId)
+   * 1. Four-Eyes Segregation of Duties (both emp.userId !== approverUserId AND requesterId !== approverUserId)
    * 2. PostgreSQL GiST overlap check with inclusive '[]' bounds
-   * 3. Atomic leave_balances deduction using computed remaining days
-   * 4. WORM audit log entry
+   * 3. Observed HolidayCalendar exclusion + atomic WHERE status = 'PENDING' claim
+   * 4. Atomic leave_balances deduction using computed remaining days
+   * 5. ApprovalWorkflowInstance + ApprovalActionLog + WORM audit log entry
    */
   async approveLeaveRequestAtomic(
     input: ApproveLeaveRequestInput,
@@ -931,8 +1720,27 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         where: { tenantId: input.tenantId, employeeId },
         select: { userId: true },
       });
-      if (emp?.userId && String(emp.userId) === input.approverUserId) {
-        throw new Error('FOUR_EYES_VIOLATION:Requester cannot approve their own leave request.');
+
+      const workflow =
+        typeof tx.approvalWorkflowInstance?.findFirst === 'function'
+          ? await tx.approvalWorkflowInstance.findFirst({
+              where: {
+                tenantId: input.tenantId,
+                targetEntityType: 'LeaveRequest',
+                targetEntityId: input.leaveId,
+              },
+              orderBy: [{ createdAt: 'desc' }],
+            })
+          : null;
+
+      if (
+        (emp?.userId && String(emp.userId) === input.approverUserId) ||
+        (workflow?.requesterId &&
+          String(workflow.requesterId) === input.approverUserId)
+      ) {
+        throw new Error(
+          'FOUR_EYES_VIOLATION:Requester cannot approve their own leave request.',
+        );
       }
 
       const startDate = new Date(existing.startDate as string | Date);
@@ -948,30 +1756,85 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         LIMIT 1
       `;
       if (overlaps.length > 0) {
-        throw new Error(`LEAVE_OVERLAP_CONFLICT:${String(overlaps[0].leave_id)}`);
+        throw new Error(
+          `LEAVE_OVERLAP_CONFLICT:${String(overlaps[0].leave_id)}`,
+        );
+      }
+
+      const rawTotalDays = String(existing.totalDays ?? '0');
+      const deductibleDaysStr = await this.resolveTxHolidayAdjustedDays(
+        tx,
+        input.tenantId,
+        startDate,
+        endDate,
+        rawTotalDays,
+      );
+
+      let leaveTypeId = (existing.leaveTypeId as string | null) ?? null;
+      if (!leaveTypeId && typeof tx.leaveType?.findFirst === 'function') {
+        const normalizedCode = normalizeLeaveCode(
+          String(existing.leaveType ?? ''),
+        );
+        const foundLt = await tx.leaveType.findFirst({
+          where: {
+            tenantId: input.tenantId,
+            code: {
+              in: [
+                normalizedCode,
+                String(existing.leaveType ?? '')
+                  .trim()
+                  .toUpperCase(),
+              ],
+            },
+          },
+          select: { leaveTypeId: true },
+        });
+        if (foundLt?.leaveTypeId) {
+          leaveTypeId = String(foundLt.leaveTypeId);
+        }
+      }
+
+      // Atomic claim: WHERE tenant_id = $1 AND leave_id = $2 AND status = 'PENDING'
+      const nextStoredTotalDays =
+        Number(deductibleDaysStr) > 0 ? deductibleDaysStr : rawTotalDays;
+      if (typeof tx.leaveRequest.updateMany === 'function') {
+        const claimed = await tx.leaveRequest.updateMany({
+          where: {
+            tenantId: input.tenantId,
+            leaveId: input.leaveId,
+            status: 'PENDING',
+          },
+          data: {
+            status: 'APPROVED',
+            ...(leaveTypeId ? { leaveTypeId } : {}),
+            totalDays: nextStoredTotalDays,
+          },
+        });
+        if (claimed.count === 0) {
+          throw new Error('LEAVE_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
+        }
       }
 
       let deductedRemainingDays: string | null = null;
-      const leaveTypeId = (existing.leaveTypeId as string | null) ?? null;
-      const totalDays = String(existing.totalDays ?? '0');
-
-      if (leaveTypeId && Number(totalDays) > 0) {
+      if (leaveTypeId && Number(deductibleDaysStr) > 0) {
         const leaveType = await tx.leaveType.findUnique({
           where: { leaveTypeId },
           select: { isPaid: true },
         });
         if (leaveType?.isPaid !== false) {
           const year = startDate.getUTCFullYear();
-          const balanceRows = await tx.$queryRaw<Array<Record<string, unknown>>>`
+          const balanceRows = await tx.$queryRaw<
+            Array<Record<string, unknown>>
+          >`
             UPDATE leave_balances
             SET
-              used_days = used_days + ${totalDays}::numeric,
+              used_days = used_days + ${deductibleDaysStr}::numeric,
               updated_at = NOW()
             WHERE tenant_id = ${input.tenantId}::uuid
               AND employee_id = ${employeeId}::uuid
               AND leave_type_id = ${leaveTypeId}::uuid
               AND year = ${year}::int
-              AND (opening_days + accrued_days + carried_days - used_days) >= ${totalDays}::numeric
+              AND (opening_days + accrued_days + carried_days - used_days) >= ${deductibleDaysStr}::numeric
             RETURNING (opening_days + accrued_days + carried_days - used_days) AS remaining_days
           `;
           if (balanceRows.length === 0) {
@@ -983,11 +1846,26 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         }
       }
 
-      const updated = await tx.leaveRequest.update({
-        where: { leaveId: input.leaveId },
-        data: { status: 'APPROVED' },
-      });
+      const updated =
+        typeof tx.leaveRequest.updateMany === 'function'
+          ? ((await tx.leaveRequest.findFirst({
+              where: { tenantId: input.tenantId, leaveId: input.leaveId },
+            })) ?? {
+              ...existing,
+              status: 'APPROVED',
+              leaveTypeId,
+              totalDays: nextStoredTotalDays,
+            })
+          : await tx.leaveRequest.update({
+              where: { leaveId: input.leaveId },
+              data: {
+                status: 'APPROVED',
+                ...(leaveTypeId ? { leaveTypeId } : {}),
+                totalDays: nextStoredTotalDays,
+              },
+            });
 
+      const decidedAt = new Date();
       if (tx.approvalWorkflowInstance) {
         await tx.approvalWorkflowInstance.updateMany({
           where: {
@@ -999,35 +1877,52 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
           data: {
             decision: 'APPROVED',
             approverId: input.approverUserId,
-            decidedAt: new Date(),
+            decidedAt,
             comment: input.comment ?? null,
           },
         });
       }
 
       const auditAction = 'LEAVE_REQUEST_APPROVED';
-      await tx.wormAuditLog.create({
+      const wormRow = await tx.wormAuditLog.create({
         data: {
           tenantId: input.tenantId,
           actorUserId: input.approverUserId,
           actorKind: 'HUMAN',
+          workflowId: workflow?.workflowId ? String(workflow.workflowId) : null,
           action: auditAction,
           entityType: 'LeaveRequest',
           entityId: input.leaveId,
           isStatutoryOverride: false,
-          summaryEn: `Approved leave request ${input.leaveId} (${totalDays}d).`,
+          summaryEn: `Approved leave request ${input.leaveId} (${deductibleDaysStr}d).`,
           summaryKh: `បានអនុម័តសំណើសុំច្បាប់ ${input.leaveId}។`,
           beforeAfterJson: {
-            before: { status: 'PENDING' },
+            before: { status: 'PENDING', totalDays: rawTotalDays },
             after: {
               status: 'APPROVED',
-              deductedDays: totalDays,
+              deductedDays: deductibleDaysStr,
               remainingDays: deductedRemainingDays,
               comment: input.comment ?? null,
             },
           },
         },
       });
+
+      if (tx.approvalActionLog && workflow?.workflowId) {
+        await tx.approvalActionLog.create({
+          data: {
+            tenantId: input.tenantId,
+            workflowId: String(workflow.workflowId),
+            stageOrder: Number(workflow.currentStage ?? 1),
+            actorUserId: input.approverUserId,
+            decision: 'APPROVED',
+            channel: 'WEB',
+            comment: input.comment ?? null,
+            wormAuditId: wormRow?.auditId ? String(wormRow.auditId) : null,
+            decidedAt,
+          },
+        });
+      }
 
       return {
         leave: this.mapLeaveRequestRow(updated),
@@ -1052,11 +1947,60 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         throw new Error(`LEAVE_INVALID_STATUS:${String(existing.status)}`);
       }
 
-      const updated = await tx.leaveRequest.update({
-        where: { leaveId: input.leaveId },
-        data: { status: 'REJECTED' },
+      const employeeId = String(existing.employeeId);
+      const emp = await tx.employee.findFirst({
+        where: { tenantId: input.tenantId, employeeId },
+        select: { userId: true },
       });
 
+      const workflow =
+        typeof tx.approvalWorkflowInstance?.findFirst === 'function'
+          ? await tx.approvalWorkflowInstance.findFirst({
+              where: {
+                tenantId: input.tenantId,
+                targetEntityType: 'LeaveRequest',
+                targetEntityId: input.leaveId,
+              },
+              orderBy: [{ createdAt: 'desc' }],
+            })
+          : null;
+
+      // S5-04: Enforce Four-Eyes SoD on rejection too (prevents raw Postgres 23514 500 on chk_approval_four_eyes)
+      if (
+        (emp?.userId && String(emp.userId) === input.approverUserId) ||
+        (workflow?.requesterId &&
+          String(workflow.requesterId) === input.approverUserId)
+      ) {
+        throw new Error(
+          'FOUR_EYES_VIOLATION:Requester cannot reject their own leave request (use cancel instead).',
+        );
+      }
+
+      if (typeof tx.leaveRequest.updateMany === 'function') {
+        const claimed = await tx.leaveRequest.updateMany({
+          where: {
+            tenantId: input.tenantId,
+            leaveId: input.leaveId,
+            status: 'PENDING',
+          },
+          data: { status: 'REJECTED' },
+        });
+        if (claimed.count === 0) {
+          throw new Error('LEAVE_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
+        }
+      }
+
+      const updated =
+        typeof tx.leaveRequest.updateMany === 'function'
+          ? ((await tx.leaveRequest.findFirst({
+              where: { tenantId: input.tenantId, leaveId: input.leaveId },
+            })) ?? { ...existing, status: 'REJECTED' })
+          : await tx.leaveRequest.update({
+              where: { leaveId: input.leaveId },
+              data: { status: 'REJECTED' },
+            });
+
+      const decidedAt = new Date();
       if (tx.approvalWorkflowInstance) {
         await tx.approvalWorkflowInstance.updateMany({
           where: {
@@ -1068,17 +2012,18 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
           data: {
             decision: 'REJECTED',
             approverId: input.approverUserId,
-            decidedAt: new Date(),
+            decidedAt,
             comment: input.comment ?? null,
           },
         });
       }
 
-      await tx.wormAuditLog.create({
+      const wormRow = await tx.wormAuditLog.create({
         data: {
           tenantId: input.tenantId,
           actorUserId: input.approverUserId,
           actorKind: 'HUMAN',
+          workflowId: workflow?.workflowId ? String(workflow.workflowId) : null,
           action: 'LEAVE_REQUEST_REJECTED',
           entityType: 'LeaveRequest',
           entityId: input.leaveId,
@@ -1092,7 +2037,246 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
         },
       });
 
+      if (tx.approvalActionLog && workflow?.workflowId) {
+        await tx.approvalActionLog.create({
+          data: {
+            tenantId: input.tenantId,
+            workflowId: String(workflow.workflowId),
+            stageOrder: Number(workflow.currentStage ?? 1),
+            actorUserId: input.approverUserId,
+            decision: 'REJECTED',
+            channel: 'WEB',
+            comment: input.comment ?? null,
+            wormAuditId: wormRow?.auditId ? String(wormRow.auditId) : null,
+            decidedAt,
+          },
+        });
+      }
+
       return this.mapLeaveRequestRow(updated);
+    }, input.tenantId);
+  }
+
+  /**
+   * Cancels a leave request:
+   * - PENDING / DRAFT: self-cancel by requester/employee OR scoped HR/Manager cancel
+   * - APPROVED: requires HR/Manager (`allowApprovedCancel === true`) + Four-Eyes SoD + atomic balance refund
+   */
+  async cancelLeaveRequestAtomic(
+    input: CancelLeaveRequestInput,
+  ): Promise<CancelLeaveRequestResult> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const existing = await tx.leaveRequest.findFirst({
+        where: { tenantId: input.tenantId, leaveId: input.leaveId },
+      });
+      if (!existing) {
+        throw new Error(`LEAVE_NOT_FOUND:${input.leaveId}`);
+      }
+
+      const currentStatus = String(existing.status);
+      if (
+        currentStatus !== 'PENDING' &&
+        currentStatus !== 'DRAFT' &&
+        currentStatus !== 'APPROVED'
+      ) {
+        throw new Error(`LEAVE_INVALID_STATUS:${currentStatus}`);
+      }
+
+      const employeeId = String(existing.employeeId);
+      const emp = await tx.employee.findFirst({
+        where: { tenantId: input.tenantId, employeeId },
+        select: { userId: true },
+      });
+
+      const workflow =
+        typeof tx.approvalWorkflowInstance?.findFirst === 'function'
+          ? await tx.approvalWorkflowInstance.findFirst({
+              where: {
+                tenantId: input.tenantId,
+                targetEntityType: 'LeaveRequest',
+                targetEntityId: input.leaveId,
+              },
+              orderBy: [{ createdAt: 'desc' }],
+            })
+          : null;
+
+      const isSelf =
+        (emp?.userId && String(emp.userId) === input.actorUserId) ||
+        (workflow?.requesterId &&
+          String(workflow.requesterId) === input.actorUserId);
+
+      if (currentStatus === 'APPROVED') {
+        if (isSelf) {
+          throw new Error(
+            'FOUR_EYES_VIOLATION:Employees cannot self-cancel an already APPROVED leave request.',
+          );
+        }
+        if (!input.allowApprovedCancel) {
+          throw new Error(
+            'LEAVE_FORBIDDEN_CANCEL:Only HR or Manager can cancel an APPROVED leave request.',
+          );
+        }
+      } else if (!isSelf && !input.allowApprovedCancel) {
+        throw new Error(
+          'LEAVE_FORBIDDEN_CANCEL:Cannot cancel another employee leave request without manager/HR scope.',
+        );
+      }
+
+      if (typeof tx.leaveRequest.updateMany === 'function') {
+        const claimed = await tx.leaveRequest.updateMany({
+          where: {
+            tenantId: input.tenantId,
+            leaveId: input.leaveId,
+            status: currentStatus,
+          },
+          data: { status: 'CANCELLED' },
+        });
+        if (claimed.count === 0) {
+          throw new Error('LEAVE_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
+        }
+      }
+
+      let refundedRemainingDays: string | null = null;
+      const totalDays = String(existing.totalDays ?? '0');
+
+      if (currentStatus === 'APPROVED' && Number(totalDays) > 0) {
+        let leaveTypeId = (existing.leaveTypeId as string | null) ?? null;
+        if (!leaveTypeId && typeof tx.leaveType?.findFirst === 'function') {
+          const normalizedCode = normalizeLeaveCode(
+            String(existing.leaveType ?? ''),
+          );
+          const foundLt = await tx.leaveType.findFirst({
+            where: {
+              tenantId: input.tenantId,
+              code: {
+                in: [
+                  normalizedCode,
+                  String(existing.leaveType ?? '')
+                    .trim()
+                    .toUpperCase(),
+                ],
+              },
+            },
+            select: { leaveTypeId: true },
+          });
+          if (foundLt?.leaveTypeId) {
+            leaveTypeId = String(foundLt.leaveTypeId);
+          }
+        }
+
+        if (leaveTypeId) {
+          const leaveType = await tx.leaveType.findUnique({
+            where: { leaveTypeId },
+            select: { isPaid: true },
+          });
+          if (leaveType?.isPaid !== false) {
+            const startDate = new Date(existing.startDate as string | Date);
+            const year = startDate.getUTCFullYear();
+            const refundRows = await tx.$queryRaw<
+              Array<Record<string, unknown>>
+            >`
+              UPDATE leave_balances
+              SET
+                used_days = GREATEST(0, used_days - ${totalDays}::numeric),
+                updated_at = NOW()
+              WHERE tenant_id = ${input.tenantId}::uuid
+                AND employee_id = ${employeeId}::uuid
+                AND leave_type_id = ${leaveTypeId}::uuid
+                AND year = ${year}::int
+              RETURNING (opening_days + accrued_days + carried_days - used_days) AS remaining_days
+            `;
+            if (refundRows.length > 0) {
+              refundedRemainingDays = String(refundRows[0].remaining_days);
+            }
+          }
+        }
+      }
+
+      const updated =
+        typeof tx.leaveRequest.updateMany === 'function'
+          ? ((await tx.leaveRequest.findFirst({
+              where: { tenantId: input.tenantId, leaveId: input.leaveId },
+            })) ?? { ...existing, status: 'CANCELLED' })
+          : await tx.leaveRequest.update({
+              where: { leaveId: input.leaveId },
+              data: { status: 'CANCELLED' },
+            });
+
+      const decidedAt = new Date();
+      if (tx.approvalWorkflowInstance) {
+        const isRequesterSameAsActor =
+          workflow?.requesterId &&
+          String(workflow.requesterId) === input.actorUserId;
+        await tx.approvalWorkflowInstance.updateMany({
+          where: {
+            tenantId: input.tenantId,
+            targetEntityType: 'LeaveRequest',
+            targetEntityId: input.leaveId,
+          },
+          data: {
+            decision: 'CANCELLED',
+            // Respect chk_approval_four_eyes (approver_id IS NULL OR requester_id <> approver_id)
+            ...(isRequesterSameAsActor ? {} : { approverId: input.actorUserId }),
+            decidedAt,
+            comment: input.reason ?? null,
+          },
+        });
+      }
+
+      const auditAction =
+        currentStatus === 'APPROVED'
+          ? 'LEAVE_REQUEST_CANCELLED_REFUNDED'
+          : 'LEAVE_REQUEST_CANCELLED';
+
+      const wormRow = await tx.wormAuditLog.create({
+        data: {
+          tenantId: input.tenantId,
+          actorUserId: input.actorUserId,
+          actorKind: 'HUMAN',
+          workflowId: workflow?.workflowId ? String(workflow.workflowId) : null,
+          action: auditAction,
+          entityType: 'LeaveRequest',
+          entityId: input.leaveId,
+          isStatutoryOverride: false,
+          summaryEn:
+            currentStatus === 'APPROVED'
+              ? `Cancelled APPROVED leave request ${input.leaveId} and refunded ${totalDays}d.`
+              : `Cancelled ${currentStatus} leave request ${input.leaveId}.`,
+          summaryKh: `បានបោះបង់សំណើសុំច្បាប់ ${input.leaveId}។`,
+          beforeAfterJson: {
+            before: { status: currentStatus },
+            after: {
+              status: 'CANCELLED',
+              refundedDays: currentStatus === 'APPROVED' ? totalDays : '0',
+              remainingDays: refundedRemainingDays,
+              reason: input.reason ?? null,
+            },
+          },
+        },
+      });
+
+      if (tx.approvalActionLog && workflow?.workflowId) {
+        await tx.approvalActionLog.create({
+          data: {
+            tenantId: input.tenantId,
+            workflowId: String(workflow.workflowId),
+            stageOrder: Number(workflow.currentStage ?? 1),
+            actorUserId: input.actorUserId,
+            decision: 'CANCELLED',
+            channel: 'WEB',
+            comment: input.reason ?? null,
+            wormAuditId: wormRow?.auditId ? String(wormRow.auditId) : null,
+            decidedAt,
+          },
+        });
+      }
+
+      return {
+        leave: this.mapLeaveRequestRow(updated),
+        refundedRemainingDays,
+        auditAction,
+      };
     }, input.tenantId);
   }
 
@@ -1102,6 +2286,7 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
   ): Promise<HolidayCalendarRecord[]> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
+      if (!tx.holidayCalendar) return [];
       const rows = await tx.holidayCalendar.findMany({
         where: { tenantId, year },
         orderBy: [{ observedDate: 'asc' }],
@@ -1116,7 +2301,7 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
   ): Promise<HolidayCalendarRecord> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
-      const row = await tx.holidayCalendar.create({
+      const row = await tx.holidayCalendar!.create({
         data: {
           tenantId: input.tenantId,
           officialKhDate: input.officialKhDate,
@@ -1130,6 +2315,107 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
       });
       return this.mapHolidayRow(row);
     }, input.tenantId);
+  }
+
+  private buildEmployeeScopeRelationFilter(query: {
+    branchId?: string;
+    departmentId?: string;
+    managerEmployeeId?: string;
+  }): Record<string, unknown> {
+    const filter: Record<string, unknown> = {};
+    if (query.branchId) {
+      filter.branchId = query.branchId;
+    }
+    if (query.departmentId && query.managerEmployeeId) {
+      filter.OR = [
+        { departmentId: query.departmentId },
+        { managerId: query.managerEmployeeId },
+      ];
+    } else if (query.departmentId) {
+      filter.departmentId = query.departmentId;
+    } else if (query.managerEmployeeId) {
+      filter.managerId = query.managerEmployeeId;
+    }
+    return filter;
+  }
+
+  private async resolveScopedEmployeeIds(
+    tx: TxLike,
+    query: {
+      tenantId: string;
+      branchId?: string;
+      departmentId?: string;
+      managerEmployeeId?: string;
+    },
+  ): Promise<string[] | null> {
+    if (typeof tx.employee.findMany !== 'function') {
+      return null;
+    }
+    const where: Record<string, unknown> = {
+      tenantId: query.tenantId,
+      ...this.buildEmployeeScopeRelationFilter(query),
+    };
+    const empRows = await tx.employee.findMany({
+      where,
+      select: { employeeId: true },
+    });
+    return empRows.map((e) => String(e.employeeId));
+  }
+
+  private async loadEmployeeNamesMap(
+    tx: TxLike,
+    tenantId: string,
+    employeeIds: string[],
+  ): Promise<Map<string, EmployeeNameFields>> {
+    const map = new Map<string, EmployeeNameFields>();
+    const uniqueIds = Array.from(new Set(employeeIds.filter(Boolean)));
+    if (uniqueIds.length === 0) {
+      return map;
+    }
+
+    if (typeof tx.employee.findMany === 'function') {
+      const empRows = await tx.employee.findMany({
+        where: {
+          tenantId,
+          employeeId: { in: uniqueIds },
+        },
+        select: {
+          employeeId: true,
+          employeeCode: true,
+          fullNameEn: true,
+          fullNameKh: true,
+        },
+      });
+      for (const e of empRows) {
+        map.set(String(e.employeeId), {
+          employeeCode: e.employeeCode ? String(e.employeeCode) : null,
+          fullNameEn: e.fullNameEn ? String(e.fullNameEn) : null,
+          fullNameKh: e.fullNameKh ? String(e.fullNameKh) : null,
+        });
+      }
+      return map;
+    }
+
+    if (uniqueIds.length === 1 && typeof tx.employee.findFirst === 'function') {
+      const e = await tx.employee.findFirst({
+        where: { tenantId, employeeId: uniqueIds[0] },
+        select: {
+          employeeId: true,
+          employeeCode: true,
+          fullNameEn: true,
+          fullNameKh: true,
+        },
+      });
+      if (e && (e.employeeCode || e.fullNameEn || e.fullNameKh)) {
+        map.set(uniqueIds[0], {
+          employeeCode: e.employeeCode ? String(e.employeeCode) : null,
+          fullNameEn: e.fullNameEn ? String(e.fullNameEn) : null,
+          fullNameKh: e.fullNameKh ? String(e.fullNameKh) : null,
+        });
+      }
+    }
+
+    return map;
   }
 
   private mapHolidayRow(row: Record<string, unknown>): HolidayCalendarRecord {
@@ -1148,11 +2434,22 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
 
   private mapSummaryRow(
     row: Record<string, unknown>,
+    emp?: EmployeeNameFields,
   ): DailyAttendanceSummaryRecord {
+    const inlineEmp = row.employee as Record<string, unknown> | undefined;
     return {
       summaryId: String(row.summaryId),
       tenantId: String(row.tenantId),
       employeeId: String(row.employeeId),
+      employeeCode:
+        emp?.employeeCode ??
+        (inlineEmp?.employeeCode ? String(inlineEmp.employeeCode) : null),
+      fullNameEn:
+        emp?.fullNameEn ??
+        (inlineEmp?.fullNameEn ? String(inlineEmp.fullNameEn) : null),
+      fullNameKh:
+        emp?.fullNameKh ??
+        (inlineEmp?.fullNameKh ? String(inlineEmp.fullNameKh) : null),
       workDate: new Date(row.workDate as string | Date),
       version: Number(row.version ?? 1),
       status: String(row.status),
@@ -1173,6 +2470,33 @@ export class PrismaAttendanceRepository implements IAttendanceRepository {
       nightOt2205Minutes: Number(row.nightOt2205Minutes ?? 0),
       lateMinutes: Number(row.lateMinutes ?? 0),
       earlyLeaveMinutes: Number(row.earlyLeaveMinutes ?? 0),
+    };
+  }
+
+  private mapExceptionRow(
+    row: Record<string, unknown>,
+    emp?: EmployeeNameFields,
+  ): AttendanceExceptionRecord {
+    const inlineEmp = row.employee as Record<string, unknown> | undefined;
+    return {
+      exceptionId: String(row.exceptionId),
+      tenantId: String(row.tenantId),
+      employeeId: (row.employeeId as string | null) ?? null,
+      employeeCode:
+        emp?.employeeCode ??
+        (inlineEmp?.employeeCode ? String(inlineEmp.employeeCode) : null),
+      fullNameEn:
+        emp?.fullNameEn ??
+        (inlineEmp?.fullNameEn ? String(inlineEmp.fullNameEn) : null),
+      fullNameKh:
+        emp?.fullNameKh ??
+        (inlineEmp?.fullNameKh ? String(inlineEmp.fullNameKh) : null),
+      rawLogId: (row.rawLogId as string | null) ?? null,
+      workDate: new Date(row.workDate as string | Date),
+      exceptionType: String(row.exceptionType),
+      detailsJson: (row.detailsJson as Record<string, unknown>) ?? {},
+      status: String(row.status),
+      createdAt: new Date(row.createdAt as string | Date),
     };
   }
 

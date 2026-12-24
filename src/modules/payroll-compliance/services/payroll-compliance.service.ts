@@ -11,7 +11,10 @@ import Decimal from 'decimal.js';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import type { FrozenRuleContext } from '../../../core/rule-engine/rule-engine.interfaces';
 import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
-import type { PayslipRenderResult } from '../../../core/typst/typst-payslip.service';
+import type {
+  PayslipRenderInput,
+  PayslipRenderResult,
+} from '../../../core/typst/typst-payslip.service';
 import {
   PAYROLL_REPOSITORY,
   type IPayrollRepository,
@@ -46,6 +49,7 @@ import {
   PRAKAS_443_SEMESTER_DAYS_BASE,
   PRAKAS_443_WORKING_DAYS_DIVISOR,
   STATUTORY_DEFAULT_VERSION,
+  roundToNearest100Khr,
 } from './constants/cambodian-statutory.constants';
 import {
   CambodianStatutoryEnginesService,
@@ -133,6 +137,60 @@ export interface CalculateCycleResult {
   }>;
 }
 
+export interface CalculateFinalSettlementInput {
+  tenantId: string;
+  cycleId: string;
+  employeeId: string;
+  terminationDate: string;
+  nbcUsdKhrRate?: string;
+  unusedAnnualLeaveDays?: string;
+  unpaidAdvanceOverrideKhr?: string;
+  includePre2019BackPayDays?: string;
+  persistToCycle?: boolean;
+  actorUserId: string;
+}
+
+export interface FinalSettlementResult {
+  cycleId: string;
+  payslipSeq: number | null;
+  persisted: boolean;
+  employeeId: string;
+  employeeCode: string;
+  contractType: 'UDC' | 'FDC';
+  terminationDate: string;
+  snapshotVersionTag: string;
+  nbcUsdKhrRate: string;
+  activeServiceDays: number;
+  divisorDays: number;
+  prorationFactor: string;
+  proRataBaseSalaryKhr: string;
+  overtimeAndAllowancesKhr: string;
+  unusedAnnualLeaveDays: string;
+  unusedLeaveEncashmentKhr: string;
+  fdcSeveranceKhr: string;
+  udcTerminationSeniorityDays: string;
+  udcTerminationSeniorityKhr: string;
+  udcTerminationSeniorityTaxExemptKhr: string;
+  grossTaxableSettlementKhr: string;
+  nssfEmployeeKhr: string;
+  nssfEmployerKhr: string;
+  gdtTosTaxKhr: string;
+  totalUnpaidAdvanceKhr: string;
+  appliedAdvanceDeductionKhr: string;
+  unrecoveredAdvanceShortfallKhr: string;
+  loanDeductionKhr: string;
+  netSettlementExactKhr: string;
+  netSettlementRoundedKhr: string;
+}
+
+export interface MarkCyclePaidInput {
+  tenantId: string;
+  cycleId: string;
+  actorUserId: string;
+  paymentReference?: string | null;
+  paidNote?: string | null;
+}
+
 export interface StatutoryPreviewInput {
   baseSalaryKhr: string;
   allowancesKhr?: string;
@@ -194,6 +252,36 @@ export interface CreateComponentServiceInput {
   visibleOnPayslip?: boolean;
 }
 
+const ROUND0 = (d: Decimal): Decimal =>
+  d.toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
+
+function toUtcDateOnly(value: Date | string): Date {
+  const d = value instanceof Date ? value : new Date(`${String(value).slice(0, 10)}T00:00:00.000Z`);
+  if (Number.isNaN(d.getTime())) {
+    throw new BadRequestException(`Invalid ISO date value: "${String(value)}"`);
+  }
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+}
+
+function countCalendarDaysInclusive(start: Date, end: Date): number {
+  const diffMs = end.getTime() - start.getTime();
+  if (diffMs < 0) return 0;
+  return Math.floor(diffMs / 86_400_000) + 1;
+}
+
+function countMonSatWorkingDaysInclusive(start: Date, end: Date): number {
+  if (end.getTime() < start.getTime()) return 0;
+  let count = 0;
+  const cursor = new Date(start.getTime());
+  while (cursor.getTime() <= end.getTime()) {
+    if (cursor.getUTCDay() !== 0) {
+      count += 1;
+    }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return count;
+}
+
 function parsePayslipCompositeId(id: string): { cycleId: string; payslipSeq: number } {
   const parts = id.split(':');
   if (parts.length !== 2) {
@@ -211,14 +299,228 @@ function parsePayslipCompositeId(id: string): { cycleId: string; payslipSeq: num
   return { cycleId, payslipSeq };
 }
 
+/**
+ * Pure reusable mapper converting a DB `PayslipDetailRecord` + `PayslipLineItem`s
+ * into an exact-integer-KHR `PayslipRenderInput` (shared by HTTP controller PDF
+ * rendering and BullMQ `payroll-pdf-generate` worker!).
+ *
+ * Rejects missing or non-positive NBC FX rates (zero hardcoded `4100` fallback!).
+ */
+export function buildPayslipRenderInputFromDetail(
+  payslip: PayslipDetailRecord,
+  payDateOverride?: string,
+): PayslipRenderInput {
+  let fxRate: Decimal;
+  try {
+    fxRate = new Decimal((payslip.nbcUsdKhrRate ?? '').trim());
+  } catch {
+    throw new UnprocessableEntityException({
+      title: 'Invalid NBC FX Rate on Payslip',
+      detail: `Payslip ${payslip.payslipId} has an invalid NBC USD/KHR exchange rate.`,
+      code: 'PAYROLL_FX_RATE_INVALID',
+    });
+  }
+  if (!fxRate.isFinite() || fxRate.lte(0)) {
+    throw new UnprocessableEntityException({
+      title: 'Missing NBC FX Rate on Payslip',
+      detail: `Payslip ${payslip.payslipId} is missing a strictly positive NBC USD/KHR exchange rate.`,
+      code: 'PAYROLL_FX_RATE_MISSING',
+    });
+  }
+
+  const toUsd = (khr: Decimal): number =>
+    Number(khr.div(fxRate).toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toFixed(2));
+  const toIntKhr = (khr: Decimal): number => Number(ROUND0(khr).toFixed(0));
+
+  const sumCodesKhr = (codes: string[]): Decimal => {
+    const codeSet = new Set(codes);
+    return payslip.lineItems
+      .filter((li) => codeSet.has(li.componentCode))
+      .reduce((acc, li) => acc.plus(li.amountKhr || '0'), new Decimal('0'));
+  };
+
+  const lineByCode = new Map<string, PayslipLineItemPersistRecord>();
+  for (const li of payslip.lineItems) {
+    if (!lineByCode.has(li.componentCode)) {
+      lineByCode.set(li.componentCode, li);
+    }
+  }
+
+  const grossKhr = ROUND0(new Decimal(payslip.grossPayKhr || '0'));
+  const baseLine =
+    lineByCode.get('BASIC_SALARY') ?? lineByCode.get('BASE_SALARY');
+  const baseSalaryKhr = baseLine
+    ? ROUND0(new Decimal(baseLine.amountKhr || '0'))
+    : grossKhr;
+
+  const dayOtLine = lineByCode.get('DAY_OT');
+  const nightOtLine = lineByCode.get('NIGHT_OT');
+  const dayOtKhr = dayOtLine
+    ? ROUND0(new Decimal(dayOtLine.amountKhr || '0'))
+    : ROUND0(sumCodesKhr(['OVERTIME_PAY', 'HOLIDAY_OT']));
+  const nightOtKhr = ROUND0(
+    sumCodesKhr(['NIGHT_OT', 'NIGHT_SHIFT_DIFF']).plus(
+      dayOtLine ? sumCodesKhr(['OVERTIME_PAY', 'HOLIDAY_OT']) : new Decimal('0'),
+    ),
+  );
+  const dayOtHours = Number(new Decimal(dayOtLine?.qty ?? '0').toDecimalPlaces(2).toFixed(2));
+  const nightOtHours = Number(new Decimal(nightOtLine?.qty ?? '0').toDecimalPlaces(2).toFixed(2));
+
+  const bonusKhr = ROUND0(sumCodesKhr(['BONUS']));
+  const allowancesKhr = ROUND0(
+    sumCodesKhr(['ALLOWANCES', 'UNUSED_AL_ENCASHMENT']).plus(
+      payslip.lineItems
+        .filter(
+          (li) =>
+            li.phase === 'EARNING' &&
+            ![
+              'BASIC_SALARY',
+              'BASE_SALARY',
+              'DAY_OT',
+              'NIGHT_OT',
+              'NIGHT_SHIFT_DIFF',
+              'HOLIDAY_OT',
+              'OVERTIME_PAY',
+              'ALLOWANCES',
+              'UNUSED_AL_ENCASHMENT',
+              'BONUS',
+              'PRAKAS_443_SENIORITY',
+              'PRAKAS_443_TERMINATION_SENIORITY',
+              'FDC_SEVERANCE_5PCT',
+            ].includes(li.componentCode),
+        )
+        .reduce((acc, li) => acc.plus(li.amountKhr || '0'), new Decimal('0')),
+    ),
+  );
+
+  const prakas443SeniorityKhr = ROUND0(new Decimal(payslip.seniorityIndemnity || '0'));
+  const fdcSeveranceKhr = ROUND0(new Decimal(payslip.fdcSeverance || '0'));
+  const totalEarningsKhr = grossKhr.plus(prakas443SeniorityKhr).plus(fdcSeveranceKhr);
+
+  const nssf = payslip.nssfContributions ?? {};
+  const riskErKhr = ROUND0(new Decimal(String(nssf.riskEmployerKhr ?? '0')));
+  const healthErKhr = ROUND0(new Decimal(String(nssf.healthEmployerKhr ?? '0')));
+  const pensionErKhr = ROUND0(new Decimal(String(nssf.pensionEmployerKhr ?? '0')));
+  const pensionEeKhr = ROUND0(
+    new Decimal(String(nssf.pensionEmployeeKhr ?? '0')).plus(
+      String(nssf.healthEmployeeKhr ?? '0'),
+    ),
+  );
+  const gdtTosKhr = ROUND0(new Decimal(payslip.gdtTosTax || '0'));
+  const fbtErKhr = ROUND0(new Decimal(payslip.fbtEmployerTax || '0'));
+  const loanDeductionKhr = ROUND0(new Decimal(payslip.loanDeduction || '0'));
+  const advanceDeductionKhr = ROUND0(new Decimal(payslip.advanceDeduction || '0'));
+
+  const totalDeductionsKhr = pensionEeKhr
+    .plus(gdtTosKhr)
+    .plus(loanDeductionKhr)
+    .plus(advanceDeductionKhr);
+  const totalEmployerContribKhr = riskErKhr
+    .plus(healthErKhr)
+    .plus(pensionErKhr)
+    .plus(fbtErKhr);
+  const netKhr = ROUND0(new Decimal(payslip.netPayRoundedKhr || '0'));
+
+  const effectivePayDate =
+    payDateOverride ??
+    (payslip.lockedAt
+      ? new Date(payslip.lockedAt).toISOString().slice(0, 10)
+      : new Date(payslip.createdAt).toISOString().slice(0, 10));
+
+  return {
+    companyNameKh: payslip.companyNameKh ?? payslip.companyNameEn ?? 'Organization',
+    companyNameEn: payslip.companyNameEn ?? 'Organization',
+    employeeNameKh: payslip.fullNameKh,
+    employeeNameEn: payslip.fullNameEn,
+    employeeCode: payslip.employeeCode,
+    department: payslip.departmentName ?? 'N/A',
+    position: payslip.positionTitle ?? 'Staff',
+    contractType: payslip.contractType ?? 'UDC',
+    payPeriod: payslip.periodMonth,
+    payDate: effectivePayDate,
+    payslipSeq: payslip.payslipSeq,
+    nbcFxRate: Number(fxRate.toFixed(2)),
+
+    baseSalaryUsd: toUsd(baseSalaryKhr),
+    baseSalaryKhr: toIntKhr(baseSalaryKhr),
+    dayOtHours,
+    dayOtPayUsd: toUsd(dayOtKhr),
+    dayOtPayKhr: toIntKhr(dayOtKhr),
+    nightOtHours,
+    nightOtPayUsd: toUsd(nightOtKhr),
+    nightOtPayKhr: toIntKhr(nightOtKhr),
+    allowancesUsd: toUsd(allowancesKhr),
+    allowancesKhr: toIntKhr(allowancesKhr),
+    bonusUsd: toUsd(bonusKhr),
+    bonusKhr: toIntKhr(bonusKhr),
+    prakas443SeniorityUsd: toUsd(prakas443SeniorityKhr),
+    prakas443SeniorityKhr: toIntKhr(prakas443SeniorityKhr),
+    fdcSeveranceUsd: toUsd(fdcSeveranceKhr),
+    fdcSeveranceKhr: toIntKhr(fdcSeveranceKhr),
+    prakas443FdcUsd: toUsd(prakas443SeniorityKhr.plus(fdcSeveranceKhr)),
+    grossPayUsd: toUsd(grossKhr),
+    grossPayKhr: toIntKhr(grossKhr),
+    totalEarningsUsd: toUsd(totalEarningsKhr),
+    totalEarningsKhr: toIntKhr(totalEarningsKhr),
+
+    nssfPensionEmployeeUsd: toUsd(pensionEeKhr),
+    nssfPensionEmployeeKhr: toIntKhr(pensionEeKhr),
+    gdtTosUsd: toUsd(gdtTosKhr),
+    gdtTosKhr: toIntKhr(gdtTosKhr),
+    loanDeductionUsd: toUsd(loanDeductionKhr),
+    loanDeductionKhr: toIntKhr(loanDeductionKhr),
+    advanceDeductionUsd: toUsd(advanceDeductionKhr),
+    advanceDeductionKhr: toIntKhr(advanceDeductionKhr),
+    totalDeductionsUsd: toUsd(totalDeductionsKhr),
+    totalDeductionsKhr: toIntKhr(totalDeductionsKhr),
+
+    nssfEmploymentInjuryUsd: toUsd(riskErKhr),
+    nssfEmploymentInjuryKhr: toIntKhr(riskErKhr),
+    nssfHealthCareUsd: toUsd(healthErKhr),
+    nssfHealthCareKhr: toIntKhr(healthErKhr),
+    nssfPensionEmployerUsd: toUsd(pensionErKhr),
+    nssfPensionEmployerKhr: toIntKhr(pensionErKhr),
+    fbtEmployerUsd: toUsd(fbtErKhr),
+    fbtEmployerKhr: toIntKhr(fbtErKhr),
+    totalEmployerContribUsd: toUsd(totalEmployerContribKhr),
+    totalEmployerContribKhr: toIntKhr(totalEmployerContribKhr),
+
+    netPayUsd: toUsd(netKhr),
+    netPayKhr: toIntKhr(netKhr),
+  };
+}
+
+interface EvaluatedDynamicLine {
+  componentCode: string;
+  componentVer: number;
+  phase: 'EARNING' | 'DEDUCTION' | 'EMPLOYER_CONTRIB';
+  amountKhr: Decimal;
+  explainText: string;
+  adjustmentId?: string | null;
+}
+
 interface NormalizedPayrollFact {
   fact: PayrollEmployeeFact;
   baseSalaryKhr: Decimal;
+  allowancesKhr: Decimal;
+  overtimePayKhr: Decimal;
+  bonusKhr: Decimal;
+  fringeBenefitAmountKhr: Decimal;
+  requestedLoanDeductionKhr: Decimal;
+  requestedAdvanceDeductionKhr: Decimal;
+  dynamicLines: EvaluatedDynamicLine[];
 }
 
 interface EvaluatedPayrollFact {
   fact: PayrollEmployeeFact;
   baseSalaryKhr: Decimal;
+  allowancesKhr: Decimal;
+  overtimePayKhr: Decimal;
+  bonusKhr: Decimal;
+  fringeBenefitAmountKhr: Decimal;
+  appliedLoanDeductionKhr: Decimal;
+  appliedAdvanceDeductionKhr: Decimal;
+  dynamicLines: EvaluatedDynamicLine[];
   calc: EmployeePayrollCalculation;
 }
 
@@ -290,11 +592,25 @@ export class PayrollComplianceService {
     return parsed;
   }
 
-  private encryptAmount(plaintext: string): string {
-    return this.encryption.encrypt(plaintext);
+  private encryptPayslipAmount(
+    tenantId: string,
+    column: 'gross_pay_enc' | 'net_pay_enc',
+    plaintext: string,
+  ): string {
+    return this.encryption.encrypt(
+      plaintext,
+      FieldEncryptionService.formatAad(tenantId, 'payslips', column),
+    );
   }
 
-  private mapPayslipToExportItem(p: PayslipDetailRecord): ExportLineItem {
+  private mapPayslipToExportItem(
+    p: PayslipDetailRecord,
+    disbursement?: {
+      bankCode: string | null;
+      bankAccountNumber: string | null;
+      bakongAccountId?: string | null;
+    },
+  ): ExportLineItem {
     const nssf = p.nssfContributions ?? {};
     const riskEr = new Decimal(String(nssf.riskEmployerKhr ?? '0'));
     const healthEr = new Decimal(String(nssf.healthEmployerKhr ?? '0'));
@@ -307,8 +623,16 @@ export class PayrollComplianceService {
       fullNameEn: p.fullNameEn,
       fullNameKh: p.fullNameKh,
       nssfId: p.nssfId,
-      bankCode: p.bankCode,
+      bankCode: disbursement?.bankCode ?? p.bankCode,
       bankAccountMasked: p.bankAccountMasked,
+      bankAccountNumber: disbursement?.bankAccountNumber ?? null,
+      bakongAccountId: disbursement?.bakongAccountId ?? null,
+      grossPayKhr: p.grossPayKhr,
+      seniorityIndemnityKhr: p.seniorityIndemnity,
+      fdcSeveranceKhr: p.fdcSeverance,
+      loanDeductionKhr: p.loanDeduction,
+      advanceDeductionKhr: p.advanceDeduction,
+      netPayExactKhr: p.netPay,
       netPayRoundedKhr: p.netPayRoundedKhr,
       gdtTosTaxKhr: p.gdtTosTax,
       fbtEmployerTaxKhr: p.fbtEmployerTax,
@@ -317,7 +641,16 @@ export class PayrollComplianceService {
     };
   }
 
-  getStatutoryParameters(): Record<string, unknown> {
+  private assertCycleExportableStatus(cycle: PayrollCycleSummary): void {
+    const blocked = new Set(['DRAFT', 'VOIDED']);
+    if (blocked.has(cycle.cycleStatus)) {
+      throw new ConflictException(
+        `Payroll cycle ${cycle.cycleId} is in ${cycle.cycleStatus} status and cannot be exported.`,
+      );
+    }
+  }
+
+  getStatutoryParameters() {
     return {
       rulesetVersion: STATUTORY_DEFAULT_VERSION,
       precisionEngine: 'decimal.js (ROUND_HALF_EVEN)',
@@ -378,6 +711,9 @@ export class PayrollComplianceService {
   }
 
   async createComponent(input: CreateComponentServiceInput): Promise<PayrollComponentRecord> {
+    const normalizedCode = input.code.trim().toUpperCase();
+    const normalizedDeps = (input.dependsOnCodes ?? []).map((d) => d.trim().toUpperCase());
+
     let formulaAstStr: string | null = null;
     if (input.formulaAst) {
       const validation = this.inheritanceService.validateFormulaAst(input.formulaAst);
@@ -391,15 +727,40 @@ export class PayrollComplianceService {
       formulaAstStr = JSON.stringify(input.formulaAst);
     }
 
+    // Kahn's algorithm DAG acyclicity check across tenant payroll components
+    const existingComponents = await this.payrollRepo.listComponents(input.tenantId);
+    const candidateGraph = [
+      ...existingComponents
+        .filter((c) => c.code.toUpperCase() !== normalizedCode)
+        .map((c) => ({
+          code: c.code.toUpperCase(),
+          dependsOnCodes: c.dependsOnCodes.map((d) => d.toUpperCase()),
+          priorityOrder: c.priorityOrder,
+        })),
+      {
+        code: normalizedCode,
+        dependsOnCodes: normalizedDeps,
+        priorityOrder: input.priorityOrder ?? 100,
+      },
+    ];
+    const dagCheck = this.inheritanceService.validateAndSortComponentsDag(candidateGraph);
+    if (!dagCheck.valid) {
+      throw new UnprocessableEntityException({
+        title: 'Circular Payroll Component Dependency',
+        detail: dagCheck.error ?? 'Component dependency graph contains a cycle.',
+        code: 'PAYROLL_COMPONENT_DAG_CYCLE',
+      });
+    }
+
     return this.payrollRepo.createComponent({
       tenantId: input.tenantId,
-      code: input.code,
+      code: normalizedCode,
       nameEn: input.nameEn,
       nameKh: input.nameKh,
       phase: input.phase,
       calcMode: input.calcMode,
       formulaAst: formulaAstStr,
-      dependsOnCodes: input.dependsOnCodes,
+      dependsOnCodes: normalizedDeps,
       currency: input.currency,
       taxTreatment: input.taxTreatment,
       nssfIncludable: input.nssfIncludable,
@@ -426,7 +787,19 @@ export class PayrollComplianceService {
     const fxRate = this.parseRequiredFxRate(input.nbcUsdKhrRate);
 
     let snapshotId = input.snapshotId?.trim() || null;
-    if (!snapshotId) {
+    if (snapshotId) {
+      const explicitSnap = await this.payrollRepo.findSnapshotById(
+        input.tenantId,
+        snapshotId,
+      );
+      if (!explicitSnap) {
+        throw new UnprocessableEntityException({
+          title: 'Payroll Snapshot Not Found',
+          detail: `Published PAYROLL snapshot ${snapshotId} was not found for this tenant.`,
+          code: 'PAYROLL_SNAPSHOT_MISSING',
+        });
+      }
+    } else {
       const snapshot = await this.payrollRepo.findStatutorySnapshot(input.tenantId);
       if (!snapshot) {
         throw new UnprocessableEntityException({
@@ -456,18 +829,25 @@ export class PayrollComplianceService {
       cycleCode: input.cycleCode.trim().toUpperCase(),
       cycleType: input.cycleType ?? 'MONTHLY',
       payCycleDays: input.payCycleDays ?? 30,
-      serviceStartDate: input.serviceStartDate ? new Date(input.serviceStartDate) : defaultStart,
-      serviceEndDate: input.serviceEndDate ? new Date(input.serviceEndDate) : defaultEnd,
+      serviceStartDate: input.serviceStartDate ? toUtcDateOnly(input.serviceStartDate) : defaultStart,
+      serviceEndDate: input.serviceEndDate ? toUtcDateOnly(input.serviceEndDate) : defaultEnd,
       nbcUsdKhrRate: fxRate.toFixed(2),
       preparerId: input.preparerId,
     });
   }
 
-  previewCalculation(input: StatutoryPreviewInput): EmployeePayrollCalculation['explain'] {
+  async previewCalculation(
+    input: StatutoryPreviewInput,
+    tenantId?: string | null,
+  ): Promise<EmployeePayrollCalculation['explain']> {
+    const snapshot = tenantId
+      ? await this.payrollRepo.findStatutorySnapshot(tenantId)
+      : null;
     const policy = this.inheritanceService.resolveEffectivePolicy(
-      null,
-      STATUTORY_DEFAULT_VERSION,
-      false,
+      snapshot?.snapshotId ?? null,
+      snapshot?.versionTag ?? STATUTORY_DEFAULT_VERSION,
+      snapshot?.isStatutoryOverride ?? false,
+      snapshot?.rulePayload,
     );
     const result = this.statutoryEngine.computeEmployeePayroll(
       {
@@ -477,13 +857,13 @@ export class PayrollComplianceService {
         dependentsCount: input.dependentsCount ?? 0,
         enableSalaryTax: input.enableSalaryTax ?? true,
         enableSeniority: input.enableSeniority ?? true,
-        baseSalaryKhr: new Decimal(input.baseSalaryKhr || '0'),
-        allowancesKhr: new Decimal(input.allowancesKhr ?? '0'),
-        overtimePayKhr: new Decimal(input.overtimePayKhr ?? '0'),
-        bonusKhr: new Decimal(input.bonusKhr ?? '0'),
-        fringeBenefitAmountKhr: new Decimal(input.fringeBenefitAmountKhr ?? '0'),
-        loanDeductionKhr: new Decimal(input.loanDeductionKhr ?? '0'),
-        advanceDeductionKhr: new Decimal(input.advanceDeductionKhr ?? '0'),
+        baseSalaryKhr: ROUND0(new Decimal(input.baseSalaryKhr || '0')),
+        allowancesKhr: ROUND0(new Decimal(input.allowancesKhr ?? '0')),
+        overtimePayKhr: ROUND0(new Decimal(input.overtimePayKhr ?? '0')),
+        bonusKhr: ROUND0(new Decimal(input.bonusKhr ?? '0')),
+        fringeBenefitAmountKhr: ROUND0(new Decimal(input.fringeBenefitAmountKhr ?? '0')),
+        loanDeductionKhr: Decimal.max(new Decimal('0'), ROUND0(new Decimal(input.loanDeductionKhr ?? '0'))),
+        advanceDeductionKhr: Decimal.max(new Decimal('0'), ROUND0(new Decimal(input.advanceDeductionKhr ?? '0'))),
         workedDaysInSemester: input.workedDaysInSemester ?? 0,
         tenureMonths: input.tenureMonths,
         opening6mWageHistoryKhr: (input.opening6mWageHistoryKhr ?? []).map((w) => new Decimal(w)),
@@ -497,14 +877,184 @@ export class PayrollComplianceService {
     return result.explain;
   }
 
+  private evaluateDynamicComponentsForFact(
+    fact: PayrollEmployeeFact,
+    baseSalaryKhr: Decimal,
+    fxRate: Decimal,
+    sortedComponents: PayrollComponentRecord[],
+  ): {
+    extraAllowancesKhr: Decimal;
+    extraBonusKhr: Decimal;
+    extraFringeBenefitKhr: Decimal;
+    extraLoanDeductionKhr: Decimal;
+    dynamicLines: EvaluatedDynamicLine[];
+  } {
+    let extraAllowancesKhr = new Decimal('0');
+    let extraBonusKhr = new Decimal('0');
+    let extraFringeBenefitKhr = new Decimal('0');
+    let extraLoanDeductionKhr = new Decimal('0');
+    const dynamicLines: EvaluatedDynamicLine[] = [];
+
+    const assignments = fact.dynamicComponentAssignments ?? [];
+    const adjustments = fact.approvedAdjustments ?? [];
+    if (assignments.length === 0 && adjustments.length === 0) {
+      return {
+        extraAllowancesKhr,
+        extraBonusKhr,
+        extraFringeBenefitKhr,
+        extraLoanDeductionKhr,
+        dynamicLines,
+      };
+    }
+
+    const assignByCode = new Map<string, { rateOrAmount: Decimal; currency: string }>();
+    for (const a of assignments) {
+      assignByCode.set(a.componentCode.toUpperCase(), {
+        rateOrAmount: new Decimal(a.rateOrAmount || '0'),
+        currency: a.currency.toUpperCase(),
+      });
+    }
+
+    const compByCode = new Map<string, PayrollComponentRecord>();
+    for (const c of sortedComponents) {
+      compByCode.set(c.code.toUpperCase(), c);
+    }
+
+    const vars: Record<string, Decimal> = Object.create(null) as Record<string, Decimal>;
+    vars.BASE_SALARY = baseSalaryKhr;
+    vars.GROSS = baseSalaryKhr;
+    vars.WORKED_DAYS = new Decimal(fact.activeServiceDays ?? 26);
+    vars.DIVISOR_DAYS = new Decimal(fact.divisorDays ?? 26);
+    vars.FX_RATE = fxRate;
+
+    for (const [mKey, mVal] of Object.entries(fact.metricValues ?? {})) {
+      const safeVar = mKey.toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+      vars[safeVar] = new Decimal(mVal || '0');
+    }
+
+    for (const comp of sortedComponents) {
+      const code = comp.code.toUpperCase();
+      const assigned = assignByCode.get(code);
+      if (!assigned && comp.calcMode !== 'FORMULA_AST') {
+        continue;
+      }
+      // Only auto-evaluate unassigned FORMULA_AST components when explicitly assigned or non-system custom
+      if (!assigned) {
+        continue;
+      }
+
+      const assignedKhr =
+        assigned.currency === 'USD'
+          ? ROUND0(assigned.rateOrAmount.mul(fxRate))
+          : ROUND0(assigned.rateOrAmount);
+
+      let amountKhr = new Decimal('0');
+      if (comp.calcMode === 'FORMULA_AST' && comp.formulaAst) {
+        try {
+          const parsedAst = JSON.parse(comp.formulaAst) as FormulaNode;
+          vars.ASSIGNED_RATE = assigned.rateOrAmount;
+          vars.ASSIGNED_AMOUNT_KHR = assignedKhr;
+          amountKhr = ROUND0(this.inheritanceService.evaluateFormulaAst(parsedAst, vars));
+        } catch {
+          amountKhr = new Decimal('0');
+        }
+      } else if (comp.calcMode === 'PERCENT_OF') {
+        amountKhr = ROUND0(baseSalaryKhr.mul(assigned.rateOrAmount));
+      } else if (comp.calcMode === 'RATE_X_METRIC') {
+        const metricVal = Object.prototype.hasOwnProperty.call(vars, code)
+          ? vars[code]
+          : new Decimal('1');
+        amountKhr = ROUND0(assignedKhr.mul(metricVal));
+      } else {
+        amountKhr = assignedKhr;
+      }
+
+      vars[code] = amountKhr;
+      if (amountKhr.isZero()) continue;
+
+      if (comp.phase === 'EARNING') {
+        if (comp.taxTreatment === 'FRINGE_BENEFIT_20PCT') {
+          extraFringeBenefitKhr = extraFringeBenefitKhr.plus(amountKhr);
+        } else if (code.includes('BONUS')) {
+          extraBonusKhr = extraBonusKhr.plus(amountKhr);
+        } else {
+          extraAllowancesKhr = extraAllowancesKhr.plus(amountKhr);
+        }
+        vars.GROSS = vars.GROSS.plus(amountKhr);
+        dynamicLines.push({
+          componentCode: code,
+          componentVer: comp.version,
+          phase: 'EARNING',
+          amountKhr,
+          explainText: `${comp.nameEn} (${comp.calcMode})`,
+        });
+      } else if (comp.phase === 'DEDUCTION' && amountKhr.gt(0)) {
+        extraLoanDeductionKhr = extraLoanDeductionKhr.plus(amountKhr);
+        dynamicLines.push({
+          componentCode: code,
+          componentVer: comp.version,
+          phase: 'DEDUCTION',
+          amountKhr,
+          explainText: `${comp.nameEn} (${comp.calcMode})`,
+        });
+      }
+    }
+
+    // Apply approved forward-only PayrollAdjustments targeted at this cycle
+    for (const adj of adjustments) {
+      const code = adj.componentCode.toUpperCase();
+      const deltaKhr = ROUND0(new Decimal(adj.deltaAmountKhr || '0'));
+      if (deltaKhr.isZero()) continue;
+      const comp = compByCode.get(code);
+      if (deltaKhr.gt(0) && comp?.phase !== 'DEDUCTION') {
+        if (comp?.taxTreatment === 'FRINGE_BENEFIT_20PCT') {
+          extraFringeBenefitKhr = extraFringeBenefitKhr.plus(deltaKhr);
+        } else if (code.includes('BONUS')) {
+          extraBonusKhr = extraBonusKhr.plus(deltaKhr);
+        } else {
+          extraAllowancesKhr = extraAllowancesKhr.plus(deltaKhr);
+        }
+        dynamicLines.push({
+          componentCode: `ADJ_${code}`,
+          componentVer: comp?.version ?? 1,
+          phase: 'EARNING',
+          amountKhr: deltaKhr,
+          explainText: `Payroll adjustment (${adj.sourceType}) for ${code}`,
+          adjustmentId: adj.adjustmentId,
+        });
+      } else {
+        const dedAmt = deltaKhr.abs();
+        extraLoanDeductionKhr = extraLoanDeductionKhr.plus(dedAmt);
+        dynamicLines.push({
+          componentCode: `ADJ_${code}`,
+          componentVer: comp?.version ?? 1,
+          phase: 'DEDUCTION',
+          amountKhr: dedAmt,
+          explainText: `Payroll deduction adjustment (${adj.sourceType}) for ${code}`,
+          adjustmentId: adj.adjustmentId,
+        });
+      }
+    }
+
+    return {
+      extraAllowancesKhr,
+      extraBonusKhr,
+      extraFringeBenefitKhr,
+      extraLoanDeductionKhr,
+      dynamicLines,
+    };
+  }
+
   async calculateCycle(input: CalculateCycleInput): Promise<CalculateCycleResult> {
     // Strictly reject missing or non-positive NBC FX rate (zero hardcoded '4100' fallback)
     const fxRate = this.parseRequiredFxRate(input.nbcUsdKhrRate);
 
-    // Guard cycle lifecycle: only DRAFT or CALCULATED cycles may be calculated/recalculated
+    // Guard cycle lifecycle: cycle must exist and be in DRAFT or CALCULATED
     const existingCycle = await this.payrollRepo.findCycleById(input.tenantId, input.cycleId);
+    if (!existingCycle) {
+      throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
+    }
     if (
-      existingCycle &&
       existingCycle.cycleStatus !== 'DRAFT' &&
       existingCycle.cycleStatus !== 'CALCULATED'
     ) {
@@ -513,28 +1063,58 @@ export class PayrollComplianceService {
       );
     }
 
-    const snapshot = await this.payrollRepo.findStatutorySnapshot(input.tenantId);
+    // Load the cycle's pinned snapshotId (or active tenant snapshot); NEVER silently skip persistence!
+    const snapshot = existingCycle.snapshotId
+      ? await this.payrollRepo.findSnapshotById(input.tenantId, existingCycle.snapshotId)
+      : await this.payrollRepo.findStatutorySnapshot(input.tenantId);
+
+    if (!snapshot) {
+      throw new UnprocessableEntityException({
+        title: 'Payroll Snapshot Missing',
+        detail: `Pinned PAYROLL knowledge rule snapshot (${existingCycle.snapshotId || 'none'}) is missing or unpublished.`,
+        code: 'PAYROLL_SNAPSHOT_MISSING',
+      });
+    }
+
     const policy = this.inheritanceService.resolveEffectivePolicy(
-      snapshot?.snapshotId ?? null,
-      snapshot?.versionTag ?? STATUTORY_DEFAULT_VERSION,
-      snapshot?.isStatutoryOverride ?? false,
-      snapshot?.rulePayload,
+      snapshot.snapshotId,
+      snapshot.versionTag,
+      snapshot.isStatutoryOverride,
+      snapshot.rulePayload,
     );
 
-    const facts = await this.payrollRepo.loadPayrollFacts(
-      input.tenantId,
-      input.cycleId,
-      input.periodMonth,
+    const [payGroups, allComponents, facts] = await Promise.all([
+      this.payrollRepo.listPayGroups(input.tenantId),
+      this.payrollRepo.listComponents(input.tenantId),
+      this.payrollRepo.loadPayrollFacts(
+        input.tenantId,
+        input.cycleId,
+        input.periodMonth,
+        fxRate.toFixed(2),
+      ),
+    ]);
+
+    const activePayGroup = existingCycle.payGroupId
+      ? payGroups.find((pg) => pg.payGroupId === existingCycle.payGroupId)
+      : payGroups[0];
+    const minNetPayKhr = ROUND0(new Decimal(activePayGroup?.minNetPayKhr ?? '0'));
+
+    const publishedComponents = allComponents.filter(
+      (c) => c.isEnabled && c.status === 'PUBLISHED',
     );
+    const dagSorted = this.inheritanceService.validateAndSortComponentsDag(
+      publishedComponents,
+    );
+    const sortedComponents = dagSorted.valid ? dagSorted.sorted : publishedComponents;
 
     const ctx: FrozenRuleContext = {
-      snapshotId: snapshot?.snapshotId ?? 'default-policy',
+      snapshotId: snapshot.snapshotId,
       tenantId: input.tenantId,
       moduleKey: 'PAYROLL',
-      frozenHash: snapshot?.frozenHash ?? '0'.repeat(64),
-      validFrom: snapshot?.validFrom ?? new Date(),
-      validTo: snapshot?.validTo ?? null,
-      rulesPayload: snapshot?.rulePayload ?? {},
+      frozenHash: snapshot.frozenHash,
+      validFrom: snapshot.validFrom,
+      validTo: snapshot.validTo,
+      rulesPayload: snapshot.rulePayload,
     };
 
     // Execute 5-stage deterministic rule pipeline: Facts -> Rule -> Filter -> Rank -> Explain
@@ -544,20 +1124,85 @@ export class PayrollComplianceService {
       {
         factNormalizer: {
           normalize: (rawFacts) =>
-            rawFacts.map((fact) => ({
-              fact,
-              baseSalaryKhr:
+            rawFacts.map((fact) => {
+              const baseSalaryKhr =
                 fact.salaryCurrency === 'USD'
-                  ? new Decimal(fact.baseSalaryAmount || '0').mul(fxRate)
-                  : new Decimal(fact.baseSalaryAmount || '0'),
-            })),
+                  ? ROUND0(new Decimal(fact.baseSalaryAmount || '0').mul(fxRate))
+                  : ROUND0(new Decimal(fact.baseSalaryAmount || '0'));
+
+              const dyn = this.evaluateDynamicComponentsForFact(
+                fact,
+                baseSalaryKhr,
+                fxRate,
+                sortedComponents,
+              );
+
+              return {
+                fact,
+                baseSalaryKhr,
+                allowancesKhr: ROUND0(
+                  new Decimal(fact.allowancesKhr || '0').plus(dyn.extraAllowancesKhr),
+                ),
+                overtimePayKhr: ROUND0(new Decimal(fact.overtimePayKhr || '0')),
+                bonusKhr: ROUND0(new Decimal(fact.bonusKhr || '0').plus(dyn.extraBonusKhr)),
+                fringeBenefitAmountKhr: ROUND0(
+                  new Decimal(fact.fringeBenefitAmountKhr || '0').plus(
+                    dyn.extraFringeBenefitKhr,
+                  ),
+                ),
+                requestedLoanDeductionKhr: Decimal.max(
+                  new Decimal('0'),
+                  ROUND0(
+                    new Decimal(fact.loanDeductionKhr || '0').plus(
+                      dyn.extraLoanDeductionKhr,
+                    ),
+                  ),
+                ),
+                requestedAdvanceDeductionKhr: Decimal.max(
+                  new Decimal('0'),
+                  ROUND0(new Decimal(fact.advanceDeductionKhr || '0')),
+                ),
+                dynamicLines: dyn.dynamicLines,
+              };
+            }),
         },
         ruleEvaluator: {
           evaluate: (normalizedFacts) =>
-            normalizedFacts.map(({ fact, baseSalaryKhr }) => ({
-              fact,
-              baseSalaryKhr,
-              calc: this.statutoryEngine.computeEmployeePayroll(
+            normalizedFacts.map((item) => {
+              const {
+                fact,
+                baseSalaryKhr,
+                allowancesKhr,
+                overtimePayKhr,
+                bonusKhr,
+                fringeBenefitAmountKhr,
+                requestedLoanDeductionKhr,
+                requestedAdvanceDeductionKhr,
+                dynamicLines,
+              } = item;
+
+              // Ensure gross salary never drops below 0 when unpaid/sick leave deductions exceed base
+              const rawGrossKhr = baseSalaryKhr
+                .plus(allowancesKhr)
+                .plus(overtimePayKhr)
+                .plus(bonusKhr);
+              const clampedOvertimePayKhr = rawGrossKhr.lt(0)
+                ? overtimePayKhr.minus(rawGrossKhr)
+                : overtimePayKhr;
+              const effectiveGrossKhr = Decimal.max(new Decimal('0'), rawGrossKhr);
+
+              const explicitCurrentFdc = new Decimal(
+                fact.currentFdcGrossWagesTotalKhr || '0',
+              );
+              const currentFdcGrossKhr = explicitCurrentFdc.gt(0)
+                ? explicitCurrentFdc
+                : effectiveGrossKhr.plus(fact.priorLockedNexhrFdcGrossKhr || '0');
+              const empIsFdcSettlement = Boolean(
+                input.isFdcFinalSettlement || fact.isFdcExpiryInPeriod,
+              );
+
+              // First pass without non-statutory deductions to enforce minNetPayKhr cap
+              const preDedCalc = this.statutoryEngine.computeEmployeePayroll(
                 {
                   employeeId: fact.employeeId,
                   contractType: fact.contractType,
@@ -566,23 +1211,89 @@ export class PayrollComplianceService {
                   enableSalaryTax: fact.enableSalaryTax,
                   enableSeniority: fact.enableSeniority,
                   baseSalaryKhr,
-                  allowancesKhr: new Decimal(fact.allowancesKhr || '0'),
-                  overtimePayKhr: new Decimal(fact.overtimePayKhr || '0'),
-                  bonusKhr: new Decimal(fact.bonusKhr || '0'),
-                  fringeBenefitAmountKhr: new Decimal(fact.fringeBenefitAmountKhr || '0'),
-                  loanDeductionKhr: new Decimal(fact.loanDeductionKhr || '0'),
-                  advanceDeductionKhr: new Decimal(fact.advanceDeductionKhr || '0'),
+                  allowancesKhr,
+                  overtimePayKhr: clampedOvertimePayKhr,
+                  bonusKhr,
+                  fringeBenefitAmountKhr,
+                  loanDeductionKhr: new Decimal('0'),
+                  advanceDeductionKhr: new Decimal('0'),
                   workedDaysInSemester: fact.workedDaysInSemester,
                   tenureMonths: fact.tenureMonths,
-                  opening6mWageHistoryKhr: fact.opening6mWageHistoryKhr.map((w) => new Decimal(w)),
-                  priorFdcGrossWagesTotalKhr: new Decimal(fact.priorFdcGrossWagesTotalKhr || '0'),
-                  currentFdcGrossWagesTotalKhr: new Decimal(fact.currentFdcGrossWagesTotalKhr || '0'),
+                  opening6mWageHistoryKhr: fact.opening6mWageHistoryKhr.map(
+                    (w) => new Decimal(w),
+                  ),
+                  priorFdcGrossWagesTotalKhr: new Decimal(
+                    fact.priorFdcGrossWagesTotalKhr || '0',
+                  ),
+                  currentFdcGrossWagesTotalKhr: currentFdcGrossKhr,
                   isSeniorityPayoutMonth: input.isSeniorityPayoutMonth ?? false,
-                  isFdcFinalSettlement: input.isFdcFinalSettlement ?? false,
+                  isFdcFinalSettlement: empIsFdcSettlement,
                 },
                 policy,
-              ),
-            })),
+              );
+
+              const maxDeductibleKhr = Decimal.max(
+                new Decimal('0'),
+                ROUND0(preDedCalc.netPayExactKhr).minus(minNetPayKhr),
+              );
+              const appliedLoanDeductionKhr = Decimal.min(
+                requestedLoanDeductionKhr,
+                maxDeductibleKhr,
+              );
+              const appliedAdvanceDeductionKhr = Decimal.min(
+                requestedAdvanceDeductionKhr,
+                Decimal.max(
+                  new Decimal('0'),
+                  maxDeductibleKhr.minus(appliedLoanDeductionKhr),
+                ),
+              );
+
+              const calc =
+                appliedLoanDeductionKhr.isZero() && appliedAdvanceDeductionKhr.isZero()
+                  ? preDedCalc
+                  : this.statutoryEngine.computeEmployeePayroll(
+                      {
+                        employeeId: fact.employeeId,
+                        contractType: fact.contractType,
+                        residencyStatus: fact.residencyStatus,
+                        dependentsCount: fact.dependentsCount,
+                        enableSalaryTax: fact.enableSalaryTax,
+                        enableSeniority: fact.enableSeniority,
+                        baseSalaryKhr,
+                        allowancesKhr,
+                        overtimePayKhr: clampedOvertimePayKhr,
+                        bonusKhr,
+                        fringeBenefitAmountKhr,
+                        loanDeductionKhr: appliedLoanDeductionKhr,
+                        advanceDeductionKhr: appliedAdvanceDeductionKhr,
+                        workedDaysInSemester: fact.workedDaysInSemester,
+                        tenureMonths: fact.tenureMonths,
+                        opening6mWageHistoryKhr: fact.opening6mWageHistoryKhr.map(
+                          (w) => new Decimal(w),
+                        ),
+                        priorFdcGrossWagesTotalKhr: new Decimal(
+                          fact.priorFdcGrossWagesTotalKhr || '0',
+                        ),
+                        currentFdcGrossWagesTotalKhr: currentFdcGrossKhr,
+                        isSeniorityPayoutMonth: input.isSeniorityPayoutMonth ?? false,
+                        isFdcFinalSettlement: empIsFdcSettlement,
+                      },
+                      policy,
+                    );
+
+              return {
+                fact,
+                baseSalaryKhr,
+                allowancesKhr,
+                overtimePayKhr: clampedOvertimePayKhr,
+                bonusKhr,
+                fringeBenefitAmountKhr,
+                appliedLoanDeductionKhr,
+                appliedAdvanceDeductionKhr,
+                dynamicLines,
+                calc,
+              };
+            }),
         },
         filterStrategy: {
           filter: (evaluated) => evaluated,
@@ -611,7 +1322,17 @@ export class PayrollComplianceService {
     const sampleCalculations = pipelineResult.explain;
 
     for (let i = 0; i < pipelineResult.ranked.length; i += 1) {
-      const { fact, baseSalaryKhr, calc } = pipelineResult.ranked[i];
+      const {
+        fact,
+        baseSalaryKhr,
+        allowancesKhr,
+        overtimePayKhr,
+        bonusKhr,
+        appliedLoanDeductionKhr,
+        appliedAdvanceDeductionKhr,
+        dynamicLines,
+        calc,
+      } = pipelineResult.ranked[i];
       const payslipSeq = i + 1;
 
       totalDisbursementKhr = totalDisbursementKhr.plus(calc.netPayRoundedKhr);
@@ -623,7 +1344,11 @@ export class PayrollComplianceService {
         payslipSeq,
         employeeId: fact.employeeId,
         currency: 'KHR',
-        grossPayEnc: this.encryptAmount(grossPlain),
+        grossPayEnc: this.encryptPayslipAmount(
+          input.tenantId,
+          'gross_pay_enc',
+          grossPlain,
+        ),
         nssfContributions: {
           riskHealthBaseKhr: calc.nssf.riskHealthBaseKhr.toFixed(0),
           pensionBaseKhr: calc.nssf.pensionBaseKhr.toFixed(0),
@@ -637,87 +1362,213 @@ export class PayrollComplianceService {
         fbtEmployerTax: calc.gdtTos.fbtEmployerTaxKhr.toFixed(0),
         seniorityIndemnity: calc.prakas443.grossIndemnityKhr.toFixed(0),
         fdcSeverance: calc.fdcSeveranceKhr.toFixed(0),
-        loanDeduction: new Decimal(fact.loanDeductionKhr || '0').toFixed(0),
-        advanceDeduction: new Decimal(fact.advanceDeductionKhr || '0').toFixed(0),
+        loanDeduction: appliedLoanDeductionKhr.toFixed(0),
+        advanceDeduction: appliedAdvanceDeductionKhr.toFixed(0),
         netPay: calc.netPayExactKhr.toFixed(2),
-        netPayEnc: this.encryptAmount(netRoundedPlain),
+        netPayEnc: this.encryptPayslipAmount(
+          input.tenantId,
+          'net_pay_enc',
+          netRoundedPlain,
+        ),
         netPayRoundedKhr: netRoundedPlain,
-        snapshotSetHash: snapshot?.frozenHash ?? '0'.repeat(64),
+        snapshotSetHash: snapshot.frozenHash,
         status: 'CALCULATED',
       });
 
-      // Persist structured dynamic PayslipLineItem rows
       let lineSeq = 1;
       const pushLine = (
         code: string,
         phase: PayslipLineItemPersistRecord['phase'],
         amountKhr: Decimal,
         explainText: string,
-        currency = 'KHR',
-        amountNative?: Decimal,
+        options?: {
+          qty?: string;
+          currency?: string;
+          amountNative?: Decimal;
+          componentVer?: number;
+          adjustmentId?: string | null;
+        },
       ) => {
         if (amountKhr.isZero()) return;
+        const currency = options?.currency ?? 'KHR';
+        const nativeDec = options?.amountNative ?? amountKhr;
+        const qtyStr = options?.qty ?? '1';
         lineItems.push({
           payslipSeq,
           lineSeq: lineSeq++,
           componentCode: code,
-          componentVer: 1,
+          componentVer: options?.componentVer ?? 1,
           phase,
-          qty: '1',
-          rate: (amountNative ?? amountKhr).toFixed(2),
+          qty: qtyStr,
+          rate: nativeDec.toFixed(2),
           currency,
-          amountNative: (amountNative ?? amountKhr).toFixed(2),
+          amountNative: nativeDec.toFixed(2),
           amountKhr: amountKhr.toFixed(0),
           fxRate: fxRate.toFixed(2),
           explainText,
+          adjustmentId: options?.adjustmentId ?? null,
         });
       };
 
+      const prorationNote =
+        fact.prorationFactor && Number(fact.prorationFactor) < 1
+          ? ` [prorated ${fact.activeServiceDays}/${fact.divisorDays} ${fact.divisorMode ?? 'FIXED_26'}]`
+          : '';
       pushLine(
         'BASIC_SALARY',
         'EARNING',
         baseSalaryKhr,
-        `Base salary (${fact.salaryCurrency}) converted at ${fxRate.toFixed(2)} KHR/USD`,
-        fact.salaryCurrency,
-        new Decimal(fact.baseSalaryAmount || '0'),
+        `Base salary (${fact.salaryCurrency}) converted at ${fxRate.toFixed(2)} KHR/USD${prorationNote}`,
+        {
+          currency: fact.salaryCurrency,
+          amountNative: new Decimal(fact.baseSalaryAmount || '0'),
+        },
       );
-      pushLine('ALLOWANCES', 'EARNING', new Decimal(fact.allowancesKhr || '0'), 'Allowances');
-      pushLine('OVERTIME_PAY', 'EARNING', new Decimal(fact.overtimePayKhr || '0'), 'Overtime pay');
-      pushLine('BONUS', 'EARNING', new Decimal(fact.bonusKhr || '0'), 'Bonus');
+
+      // Emit split Day OT / Night OT (22:00-05:00) / Leave adjustments when hydrated, else fallback OVERTIME_PAY
+      const dayOtKhr = new Decimal(fact.dayOtPayKhr || '0');
+      const nightOtKhr = new Decimal(fact.nightOtPayKhr || '0');
+      const holidayOtKhr = new Decimal(fact.holidayOtPayKhr || '0');
+      const unpaidDedKhr = new Decimal(fact.unpaidLeaveDeductionKhr || '0');
+      const sickDedKhr = new Decimal(fact.sickLeaveDeductionKhr || '0');
+      const hasSplitOtBreakdown =
+        !dayOtKhr.isZero() ||
+        !nightOtKhr.isZero() ||
+        !holidayOtKhr.isZero() ||
+        !unpaidDedKhr.isZero() ||
+        !sickDedKhr.isZero();
+
+      if (hasSplitOtBreakdown) {
+        pushLine(
+          'DAY_OT',
+          'EARNING',
+          dayOtKhr,
+          'Day overtime (05:00-22:00 @ 1.5x)',
+          { qty: fact.dayOtHours ?? '1' },
+        );
+        pushLine(
+          'NIGHT_OT',
+          'EARNING',
+          nightOtKhr,
+          'Night overtime & shift differential (22:00-05:00 @ 2.0x / +30%)',
+          { qty: fact.nightOtHours ?? '1' },
+        );
+        pushLine('HOLIDAY_OT', 'EARNING', holidayOtKhr, 'Public holiday overtime (@ 2.0x)');
+        if (unpaidDedKhr.gt(0)) {
+          pushLine(
+            'UNPAID_LEAVE_ADJ',
+            'EARNING',
+            unpaidDedKhr.negated(),
+            `Unpaid leave adjustment (${fact.unpaidLeaveDays ?? '0'} days)`,
+          );
+        }
+        if (sickDedKhr.gt(0)) {
+          pushLine(
+            'SICK_LEAVE_TIER_ADJ',
+            'EARNING',
+            sickDedKhr.negated(),
+            'MLVT 3-tier sick leave adjustment',
+          );
+        }
+      } else {
+        pushLine('OVERTIME_PAY', 'EARNING', overtimePayKhr, 'Overtime pay');
+      }
+
+      const dynamicEarningSum = dynamicLines
+        .filter((d) => d.phase === 'EARNING' && !d.componentCode.includes('BONUS'))
+        .reduce((acc, d) => acc.plus(d.amountKhr), new Decimal('0'));
+      const dynamicBonusSum = dynamicLines
+        .filter((d) => d.phase === 'EARNING' && d.componentCode.includes('BONUS'))
+        .reduce((acc, d) => acc.plus(d.amountKhr), new Decimal('0'));
+
+      const baseAllowancesOnly = allowancesKhr.minus(dynamicEarningSum);
+      const baseBonusOnly = bonusKhr.minus(dynamicBonusSum);
+      pushLine('ALLOWANCES', 'EARNING', baseAllowancesOnly, 'Allowances');
+      pushLine('BONUS', 'EARNING', baseBonusOnly, 'Bonus');
+
+      for (const dl of dynamicLines.filter((d) => d.phase === 'EARNING')) {
+        pushLine(dl.componentCode, 'EARNING', dl.amountKhr, dl.explainText, {
+          componentVer: dl.componentVer,
+          adjustmentId: dl.adjustmentId,
+        });
+      }
+
       pushLine(
         'PRAKAS_443_SENIORITY',
         'EARNING',
         calc.prakas443.grossIndemnityKhr,
         `Prakas 443 (${calc.prakas443.entitledDays.toFixed(2)} days)`,
       );
-      pushLine('FDC_SEVERANCE_5PCT', 'EARNING', calc.fdcSeveranceKhr, 'FDC 5% severance (Art. 73)');
-      pushLine('NSSF_PENSION_EE', 'STATUTORY', calc.nssf.pensionEmployeeKhr, 'NSSF Pension employee 2%');
-      pushLine('GDT_TOS', 'STATUTORY', calc.gdtTos.taxOnSalaryKhr, `GDT ToS (${calc.gdtTos.appliedBracketRate.mul(100).toFixed(0)}%)`);
-      pushLine('LOAN_DEDUCTION', 'DEDUCTION', new Decimal(fact.loanDeductionKhr || '0'), 'Loan deduction');
-      pushLine('ADVANCE_DEDUCTION', 'DEDUCTION', new Decimal(fact.advanceDeductionKhr || '0'), 'Advance deduction');
-      pushLine('NSSF_RISK_ER', 'EMPLOYER_CONTRIB', calc.nssf.riskEmployerKhr, 'NSSF Occupational Risk employer 0.8%');
-      pushLine('NSSF_HEALTH_ER', 'EMPLOYER_CONTRIB', calc.nssf.healthEmployerKhr, 'NSSF Health Care employer 2.6%');
-      pushLine('NSSF_PENSION_ER', 'EMPLOYER_CONTRIB', calc.nssf.pensionEmployerKhr, 'NSSF Pension employer 2%');
-      pushLine('GDT_FBT_ER', 'EMPLOYER_CONTRIB', calc.gdtTos.fbtEmployerTaxKhr, 'GDT Fringe Benefit Tax employer 20%');
+      pushLine(
+        'FDC_SEVERANCE_5PCT',
+        'EARNING',
+        calc.fdcSeveranceKhr,
+        'FDC 5% severance (Art. 73)',
+      );
+      pushLine(
+        'NSSF_PENSION_EE',
+        'STATUTORY',
+        calc.nssf.pensionEmployeeKhr,
+        'NSSF Pension employee 2%',
+      );
+      pushLine(
+        'GDT_TOS',
+        'STATUTORY',
+        calc.gdtTos.taxOnSalaryKhr,
+        `GDT ToS (${calc.gdtTos.appliedBracketRate.mul(100).toFixed(0)}%)`,
+      );
+      pushLine('LOAN_DEDUCTION', 'DEDUCTION', appliedLoanDeductionKhr, 'Loan & carry-forward deduction');
+      pushLine('ADVANCE_DEDUCTION', 'DEDUCTION', appliedAdvanceDeductionKhr, 'FIFO StaffAdvance deduction');
+      pushLine(
+        'NSSF_RISK_ER',
+        'EMPLOYER_CONTRIB',
+        calc.nssf.riskEmployerKhr,
+        'NSSF Occupational Risk employer 0.8%',
+      );
+      pushLine(
+        'NSSF_HEALTH_ER',
+        'EMPLOYER_CONTRIB',
+        calc.nssf.healthEmployerKhr,
+        'NSSF Health Care employer 2.6%',
+      );
+      pushLine(
+        'NSSF_PENSION_ER',
+        'EMPLOYER_CONTRIB',
+        calc.nssf.pensionEmployerKhr,
+        'NSSF Pension employer 2%',
+      );
+      pushLine(
+        'GDT_FBT_ER',
+        'EMPLOYER_CONTRIB',
+        calc.gdtTos.fbtEmployerTaxKhr,
+        'GDT Fringe Benefit Tax employer 20%',
+      );
 
-      if (snapshot) {
-        traces.push({
-          snapshotId: snapshot.snapshotId,
-          traceSeq: payslipSeq,
-          targetRecordId: fact.employeeId,
-          factsSummary: {
-            contractType: fact.contractType,
-            baseSalaryKhr: baseSalaryKhr.toFixed(0),
-            dependentsCount: fact.dependentsCount,
-          },
-          filterVerdict: 'ELIGIBLE',
-          rankPosition: payslipSeq,
-          explainJson: {
-            ...calc.explain,
-            pipelineTraceId: pipelineResult.trace.traceId,
-          },
-        });
-      }
+      // Redact raw baseSalaryKhr from factsSummary (Sensitive PII protection) while keeping full formula auditability
+      traces.push({
+        snapshotId: snapshot.snapshotId,
+        traceSeq: payslipSeq,
+        targetRecordId: fact.employeeId,
+        factsSummary: {
+          cycleId: input.cycleId,
+          contractType: fact.contractType,
+          residencyStatus: fact.residencyStatus,
+          salaryCurrency: fact.salaryCurrency,
+          baseSalaryRedacted: '[REDACTED]',
+          prorationFactor: fact.prorationFactor ?? '1.000000',
+          activeServiceDays: fact.activeServiceDays ?? 26,
+          divisorDays: fact.divisorDays ?? 26,
+          dependentsCount: fact.dependentsCount,
+          tenureMonths: fact.tenureMonths ?? null,
+          workedDaysInSemester: fact.workedDaysInSemester,
+        },
+        filterVerdict: 'ELIGIBLE',
+        rankPosition: payslipSeq,
+        explainJson: {
+          ...calc.explain,
+          pipelineTraceId: pipelineResult.trace.traceId,
+        },
+      });
     }
 
     const previousTotals = await this.payrollRepo.findPreviousCycleTotals(
@@ -726,22 +1577,20 @@ export class PayrollComplianceService {
     );
     const variance = this.cycleCommitService.evaluateVariance(totalDisbursementKhr, previousTotals);
 
-    if (snapshot) {
-      await this.payrollRepo.savePayrollRunAndTraces({
-        tenantId: input.tenantId,
-        cycleId: input.cycleId,
-        snapshotId: snapshot.snapshotId,
-        periodMonth: input.periodMonth,
-        cycleCode: input.cycleCode,
-        nbcUsdKhrRate: fxRate.toFixed(2),
-        cycleStatus: 'CALCULATED',
-        totalDisbursement: totalDisbursementKhr.toFixed(2),
-        preparerId: input.preparerId,
-        payslips,
-        lineItems,
-        traces,
-      });
-    }
+    await this.payrollRepo.savePayrollRunAndTraces({
+      tenantId: input.tenantId,
+      cycleId: input.cycleId,
+      snapshotId: snapshot.snapshotId,
+      periodMonth: input.periodMonth,
+      cycleCode: input.cycleCode,
+      nbcUsdKhrRate: fxRate.toFixed(2),
+      cycleStatus: 'CALCULATED',
+      totalDisbursement: totalDisbursementKhr.toFixed(2),
+      preparerId: input.preparerId,
+      payslips,
+      lineItems,
+      traces,
+    });
 
     return {
       cycleId: input.cycleId,
@@ -764,11 +1613,554 @@ export class PayrollComplianceService {
     };
   }
 
+  /**
+   * Consolidated Cambodian statutory Final Settlement (`PAY-18`, `PAY-19`, `EMP-19`, `LVP-03`):
+   * Pro-rata wages + unused Annual Leave encashment + Art. 73 5% FDC severance (or Prakas 443
+   * Art. 4 UDC termination seniority) - NSSF - GDT ToS - accelerated unpaid StaffAdvance balance.
+   */
+  async calculateFinalSettlement(
+    input: CalculateFinalSettlementInput,
+  ): Promise<FinalSettlementResult> {
+    const cycle = await this.payrollRepo.findCycleById(input.tenantId, input.cycleId);
+    if (!cycle) {
+      throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
+    }
+    const shouldPersist = input.persistToCycle !== false;
+    if (
+      shouldPersist &&
+      cycle.cycleStatus !== 'DRAFT' &&
+      cycle.cycleStatus !== 'CALCULATED'
+    ) {
+      throw new ConflictException(
+        `Payroll cycle ${input.cycleId} is in status ${cycle.cycleStatus} and cannot persist final settlement.`,
+      );
+    }
+
+    const fxRate = this.parseRequiredFxRate(
+      input.nbcUsdKhrRate ?? cycle.nbcUsdKhrRate,
+    );
+    const termDate = toUtcDateOnly(input.terminationDate);
+
+    const snapshot = cycle.snapshotId
+      ? await this.payrollRepo.findSnapshotById(input.tenantId, cycle.snapshotId)
+      : await this.payrollRepo.findStatutorySnapshot(input.tenantId);
+    if (!snapshot) {
+      throw new UnprocessableEntityException({
+        title: 'Payroll Snapshot Missing',
+        detail: `Pinned PAYROLL snapshot (${cycle.snapshotId || 'none'}) is missing or unpublished.`,
+        code: 'PAYROLL_SNAPSHOT_MISSING',
+      });
+    }
+
+    const policy = this.inheritanceService.resolveEffectivePolicy(
+      snapshot.snapshotId,
+      snapshot.versionTag,
+      snapshot.isStatutoryOverride,
+      snapshot.rulePayload,
+    );
+
+    const facts = await this.payrollRepo.loadPayrollFacts(
+      input.tenantId,
+      input.cycleId,
+      cycle.periodMonth,
+      fxRate.toFixed(2),
+    );
+    const fact = facts.find((f) => f.employeeId === input.employeeId);
+    if (!fact) {
+      throw new NotFoundException(
+        `Employee ${input.employeeId} not found in active/terminating scope for cycle ${input.cycleId}`,
+      );
+    }
+
+    const periodStart = toUtcDateOnly(cycle.serviceStartDate);
+    const periodEnd = toUtcDateOnly(cycle.serviceEndDate);
+    const hireDate = fact.hireDate ? toUtcDateOnly(fact.hireDate) : periodStart;
+    const divisorMode = fact.divisorMode ?? 'FIXED_26';
+
+    const divisorDays =
+      divisorMode === 'CALENDAR_DAYS'
+        ? Math.max(1, countCalendarDaysInclusive(periodStart, periodEnd))
+        : divisorMode === 'SCHEDULED_WORKING_DAYS'
+          ? Math.max(1, countMonSatWorkingDaysInclusive(periodStart, periodEnd))
+          : 26;
+
+    const activeStart = hireDate.getTime() > periodStart.getTime() ? hireDate : periodStart;
+    const activeEnd = termDate.getTime() < periodEnd.getTime() ? termDate : periodEnd;
+    let activeServiceDays = 0;
+    if (activeStart.getTime() <= activeEnd.getTime()) {
+      if (divisorMode === 'CALENDAR_DAYS') {
+        activeServiceDays = countCalendarDaysInclusive(activeStart, activeEnd);
+      } else if (divisorMode === 'SCHEDULED_WORKING_DAYS') {
+        activeServiceDays = countMonSatWorkingDaysInclusive(activeStart, activeEnd);
+      } else {
+        activeServiceDays =
+          activeStart.getTime() === periodStart.getTime() &&
+          activeEnd.getTime() === periodEnd.getTime()
+            ? divisorDays
+            : Math.min(26, countMonSatWorkingDaysInclusive(activeStart, activeEnd));
+      }
+    }
+    const prorationRatio = Decimal.min(
+      new Decimal('1'),
+      new Decimal(activeServiceDays).div(divisorDays),
+    );
+
+    const rawFullBaseStr = fact.fullContractBaseSalaryAmount ?? fact.baseSalaryAmount;
+    const fullMonthlyBaseKhr =
+      fact.salaryCurrency === 'USD'
+        ? ROUND0(new Decimal(rawFullBaseStr || '0').mul(fxRate))
+        : ROUND0(new Decimal(rawFullBaseStr || '0'));
+
+    const proRataBaseSalaryKhr = ROUND0(fullMonthlyBaseKhr.mul(prorationRatio));
+    const overtimeAndAllowancesKhr = ROUND0(
+      new Decimal(fact.overtimePayKhr || '0')
+        .plus(fact.allowancesKhr || '0')
+        .plus(fact.bonusKhr || '0'),
+    );
+
+    // Unused Annual Leave Encashment (Labor Law Art. 167 / LVP-03)
+    const unusedAlDays = Decimal.max(
+      new Decimal('0'),
+      new Decimal(input.unusedAnnualLeaveDays ?? fact.unusedAnnualLeaveDays ?? '0'),
+    );
+    const dailyWageForLeaveKhr = fullMonthlyBaseKhr.div(divisorDays);
+    const unusedLeaveEncashmentKhr = ROUND0(dailyWageForLeaveKhr.mul(unusedAlDays));
+
+    const contributoryWageKhr = Decimal.max(
+      new Decimal('0'),
+      proRataBaseSalaryKhr.plus(overtimeAndAllowancesKhr),
+    );
+    const nssf = this.statutoryEngine.calculateNssf(contributoryWageKhr, policy);
+
+    // Severance / Termination Seniority (PAY-18)
+    let fdcSeveranceKhr = new Decimal('0');
+    let udcSeniorityDays = new Decimal('0');
+    let udcSeniorityKhr = new Decimal('0');
+    let udcSeniorityExemptKhr = new Decimal('0');
+    let udcSeniorityTaxableKhr = new Decimal('0');
+
+    if (fact.contractType === 'FDC') {
+      const priorFdcGross = new Decimal(fact.priorFdcGrossWagesTotalKhr || '0').plus(
+        fact.priorLockedNexhrFdcGrossKhr || '0',
+      );
+      fdcSeveranceKhr = this.statutoryEngine.calculateFdcSeverance(
+        'FDC',
+        true,
+        priorFdcGross,
+        contributoryWageKhr,
+        policy,
+      );
+    } else {
+      const pre2019Days = Decimal.max(
+        new Decimal('0'),
+        new Decimal(input.includePre2019BackPayDays ?? '0'),
+      );
+      const opening6m =
+        fact.opening6mWageHistoryKhr.length > 0
+          ? fact.opening6mWageHistoryKhr.map((w) => new Decimal(w))
+          : Array.from({ length: 6 }, () => fullMonthlyBaseKhr);
+      const udcTerm = this.statutoryEngine.calculatePrakas443UdcTerminationSeniority(
+        fact.enableSeniority,
+        fact.workedDaysInSemester,
+        opening6m,
+        policy,
+        fact.departureReason,
+        pre2019Days,
+      );
+      udcSeniorityDays = udcTerm.entitledDays;
+      udcSeniorityKhr = udcTerm.grossIndemnityKhr;
+      udcSeniorityExemptKhr = udcTerm.taxExemptKhr;
+      udcSeniorityTaxableKhr = udcTerm.taxablePortionKhr;
+    }
+
+    const grossTaxableSettlementKhr = contributoryWageKhr
+      .plus(unusedLeaveEncashmentKhr)
+      .plus(udcSeniorityTaxableKhr);
+
+    const gdtTos = this.statutoryEngine.calculateGdtTosAndFbt(
+      grossTaxableSettlementKhr,
+      nssf.totalEmployeeKhr,
+      fact.dependentsCount,
+      fact.residencyStatus,
+      new Decimal(fact.fringeBenefitAmountKhr || '0'),
+      fact.enableSalaryTax,
+      policy,
+    );
+
+    const preAdvanceNetKhr = Decimal.max(
+      new Decimal('0'),
+      contributoryWageKhr
+        .plus(unusedLeaveEncashmentKhr)
+        .plus(fdcSeveranceKhr)
+        .plus(udcSeniorityKhr)
+        .minus(nssf.totalEmployeeKhr)
+        .minus(gdtTos.taxOnSalaryKhr),
+    );
+
+    const loanDeductionKhr = Decimal.min(
+      Decimal.max(new Decimal('0'), ROUND0(new Decimal(fact.loanDeductionKhr || '0'))),
+      preAdvanceNetKhr,
+    );
+
+    const totalUnpaidAdvanceKhr = Decimal.max(
+      new Decimal('0'),
+      ROUND0(
+        new Decimal(
+          input.unpaidAdvanceOverrideKhr ??
+            fact.totalActiveAdvanceBalanceKhr ??
+            fact.advanceDeductionKhr ??
+            '0',
+        ),
+      ),
+    );
+    const availableForAdvanceKhr = Decimal.max(
+      new Decimal('0'),
+      preAdvanceNetKhr.minus(loanDeductionKhr),
+    );
+    const appliedAdvanceDeductionKhr = Decimal.min(
+      totalUnpaidAdvanceKhr,
+      availableForAdvanceKhr,
+    );
+    const unrecoveredAdvanceShortfallKhr = Decimal.max(
+      new Decimal('0'),
+      totalUnpaidAdvanceKhr.minus(appliedAdvanceDeductionKhr),
+    );
+
+    const netSettlementExactKhr = Decimal.max(
+      new Decimal('0'),
+      preAdvanceNetKhr
+        .minus(loanDeductionKhr)
+        .minus(appliedAdvanceDeductionKhr),
+    );
+    const netSettlementRoundedKhr =
+      policy.roundNetTo100Khr === false
+        ? ROUND0(netSettlementExactKhr)
+        : roundToNearest100Khr(netSettlementExactKhr);
+
+    let persistedSeq: number | null = null;
+    if (shouldPersist) {
+      const grossForPayslipKhr = contributoryWageKhr.plus(unusedLeaveEncashmentKhr);
+      let lineSeq = 1;
+      const settlementLines: Array<Omit<PayslipLineItemPersistRecord, 'payslipSeq'>> = [];
+      const addSettlementLine = (
+        code: string,
+        phase: PayslipLineItemPersistRecord['phase'],
+        amountKhr: Decimal,
+        explainText: string,
+        qty = '1',
+      ) => {
+        if (amountKhr.isZero()) return;
+        settlementLines.push({
+          lineSeq: lineSeq++,
+          componentCode: code,
+          componentVer: 1,
+          phase,
+          qty,
+          rate: amountKhr.toFixed(2),
+          currency: 'KHR',
+          amountNative: amountKhr.toFixed(2),
+          amountKhr: amountKhr.toFixed(0),
+          fxRate: fxRate.toFixed(2),
+          explainText,
+        });
+      };
+
+      addSettlementLine(
+        'BASIC_SALARY',
+        'EARNING',
+        proRataBaseSalaryKhr,
+        `Final settlement pro-rata salary (${activeServiceDays}/${divisorDays} ${divisorMode})`,
+      );
+      addSettlementLine(
+        'OVERTIME_PAY',
+        'EARNING',
+        overtimeAndAllowancesKhr,
+        'Period overtime & allowances',
+      );
+      addSettlementLine(
+        'UNUSED_AL_ENCASHMENT',
+        'EARNING',
+        unusedLeaveEncashmentKhr,
+        `Unused annual leave encashment (${unusedAlDays.toFixed(2)} days, Art. 167)`,
+        unusedAlDays.toFixed(2),
+      );
+      addSettlementLine(
+        'PRAKAS_443_SENIORITY',
+        'EARNING',
+        udcSeniorityKhr,
+        `Prakas 443 Art. 4 UDC termination seniority (${udcSeniorityDays.toFixed(2)} days)`,
+      );
+      addSettlementLine(
+        'FDC_SEVERANCE_5PCT',
+        'EARNING',
+        fdcSeveranceKhr,
+        'Cambodia Labor Law Art. 73 FDC 5% final severance',
+      );
+      addSettlementLine(
+        'NSSF_PENSION_EE',
+        'STATUTORY',
+        nssf.pensionEmployeeKhr,
+        'NSSF Pension employee 2%',
+      );
+      addSettlementLine(
+        'GDT_TOS',
+        'STATUTORY',
+        gdtTos.taxOnSalaryKhr,
+        `GDT Tax on Salary (${gdtTos.appliedBracketRate.mul(100).toFixed(0)}%)`,
+      );
+      addSettlementLine(
+        'LOAN_DEDUCTION',
+        'DEDUCTION',
+        loanDeductionKhr,
+        'Loan / carry-forward settlement deduction',
+      );
+      addSettlementLine(
+        'ADVANCE_DEDUCTION',
+        'DEDUCTION',
+        appliedAdvanceDeductionKhr,
+        'Accelerated StaffAdvance final settlement deduction',
+      );
+      addSettlementLine(
+        'NSSF_RISK_ER',
+        'EMPLOYER_CONTRIB',
+        nssf.riskEmployerKhr,
+        'NSSF Occupational Risk employer 0.8%',
+      );
+      addSettlementLine(
+        'NSSF_HEALTH_ER',
+        'EMPLOYER_CONTRIB',
+        nssf.healthEmployerKhr,
+        'NSSF Health Care employer 2.6%',
+      );
+      addSettlementLine(
+        'NSSF_PENSION_ER',
+        'EMPLOYER_CONTRIB',
+        nssf.pensionEmployerKhr,
+        'NSSF Pension employer 2%',
+      );
+
+      const saved = await this.payrollRepo.upsertFinalSettlementPayslip({
+        tenantId: input.tenantId,
+        cycleId: input.cycleId,
+        snapshotId: snapshot.snapshotId,
+        nbcUsdKhrRate: fxRate.toFixed(2),
+        employeeId: fact.employeeId,
+        appliedAdvanceDeductionKhr: appliedAdvanceDeductionKhr.toFixed(0),
+        payslip: {
+          employeeId: fact.employeeId,
+          currency: 'KHR',
+          grossPayEnc: this.encryptPayslipAmount(
+            input.tenantId,
+            'gross_pay_enc',
+            grossForPayslipKhr.toFixed(0),
+          ),
+          nssfContributions: {
+            riskHealthBaseKhr: nssf.riskHealthBaseKhr.toFixed(0),
+            pensionBaseKhr: nssf.pensionBaseKhr.toFixed(0),
+            riskEmployerKhr: nssf.riskEmployerKhr.toFixed(0),
+            healthEmployerKhr: nssf.healthEmployerKhr.toFixed(0),
+            healthEmployeeKhr: nssf.healthEmployeeKhr.toFixed(0),
+            pensionEmployeeKhr: nssf.pensionEmployeeKhr.toFixed(0),
+            pensionEmployerKhr: nssf.pensionEmployerKhr.toFixed(0),
+          },
+          gdtTosTax: gdtTos.taxOnSalaryKhr.toFixed(0),
+          fbtEmployerTax: gdtTos.fbtEmployerTaxKhr.toFixed(0),
+          seniorityIndemnity: udcSeniorityKhr.toFixed(0),
+          fdcSeverance: fdcSeveranceKhr.toFixed(0),
+          loanDeduction: loanDeductionKhr.toFixed(0),
+          advanceDeduction: appliedAdvanceDeductionKhr.toFixed(0),
+          netPay: netSettlementExactKhr.toFixed(2),
+          netPayEnc: this.encryptPayslipAmount(
+            input.tenantId,
+            'net_pay_enc',
+            netSettlementRoundedKhr.toFixed(0),
+          ),
+          netPayRoundedKhr: netSettlementRoundedKhr.toFixed(0),
+          snapshotSetHash: snapshot.frozenHash,
+          status: 'CALCULATED',
+        },
+        lineItems: settlementLines,
+        trace: {
+          snapshotId: snapshot.snapshotId,
+          targetRecordId: fact.employeeId,
+          factsSummary: {
+            cycleId: input.cycleId,
+            settlementMode: 'FINAL_SETTLEMENT_PAY18_19',
+            contractType: fact.contractType,
+            terminationDate: termDate.toISOString().slice(0, 10),
+            baseSalaryRedacted: '[REDACTED]',
+            prorationFactor: prorationRatio.toFixed(6),
+            activeServiceDays,
+            divisorDays,
+            unusedAnnualLeaveDays: unusedAlDays.toFixed(2),
+            dependentsCount: fact.dependentsCount,
+          },
+          filterVerdict: 'ELIGIBLE',
+          rankPosition: 1,
+          explainJson: {
+            snapshotVersion: policy.versionTag,
+            isStatutoryOverride: policy.isStatutoryOverride,
+            contractType: fact.contractType,
+            grossSalaryKhr: grossForPayslipKhr.toFixed(0),
+            nssfRiskHealthBaseKhr: nssf.riskHealthBaseKhr.toFixed(0),
+            nssfPensionBaseKhr: nssf.pensionBaseKhr.toFixed(0),
+            nssfEmployeeKhr: nssf.totalEmployeeKhr.toFixed(0),
+            gdtBracketRate: gdtTos.appliedBracketRate.toFixed(2),
+            gdtDependentReliefKhr: gdtTos.dependentReliefKhr.toFixed(0),
+            gdtTosTaxKhr: gdtTos.taxOnSalaryKhr.toFixed(0),
+            fbtEmployerTaxKhr: gdtTos.fbtEmployerTaxKhr.toFixed(0),
+            prakas443EntitledDays: udcSeniorityDays.toFixed(2),
+            prakas443GrossKhr: udcSeniorityKhr.toFixed(0),
+            prakas443TaxExemptKhr: udcSeniorityExemptKhr.toFixed(0),
+            fdcSeveranceKhr: fdcSeveranceKhr.toFixed(0),
+            unusedLeaveEncashmentKhr: unusedLeaveEncashmentKhr.toFixed(0),
+            appliedAdvanceDeductionKhr: appliedAdvanceDeductionKhr.toFixed(0),
+            unrecoveredAdvanceShortfallKhr: unrecoveredAdvanceShortfallKhr.toFixed(0),
+            netPayExactKhr: netSettlementExactKhr.toFixed(0),
+            netPayRoundedKhr: netSettlementRoundedKhr.toFixed(0),
+          },
+        },
+      });
+      persistedSeq = saved.payslipSeq;
+    }
+
+    return {
+      cycleId: input.cycleId,
+      payslipSeq: persistedSeq,
+      persisted: shouldPersist,
+      employeeId: fact.employeeId,
+      employeeCode: fact.employeeCode,
+      contractType: fact.contractType,
+      terminationDate: termDate.toISOString().slice(0, 10),
+      snapshotVersionTag: policy.versionTag,
+      nbcUsdKhrRate: fxRate.toFixed(2),
+      activeServiceDays,
+      divisorDays,
+      prorationFactor: prorationRatio.toFixed(6),
+      proRataBaseSalaryKhr: proRataBaseSalaryKhr.toFixed(0),
+      overtimeAndAllowancesKhr: overtimeAndAllowancesKhr.toFixed(0),
+      unusedAnnualLeaveDays: unusedAlDays.toFixed(2),
+      unusedLeaveEncashmentKhr: unusedLeaveEncashmentKhr.toFixed(0),
+      fdcSeveranceKhr: fdcSeveranceKhr.toFixed(0),
+      udcTerminationSeniorityDays: udcSeniorityDays.toFixed(2),
+      udcTerminationSeniorityKhr: udcSeniorityKhr.toFixed(0),
+      udcTerminationSeniorityTaxExemptKhr: udcSeniorityExemptKhr.toFixed(0),
+      grossTaxableSettlementKhr: grossTaxableSettlementKhr.toFixed(0),
+      nssfEmployeeKhr: nssf.totalEmployeeKhr.toFixed(0),
+      nssfEmployerKhr: nssf.totalEmployerKhr.toFixed(0),
+      gdtTosTaxKhr: gdtTos.taxOnSalaryKhr.toFixed(0),
+      totalUnpaidAdvanceKhr: totalUnpaidAdvanceKhr.toFixed(0),
+      appliedAdvanceDeductionKhr: appliedAdvanceDeductionKhr.toFixed(0),
+      unrecoveredAdvanceShortfallKhr: unrecoveredAdvanceShortfallKhr.toFixed(0),
+      loanDeductionKhr: loanDeductionKhr.toFixed(0),
+      netSettlementExactKhr: netSettlementExactKhr.toFixed(0),
+      netSettlementRoundedKhr: netSettlementRoundedKhr.toFixed(0),
+    };
+  }
+
+  private computeServerReconciliationErrors(
+    cycle: PayrollCycleSummary,
+    payslips: PayslipDetailRecord[],
+    minNetPayKhr: Decimal,
+  ): string[] {
+    const errors: string[] = [];
+    if (payslips.length === 0) {
+      errors.push('RECONCILIATION_EMPTY_CYCLE: Payroll cycle has 0 calculated payslips.');
+      return errors;
+    }
+
+    let sumNetRoundedKhr = new Decimal('0');
+    for (const p of payslips) {
+      const grossKhr = ROUND0(new Decimal(p.grossPayKhr || '0'));
+      const seniorityKhr = ROUND0(new Decimal(p.seniorityIndemnity || '0'));
+      const fdcKhr = ROUND0(new Decimal(p.fdcSeverance || '0'));
+      const nssf = p.nssfContributions ?? {};
+      const nssfEeKhr = ROUND0(
+        new Decimal(String(nssf.pensionEmployeeKhr ?? '0')).plus(
+          String(nssf.healthEmployeeKhr ?? '0'),
+        ),
+      );
+      const tosKhr = ROUND0(new Decimal(p.gdtTosTax || '0'));
+      const loanKhr = ROUND0(new Decimal(p.loanDeduction || '0'));
+      const advanceKhr = ROUND0(new Decimal(p.advanceDeduction || '0'));
+      const netExactKhr = new Decimal(p.netPay || '0');
+      const netRoundedKhr = ROUND0(new Decimal(p.netPayRoundedKhr || '0'));
+
+      sumNetRoundedKhr = sumNetRoundedKhr.plus(netRoundedKhr);
+
+      if (netExactKhr.lt(0) || netRoundedKhr.lt(0)) {
+        errors.push(
+          `RECONCILIATION_NEGATIVE_NET_PAY: Payslip ${p.employeeCode} (#${p.payslipSeq}) has negative net pay (${netRoundedKhr.toFixed(0)} KHR).`,
+        );
+      } else if (netRoundedKhr.lt(minNetPayKhr)) {
+        errors.push(
+          `RECONCILIATION_BELOW_MIN_NET_PAY: Payslip ${p.employeeCode} (#${p.payslipSeq}) net pay (${netRoundedKhr.toFixed(0)} KHR) is below PayGroup minimum (${minNetPayKhr.toFixed(0)} KHR).`,
+        );
+      }
+
+      if (grossKhr.lt(0) || nssfEeKhr.lt(0) || tosKhr.lt(0)) {
+        errors.push(
+          `RECONCILIATION_NEGATIVE_STATUTORY_COMPONENT: Payslip ${p.employeeCode} (#${p.payslipSeq}) contains negative gross/NSSF/ToS values.`,
+        );
+      }
+
+      const expectedNetExact = grossKhr
+        .plus(seniorityKhr)
+        .plus(fdcKhr)
+        .minus(nssfEeKhr)
+        .minus(tosKhr)
+        .minus(loanKhr)
+        .minus(advanceKhr);
+
+      if (ROUND0(netExactKhr).minus(expectedNetExact).abs().gt(1)) {
+        errors.push(
+          `RECONCILIATION_CROSS_FOOT_MISMATCH: Payslip ${p.employeeCode} (#${p.payslipSeq}) netPay (${ROUND0(netExactKhr).toFixed(0)} KHR) != gross + statutory additions - deductions (${expectedNetExact.toFixed(0)} KHR).`,
+        );
+      }
+
+      const expectedRounded100 = roundToNearest100Khr(netExactKhr);
+      const expectedUnrounded0 = ROUND0(netExactKhr);
+      if (!netRoundedKhr.eq(expectedRounded100) && !netRoundedKhr.eq(expectedUnrounded0)) {
+        errors.push(
+          `RECONCILIATION_ROUNDING_MISMATCH: Payslip ${p.employeeCode} (#${p.payslipSeq}) netPayRoundedKhr (${netRoundedKhr.toFixed(0)} KHR) does not match rounded (${expectedRounded100.toFixed(0)} KHR) or exact (${expectedUnrounded0.toFixed(0)} KHR) net pay.`,
+        );
+      }
+
+      if (p.lineItems.length > 0) {
+        const tosLine = p.lineItems.find(
+          (li) => li.componentCode === 'GDT_TOS' || li.componentCode === 'GDT_TOS_TAX',
+        );
+        if (tosLine && !ROUND0(new Decimal(tosLine.amountKhr || '0')).eq(tosKhr)) {
+          errors.push(
+            `RECONCILIATION_LINE_TOS_MISMATCH: Payslip ${p.employeeCode} (#${p.payslipSeq}) GDT ToS line (${tosLine.amountKhr}) != payslip gdtTosTax (${tosKhr.toFixed(0)}).`,
+          );
+        }
+        const nssfEeLine = p.lineItems.find(
+          (li) => li.componentCode === 'NSSF_PENSION_EE',
+        );
+        if (nssfEeLine && !ROUND0(new Decimal(nssfEeLine.amountKhr || '0')).eq(nssfEeKhr)) {
+          errors.push(
+            `RECONCILIATION_LINE_NSSF_MISMATCH: Payslip ${p.employeeCode} (#${p.payslipSeq}) NSSF EE line (${nssfEeLine.amountKhr}) != payslip nssfEmployee (${nssfEeKhr.toFixed(0)}).`,
+          );
+        }
+      }
+    }
+
+    const cycleDisbursementKhr = ROUND0(new Decimal(cycle.totalDisbursement || '0'));
+    if (!sumNetRoundedKhr.eq(cycleDisbursementKhr)) {
+      errors.push(
+        `RECONCILIATION_TOTAL_DISBURSEMENT_MISMATCH: Sum of payslip netPayRoundedKhr (${sumNetRoundedKhr.toFixed(0)} KHR) != cycle totalDisbursement (${cycleDisbursementKhr.toFixed(0)} KHR).`,
+      );
+    }
+
+    return errors;
+  }
+
   async approveCycle(
     tenantId: string,
     cycleId: string,
     approverId: string,
-    blockingErrors: string[] = [],
+    clientBlockingErrors: string[] = [],
   ) {
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
     if (!cycle) {
@@ -779,8 +2171,24 @@ export class PayrollComplianceService {
       cycle.cycleStatus as PayrollLifecycleStatus,
       'LOCKED',
     );
-    this.cycleCommitService.assertZeroBlockingErrors(blockingErrors);
     this.cycleCommitService.assertFourEyesSod(cycle.preparerId, approverId);
+
+    const [payslips, payGroups] = await Promise.all([
+      this.payrollRepo.listPayslipsForCycle(tenantId, cycleId),
+      this.payrollRepo.listPayGroups(tenantId),
+    ]);
+    const activePayGroup = cycle.payGroupId
+      ? payGroups.find((pg) => pg.payGroupId === cycle.payGroupId)
+      : undefined;
+    const minNetPayKhr = ROUND0(new Decimal(activePayGroup?.minNetPayKhr ?? '0'));
+
+    const serverErrors = this.computeServerReconciliationErrors(
+      cycle,
+      payslips,
+      minNetPayKhr,
+    );
+    const combinedBlockingErrors = [...serverErrors, ...clientBlockingErrors];
+    this.cycleCommitService.assertZeroBlockingErrors(combinedBlockingErrors);
 
     const persisted = await this.payrollRepo.approveCycleAndAudit({
       tenantId,
@@ -790,7 +2198,6 @@ export class PayrollComplianceService {
       summaryEn: `Payroll cycle ${cycle.periodMonth} (${cycle.cycleCode}) approved and locked by ${approverId}`,
     });
 
-    const payslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
     const pdfBatch = await this.payslipDeliveryService.enqueueBatchSafe(
       tenantId,
       cycleId,
@@ -809,6 +2216,35 @@ export class PayrollComplianceService {
         enqueuedCount: pdfBatch.jobs.length,
         dispatched: pdfBatch.dispatched,
       },
+    };
+  }
+
+  async markCyclePaid(input: MarkCyclePaidInput) {
+    const cycle = await this.payrollRepo.findCycleById(input.tenantId, input.cycleId);
+    if (!cycle) {
+      throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
+    }
+
+    this.cycleCommitService.assertValidTransition(
+      cycle.cycleStatus as PayrollLifecycleStatus,
+      'PAID',
+    );
+
+    const persisted = await this.payrollRepo.markCyclePaidAndAudit({
+      tenantId: input.tenantId,
+      cycleId: input.cycleId,
+      paidByUserId: input.actorUserId,
+      paymentReference: input.paymentReference ?? null,
+      paidNote: input.paidNote ?? null,
+    });
+
+    return {
+      cycleId: persisted.cycleId,
+      status: persisted.cycleStatus,
+      paidByUserId: persisted.paidByUserId,
+      paidAt: persisted.paidAt,
+      totalDisbursementKhr: persisted.totalDisbursementKhr,
+      auditId: persisted.auditId,
     };
   }
 
@@ -837,6 +2273,7 @@ export class PayrollComplianceService {
       tenantId,
       cycle?.snapshotId ?? null,
       payslip.employeeId,
+      cycleId,
     );
 
     return {
@@ -851,6 +2288,22 @@ export class PayrollComplianceService {
     };
   }
 
+  /**
+   * Reusable worker helper: loads the real DB `PayslipDetailRecord` and maps
+   * exact integer KHR line amounts into `PayslipRenderInput` (zero `$0.00` or `4100` fallback!).
+   */
+  async buildPayslipRenderInputForWorker(
+    tenantId: string,
+    cycleId: string,
+    payslipSeq: number,
+  ): Promise<PayslipRenderInput> {
+    const payslip = await this.payrollRepo.findPayslipDetail(tenantId, cycleId, payslipSeq);
+    if (!payslip) {
+      throw new NotFoundException(`Payslip ${cycleId}:${payslipSeq} not found`);
+    }
+    return buildPayslipRenderInputFromDetail(payslip);
+  }
+
   async renderPayslipPdf(
     tenantId: string,
     payslipId: string,
@@ -863,71 +2316,37 @@ export class PayrollComplianceService {
     }
     this.assertPayslipReadAccess(payslip, actor);
 
-    const fxRate = new Decimal(payslip.nbcUsdKhrRate || '0');
-    const safeFx = fxRate.gt(0) ? fxRate : new Decimal('1');
-    const toUsd = (khr: string) =>
-      Number(new Decimal(khr || '0').div(safeFx).toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toFixed(2));
-
-    const lineByCode = new Map<string, PayslipLineItemPersistRecord>();
-    for (const li of payslip.lineItems) {
-      lineByCode.set(li.componentCode, li);
-    }
-
-    const baseSalaryKhr = lineByCode.get('BASIC_SALARY')?.amountKhr ?? payslip.grossPayKhr;
-    const allowancesKhr = lineByCode.get('ALLOWANCES')?.amountKhr ?? '0';
-    const dayOtKhr = lineByCode.get('DAY_OT')?.amountKhr ?? lineByCode.get('OVERTIME_PAY')?.amountKhr ?? '0';
-    const nightOtKhr = lineByCode.get('NIGHT_OT')?.amountKhr ?? '0';
-    const dayOtHours = Number(lineByCode.get('DAY_OT')?.qty ?? '0');
-    const nightOtHours = Number(lineByCode.get('NIGHT_OT')?.qty ?? '0');
-
-    const nssf = payslip.nssfContributions ?? {};
-    const grossKhr = new Decimal(payslip.grossPayKhr || '0');
-    const gdtTosKhr = new Decimal(payslip.gdtTosTax || '0');
-    const pensionEeKhr = new Decimal(String(nssf.pensionEmployeeKhr ?? '0'));
-    const totalDeductionsKhr = pensionEeKhr
-      .plus(gdtTosKhr)
-      .plus(payslip.loanDeduction || '0')
-      .plus(payslip.advanceDeduction || '0');
-    const netKhr = new Decimal(payslip.netPayRoundedKhr || '0');
-    const seniorityFdcKhr = new Decimal(payslip.seniorityIndemnity || '0').plus(
-      payslip.fdcSeverance || '0',
-    );
-
+    const filename = `payslip-${payslip.employeeCode}-${payslip.periodMonth}.pdf`;
     const objectKey =
       payslip.pdfObjectKey ?? `tenants/${tenantId}/payroll/${cycleId}/payslip-${payslipSeq}.pdf`;
 
-    const rendered = await this.payslipDeliveryService.renderAndStorePayslipPdf(objectKey, {
-      companyNameKh: payslip.companyNameKh ?? payslip.companyNameEn ?? 'Organization',
-      companyNameEn: payslip.companyNameEn ?? 'Organization',
-      employeeNameKh: payslip.fullNameKh,
-      employeeNameEn: payslip.fullNameEn,
-      employeeCode: payslip.employeeCode,
-      department: payslip.departmentName ?? 'N/A',
-      position: payslip.positionTitle ?? 'Staff',
-      contractType: payslip.contractType ?? 'N/A',
-      payPeriod: payslip.periodMonth,
-      payDate: new Date().toISOString().slice(0, 10),
-      payslipSeq: payslip.payslipSeq,
-      nbcFxRate: Number(safeFx.toFixed(2)),
-      baseSalaryUsd: toUsd(baseSalaryKhr),
-      dayOtHours,
-      dayOtPayUsd: toUsd(dayOtKhr),
-      nightOtHours,
-      nightOtPayUsd: toUsd(nightOtKhr),
-      allowancesUsd: toUsd(allowancesKhr),
-      grossPayUsd: toUsd(grossKhr.toFixed(0)),
-      grossPayKhr: Number(grossKhr.toFixed(0)),
-      nssfHealthCareUsd: toUsd(String(nssf.healthEmployerKhr ?? '0')),
-      nssfEmploymentInjuryUsd: toUsd(String(nssf.riskEmployerKhr ?? '0')),
-      nssfPensionEmployeeUsd: toUsd(pensionEeKhr.toFixed(0)),
-      gdtTosUsd: toUsd(gdtTosKhr.toFixed(0)),
-      gdtTosKhr: Number(gdtTosKhr.toFixed(0)),
-      prakas443FdcUsd: toUsd(seniorityFdcKhr.toFixed(0)),
-      totalDeductionsUsd: toUsd(totalDeductionsKhr.toFixed(0)),
-      totalDeductionsKhr: Number(totalDeductionsKhr.toFixed(0)),
-      netPayUsd: toUsd(netKhr.toFixed(0)),
-      netPayKhr: Number(netKhr.toFixed(0)),
-    });
+    // Once LOCKED (or PAID) and pdfObjectKey exists in R2, stream the frozen R2 PDF directly!
+    if (
+      (payslip.status === 'LOCKED' || payslip.status === 'PAID') &&
+      payslip.pdfObjectKey
+    ) {
+      const frozenBuffer = await this.payslipDeliveryService.tryFetchStoredPayslipPdf(
+        tenantId,
+        payslip.pdfObjectKey,
+      );
+      if (frozenBuffer) {
+        return {
+          buffer: frozenBuffer,
+          renderer: 'typst',
+          contentType: 'application/pdf',
+          byteLength: frozenBuffer.byteLength,
+          objectKey: payslip.pdfObjectKey,
+          filename,
+        };
+      }
+    }
+
+    const renderInput = buildPayslipRenderInputFromDetail(payslip);
+    const rendered = await this.payslipDeliveryService.renderAndStorePayslipPdf(
+      objectKey,
+      renderInput,
+      tenantId,
+    );
 
     if (rendered.stored && !payslip.pdfObjectKey) {
       await this.payrollRepo.updatePayslipPdfKey(tenantId, cycleId, payslipSeq, objectKey);
@@ -935,7 +2354,7 @@ export class PayrollComplianceService {
 
     return {
       ...rendered,
-      filename: `payslip-${payslip.employeeCode}-${payslip.periodMonth}.pdf`,
+      filename,
     };
   }
 
@@ -955,13 +2374,37 @@ export class PayrollComplianceService {
     actorUserId: string,
   ) {
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
-    const effectivePeriod = periodMonth || cycle?.periodMonth;
-    if (!effectivePeriod) {
+    if (!cycle) {
       throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
     }
+    this.assertCycleExportableStatus(cycle);
+    const effectivePeriod = periodMonth || cycle.periodMonth;
 
     const payslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
-    const exportItems = payslips.map((p) => this.mapPayslipToExportItem(p));
+    const employeeIds = Array.from(new Set(payslips.map((p) => p.employeeId)));
+    const disbursementAccounts = await this.payrollRepo.findEmployeeDisbursementAccounts(
+      tenantId,
+      employeeIds,
+    );
+
+    const aad = FieldEncryptionService.formatAad(
+      tenantId,
+      'employees',
+      'bank_account_enc',
+    );
+
+    const exportItems = payslips.map((p) => {
+      const acc = disbursementAccounts.get(p.employeeId);
+      let bankAccountNumber: string | null = null;
+      if (acc?.bankAccountEnc) {
+        bankAccountNumber = this.encryption.decrypt(acc.bankAccountEnc, aad).trim() || null;
+      }
+      return this.mapPayslipToExportItem(p, {
+        bankCode: acc?.bankCode ?? p.bankCode,
+        bankAccountNumber,
+        bakongAccountId: acc?.bakongAccountId ?? null,
+      });
+    });
 
     const artifact = this.exportsService.buildBankCsvExport(
       cycleId,
@@ -991,19 +2434,26 @@ export class PayrollComplianceService {
     actorUserId: string,
   ) {
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
-    const effectivePeriod = periodMonth || cycle?.periodMonth;
-    if (!effectivePeriod) {
+    if (!cycle) {
       throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
     }
+    this.assertCycleExportableStatus(cycle);
+    const effectivePeriod = periodMonth || cycle.periodMonth;
 
-    const payslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
+    const [payslips, glMappings] = await Promise.all([
+      this.payrollRepo.listPayslipsForCycle(tenantId, cycleId),
+      this.payrollRepo.findGlAccountMappings(tenantId),
+    ]);
     const exportItems = payslips.map((p) => this.mapPayslipToExportItem(p));
 
     const artifact = this.exportsService.buildGlJournalSummary(
       cycleId,
       effectivePeriod,
       exportItems,
+      glMappings,
     );
+    const journalPayload = JSON.parse(artifact.content) as Record<string, unknown>;
+
     await this.payrollRepo.recordBankExportArtifact({
       tenantId,
       cycleId,
@@ -1013,6 +2463,7 @@ export class PayrollComplianceService {
       recordCount: artifact.recordCount,
       totalAmountKhr: artifact.totalAmountKhr,
       sha256Checksum: artifact.sha256Checksum,
+      journalPayload,
       createdByUserId: actorUserId,
     });
     return artifact;
@@ -1025,10 +2476,11 @@ export class PayrollComplianceService {
     actorUserId: string,
   ) {
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
-    const effectivePeriod = periodMonth || cycle?.periodMonth;
-    if (!effectivePeriod) {
+    if (!cycle) {
       throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
     }
+    this.assertCycleExportableStatus(cycle);
+    const effectivePeriod = periodMonth || cycle.periodMonth;
 
     const payslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
     const exportItems = payslips.map((p) => this.mapPayslipToExportItem(p));
@@ -1058,10 +2510,11 @@ export class PayrollComplianceService {
     actorUserId: string,
   ) {
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
-    const effectivePeriod = periodMonth || cycle?.periodMonth;
-    if (!effectivePeriod) {
+    if (!cycle) {
       throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
     }
+    this.assertCycleExportableStatus(cycle);
+    const effectivePeriod = periodMonth || cycle.periodMonth;
 
     const payslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
     const exportItems = payslips.map((p) => this.mapPayslipToExportItem(p));
@@ -1091,13 +2544,27 @@ export class PayrollComplianceService {
     actorUserId: string,
   ) {
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
-    const effectivePeriod = periodMonth || cycle?.periodMonth;
-    if (!effectivePeriod) {
+    if (!cycle) {
       throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
     }
+    this.assertCycleExportableStatus(cycle);
+    const effectivePeriod = periodMonth || cycle.periodMonth;
 
     const payslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
-    const exportItems = payslips.map((p) => this.mapPayslipToExportItem(p));
+    const employeeIds = Array.from(new Set(payslips.map((p) => p.employeeId)));
+    const disbursementAccounts = await this.payrollRepo.findEmployeeDisbursementAccounts(
+      tenantId,
+      employeeIds,
+    );
+    const exportItems = payslips.map((p) => {
+      const acc = disbursementAccounts.get(p.employeeId);
+      return this.mapPayslipToExportItem(p, {
+        bankCode: acc?.bankCode ?? p.bankCode,
+        bankAccountNumber: null,
+        bakongAccountId: acc?.bakongAccountId ?? null,
+      });
+    });
+
     const artifact = this.exportsService.buildBakongKhqrBatch(
       cycleId,
       effectivePeriod,

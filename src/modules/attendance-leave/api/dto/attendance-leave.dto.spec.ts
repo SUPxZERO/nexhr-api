@@ -1,11 +1,37 @@
-import { describe, expect, it } from 'vitest';
+import 'reflect-metadata';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { plainToInstance } from 'class-transformer';
+
+const SWAGGER_MODEL_PROPERTIES_ARRAY = 'swagger/apiModelPropertiesArray';
+const SWAGGER_MODEL_PROPERTIES = 'swagger/apiModelProperties';
+import { validateSync } from 'class-validator';
+import { describe, expect, it, vi } from 'vitest';
 import { REQUIRE_PERMISSION_KEY } from '../../../../common/decorators';
+import { ProblemDetailsDto as CanonicalProblemDetailsDto } from '../../../../common/dto/problem-details.dto';
+import { AttendanceLeaveService } from '../../services/attendance-leave.service';
 import { AttendanceController } from '../attendance.controller';
 import { LeaveController } from '../leave.controller';
 import { SchedulesController } from '../schedules.controller';
-import { PUNCH_SOURCES } from './attendance-leave.dto';
+import * as AllAttendanceDtos from './attendance-leave.dto';
+import {
+  AttendanceExceptionResponseDto,
+  CreateLeaveRequestDto,
+  DailyAttendanceSummaryResponseDto,
+  OfflinePunchSyncBatchDto,
+  PUNCH_SOURCES,
+  ProblemDetailsDto,
+  ResolveAttendanceExceptionDto,
+  SplitOtPreviewDto,
+  createLeaveRequestSchema,
+  offlinePunchSyncBatchSchema,
+  splitOtPreviewSchema,
+} from './attendance-leave.dto';
 
-describe('attendance-leave API DTO & RBAC metadata', () => {
+describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC scope hardening', () => {
+  it('uses canonical ProblemDetailsDto without duplicate local declaration', () => {
+    expect(ProblemDetailsDto).toBe(CanonicalProblemDetailsDto);
+  });
+
   it('excludes legacy ADMS from REST DTO PUNCH_SOURCES', () => {
     expect((PUNCH_SOURCES as readonly string[]).includes('ADMS')).toBe(false);
     expect(PUNCH_SOURCES).toContain('DEVICE_WS');
@@ -13,7 +39,7 @@ describe('attendance-leave API DTO & RBAC metadata', () => {
     expect(PUNCH_SOURCES).toContain('PWA');
   });
 
-  it('declares @RequirePermission on every route across all 3 controllers (22 routes)', () => {
+  it('declares @RequirePermission on every route across all 3 controllers (24 routes)', () => {
     const controllers = [
       AttendanceController,
       SchedulesController,
@@ -31,12 +57,15 @@ describe('attendance-leave API DTO & RBAC metadata', () => {
           REQUIRE_PERMISSION_KEY,
           proto[method] as object,
         );
-        expect(perm, `${Ctrl.name}.${method} missing @RequirePermission`).toBeTruthy();
+        expect(
+          perm,
+          `${Ctrl.name}.${method} missing @RequirePermission`,
+        ).toBeTruthy();
         routeCount += 1;
       }
     }
 
-    expect(routeCount).toBe(22);
+    expect(routeCount).toBe(24);
 
     const qrPerm = Reflect.getMetadata(
       REQUIRE_PERMISSION_KEY,
@@ -46,5 +75,348 @@ describe('attendance-leave API DTO & RBAC metadata', () => {
       target: 'attendance:qr:issue',
       scope: 'BRANCH',
     });
+
+    const resolvePerm = Reflect.getMetadata(
+      REQUIRE_PERMISSION_KEY,
+      AttendanceController.prototype.resolveException,
+    );
+    expect(resolvePerm).toEqual({
+      target: 'attendance:exceptions:write',
+      scope: 'BRANCH',
+    });
+
+    const cancelPerm = Reflect.getMetadata(
+      REQUIRE_PERMISSION_KEY,
+      LeaveController.prototype.cancelLeaveRequest,
+    );
+    expect(cancelPerm).toEqual({
+      target: 'leave:requests:write',
+      scope: 'SELF',
+    });
+  });
+
+  it('emits 0 bare type: object properties across all AttendanceLeave DTO classes and includes employee names on summaries & exceptions', () => {
+    const dtoClasses = Object.entries(AllAttendanceDtos).filter(
+      ([name, val]) =>
+        typeof val === 'function' &&
+        name.endsWith('Dto') &&
+        name !== 'ProblemDetailsDto' &&
+        name !== 'ProblemDetailsErrorDto',
+    ) as Array<[string, { prototype: object }]>;
+
+    expect(dtoClasses.length).toBeGreaterThanOrEqual(20);
+
+    const bareObjectFields: string[] = [];
+    for (const [className, DtoClass] of dtoClasses) {
+      const propNames: string[] =
+        Reflect.getMetadata(
+          SWAGGER_MODEL_PROPERTIES_ARRAY,
+          DtoClass.prototype,
+        ) ?? [];
+
+      expect(
+        propNames.length,
+        `${className} should declare @ApiProperty/@ApiPropertyOptional metadata`,
+      ).toBeGreaterThan(0);
+
+      for (const rawKey of propNames) {
+        const propName = rawKey.replace(/^:/, '');
+        const meta = Reflect.getMetadata(
+          SWAGGER_MODEL_PROPERTIES,
+          DtoClass.prototype,
+          propName,
+        ) as Record<string, unknown> | undefined;
+
+        expect(meta, `${className}.${propName} missing Swagger metadata`).toBeDefined();
+
+        // Bare Object check: neither type: Object without additionalProperties nor implicit Object design:type
+        if (
+          (meta?.type === Object || meta?.type === 'object') &&
+          !meta?.additionalProperties &&
+          !meta?.properties
+        ) {
+          bareObjectFields.push(`${className}.${propName}`);
+        }
+        if (meta?.type === undefined) {
+          bareObjectFields.push(`${className}.${propName}(undefined-type)`);
+        }
+      }
+    }
+
+    expect(bareObjectFields).toEqual([]);
+
+    const summaryFields: string[] =
+      Reflect.getMetadata(
+        SWAGGER_MODEL_PROPERTIES_ARRAY,
+        DailyAttendanceSummaryResponseDto.prototype,
+      ) ?? [];
+    expect(summaryFields).toContain(':employeeCode');
+    expect(summaryFields).toContain(':fullNameEn');
+    expect(summaryFields).toContain(':fullNameKh');
+
+    const exceptionFields: string[] =
+      Reflect.getMetadata(
+        SWAGGER_MODEL_PROPERTIES_ARRAY,
+        AttendanceExceptionResponseDto.prototype,
+      ) ?? [];
+    expect(exceptionFields).toContain(':employeeCode');
+    expect(exceptionFields).toContain(':fullNameEn');
+    expect(exceptionFields).toContain(':fullNameKh');
+  });
+
+  it('enforces 48h (2880m) SplitOtPreviewDto cap in both class-validator and Zod', () => {
+    const valid = plainToInstance(SplitOtPreviewDto, {
+      shiftStartAt: '2026-12-23T00:00:00.000Z',
+      shiftEndAt: '2026-12-25T00:00:00.000Z', // exact 48h = 2880m
+      scheduledMinutes: 480,
+    });
+    expect(validateSync(valid)).toHaveLength(0);
+    expect(splitOtPreviewSchema.safeParse(valid).success).toBe(true);
+
+    const multiCenturyDoS = plainToInstance(SplitOtPreviewDto, {
+      shiftStartAt: '2026-12-23T00:00:00.000Z',
+      shiftEndAt: '2426-12-23T00:00:00.000Z',
+      scheduledMinutes: 480,
+    });
+    expect(validateSync(multiCenturyDoS).length).toBeGreaterThan(0);
+    expect(splitOtPreviewSchema.safeParse(multiCenturyDoS).success).toBe(false);
+
+    const over48h = plainToInstance(SplitOtPreviewDto, {
+      shiftStartAt: '2026-12-23T00:00:00.000Z',
+      shiftEndAt: '2026-12-25T00:01:00.000Z', // 2881m
+      scheduledMinutes: 480,
+    });
+    expect(validateSync(over48h).length).toBeGreaterThan(0);
+    expect(splitOtPreviewSchema.safeParse(over48h).success).toBe(false);
+  });
+
+  it('enforces @ArrayMaxSize(200) on OfflinePunchSyncBatchDto', () => {
+    const makeItem = (idx: number) => ({
+      employeeId: '00000000-0000-4000-8000-000000000001',
+      branchId: '00000000-0000-4000-8000-000000000002',
+      punchedAt: '2026-12-24T01:00:00.000Z',
+      source: 'PWA' as const,
+      clientRequestId: `req-${idx}`,
+    });
+
+    const tooMany = plainToInstance(OfflinePunchSyncBatchDto, {
+      punches: Array.from({ length: 201 }, (_, i) => makeItem(i)),
+    });
+    expect(validateSync(tooMany).length).toBeGreaterThan(0);
+    expect(offlinePunchSyncBatchSchema.safeParse(tooMany).success).toBe(false);
+
+    const atLimit = plainToInstance(OfflinePunchSyncBatchDto, {
+      punches: Array.from({ length: 200 }, (_, i) => makeItem(i)),
+    });
+    expect(validateSync(atLimit)).toHaveLength(0);
+    expect(offlinePunchSyncBatchSchema.safeParse(atLimit).success).toBe(true);
+  });
+
+  it('enforces totalDays > 0 and endDate >= startDate on CreateLeaveRequestDto and validates ResolveAttendanceExceptionDto', () => {
+    const negativeDays = plainToInstance(CreateLeaveRequestDto, {
+      employeeId: '00000000-0000-4000-8000-000000000001',
+      leaveType: 'AL',
+      startDate: '2026-12-25T00:00:00.000Z',
+      endDate: '2026-12-26T00:00:00.000Z',
+      totalDays: '-5',
+    });
+    expect(validateSync(negativeDays).length).toBeGreaterThan(0);
+    expect(createLeaveRequestSchema.safeParse(negativeDays).success).toBe(
+      false,
+    );
+
+    const zeroDays = plainToInstance(CreateLeaveRequestDto, {
+      employeeId: '00000000-0000-4000-8000-000000000001',
+      leaveType: 'AL',
+      startDate: '2026-12-25T00:00:00.000Z',
+      endDate: '2026-12-25T00:00:00.000Z',
+      totalDays: '0.00',
+    });
+    expect(validateSync(zeroDays).length).toBeGreaterThan(0);
+    expect(createLeaveRequestSchema.safeParse(zeroDays).success).toBe(false);
+
+    const invertedDates = plainToInstance(CreateLeaveRequestDto, {
+      employeeId: '00000000-0000-4000-8000-000000000001',
+      leaveType: 'AL',
+      startDate: '2026-12-27T00:00:00.000Z',
+      endDate: '2026-12-25T00:00:00.000Z',
+      totalDays: '1.00',
+    });
+    expect(validateSync(invertedDates).length).toBeGreaterThan(0);
+    expect(createLeaveRequestSchema.safeParse(invertedDates).success).toBe(
+      false,
+    );
+
+    const validHalfDay = plainToInstance(CreateLeaveRequestDto, {
+      employeeId: '00000000-0000-4000-8000-000000000001',
+      leaveType: 'AL',
+      startDate: '2026-12-25T00:00:00.000Z',
+      endDate: '2026-12-25T12:00:00.000Z',
+      totalDays: '0.50',
+    });
+    expect(validateSync(validHalfDay)).toHaveLength(0);
+    expect(createLeaveRequestSchema.safeParse(validHalfDay).success).toBe(true);
+
+    const invalidResolve = plainToInstance(ResolveAttendanceExceptionDto, {
+      action: 'IGNORE',
+      resolutionNote: '',
+    });
+    expect(validateSync(invalidResolve).length).toBeGreaterThan(0);
+  });
+
+  it('enforces BRANCH and GROUP scope in LeaveController on list, approve, reject, and cancel', async () => {
+    const mockService = {
+      resolveUserEmployeeScope: vi.fn().mockResolvedValue({
+        employeeId: 'mgr-emp-1',
+        branchId: 'branch-A',
+        departmentId: 'dept-1',
+      }),
+      findLeaveRequestScopeTarget: vi.fn().mockResolvedValue({
+        leaveId: 'lv-branch-b',
+        status: 'PENDING',
+        employeeId: 'emp-branch-b',
+        userId: 'user-b',
+        branchId: 'branch-B',
+        departmentId: 'dept-2',
+        managerId: null,
+        requesterId: 'user-b',
+      }),
+      listLeaveRequests: vi.fn().mockResolvedValue([]),
+      approveLeaveRequest: vi.fn(),
+      rejectLeaveRequest: vi.fn(),
+      cancelLeaveRequest: vi.fn().mockResolvedValue({
+        leave: { leaveId: 'lv-self', status: 'CANCELLED' },
+        refundedRemainingDays: null,
+        auditAction: 'LEAVE_REQUEST_CANCELLED',
+      }),
+      calculateNightAndSplitOt: vi.fn(),
+    } as unknown as AttendanceLeaveService;
+
+    const leaveCtrl = new LeaveController(mockService);
+    const branchManagerUser = {
+      userId: 'mgr-user-1',
+      tenantId: 'tenant-1',
+      email: 'mgr@jl.kh',
+      roleKeys: ['BRANCH_MANAGER'],
+      tokenVersion: 1,
+      sessionId: 'sess-mgr-1',
+    };
+
+    // List enforces branchId='branch-A'
+    await leaveCtrl.listLeaveRequests('tenant-1', branchManagerUser);
+    expect(mockService.listLeaveRequests).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId: 'tenant-1',
+        branchId: 'branch-A',
+      }),
+    );
+
+    // Branch A manager blocked from approving or rejecting Branch B leave
+    await expect(
+      leaveCtrl.approveLeaveRequest(
+        'tenant-1',
+        branchManagerUser,
+        'lv-branch-b',
+        { comment: 'ok' },
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    await expect(
+      leaveCtrl.rejectLeaveRequest(
+        'tenant-1',
+        branchManagerUser,
+        'lv-branch-b',
+        { comment: 'no' },
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // GROUP manager blocked when target employee is in another department and not a direct report
+    const groupLeadUser = {
+      userId: 'lead-user-1',
+      tenantId: 'tenant-1',
+      email: 'lead@jl.kh',
+      roleKeys: ['TEAM_LEAD'],
+      tokenVersion: 1,
+      sessionId: 'sess-lead-1',
+    };
+    (mockService.findLeaveRequestScopeTarget as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      leaveId: 'lv-other-dept',
+      status: 'PENDING',
+      employeeId: 'emp-other-dept',
+      userId: 'user-c',
+      branchId: 'branch-A',
+      departmentId: 'dept-99',
+      managerId: 'someone-else',
+      requesterId: 'user-c',
+    });
+
+    await expect(
+      leaveCtrl.approveLeaveRequest(
+        'tenant-1',
+        groupLeadUser,
+        'lv-other-dept',
+        {},
+        { rbacContext: { effectiveScope: 'GROUP' } },
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // Employee can self-cancel PENDING leave, but cannot self-cancel APPROVED leave
+    const selfUser = {
+      userId: 'emp-user-1',
+      tenantId: 'tenant-1',
+      email: 'emp@jl.kh',
+      roleKeys: ['EMPLOYEE'],
+      tokenVersion: 1,
+      sessionId: 'sess-emp-1',
+    };
+    (mockService.resolveUserEmployeeScope as ReturnType<typeof vi.fn>).mockResolvedValue({
+      employeeId: 'emp-1',
+      branchId: 'branch-A',
+      departmentId: 'dept-1',
+    });
+    (mockService.findLeaveRequestScopeTarget as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      leaveId: 'lv-self-pending',
+      status: 'PENDING',
+      employeeId: 'emp-1',
+      userId: 'emp-user-1',
+      branchId: 'branch-A',
+      departmentId: 'dept-1',
+      managerId: null,
+      requesterId: 'emp-user-1',
+    });
+
+    const cancelRes = await leaveCtrl.cancelLeaveRequest(
+      'tenant-1',
+      selfUser,
+      'lv-self-pending',
+      { reason: 'Changed plans' },
+    );
+    expect(cancelRes.auditAction).toBe('LEAVE_REQUEST_CANCELLED');
+
+    (mockService.findLeaveRequestScopeTarget as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      leaveId: 'lv-self-approved',
+      status: 'APPROVED',
+      employeeId: 'emp-1',
+      userId: 'emp-user-1',
+      branchId: 'branch-A',
+      departmentId: 'dept-1',
+      managerId: null,
+      requesterId: 'emp-user-1',
+    });
+    await expect(
+      leaveCtrl.cancelLeaveRequest('tenant-1', selfUser, 'lv-self-approved', {
+        reason: 'Try self-refund',
+      }),
+    ).rejects.toThrow(ForbiddenException);
+
+    // AttendanceController previewSplitOt rejects >48h payloads with 400 BadRequestException
+    const attCtrl = new AttendanceController(mockService);
+    expect(() =>
+      attCtrl.previewSplitOt({
+        shiftStartAt: '2026-12-23T00:00:00.000Z',
+        shiftEndAt: '2030-12-23T00:00:00.000Z',
+        scheduledMinutes: 480,
+      }),
+    ).toThrow(BadRequestException);
   });
 });

@@ -1,4 +1,14 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Post,
+  Query,
+  Req,
+} from '@nestjs/common';
 import {
   ApiBadRequestResponse,
   ApiConflictResponse,
@@ -17,16 +27,23 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import type { LeaveStatusKey } from '../data-access/interfaces/attendance.repository.interface';
 import { AttendanceLeaveService } from '../services/attendance-leave.service';
 import {
+  authorizeLeaveCancelScope,
   enforceEmployeeReadScope,
   enforceEmployeeWriteScope,
+  enforceLeaveDecisionScope,
+  parseAttendanceDto,
   requireActor,
   requireTenant,
+  type AttendanceRequestLike,
 } from './attendance-scope.util';
 import {
   ApproveLeaveRequestResponseDto,
+  CancelLeaveRequestDto,
+  CancelLeaveRequestResponseDto,
   CreateHolidayDto,
   CreateHolidayResponseDto,
   CreateLeaveRequestDto,
@@ -38,7 +55,11 @@ import {
   LeaveRequestResponseDto,
   LeaveTypeResponseDto,
   OverlappingLeaveResponseDto,
-  ProblemDetailsDto,
+  cancelLeaveRequestSchema,
+  createHolidaySchema,
+  createLeaveRequestSchema,
+  leaveDecisionSchema,
+  leaveOverlapCheckSchema,
 } from './dto/attendance-leave.dto';
 
 /**
@@ -86,9 +107,10 @@ export class LeaveController {
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   createHoliday(
     @CurrentTenant() tenantId: string | null,
-    @Body() dto: CreateHolidayDto,
+    @Body() rawDto: CreateHolidayDto,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const dto = parseAttendanceDto(createHolidaySchema, rawDto);
     return this.attendanceService.createHoliday({
       tenantId: resolvedTenantId,
       officialKhDate: new Date(dto.officialKhDate),
@@ -125,8 +147,8 @@ export class LeaveController {
     summary:
       'List leave balances with computed remainingDays, leaveType metadata, and employee name/code',
   })
-  @ApiQuery({ name: 'employeeId', required: false })
-  @ApiQuery({ name: 'leaveTypeId', required: false })
+  @ApiQuery({ name: 'employeeId', required: false, type: String })
+  @ApiQuery({ name: 'leaveTypeId', required: false, type: String })
   @ApiQuery({ name: 'year', required: false, type: Number })
   @ApiOkResponse({
     description: 'List of leave balance ledgers',
@@ -139,6 +161,7 @@ export class LeaveController {
     @Query('employeeId') employeeId?: string,
     @Query('leaveTypeId') leaveTypeId?: string,
     @Query('year') year?: string,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const scoped = await enforceEmployeeReadScope(
@@ -146,10 +169,15 @@ export class LeaveController {
       resolvedTenantId,
       user,
       employeeId,
+      undefined,
+      req,
     );
     return this.attendanceService.listLeaveBalances({
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
+      branchId: scoped.branchId,
+      departmentId: scoped.departmentId,
+      managerEmployeeId: scoped.managerEmployeeId,
       leaveTypeId,
       year: year ? Number(year) : undefined,
     });
@@ -158,10 +186,12 @@ export class LeaveController {
   @Get('leave/requests')
   @RequirePermission('leave:requests:read', 'SELF')
   @ApiOperation({
-    summary: 'List leave requests for the active tenant (SELF/BRANCH/TENANT scoped)',
+    summary:
+      'List leave requests for the active tenant (SELF/GROUP/BRANCH/TENANT scoped)',
   })
-  @ApiQuery({ name: 'employeeId', required: false })
-  @ApiQuery({ name: 'status', required: false })
+  @ApiQuery({ name: 'employeeId', required: false, type: String })
+  @ApiQuery({ name: 'branchId', required: false, type: String })
+  @ApiQuery({ name: 'status', required: false, type: String })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     description: 'List of leave requests',
@@ -174,6 +204,8 @@ export class LeaveController {
     @Query('employeeId') employeeId?: string,
     @Query('status') status?: LeaveStatusKey,
     @Query('limit') limit?: string,
+    @Query('branchId') branchId?: string,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const scoped = await enforceEmployeeReadScope(
@@ -181,10 +213,15 @@ export class LeaveController {
       resolvedTenantId,
       user,
       employeeId,
+      branchId,
+      req,
     );
     return this.attendanceService.listLeaveRequests({
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
+      branchId: scoped.branchId,
+      departmentId: scoped.departmentId,
+      managerEmployeeId: scoped.managerEmployeeId,
       status,
       limit: limit ? Number(limit) : undefined,
     });
@@ -194,7 +231,7 @@ export class LeaveController {
   @RequirePermission('leave:requests:write', 'SELF')
   @ApiOperation({
     summary:
-      'Submit a new leave request with GiST overlap pre-check, YTD sickMonthTier, and ApprovalWorkflowInstance creation',
+      'Submit a new leave request with holiday exclusion, balance verification, GiST overlap check, and ApprovalWorkflowInstance creation',
   })
   @ApiCreatedResponse({
     description: 'Leave request submitted (PENDING)',
@@ -206,14 +243,18 @@ export class LeaveController {
   async createLeaveRequest(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Body() dto: CreateLeaveRequestDto,
+    @Body() rawDto: CreateLeaveRequestDto,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const dto = parseAttendanceDto(createLeaveRequestSchema, rawDto);
     await enforceEmployeeWriteScope(
       this.attendanceService,
       resolvedTenantId,
       user,
       dto.employeeId,
+      undefined,
+      req,
     );
     return this.attendanceService.createLeaveRequest({
       tenantId: resolvedTenantId,
@@ -230,12 +271,13 @@ export class LeaveController {
   }
 
   @Post('leave/requests/:id/approve')
-  @RequirePermission('leave:requests:approve', 'BRANCH')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('leave:requests:approve', 'GROUP')
   @ApiOperation({
     summary:
-      'Approve a leave request (Four-Eyes SoD + GiST overlap + atomic balance deduction + WORM audit)',
+      'Approve a leave request (Four-Eyes SoD + GROUP/BRANCH scope + holiday exclusion + atomic balance deduction + ApprovalActionLog + WORM audit)',
   })
-  @ApiParam({ name: 'id', description: 'Leave request UUID' })
+  @ApiParam({ name: 'id', description: 'Leave request UUID', format: 'uuid' })
   @ApiOkResponse({
     description: 'Leave request approved atomically',
     type: ApproveLeaveRequestResponseDto,
@@ -244,52 +286,121 @@ export class LeaveController {
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   @ApiNotFoundResponse({ type: ProblemDetailsDto })
   @ApiConflictResponse({ type: ProblemDetailsDto })
-  approveLeaveRequest(
+  async approveLeaveRequest(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Param('id') leaveId: string,
-    @Body() dto: LeaveDecisionDto,
+    @Body() rawDto: LeaveDecisionDto,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const actorUserId = requireActor(user);
+    const dto = parseAttendanceDto(leaveDecisionSchema, rawDto ?? {});
+    await enforceLeaveDecisionScope(
+      this.attendanceService,
+      resolvedTenantId,
+      user,
+      leaveId,
+      req,
+    );
     return this.attendanceService.approveLeaveRequest(
       resolvedTenantId,
       leaveId,
       actorUserId,
-      dto?.comment,
+      dto.comment,
     );
   }
 
   @Post('leave/requests/:id/reject')
-  @RequirePermission('leave:requests:approve', 'BRANCH')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('leave:requests:approve', 'GROUP')
   @ApiOperation({
-    summary: 'Reject a PENDING leave request with WORM audit entry',
+    summary:
+      'Reject a PENDING leave request (Four-Eyes SoD + GROUP/BRANCH scope + ApprovalActionLog + WORM audit)',
   })
-  @ApiParam({ name: 'id', description: 'Leave request UUID' })
+  @ApiParam({ name: 'id', description: 'Leave request UUID', format: 'uuid' })
   @ApiOkResponse({
     description: 'Leave request rejected',
     type: LeaveRequestResponseDto,
   })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   @ApiNotFoundResponse({ type: ProblemDetailsDto })
   @ApiConflictResponse({ type: ProblemDetailsDto })
-  rejectLeaveRequest(
+  async rejectLeaveRequest(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Param('id') leaveId: string,
-    @Body() dto: LeaveDecisionDto,
+    @Body() rawDto: LeaveDecisionDto,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const actorUserId = requireActor(user);
+    const dto = parseAttendanceDto(leaveDecisionSchema, rawDto ?? {});
+    await enforceLeaveDecisionScope(
+      this.attendanceService,
+      resolvedTenantId,
+      user,
+      leaveId,
+      req,
+    );
     return this.attendanceService.rejectLeaveRequest(
       resolvedTenantId,
       leaveId,
       actorUserId,
-      dto?.comment,
+      dto.comment,
     );
   }
 
+  @Post('leave/requests/:leaveId/cancel')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('leave:requests:write', 'SELF')
+  @ApiOperation({
+    summary:
+      'Cancel a leave request (self-cancel on PENDING, or atomic balance refund when HR/Manager cancels APPROVED leave)',
+  })
+  @ApiParam({
+    name: 'leaveId',
+    description: 'Leave request UUID',
+    type: String,
+    format: 'uuid',
+  })
+  @ApiOkResponse({
+    description: 'Leave request cancelled (with atomic balance refund if APPROVED)',
+    type: CancelLeaveRequestResponseDto,
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  @ApiConflictResponse({ type: ProblemDetailsDto })
+  async cancelLeaveRequest(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('leaveId') leaveId: string,
+    @Body() rawDto?: CancelLeaveRequestDto,
+    @Req() req?: AttendanceRequestLike,
+  ) {
+    const resolvedTenantId = requireTenant(tenantId);
+    const actorUserId = requireActor(user);
+    const dto = parseAttendanceDto(cancelLeaveRequestSchema, rawDto ?? {});
+    const { allowApprovedCancel } = await authorizeLeaveCancelScope(
+      this.attendanceService,
+      resolvedTenantId,
+      user,
+      leaveId,
+      req,
+    );
+    return this.attendanceService.cancelLeaveRequest({
+      tenantId: resolvedTenantId,
+      leaveId,
+      actorUserId,
+      allowApprovedCancel,
+      reason: dto.reason ?? dto.comment,
+    });
+  }
+
   @Post('leave/check-overlap')
+  @HttpCode(HttpStatus.OK)
   @RequirePermission('leave:requests:read', 'SELF')
   @ApiOperation({
     summary:
@@ -299,18 +410,23 @@ export class LeaveController {
     description: 'List of overlapping PENDING/APPROVED leave requests',
     type: [OverlappingLeaveResponseDto],
   })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   async checkLeaveOverlap(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Body() dto: LeaveOverlapCheckDto,
+    @Body() rawDto: LeaveOverlapCheckDto,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const dto = parseAttendanceDto(leaveOverlapCheckSchema, rawDto);
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
       resolvedTenantId,
       user,
       dto.employeeId,
+      undefined,
+      req,
     );
     return this.attendanceService.checkLeaveOverlaps({
       tenantId: resolvedTenantId,

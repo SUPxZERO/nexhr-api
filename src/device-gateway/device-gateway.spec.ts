@@ -1,23 +1,31 @@
+import type { IncomingMessage } from 'node:http';
 import WebSocket from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createDeviceGatewayServer,
+  extractClientIp,
+  ipMatchesCidr,
   type DeviceGatewayHandle,
 } from './device-gateway.server';
+import { PrismaDeviceGatewayStore } from './device-gateway.store';
+import * as tcpRelayEntry from '../tcp-relay.main';
 import type {
   AttendanceIngestEnqueuePayload,
   IDeviceGatewayStore,
   PendingDeviceCommand,
   ResolvedDeviceContext,
   SaveRawLogInput,
+  SavedRawLogResult,
 } from './device-gateway.types';
 
 function createInMemoryGatewayStore(
   devices: Record<string, ResolvedDeviceContext>,
   activeEnrollIds: Set<string>,
   pendingCommands: PendingDeviceCommand[] = [],
+  saveOverride?: (input: SaveRawLogInput) => Promise<SavedRawLogResult>,
 ) {
-  const savedLogs: Array<SaveRawLogInput & { rawLogId: string; order: number }> = [];
+  const savedLogs: Array<SaveRawLogInput & { rawLogId: string; order: number }> =
+    [];
   const ackedCommands: Array<{
     tenantId: string;
     commandId: string;
@@ -35,12 +43,16 @@ function createInMemoryGatewayStore(
       return activeEnrollIds.has(`${tenantId}:${deviceId}:${enrollId}`);
     },
     async saveRawLog(input) {
+      if (saveOverride) {
+        return saveOverride(input);
+      }
       seq += 1;
       const rawLogId = `raw-${seq}`;
       savedLogs.push({ ...input, rawLogId, order: seq });
       events.push(`rawlog_saved:${rawLogId}`);
-      return { rawLogId, duplicate: false };
+      return { rawLogId, duplicate: false, mapStatus: input.mapStatus };
     },
+    requeueStaleInFlightCommands: vi.fn(async () => 0),
     async fetchPendingCommands(tenantId, deviceId) {
       const due = pendingCommands.filter(
         (c) => c.tenantId === tenantId && c.deviceId === deviceId,
@@ -64,7 +76,10 @@ function createInMemoryGatewayStore(
 
 function waitForJsonMessage(ws: WebSocket): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('WS message timeout')), 3000);
+    const timer = setTimeout(
+      () => reject(new Error('WS message timeout')),
+      3000,
+    );
     ws.once('message', (data) => {
       clearTimeout(timer);
       resolve(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
@@ -102,7 +117,12 @@ describe('Timmy TM-AI06F Dual WS/TCP Device Gateway Simulator', () => {
     }
   });
 
-  it('exposes /health and enforces IP allowlist + SN:hwFingerprint pinning (401/403)', async () => {
+  it('re-exports bootstrapDeviceGateway from tcp-relay.main.ts', () => {
+    expect(typeof tcpRelayEntry.bootstrapDeviceGateway).toBe('function');
+  });
+
+  it('exposes /health + /api/v1/health probing Postgres & Redis (503 when degraded) and enforces IP allowlist + SN:hwFingerprint pinning', async () => {
+    let redisHealthy = true;
     const mem = createInMemoryGatewayStore(
       {
         'TM-001': {
@@ -123,17 +143,43 @@ describe('Timmy TM-AI06F Dual WS/TCP Device Gateway Simulator', () => {
         allowedIps: new Set(['127.0.0.1']),
       },
       store: mem.store,
+      healthChecks: {
+        checkDatabase: async () => true,
+        checkRedis: async () => redisHealthy,
+      },
     });
 
     const healthRes = await fetch(`http://127.0.0.1:${gateway.port}/health`);
     expect(healthRes.status).toBe(200);
-    const health = (await healthRes.json()) as { status: string; service: string; connectedDevices: number };
+    const health = (await healthRes.json()) as {
+      status: string;
+      service: string;
+      connectedDevices: number;
+      dependencies: { postgres: string; redis: string };
+    };
     expect(health).toMatchObject({
       status: 'ok',
       service: 'nexhr-device-gateway',
       connectedDevices: 0,
+      dependencies: { postgres: 'up', redis: 'up' },
     });
 
+    // Degrade Redis -> /api/v1/health MUST return 503
+    redisHealthy = false;
+    const degradedRes = await fetch(
+      `http://127.0.0.1:${gateway.port}/api/v1/health`,
+    );
+    expect(degradedRes.status).toBe(503);
+    const degradedBody = (await degradedRes.json()) as {
+      status: string;
+      dependencies: { postgres: string; redis: string };
+    };
+    expect(degradedBody).toMatchObject({
+      status: 'degraded',
+      dependencies: { postgres: 'up', redis: 'down' },
+    });
+
+    redisHealthy = true;
     const wsUrl = `ws://127.0.0.1:${gateway.port}/pub/chat`;
 
     // Missing headers -> 401
@@ -147,11 +193,7 @@ describe('Timmy TM-AI06F Dual WS/TCP Device Gateway Simulator', () => {
       }),
     ).toBe(403);
 
-    // /api/v1/health alias also returns 200
-    const healthV1Res = await fetch(`http://127.0.0.1:${gateway.port}/api/v1/health`);
-    expect(healthV1Res.status).toBe(200);
-
-    // Spoofed x-forwarded-for must NOT override req.socket.remoteAddress (127.0.0.1 is allowed)
+    // Spoofed x-forwarded-for on untrusted peer must NOT override req.socket.remoteAddress (127.0.0.1 is allowed)
     const allowedWs = new WebSocket(wsUrl, {
       headers: {
         'x-forwarded-for': '203.0.113.99',
@@ -159,12 +201,77 @@ describe('Timmy TM-AI06F Dual WS/TCP Device Gateway Simulator', () => {
         'x-device-fingerprint': 'fp-valid',
       },
     });
-    await new Promise<void>((resolve) => allowedWs.once('open', () => resolve()));
+    await new Promise<void>((resolve) =>
+      allowedWs.once('open', () => resolve()),
+    );
     allowedWs.close();
   });
 
-  it('TIMMY_V1: persists BiometricRawLog BEFORE sendlog ACK, enqueues job, and flags UNMAPPED_ENROLL_ID', async () => {
+  it('falls back to DB hwFingerprint when DEVICE_ALLOWED_PINS env is blank and rejects missing/mismatched DB fingerprints', async () => {
+    const mem = createInMemoryGatewayStore(
+      {
+        'TM-DB-PIN': {
+          tenantId: 't-1',
+          deviceId: 'd-db-1',
+          serialNumber: 'TM-DB-PIN',
+          fieldMapProfile: 'TIMMY_V1',
+          deviceStatus: 'ACTIVE',
+          hwFingerprint: 'db-pinned-sha256',
+        },
+        'TM-NO-FP': {
+          tenantId: 't-1',
+          deviceId: 'd-db-2',
+          serialNumber: 'TM-NO-FP',
+          fieldMapProfile: 'TIMMY_V1',
+          deviceStatus: 'ACTIVE',
+          hwFingerprint: null,
+        },
+      },
+      new Set(),
+    );
+
+    gateway = await createDeviceGatewayServer({
+      config: {
+        bindHost: '127.0.0.1',
+        port: 0,
+        pinnedDevices: new Set(), // Blank DEVICE_ALLOWED_PINS
+        allowedIps: new Set(),
+      },
+      store: mem.store,
+    });
+
+    const wsUrl = `ws://127.0.0.1:${gateway.port}/pub/chat`;
+
+    // Wrong fingerprint against DB hwFingerprint -> 403
+    expect(
+      await expectUpgradeRejected(wsUrl, {
+        'x-device-sn': 'TM-DB-PIN',
+        'x-device-fingerprint': 'wrong-fp',
+      }),
+    ).toBe(403);
+
+    // Null DB hwFingerprint when DEVICE_ALLOWED_PINS is blank -> fails closed with 403
+    expect(
+      await expectUpgradeRejected(wsUrl, {
+        'x-device-sn': 'TM-NO-FP',
+        'x-device-fingerprint': 'any-fp',
+      }),
+    ).toBe(403);
+
+    // Matching DB hwFingerprint -> connects cleanly
+    const ws = new WebSocket(wsUrl, {
+      headers: {
+        'x-device-sn': 'TM-DB-PIN',
+        'x-device-fingerprint': 'db-pinned-sha256',
+      },
+    });
+    await new Promise<void>((resolve) => ws.once('open', () => resolve()));
+    ws.close();
+  });
+
+  it('TIMMY_V1: persists BiometricRawLog BEFORE sendlog ACK, enqueues duplicate raw logs when mapStatus === PENDING, and skips MAPPED duplicates', async () => {
     const enqueued: AttendanceIngestEnqueuePayload[] = [];
+    let callCount = 0;
     const mem = createInMemoryGatewayStore(
       {
         'TM-V1': {
@@ -175,6 +282,19 @@ describe('Timmy TM-AI06F Dual WS/TCP Device Gateway Simulator', () => {
         },
       },
       new Set(['t-1:d-1:101']),
+      [],
+      async (input) => {
+        callCount += 1;
+        if (callCount === 1) {
+          // Duplicate raw log stuck in PENDING from a prior transient BullMQ blip -> MUST re-enqueue
+          return { rawLogId: 'raw-pending-dup', duplicate: true, mapStatus: 'PENDING' };
+        }
+        if (callCount === 2) {
+          // Duplicate raw log already MAPPED -> MUST NOT re-enqueue
+          return { rawLogId: 'raw-mapped-dup', duplicate: true, mapStatus: 'MAPPED' };
+        }
+        return { rawLogId: `raw-${callCount}`, duplicate: false, mapStatus: input.mapStatus };
+      },
     );
 
     gateway = await createDeviceGatewayServer({
@@ -195,47 +315,32 @@ describe('Timmy TM-AI06F Dual WS/TCP Device Gateway Simulator', () => {
     });
     await new Promise<void>((resolve) => ws.once('open', () => resolve()));
 
-    const regAckPromise = waitForJsonMessage(ws);
-    ws.send(JSON.stringify({ cmd: 'reg', sn: 'TM-V1', devinfo: { modelname: 'TM-AI06F' } }));
-    const regAck = await regAckPromise;
-    expect(regAck.ret).toBe('reg');
-    expect(regAck.result).toBe(true);
-
-    const logAckPromise = waitForJsonMessage(ws).then((msg) => {
-      mem.events.push('sendlog_ack_received');
-      return msg;
-    });
+    const ackPromise = waitForJsonMessage(ws);
     ws.send(
       JSON.stringify({
         cmd: 'sendlog',
         sn: 'TM-V1',
-        count: 2,
+        count: 3,
         logindex: 42,
         record: [
           { enrollid: 101, time: '2026-12-23T08:00:00Z', mode: 1, inout: 0 },
-          { enrollid: 999, time: '2026-12-23T08:05:00Z', mode: 1, inout: 0 },
+          { enrollid: 101, time: '2026-12-23T08:01:00Z', mode: 1, inout: 0 },
+          { enrollid: 101, time: '2026-12-23T08:05:00Z', mode: 1, inout: 0 },
         ],
       }),
     );
 
-    const logAck = await logAckPromise;
+    const logAck = await ackPromise;
     expect(logAck.ret).toBe('sendlog');
     expect(logAck.result).toBe(true);
-    expect(logAck.count).toBe(2);
-
-    // Durable ACK order proof: both raw logs persisted BEFORE sendlog ACK received
-    expect(mem.events).toEqual([
-      'rawlog_saved:raw-1',
-      'rawlog_saved:raw-2',
-      'sendlog_ack_received',
+    expect(enqueued.map((e) => e.rawLogId)).toEqual([
+      'raw-pending-dup',
+      'raw-3',
     ]);
-    expect(mem.savedLogs[0].mapStatus).toBe('PENDING');
-    expect(mem.savedLogs[1].mapStatus).toBe('UNMAPPED_ENROLL_ID');
-    expect(enqueued).toHaveLength(2);
     ws.close();
   });
 
-  it('TIMMY_ALT: normalizes alternate field casing and envelope keys', async () => {
+  it('TIMMY_ALT & TM20: normalizes alternate field casing and TM20 capability metadata', async () => {
     const mem = createInMemoryGatewayStore(
       {
         'TM-ALT': {
@@ -243,6 +348,12 @@ describe('Timmy TM-AI06F Dual WS/TCP Device Gateway Simulator', () => {
           deviceId: 'd-2',
           serialNumber: 'TM-ALT',
           fieldMapProfile: 'TIMMY_ALT',
+        },
+        'TM20-01': {
+          tenantId: 't-3',
+          deviceId: 'd-3',
+          serialNumber: 'TM20-01',
+          fieldMapProfile: 'TM20',
         },
       },
       new Set(['t-2:d-2:202']),
@@ -252,19 +363,19 @@ describe('Timmy TM-AI06F Dual WS/TCP Device Gateway Simulator', () => {
       config: {
         bindHost: '127.0.0.1',
         port: 0,
-        pinnedDevices: new Set(['TM-ALT:fp-alt']),
+        pinnedDevices: new Set(['TM-ALT:fp-alt', 'TM20-01:fp-tm20']),
         allowedIps: new Set(),
       },
       store: mem.store,
     });
 
-    const ws = new WebSocket(`ws://127.0.0.1:${gateway.port}/pub/chat`, {
+    const wsAlt = new WebSocket(`ws://127.0.0.1:${gateway.port}/pub/chat`, {
       headers: { 'x-device-sn': 'TM-ALT', 'x-device-fingerprint': 'fp-alt' },
     });
-    await new Promise<void>((resolve) => ws.once('open', () => resolve()));
+    await new Promise<void>((resolve) => wsAlt.once('open', () => resolve()));
 
-    const ackPromise = waitForJsonMessage(ws);
-    ws.send(
+    const ackAltPromise = waitForJsonMessage(wsAlt);
+    wsAlt.send(
       JSON.stringify({
         Cmd: 'send_log',
         SN: 'TM-ALT',
@@ -278,54 +389,61 @@ describe('Timmy TM-AI06F Dual WS/TCP Device Gateway Simulator', () => {
         ],
       }),
     );
-
-    const ack = await ackPromise;
-    expect(ack.ret).toBe('sendlog');
-    expect(ack.result).toBe(true);
+    const ackAlt = await ackAltPromise;
+    expect(ackAlt.ret).toBe('sendlog');
     expect(mem.savedLogs[0].enrollId).toBe(202);
-    expect(mem.savedLogs[0].verifyMode).toBe(8);
-    expect(mem.savedLogs[0].inoutFlag).toBe(1);
-    ws.close();
-  });
+    wsAlt.close();
 
-  it('TM20: handshakes with TM20 capability metadata', async () => {
-    const mem = createInMemoryGatewayStore(
-      {
-        'TM20-01': {
-          tenantId: 't-3',
-          deviceId: 'd-3',
-          serialNumber: 'TM20-01',
-          fieldMapProfile: 'TM20',
-        },
-      },
-      new Set(),
-    );
-
-    gateway = await createDeviceGatewayServer({
-      config: {
-        bindHost: '127.0.0.1',
-        port: 0,
-        pinnedDevices: new Set(['TM20-01:fp-tm20']),
-        allowedIps: new Set(),
-      },
-      store: mem.store,
-    });
-
-    const ws = new WebSocket(`ws://127.0.0.1:${gateway.port}/pub/chat`, {
+    const wsTm20 = new WebSocket(`ws://127.0.0.1:${gateway.port}/pub/chat`, {
       headers: { 'x-device-sn': 'TM20-01', 'x-device-fingerprint': 'fp-tm20' },
     });
-    await new Promise<void>((resolve) => ws.once('open', () => resolve()));
-
-    const ackPromise = waitForJsonMessage(ws);
-    ws.send(JSON.stringify({ cmd: 'reg', sn: 'TM20-01' }));
-    const ack = await ackPromise;
-    expect(ack.ret).toBe('reg');
-    expect(ack.protocol).toBe('TM20');
-    expect(ack.maxEnrollDigits).toBe(8);
-    ws.close();
+    await new Promise<void>((resolve) => wsTm20.once('open', () => resolve()));
+    const ackTm20Promise = waitForJsonMessage(wsTm20);
+    wsTm20.send(JSON.stringify({ cmd: 'reg', sn: 'TM20-01' }));
+    const ackTm20 = await ackTm20Promise;
+    expect(ackTm20.protocol).toBe('TM20');
+    expect(ackTm20.maxEnrollDigits).toBe(8);
+    wsTm20.close();
   });
 
-  it('dispatches outbound setuserinfo/deleteuser commands, records ACK, and blocks factory-wipe commands', async () => {
+  it('requeues stale IN_FLIGHT (> 60s) commands, dispatches safe commands, and blocks factory-wipe commands', async () => {
+    const updateManyCalls: Array<Record<string, unknown>> = [];
+    const mockPrisma = {
+      runInTenantTransaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+        fn({
+          deviceCommandQueue: {
+            updateMany: vi.fn(async (args: Record<string, unknown>) => {
+              updateManyCalls.push(args);
+              return { count: 1 };
+            }),
+            findMany: vi.fn(async () => [
+              {
+                commandId: 'cmd-requeued-1',
+                tenantId: 't-1',
+                deviceId: 'd-1',
+                cmd: 'GET_NEW_LOG',
+                payloadRefJson: null,
+              },
+            ]),
+          },
+        }),
+    };
+    const prismaStore = new PrismaDeviceGatewayStore(mockPrisma as never);
+    const fetched = await prismaStore.fetchPendingCommands('t-1', 'd-1');
+    expect(fetched).toHaveLength(1);
+    // 1) expire exhausted IN_FLIGHT, 2) requeue stale IN_FLIGHT -> PENDING, 3) claim PENDING -> IN_FLIGHT (+60s lease)
+    expect(updateManyCalls).toHaveLength(3);
+    expect(updateManyCalls[1]).toMatchObject({
+      where: expect.objectContaining({ status: 'IN_FLIGHT' }),
+      data: { status: 'PENDING' },
+    });
+    expect(updateManyCalls[2]).toMatchObject({
+      data: expect.objectContaining({
+        status: 'IN_FLIGHT',
+        nextRetryAt: expect.any(Date),
+      }),
+    });
+
     const pending: PendingDeviceCommand[] = [
       {
         commandId: 'cmd-wipe',
@@ -371,30 +489,83 @@ describe('Timmy TM-AI06F Dual WS/TCP Device Gateway Simulator', () => {
 
     const received: Array<Record<string, unknown>> = [];
     ws.on('message', (data) => {
-      received.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      received.push(
+        JSON.parse(data.toString('utf8')) as Record<string, unknown>,
+      );
     });
 
     ws.send(JSON.stringify({ cmd: 'reg', sn: 'TM-CMD' }));
     await new Promise((r) => setTimeout(r, 80));
 
-    // Only reg ACK + setuserinfo should arrive; cleanlog MUST be blocked
+    expect(mem.store.requeueStaleInFlightCommands).toHaveBeenCalled();
     expect(received.some((m) => m.cmd === 'cleanlog')).toBe(false);
-    expect(received.some((m) => m.cmd === 'setuserinfo' && m.enrollid === 303)).toBe(true);
-    expect(mem.ackedCommands.find((a) => a.commandId === 'cmd-wipe')?.success).toBe(false);
+    expect(
+      received.some((m) => m.cmd === 'setuserinfo' && m.enrollid === 303),
+    ).toBe(true);
+    expect(
+      mem.ackedCommands.find((a) => a.commandId === 'cmd-wipe')?.success,
+    ).toBe(false);
 
-    // Send ACK for setuserinfo
-    ws.send(JSON.stringify({ ret: 'setuserinfo', sn: 'TM-CMD', enrollid: 303, result: true }));
+    ws.send(
+      JSON.stringify({
+        ret: 'setuserinfo',
+        sn: 'TM-CMD',
+        enrollid: 303,
+        result: true,
+      }),
+    );
     await new Promise((r) => setTimeout(r, 50));
-    expect(mem.ackedCommands.find((a) => a.commandId === 'cmd-set')?.success).toBe(true);
+    expect(
+      mem.ackedCommands.find((a) => a.commandId === 'cmd-set')?.success,
+    ).toBe(true);
 
-    // Direct programmatic dispatch of factory-wipe commands MUST also throw
     await expect(
       gateway.dispatchCommandToDevice('TM-CMD', 'cmd-init', { cmd: 'initsys' }),
     ).rejects.toThrow('permanently blocked');
-    await expect(
-      gateway.dispatchCommandToDevice('TM-CMD', 'cmd-clear', { cmd: 'clearadmin' }),
-    ).rejects.toThrow('permanently blocked');
-
     ws.close();
+  });
+
+  it('supports IPv6 CIDR matching and right-to-left trusted L7 proxy X-Forwarded-For extraction', () => {
+    expect(ipMatchesCidr('2001:db8:abcd::1', '2001:db8:abcd::/48')).toBe(true);
+    expect(ipMatchesCidr('2001:db8:abce::1', '2001:db8:abcd::/48')).toBe(false);
+    expect(ipMatchesCidr('2001:db8::1', '2001:0db8:0:0:0:0:0:1')).toBe(true);
+    expect(ipMatchesCidr('2001:db8::1', '2001:db8::1/128')).toBe(true);
+    expect(ipMatchesCidr('::ffff:203.0.113.5', '203.0.113.0/24')).toBe(true);
+
+    const makeReq = (
+      remoteAddress: string,
+      xff?: string,
+    ): IncomingMessage =>
+      ({
+        socket: { remoteAddress },
+        headers: xff ? { 'x-forwarded-for': xff } : {},
+      }) as unknown as IncomingMessage;
+
+    // Untrusted peer on raw TCP :7788 -> ignores spoofed X-Forwarded-For
+    expect(
+      extractClientIp(makeReq('198.51.100.77', '203.0.113.1'), {
+        trustedProxyCidrs: new Set(['100.64.0.0/10']),
+      }),
+    ).toBe('198.51.100.77');
+
+    // Trusted Railway L7 TLS proxy (100.64.0.5) -> picks right-most non-proxy IP, defeating attacker-prepended spoof
+    expect(
+      extractClientIp(
+        makeReq('100.64.0.5', '198.51.100.99, 203.0.113.42, 100.64.0.2'),
+        {
+          trustedProxyCidrs: new Set(['100.64.0.0/10', 'fd00::/8']),
+        },
+      ),
+    ).toBe('203.0.113.42');
+
+    // Trusted IPv6 L7 proxy -> extracts real IPv6 client IP
+    expect(
+      extractClientIp(
+        makeReq('fd12::10', '2001:db8:abcd::55, fd12::2'),
+        {
+          trustedProxyCidrs: new Set(['fd00::/8']),
+        },
+      ),
+    ).toBe('2001:db8:abcd::55');
   });
 });

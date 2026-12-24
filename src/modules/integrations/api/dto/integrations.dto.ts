@@ -1,53 +1,185 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsBoolean,
+  IsEnum,
+  IsInt,
+  IsNotEmpty,
+  IsObject,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Matches,
+  MaxLength,
+  Min,
+  ValidateNested,
+} from 'class-validator';
+import {
+  ProblemDetailsDto,
+  ProblemDetailsErrorDto,
+} from '../../../../common/dto/problem-details.dto';
+
+export { ProblemDetailsDto, ProblemDetailsErrorDto };
 
 // ---------------------------------------------------------------------------
-// RFC 9457 Problem Details (Error Response Schema)
+// Canonical Layer-2 Enums (Zero @prisma/client imports in Layer 2)
 // ---------------------------------------------------------------------------
 
-export class ProblemDetailsErrorDto {
-  @ApiPropertyOptional({ description: 'Field name associated with the error' })
-  field?: string;
-
-  @ApiPropertyOptional({ description: 'Machine-readable error code' })
-  code?: string;
-
-  @ApiProperty({ description: 'Human-readable validation or domain error message' })
-  message!: string;
+/**
+ * Legacy push-polling protocol is intentionally excluded from REST DTOs.
+ */
+export enum BiometricProtocolDtoEnum {
+  TIMMY_AIFACE_WS = 'TIMMY_AIFACE_WS',
+  TIMMY_AIFACE_HTTP = 'TIMMY_AIFACE_HTTP',
+  TCP_RAW = 'TCP_RAW',
 }
 
-export class ProblemDetailsDto {
-  @ApiProperty({
-    description: 'URI reference identifying the problem type',
-    example: 'https://docs.nexhr.io/problems/http-403',
-  })
-  type!: string;
+export enum DeviceSyncModeDtoEnum {
+  AUTO_SYNC = 'AUTO_SYNC',
+  MANUAL_ON_DEMAND = 'MANUAL_ON_DEMAND',
+  READ_ONLY_PULL = 'READ_ONLY_PULL',
+}
 
-  @ApiProperty({
-    description: 'Short, human-readable summary of the problem type',
-    example: 'FORBIDDEN',
-  })
-  title!: string;
+export enum DeviceStatusDtoEnum {
+  PENDING_APPROVAL = 'PENDING_APPROVAL',
+  ACTIVE = 'ACTIVE',
+  QUARANTINED = 'QUARANTINED',
+  DECOMMISSIONED = 'DECOMMISSIONED',
+}
 
-  @ApiProperty({ description: 'HTTP status code', example: 403 })
-  status!: number;
+export enum FieldMapProfileDtoEnum {
+  TIMMY_V1 = 'TIMMY_V1',
+  TIMMY_ALT = 'TIMMY_ALT',
+  TM20 = 'TM20',
+}
 
-  @ApiProperty({
-    description: 'Human-readable explanation specific to this occurrence',
-    example: 'Access denied (DENY_NO_PERMISSION) for integrations:devices:write.',
-  })
-  detail!: string;
+export enum SupportedBiometricModelDtoEnum {
+  TM_AI06F = 'TM-AI06F',
+  TM20 = 'TM20',
+}
 
-  @ApiProperty({
-    description: 'Request URI identifying the specific occurrence',
-    example: '/api/v1/integrations/devices',
-  })
-  instance!: string;
+// ---------------------------------------------------------------------------
+// Structured Nested Payload Schemas (Eliminates bare `type: Object` in OpenAPI)
+// ---------------------------------------------------------------------------
+
+export class DeviceCommandPayloadRefDto {
+  [key: string]: unknown;
 
   @ApiPropertyOptional({
-    description: 'Optional list of granular validation errors',
-    type: [ProblemDetailsErrorDto],
+    type: String,
+    description: 'Normalized Timmy command verb',
+    example: 'setuserinfo',
   })
-  errors?: ProblemDetailsErrorDto[];
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cmd?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Target device serial number',
+    example: 'TM-AI06F-0001',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  sn?: string;
+
+  @ApiPropertyOptional({
+    type: Number,
+    description: 'Device-local integer enroll ID',
+    example: 101,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  enrollId?: number;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Display name pushed to terminal',
+    example: 'Sokha Chan',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  name?: string;
+
+  @ApiPropertyOptional({
+    type: Number,
+    description: 'Timmy credential slot (e.g. 50 for face, 12 for delete all)',
+    example: 50,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  backupNum?: number;
+
+  @ApiPropertyOptional({
+    type: Number,
+    description: 'Terminal privilege level (0 = user)',
+    example: 0,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  admin?: number;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional credential reference or reason annotation',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  reason?: string;
+}
+
+export class TelegramOutboxPayloadDto {
+  [key: string]: unknown;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['TELEGRAM', 'SMS', 'EMAIL', 'WEBHOOK', 'WEB_PUSH'],
+    example: 'TELEGRAM',
+  })
+  channel?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Message body text',
+    example: 'NEXHR Telegram integration test message',
+  })
+  text?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Actor or system trigger identifier',
+    example: 'system',
+  })
+  triggeredBy?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'ISO-8601 timestamp when queued',
+    example: '2026-12-24T03:00:00.000Z',
+  })
+  queuedAt?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description: 'Target HTTPS webhook URL when channel is WEBHOOK',
+  })
+  webhookUrl?: string | null;
+
+  @ApiPropertyOptional({
+    type: Boolean,
+    description: 'True once one-time OTP secrets have been scrubbed after delivery',
+  })
+  otpRedacted?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -55,13 +187,21 @@ export class ProblemDetailsDto {
 // ---------------------------------------------------------------------------
 
 export class CreateBiometricDeviceDto {
-  @ApiProperty({ description: 'Branch UUID where the device is installed' })
+  @ApiProperty({
+    type: String,
+    description: 'Branch UUID where the device is installed',
+  })
+  @IsUUID()
   branchId!: string;
 
   @ApiProperty({
+    type: String,
     description: 'Unique hardware serial number',
     example: 'TM-AI06F-0001',
   })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
   serialNumber!: string;
 
   @ApiPropertyOptional({
@@ -69,135 +209,288 @@ export class CreateBiometricDeviceDto {
     type: String,
     description: 'Device hardware model',
     example: 'TM-AI06F',
-    enum: ['TM-AI06F', 'TM20'],
+    enum: SupportedBiometricModelDtoEnum,
     default: 'TM-AI06F',
   })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
   modelName?: string | null;
 
   @ApiPropertyOptional({
+    type: String,
+    enum: BiometricProtocolDtoEnum,
     description: 'Biometric transport protocol',
-    example: 'TIMMY_AIFACE_WS',
-    default: 'TIMMY_AIFACE_WS',
+    example: BiometricProtocolDtoEnum.TIMMY_AIFACE_WS,
+    default: BiometricProtocolDtoEnum.TIMMY_AIFACE_WS,
   })
+  @IsOptional()
+  @IsEnum(BiometricProtocolDtoEnum)
   protocol?: string;
 
   @ApiPropertyOptional({
+    type: String,
     description: 'Device sync mode',
-    example: 'MANUAL_ON_DEMAND',
-    enum: ['AUTO_SYNC', 'MANUAL_ON_DEMAND', 'READ_ONLY_PULL'],
-    default: 'MANUAL_ON_DEMAND',
+    example: DeviceSyncModeDtoEnum.MANUAL_ON_DEMAND,
+    enum: DeviceSyncModeDtoEnum,
+    default: DeviceSyncModeDtoEnum.MANUAL_ON_DEMAND,
   })
+  @IsOptional()
+  @IsEnum(DeviceSyncModeDtoEnum)
   syncMode?: string;
 
   @ApiPropertyOptional({
-    description: 'Timmy JSON field map profile',
-    example: 'TIMMY_V1',
-    enum: ['TIMMY_V1', 'TIMMY_ALT'],
-    default: 'TIMMY_V1',
+    type: String,
+    description: 'Timmy JSON field map profile (includes TM20)',
+    example: FieldMapProfileDtoEnum.TIMMY_V1,
+    enum: FieldMapProfileDtoEnum,
+    default: FieldMapProfileDtoEnum.TIMMY_V1,
   })
+  @IsOptional()
+  @IsEnum(FieldMapProfileDtoEnum)
   fieldMapProfile?: string;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    type: String,
+    description: 'Pinned hardware fingerprint for WebSocket handshake authentication',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  hwFingerprint?: string | null;
+
+  @ApiPropertyOptional({
+    type: [String],
+    description: 'Optional per-device IPv4/IPv6 IP or CIDR allowlist',
+    example: ['203.0.113.10/32'],
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(64)
+  @IsString({ each: true })
+  allowedCidrs?: string[];
 
   @ApiPropertyOptional({
     nullable: true,
     type: String,
     description: 'Firmware version',
   })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
   firmwareVersion?: string | null;
 
-  @ApiPropertyOptional({ default: true })
+  @ApiPropertyOptional({ type: Boolean, default: true })
+  @IsOptional()
+  @IsBoolean()
   isActive?: boolean;
 }
 
 export class UpdateBiometricDeviceDto {
-  @ApiPropertyOptional({ description: 'Branch UUID' })
+  @ApiPropertyOptional({ type: String, description: 'Branch UUID' })
+  @IsOptional()
+  @IsUUID()
   branchId?: string;
 
   @ApiPropertyOptional({
     nullable: true,
     type: String,
     description: 'Device hardware model',
+    enum: SupportedBiometricModelDtoEnum,
   })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
   modelName?: string | null;
 
-  @ApiPropertyOptional({ description: 'Biometric transport protocol' })
+  @ApiPropertyOptional({
+    type: String,
+    enum: BiometricProtocolDtoEnum,
+    description: 'Biometric transport protocol',
+  })
+  @IsOptional()
+  @IsEnum(BiometricProtocolDtoEnum)
   protocol?: string;
 
   @ApiPropertyOptional({
+    type: String,
     description: 'Device lifecycle status',
-    enum: ['PENDING_APPROVAL', 'ACTIVE', 'QUARANTINED', 'DECOMMISSIONED'],
+    enum: DeviceStatusDtoEnum,
   })
+  @IsOptional()
+  @IsEnum(DeviceStatusDtoEnum)
   deviceStatus?: string;
 
   @ApiPropertyOptional({
+    type: String,
     description: 'Device sync mode',
-    enum: ['AUTO_SYNC', 'MANUAL_ON_DEMAND', 'READ_ONLY_PULL'],
+    enum: DeviceSyncModeDtoEnum,
   })
+  @IsOptional()
+  @IsEnum(DeviceSyncModeDtoEnum)
   syncMode?: string;
 
   @ApiPropertyOptional({
-    description: 'Timmy JSON field map profile',
-    enum: ['TIMMY_V1', 'TIMMY_ALT'],
+    type: String,
+    description: 'Timmy JSON field map profile (includes TM20)',
+    enum: FieldMapProfileDtoEnum,
   })
+  @IsOptional()
+  @IsEnum(FieldMapProfileDtoEnum)
   fieldMapProfile?: string;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    type: String,
+    description: 'Pinned hardware fingerprint for WebSocket handshake authentication',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  hwFingerprint?: string | null;
+
+  @ApiPropertyOptional({
+    type: [String],
+    description: 'Optional per-device IPv4/IPv6 IP or CIDR allowlist',
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(64)
+  @IsString({ each: true })
+  allowedCidrs?: string[];
 
   @ApiPropertyOptional({
     nullable: true,
     type: String,
     description: 'Firmware version',
   })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
   firmwareVersion?: string | null;
 
-  @ApiPropertyOptional({ description: 'Active flag' })
+  @ApiPropertyOptional({ type: Boolean, description: 'Active flag' })
+  @IsOptional()
+  @IsBoolean()
   isActive?: boolean;
+}
+
+export class ApproveBiometricDeviceDto {
+  @ApiPropertyOptional({
+    nullable: true,
+    type: String,
+    description: 'Optional hardware fingerprint to pin while approving device',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  hwFingerprint?: string | null;
+
+  @ApiPropertyOptional({
+    type: [String],
+    description: 'Optional per-device IPv4/IPv6 CIDR allowlist to bind upon approval',
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(64)
+  @IsString({ each: true })
+  allowedCidrs?: string[];
+}
+
+export class QuarantineBiometricDeviceDto {
+  @ApiPropertyOptional({
+    nullable: true,
+    type: String,
+    description: 'Optional security reason for quarantining the device',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  reason?: string | null;
 }
 
 export class QueueDeviceSyncCommandDto {
   @ApiProperty({
+    type: String,
     description: 'Whitelisted Timmy AiFace command name',
     example: 'getnewlog',
   })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
   command!: string;
 
   @ApiPropertyOptional({
     nullable: true,
     description: 'Optional command reference payload',
-    type: Object,
+    type: DeviceCommandPayloadRefDto,
   })
-  payloadRefJson?: Record<string, unknown> | null;
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => DeviceCommandPayloadRefDto)
+  payloadRefJson?: DeviceCommandPayloadRefDto | null;
 
-  @ApiPropertyOptional({ description: 'Optional idempotency dedupe key' })
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional idempotency dedupe key',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
   dedupeKey?: string;
 }
 
 export class CreateDeviceEnrollmentDto {
   @ApiProperty({
+    type: String,
     description: 'Employee UUID to enroll on the biometric device',
     example: '33333333-3333-4333-8333-333333333333',
   })
+  @IsUUID()
   employeeId!: string;
 
   @ApiProperty({
+    type: Number,
     description: 'Device-local positive integer enroll ID',
     example: 101,
   })
+  @IsInt()
+  @Min(1)
   enrollId!: number;
 
   @ApiPropertyOptional({
+    type: String,
     description: 'Enrollment source tag',
     example: 'MANUAL',
     default: 'MANUAL',
   })
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
   syncSource?: string;
 }
 
 export class UpsertTelegramGroupConfigDto {
-  @ApiProperty({
+  @ApiPropertyOptional({
+    nullable: true,
+    type: String,
     description:
-      'Telegram bot token (plaintext input is AES-256-GCM encrypted at rest via FieldEncryptionService)',
+      'Telegram bot token (AES-256-GCM encrypted at rest; omit or leave blank on update to retain existing token)',
   })
-  botToken!: string;
+  @IsOptional()
+  @IsString()
+  @MaxLength(256)
+  botToken?: string | null;
 
-  @ApiProperty({ description: 'Bot username without leading @' })
+  @ApiProperty({
+    type: String,
+    description: 'Bot username without leading @',
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
   botUsername!: string;
 
   @ApiPropertyOptional({
@@ -205,9 +498,14 @@ export class UpsertTelegramGroupConfigDto {
     type: String,
     description: 'HR group chat ID',
   })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
   hrGroupChatId?: string | null;
 
-  @ApiPropertyOptional({ default: true })
+  @ApiPropertyOptional({ type: Boolean, default: true })
+  @IsOptional()
+  @IsBoolean()
   isEnabled?: boolean;
 }
 
@@ -217,49 +515,76 @@ export class SendTelegramTestMessageDto {
     type: String,
     description: 'Optional target chat ID (defaults to tenant hrGroupChatId)',
   })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
   chatId?: string | null;
 
   @ApiPropertyOptional({
+    type: String,
     description: 'Optional test message body',
     example: 'NEXHR Telegram connectivity check',
   })
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
   message?: string;
 }
 
 export class UpsertNbcFxRateDto {
   @ApiProperty({
+    type: String,
     description: 'Effective date in YYYY-MM-DD format',
     example: '2026-12-23',
+  })
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, {
+    message: 'effectiveDate must match YYYY-MM-DD format',
   })
   effectiveDate!: string;
 
   @ApiProperty({
-    description: 'Positive NBC official USD to KHR exchange rate',
+    type: String,
+    description: 'NBC official USD to KHR exchange rate within [3000, 6000]',
     example: '4085',
   })
+  @IsString()
+  @IsNotEmpty()
   usdToKhr!: string;
 
   @ApiPropertyOptional({
+    type: String,
     description: 'Rate source label',
     example: 'NBC_DAILY_FX',
     default: 'MANUAL_PUBLISH',
   })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
   source?: string;
 }
 
 export class CheckBiometricCommandDto {
   @ApiProperty({
+    type: String,
     description: 'Timmy AiFace WebSocket command name to validate',
     example: 'setuserinfo',
   })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
   command!: string;
 }
 
 export class ValidateWebhookTargetDto {
   @ApiProperty({
+    type: String,
     description: 'Outbound webhook URL to check against egress SSRF policy',
     example: 'https://hooks.example.com/nexhr',
   })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(2048)
   url!: string;
 }
 
@@ -268,21 +593,21 @@ export class ValidateWebhookTargetDto {
 // ---------------------------------------------------------------------------
 
 export class BiometricTransportEndpointDto {
-  @ApiProperty({ enum: ['WSS_443', 'WS_TCP_PROXY'] })
+  @ApiProperty({ type: String, enum: ['WSS_443', 'WS_TCP_PROXY'] })
   scheme!: string;
 
-  @ApiProperty({ enum: ['wss', 'ws'] })
+  @ApiProperty({ type: String, enum: ['wss', 'ws'] })
   protocol!: string;
 
-  @ApiProperty({ example: 443 })
+  @ApiProperty({ type: Number, example: 443 })
   port!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   description!: string;
 }
 
 export class IntegrationsModuleStatusResponseDto {
-  @ApiProperty({ example: 'integrations' })
+  @ApiProperty({ type: String, example: 'integrations' })
   module!: string;
 
   @ApiProperty({ type: [String], example: ['TM-AI06F', 'TM20'] })
@@ -297,40 +622,43 @@ export class IntegrationsModuleStatusResponseDto {
   @ApiProperty({ type: [String] })
   blockedInternalHosts!: string[];
 
-  @ApiProperty({ example: 10000 })
+  @ApiProperty({ type: Number, example: 10000 })
   circuitBreakerWindowMs!: number;
 }
 
 export class BiometricDeviceResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   deviceId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   tenantId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   branchId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   serialNumber!: string;
 
   @ApiProperty({ nullable: true, type: String })
   modelName!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, enum: BiometricProtocolDtoEnum })
   protocol!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, enum: DeviceStatusDtoEnum })
   deviceStatus!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, enum: DeviceSyncModeDtoEnum })
   syncMode!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, enum: FieldMapProfileDtoEnum })
   fieldMapProfile!: string;
 
   @ApiProperty({ nullable: true, type: String })
   hwFingerprint!: string | null;
+
+  @ApiProperty({ type: [String] })
+  allowedCidrs!: string[];
 
   @ApiProperty({ nullable: true, type: String })
   firmwareVersion!: string | null;
@@ -338,48 +666,51 @@ export class BiometricDeviceResponseDto {
   @ApiProperty({ nullable: true, type: String })
   lastSeenIp!: string | null;
 
-  @ApiProperty()
+  @ApiPropertyOptional({ nullable: true, type: Date })
+  lastHeartbeatAt?: Date | null;
+
+  @ApiProperty({ type: Boolean })
   isActive!: boolean;
 }
 
 export class TimmyFieldMapProfileDto {
-  @ApiProperty({ enum: ['TIMMY_V1', 'TIMMY_ALT'] })
+  @ApiProperty({ type: String, enum: FieldMapProfileDtoEnum })
   profile!: string;
 
   @ApiProperty({ type: [String], example: ['TM-AI06F', 'TM20'] })
   supportedModels!: string[];
 
-  @ApiProperty({ example: 'WEBSOCKET_JSON' })
+  @ApiProperty({ type: String, example: 'WEBSOCKET_JSON' })
   transport!: string;
 
   @ApiProperty({ type: [BiometricTransportEndpointDto] })
   transports!: BiometricTransportEndpointDto[];
 
-  @ApiProperty({ example: 443 })
+  @ApiProperty({ type: Number, example: 443 })
   defaultPort!: number;
 
-  @ApiProperty({ example: 7788 })
+  @ApiProperty({ type: Number, example: 7788 })
   tcpProxyPort!: number;
 
-  @ApiProperty({ enum: ['enrollid', 'enroll_id'] })
+  @ApiProperty({ type: String, enum: ['enrollid', 'enroll_id'] })
   enrollIdField!: string;
 
-  @ApiProperty({ enum: ['record', 'records'] })
+  @ApiProperty({ type: String, enum: ['record', 'records'] })
   recordField!: string;
 
-  @ApiProperty({ enum: ['time', 'timestamp'] })
+  @ApiProperty({ type: String, enum: ['time', 'timestamp'] })
   timestampField!: string;
 
-  @ApiProperty({ enum: ['mode', 'verify_mode'] })
+  @ApiProperty({ type: String, enum: ['mode', 'verify_mode'] })
   modeField!: string;
 
-  @ApiProperty({ example: 50 })
+  @ApiProperty({ type: Number, example: 50 })
   backupNumFace!: number;
 
-  @ApiProperty({ example: 12 })
+  @ApiProperty({ type: Number, example: 12 })
   backupNumDeleteAll!: number;
 
-  @ApiProperty({ example: 'sn' })
+  @ApiProperty({ type: String, example: 'sn' })
   serialField!: string;
 }
 
@@ -389,10 +720,10 @@ export class BiometricDeviceWithProfileResponseDto extends BiometricDeviceRespon
 }
 
 export class CommandSafetyCheckResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   command!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   allowed!: boolean;
 
   @ApiPropertyOptional({ type: String })
@@ -400,28 +731,28 @@ export class CommandSafetyCheckResponseDto {
 }
 
 export class DeviceCommandResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   commandId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   tenantId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   deviceId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   cmd!: string;
 
-  @ApiProperty({ nullable: true, type: Object })
-  payloadRefJson!: Record<string, unknown> | null;
+  @ApiProperty({ nullable: true, type: DeviceCommandPayloadRefDto })
+  payloadRefJson!: DeviceCommandPayloadRefDto | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   dedupeKey!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   status!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   attempts!: number;
 
   @ApiProperty({ nullable: true, type: String })
@@ -432,25 +763,25 @@ export class DeviceCommandResponseDto {
 }
 
 export class EmployeeDeviceEnrollmentResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   enrollmentId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   tenantId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   employeeId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   deviceId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   enrollId!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   syncState!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   syncSource!: string;
 
   @ApiProperty({ nullable: true, type: String })
@@ -462,7 +793,7 @@ export class EmployeeDeviceEnrollmentResponseDto {
   @ApiProperty({ nullable: true, type: Date })
   graceDeleteAt!: Date | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   version!: number;
 
   @ApiProperty({ type: Date })
@@ -473,19 +804,19 @@ export class EmployeeDeviceEnrollmentResponseDto {
 }
 
 export class BiometricRawLogResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   rawLogId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   tenantId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   deviceId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   deviceSn!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   enrollId!: number;
 
   @ApiProperty({ type: Date })
@@ -497,10 +828,10 @@ export class BiometricRawLogResponseDto {
   @ApiProperty({ nullable: true, type: Number })
   inoutFlag!: number | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   clockSuspect!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   mapStatus!: string;
 
   @ApiProperty({ type: Date })
@@ -508,51 +839,51 @@ export class BiometricRawLogResponseDto {
 }
 
 export class TelegramGroupConfigResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   configId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   tenantId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   botUsername!: string;
 
   @ApiProperty({ nullable: true, type: String })
   hrGroupChatId!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   isEnabled!: boolean;
 
   @ApiProperty({ type: Date })
   updatedAt!: Date;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   botTokenMasked!: string;
 }
 
 export class TelegramOutboxResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   outboxId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   tenantId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   chatId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   messageType!: string;
 
-  @ApiProperty({ type: Object })
-  payloadJson!: Record<string, unknown>;
+  @ApiProperty({ type: TelegramOutboxPayloadDto })
+  payloadJson!: TelegramOutboxPayloadDto;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   dedupeKey!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   status!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   retryCount!: number;
 
   @ApiProperty({ nullable: true, type: String })
@@ -566,22 +897,28 @@ export class TelegramOutboxResponseDto {
 }
 
 export class TelegramTestDispatchResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   attemptId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   tenantId!: string;
 
-  @ApiProperty({ enum: ['TELEGRAM', 'SMS', 'EMAIL', 'WEBHOOK', 'WEB_PUSH'] })
+  @ApiProperty({
+    type: String,
+    enum: ['TELEGRAM', 'SMS', 'EMAIL', 'WEBHOOK', 'WEB_PUSH'],
+  })
   channel!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   recipient!: string;
 
-  @ApiProperty({ enum: ['PENDING', 'SENDING', 'SENT', 'FAILED', 'DEAD_LETTER'] })
+  @ApiProperty({
+    type: String,
+    enum: ['PENDING', 'SENDING', 'SENT', 'FAILED', 'DEAD_LETTER'],
+  })
   status!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   retryCount!: number;
 
   @ApiProperty({ nullable: true, type: String })
@@ -591,19 +928,20 @@ export class TelegramTestDispatchResponseDto {
   updatedAt!: Date;
 
   @ApiProperty({
+    type: Boolean,
     description: 'True when enqueued to BullMQ notifications-dispatch worker',
   })
   dispatched!: boolean;
 }
 
 export class NbcFxRateResponseDto {
-  @ApiProperty({ example: '2026-12-23' })
+  @ApiProperty({ type: String, example: '2026-12-23' })
   effectiveDate!: string;
 
-  @ApiProperty({ example: '4085' })
+  @ApiProperty({ type: String, example: '4085' })
   usdToKhr!: string;
 
-  @ApiProperty({ example: 'NBC_DAILY_FX' })
+  @ApiProperty({ type: String, example: 'NBC_DAILY_FX' })
   source!: string;
 }
 
@@ -613,7 +951,7 @@ export class NbcFxRateRecordResponseDto extends NbcFxRateResponseDto {
 }
 
 export class EgressValidationResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   allowed!: boolean;
 
   @ApiPropertyOptional({ type: String })

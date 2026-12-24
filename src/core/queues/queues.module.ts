@@ -1,25 +1,35 @@
-import { Global, Module, OnModuleDestroy, Logger } from '@nestjs/common';
+import { Global, Logger, Module, OnModuleDestroy } from '@nestjs/common';
 import { Queue } from 'bullmq';
 import {
   ATTENDANCE_INGEST_QUEUE,
   CORE_QUEUE_NAMES,
   CV_EVAL_QUEUE,
-  DEFAULT_BULLMQ_JOB_OPTIONS,
+  LEGACY_CV_EVAL_LOCAL_SYMBOL,
+  LEGACY_NOTIFICATIONS_DISPATCH_SYMBOL,
   MAINTENANCE_WORM_QUEUE,
   NOTIFICATIONS_QUEUE,
+  PAYROLL_PDF_GENERATE_QUEUE,
   PAYSLIP_QUEUE_DISPATCHER,
   REPORT_EXPORTS_QUEUE,
+  getQueueDefaultJobOptions,
   parseCoreRedisConnection,
+  type CoreQueueName,
   type PayslipQueueDispatcherPort,
 } from './queues.tokens';
 
 function createManagedQueue(
-  name: string,
+  name: CoreQueueName,
   registry: Queue[],
 ): Queue {
+  const defaultOpts = getQueueDefaultJobOptions(name);
   const queue = new Queue(name, {
     connection: parseCoreRedisConnection(),
-    defaultJobOptions: { ...DEFAULT_BULLMQ_JOB_OPTIONS },
+    defaultJobOptions: {
+      ...defaultOpts,
+      ...(defaultOpts.backoff && typeof defaultOpts.backoff === 'object'
+        ? { backoff: { ...defaultOpts.backoff } }
+        : {}),
+    },
   });
   queue.on('error', () => {
     // Prevent unhandled EventEmitter errors when Redis is offline in dev/test
@@ -36,11 +46,14 @@ export async function scheduleMaintenanceWormRepeatable(
   tenantId: string,
   pattern = process.env.MAINTENANCE_WORM_CRON?.trim() || '0 * * * *',
 ): Promise<void> {
+  const defaultOpts = getQueueDefaultJobOptions(
+    CORE_QUEUE_NAMES.MAINTENANCE_WORM,
+  );
   await queue.add(
     'maintenance-worm-check',
     { tenantId },
     {
-      ...DEFAULT_BULLMQ_JOB_OPTIONS,
+      ...defaultOpts,
       repeat: { pattern },
       jobId: `maintenance-worm:${tenantId}`,
     },
@@ -51,7 +64,7 @@ const managedQueues: Queue[] = [];
 
 /**
  * Global BullMQ producer module exporting all 6 hardened queues with
- * `removeOnComplete: 500, removeOnFail: 1000` default job retention.
+ * Master Spec §2.4 retry/backoff policies and bounded job retention.
  */
 @Global()
 @Module({
@@ -60,6 +73,11 @@ const managedQueues: Queue[] = [];
       provide: ATTENDANCE_INGEST_QUEUE,
       useFactory: () =>
         createManagedQueue(CORE_QUEUE_NAMES.ATTENDANCE_INGEST, managedQueues),
+    },
+    {
+      provide: PAYROLL_PDF_GENERATE_QUEUE,
+      useFactory: () =>
+        createManagedQueue(CORE_QUEUE_NAMES.PAYROLL_PDF_GENERATE, managedQueues),
     },
     {
       provide: CV_EVAL_QUEUE,
@@ -74,7 +92,10 @@ const managedQueues: Queue[] = [];
     {
       provide: NOTIFICATIONS_QUEUE,
       useFactory: () =>
-        createManagedQueue(CORE_QUEUE_NAMES.NOTIFICATIONS_DISPATCH, managedQueues),
+        createManagedQueue(
+          CORE_QUEUE_NAMES.NOTIFICATIONS_DISPATCH,
+          managedQueues,
+        ),
     },
     {
       provide: MAINTENANCE_WORM_QUEUE,
@@ -82,11 +103,19 @@ const managedQueues: Queue[] = [];
         createManagedQueue(CORE_QUEUE_NAMES.MAINTENANCE_WORM, managedQueues),
     },
     {
+      provide: LEGACY_NOTIFICATIONS_DISPATCH_SYMBOL,
+      useExisting: NOTIFICATIONS_QUEUE,
+    },
+    {
+      provide: LEGACY_CV_EVAL_LOCAL_SYMBOL,
+      useExisting: CV_EVAL_QUEUE,
+    },
+    {
       provide: PAYSLIP_QUEUE_DISPATCHER,
-      useFactory: (): PayslipQueueDispatcherPort => {
-        const queue = createManagedQueue(
+      inject: [PAYROLL_PDF_GENERATE_QUEUE],
+      useFactory: (queue: Queue): PayslipQueueDispatcherPort => {
+        const payslipOpts = getQueueDefaultJobOptions(
           CORE_QUEUE_NAMES.PAYROLL_PDF_GENERATE,
-          managedQueues,
         );
         return {
           async addBulk(jobs) {
@@ -96,7 +125,7 @@ const managedQueues: Queue[] = [];
                 name: 'render-payslip',
                 data,
                 opts: {
-                  ...DEFAULT_BULLMQ_JOB_OPTIONS,
+                  ...payslipOpts,
                   jobId: `payslip:${data.tenantId}:${data.cycleId}:${data.payslipSeq}`,
                 },
               })),
@@ -108,10 +137,13 @@ const managedQueues: Queue[] = [];
   ],
   exports: [
     ATTENDANCE_INGEST_QUEUE,
+    PAYROLL_PDF_GENERATE_QUEUE,
     CV_EVAL_QUEUE,
     REPORT_EXPORTS_QUEUE,
     NOTIFICATIONS_QUEUE,
     MAINTENANCE_WORM_QUEUE,
+    LEGACY_NOTIFICATIONS_DISPATCH_SYMBOL,
+    LEGACY_CV_EVAL_LOCAL_SYMBOL,
     PAYSLIP_QUEUE_DISPATCHER,
   ],
 })

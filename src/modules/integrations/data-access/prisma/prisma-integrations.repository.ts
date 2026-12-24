@@ -1,4 +1,13 @@
 import { Injectable } from '@nestjs/common';
+import {
+  BiometricProtocol,
+  DeviceCommandType,
+  DeviceStatus,
+  DeviceSyncMode,
+  EnrollmentSyncState,
+  OutboxStatus,
+  Prisma,
+} from '@prisma/client';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import type {
   ActiveEmployeeDeviceEnrollmentRecord,
@@ -12,28 +21,12 @@ import type {
   EmployeeDeviceEnrollmentRecord,
   IIntegrationsRepository,
   LogDeliveryAttemptInput,
+  PersistTelegramGroupConfigInput,
   QueueDeviceCommandInput,
   TelegramGroupConfigWithSecretRecord,
   TelegramOutboxRecord,
   UpdateBiometricDeviceInput,
-  UpsertTelegramGroupConfigInput,
 } from '../interfaces/integrations.repository.interface';
-
-interface PrismaBiometricDeviceRow {
-  deviceId: string;
-  tenantId: string;
-  branchId: string;
-  serialNumber: string;
-  modelName: string | null;
-  protocol: unknown;
-  deviceStatus: unknown;
-  syncMode: unknown;
-  fieldMapProfile: string;
-  hwFingerprint: string | null;
-  firmwareVersion: string | null;
-  lastSeenIp: string | null;
-  isActive: boolean;
-}
 
 interface ResolveDeviceTenantRow {
   device_id: string;
@@ -47,263 +40,27 @@ interface ResolveDeviceTenantRow {
   allowed_cidrs: string[] | null;
 }
 
-interface IntegrationsTxClient {
-  biometricDevice: {
-    findMany(args: {
-      where: { tenantId: string };
-      orderBy: { createdAt: 'desc' };
-    }): Promise<PrismaBiometricDeviceRow[]>;
-    findFirst(args: {
-      where: { tenantId: string; deviceId?: string; serialNumber?: string };
-    }): Promise<PrismaBiometricDeviceRow | null>;
-    create(args: {
-      data: {
-        tenantId: string;
-        branchId: string;
-        serialNumber: string;
-        modelName: string | null;
-        protocol: string;
-        syncMode: string;
-        fieldMapProfile: string;
-        firmwareVersion: string | null;
-        isActive: boolean;
-      };
-    }): Promise<PrismaBiometricDeviceRow>;
-    update(args: {
-      where: { deviceId: string };
-      data: Record<string, unknown>;
-    }): Promise<PrismaBiometricDeviceRow>;
-  };
-  deviceCommandQueue: {
-    upsert(args: {
-      where: { tenantId_dedupeKey: { tenantId: string; dedupeKey: string } };
-      create: {
-        tenantId: string;
-        deviceId: string;
-        cmd: string;
-        payloadRefJson: Record<string, unknown> | null;
-        dedupeKey: string;
-        seqRef: string | null;
-        syncJobId: string | null;
-        enrollmentId: string | null;
-        status: string;
-      };
-      update: Record<string, unknown>;
-    }): Promise<{
-      commandId: string;
-      tenantId: string;
-      deviceId: string;
-      cmd: unknown;
-      payloadRefJson: unknown;
-      dedupeKey: string;
-      status: string;
-      attempts: number;
-      lastError: string | null;
-      createdAt: Date;
-    }>;
-  };
-  biometricRawLog: {
-    findMany(args: {
-      where: { tenantId: string; deviceId: string };
-      orderBy: { receivedAt: 'desc' };
-      take: number;
-    }): Promise<
-      Array<{
-        rawLogId: string;
-        tenantId: string;
-        deviceId: string;
-        deviceSn: string;
-        enrollId: number;
-        deviceTime: Date;
-        verifyMode: number | null;
-        inoutFlag: number | null;
-        clockSuspect: boolean;
-        mapStatus: unknown;
-        receivedAt: Date;
-      }>
-    >;
-  };
-  employeeDeviceEnrollment: {
-    findMany(args: {
-      where: {
-        tenantId: string;
-        employeeId: string;
-        validTo: null;
-        device: { isActive: boolean };
-      };
-      include: {
-        device: {
-          select: {
-            serialNumber: true;
-          };
-        };
-      };
-    }): Promise<
-      Array<{
-        enrollmentId: string;
-        tenantId: string;
-        employeeId: string;
-        deviceId: string;
-        enrollId: number;
-        device: { serialNumber: string };
-      }>
-    >;
-    create(args: {
-      data: {
-        tenantId: string;
-        employeeId: string;
-        deviceId: string;
-        enrollId: number;
-        syncState: string;
-        syncSource: string;
-      };
-    }): Promise<{
-      enrollmentId: string;
-      tenantId: string;
-      employeeId: string;
-      deviceId: string;
-      enrollId: number;
-      syncState: unknown;
-      syncSource: string;
-      lastPushedHash: string | null;
-      syncedAt: Date | null;
-      graceDeleteAt: Date | null;
-      version: number;
-      validFrom: Date;
-      validTo: Date | null;
-    }>;
-  };
-  telegramBotConfig: {
-    findUnique(args: {
-      where: { tenantId: string };
-    }): Promise<{
-      configId: string;
-      tenantId: string;
-      botTokenEnc: string;
-      botUsername: string;
-      hrGroupChatId: string | null;
-      isEnabled: boolean;
-      updatedAt: Date;
-    } | null>;
-    upsert(args: {
-      where: { tenantId: string };
-      create: {
-        tenantId: string;
-        botTokenEnc: string;
-        botUsername: string;
-        hrGroupChatId: string | null;
-        isEnabled: boolean;
-      };
-      update: {
-        botTokenEnc: string;
-        botUsername: string;
-        hrGroupChatId: string | null;
-        isEnabled: boolean;
-      };
-    }): Promise<{
-      configId: string;
-      tenantId: string;
-      botTokenEnc: string;
-      botUsername: string;
-      hrGroupChatId: string | null;
-      isEnabled: boolean;
-      updatedAt: Date;
-    }>;
-  };
-  telegramOutbox: {
-    findMany(args: {
-      where: { tenantId: string };
-      orderBy: { createdAt: 'desc' };
-      take: number;
-    }): Promise<
-      Array<{
-        outboxId: string;
-        tenantId: string;
-        chatId: string;
-        messageType: string;
-        payloadJson: unknown;
-        dedupeKey: string;
-        status: unknown;
-        retryCount: number;
-        lastError: string | null;
-        createdAt: Date;
-        updatedAt: Date;
-      }>
-    >;
-    upsert(args: {
-      where: {
-        tenantId_dedupeKey: { tenantId: string; dedupeKey: string };
-      };
-      create: {
-        tenantId: string;
-        chatId: string;
-        messageType: string;
-        payloadJson: Record<string, unknown>;
-        dedupeKey: string;
-        status: string;
-        retryCount: number;
-        lastError: string | null;
-      };
-      update: {
-        status: string;
-        retryCount: number;
-        lastError: string | null;
-      };
-    }): Promise<{
-      outboxId: string;
-      tenantId: string;
-      chatId: string;
-      status: string;
-      retryCount: number;
-      lastError: string | null;
-      updatedAt: Date;
-    }>;
-  };
-  statutoryParameterTable: {
-    findFirst(args: {
-      where: {
-        tenantId: string;
-        paramKey: string;
-        status: string;
-        validFrom: { lte: Date };
-        OR: Array<{ validTo: null } | { validTo: { gte: Date } }>;
-      };
-      orderBy: { validFrom: 'desc' };
-    }): Promise<{
-      paramId: string;
-      valueJson: Record<string, unknown>;
-      validFrom: Date;
-      createdAt: Date;
-    } | null>;
-    update(args: {
-      where: { paramId: string };
-      data: { valueJson: Record<string, unknown> };
-    }): Promise<{
-      paramId: string;
-      valueJson: Record<string, unknown>;
-      validFrom: Date;
-      createdAt: Date;
-    }>;
-    create(args: {
-      data: {
-        tenantId: string;
-        paramKey: string;
-        valueJson: Record<string, unknown>;
-        validFrom: Date;
-        validTo: Date | null;
-        status: string;
-        version: number;
-      };
-    }): Promise<{
-      paramId: string;
-      valueJson: Record<string, unknown>;
-      validFrom: Date;
-      createdAt: Date;
-    }>;
-  };
+function asPrismaTx(rawTx: unknown): Prisma.TransactionClient {
+  return rawTx as Prisma.TransactionClient;
 }
 
-function mapDevice(row: PrismaBiometricDeviceRow): BiometricDeviceRecord {
+function mapDevice(row: {
+  deviceId: string;
+  tenantId: string;
+  branchId: string;
+  serialNumber: string;
+  modelName: string | null;
+  protocol: unknown;
+  deviceStatus: unknown;
+  syncMode: unknown;
+  fieldMapProfile: string;
+  hwFingerprint: string | null;
+  allowedCidrs?: string[] | null;
+  firmwareVersion: string | null;
+  lastSeenIp: string | null;
+  lastHeartbeatAt?: Date | null;
+  isActive: boolean;
+}): BiometricDeviceRecord {
   return {
     deviceId: row.deviceId,
     tenantId: row.tenantId,
@@ -315,8 +72,10 @@ function mapDevice(row: PrismaBiometricDeviceRow): BiometricDeviceRecord {
     syncMode: String(row.syncMode),
     fieldMapProfile: row.fieldMapProfile,
     hwFingerprint: row.hwFingerprint,
+    allowedCidrs: row.allowedCidrs ?? [],
     firmwareVersion: row.firmwareVersion,
     lastSeenIp: row.lastSeenIp,
+    lastHeartbeatAt: row.lastHeartbeatAt ?? null,
     isActive: row.isActive,
   };
 }
@@ -327,7 +86,7 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
 
   async listDevices(tenantId: string): Promise<BiometricDeviceRecord[]> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const rows = await tx.biometricDevice.findMany({
         where: { tenantId },
         orderBy: { createdAt: 'desc' },
@@ -341,7 +100,7 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     deviceId: string,
   ): Promise<BiometricDeviceRecord | null> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const device = await tx.biometricDevice.findFirst({
         where: { tenantId, deviceId },
       });
@@ -355,7 +114,7 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
   ): Promise<BiometricDeviceRecord | null> {
     if (tenantId) {
       return this.prisma.runInTenantTransaction(async (rawTx) => {
-        const tx = rawTx as IntegrationsTxClient;
+        const tx = asPrismaTx(rawTx);
         const device = await tx.biometricDevice.findFirst({
           where: { tenantId, serialNumber },
         });
@@ -384,8 +143,10 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
       syncMode: 'MANUAL_ON_DEMAND',
       fieldMapProfile: match.field_map_profile,
       hwFingerprint: match.hw_fingerprint,
+      allowedCidrs: match.allowed_cidrs ?? [],
       firmwareVersion: null,
       lastSeenIp: null,
+      lastHeartbeatAt: null,
       isActive: match.device_status === 'ACTIVE',
     };
   }
@@ -395,16 +156,18 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     input: CreateBiometricDeviceInput,
   ): Promise<BiometricDeviceRecord> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const created = await tx.biometricDevice.create({
         data: {
           tenantId,
           branchId: input.branchId,
           serialNumber: input.serialNumber,
           modelName: input.modelName ?? 'TM-AI06F',
-          protocol: input.protocol ?? 'TIMMY_AIFACE_WS',
-          syncMode: input.syncMode ?? 'MANUAL_ON_DEMAND',
+          protocol: (input.protocol ?? 'TIMMY_AIFACE_WS') as BiometricProtocol,
+          syncMode: (input.syncMode ?? 'MANUAL_ON_DEMAND') as DeviceSyncMode,
           fieldMapProfile: input.fieldMapProfile ?? 'TIMMY_V1',
+          hwFingerprint: input.hwFingerprint ?? null,
+          allowedCidrs: input.allowedCidrs ?? [],
           firmwareVersion: input.firmwareVersion ?? null,
           isActive: input.isActive ?? true,
         },
@@ -419,24 +182,39 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     input: UpdateBiometricDeviceInput,
   ): Promise<BiometricDeviceRecord | null> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const existing = await tx.biometricDevice.findFirst({
         where: { tenantId, deviceId },
       });
       if (!existing) {
         return null;
       }
-      const data: Record<string, unknown> = {};
-      if (input.branchId !== undefined) data.branchId = input.branchId;
+      const data: Prisma.BiometricDeviceUpdateInput = {};
+      if (input.branchId !== undefined) {
+        data.branch = { connect: { branchId: input.branchId } };
+      }
       if (input.modelName !== undefined) data.modelName = input.modelName;
-      if (input.protocol !== undefined) data.protocol = input.protocol;
-      if (input.deviceStatus !== undefined)
-        data.deviceStatus = input.deviceStatus;
-      if (input.syncMode !== undefined) data.syncMode = input.syncMode;
-      if (input.fieldMapProfile !== undefined)
+      if (input.protocol !== undefined) {
+        data.protocol = input.protocol as BiometricProtocol;
+      }
+      if (input.deviceStatus !== undefined) {
+        data.deviceStatus = input.deviceStatus as DeviceStatus;
+      }
+      if (input.syncMode !== undefined) {
+        data.syncMode = input.syncMode as DeviceSyncMode;
+      }
+      if (input.fieldMapProfile !== undefined) {
         data.fieldMapProfile = input.fieldMapProfile;
-      if (input.firmwareVersion !== undefined)
+      }
+      if (input.hwFingerprint !== undefined) {
+        data.hwFingerprint = input.hwFingerprint;
+      }
+      if (input.allowedCidrs !== undefined) {
+        data.allowedCidrs = input.allowedCidrs;
+      }
+      if (input.firmwareVersion !== undefined) {
         data.firmwareVersion = input.firmwareVersion;
+      }
       if (input.isActive !== undefined) data.isActive = input.isActive;
 
       const updated = await tx.biometricDevice.update({
@@ -452,7 +230,11 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     input: QueueDeviceCommandInput,
   ): Promise<DeviceCommandRecord> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
+      const payloadValue = input.payloadRefJson
+        ? (input.payloadRefJson as Prisma.InputJsonValue)
+        : Prisma.DbNull;
+
       const row = await tx.deviceCommandQueue.upsert({
         where: {
           tenantId_dedupeKey: { tenantId, dedupeKey: input.dedupeKey },
@@ -460,8 +242,8 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
         create: {
           tenantId,
           deviceId: input.deviceId,
-          cmd: input.cmd,
-          payloadRefJson: input.payloadRefJson ?? null,
+          cmd: input.cmd as DeviceCommandType,
+          payloadRefJson: payloadValue,
           dedupeKey: input.dedupeKey,
           seqRef: input.seqRef ?? null,
           syncJobId: input.syncJobId ?? null,
@@ -476,7 +258,11 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
         deviceId: row.deviceId,
         cmd: String(row.cmd),
         payloadRefJson:
-          (row.payloadRefJson as Record<string, unknown> | null) ?? null,
+          row.payloadRefJson &&
+          typeof row.payloadRefJson === 'object' &&
+          !Array.isArray(row.payloadRefJson)
+            ? (row.payloadRefJson as Record<string, unknown>)
+            : null,
         dedupeKey: row.dedupeKey,
         status: row.status,
         attempts: row.attempts,
@@ -493,7 +279,7 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
   ): Promise<BiometricRawLogRecord[]> {
     const safeLimit = Math.min(Math.max(limit, 1), 200);
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const rows = await tx.biometricRawLog.findMany({
         where: { tenantId, deviceId },
         orderBy: { receivedAt: 'desc' },
@@ -520,7 +306,7 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     employeeId: string,
   ): Promise<ActiveEmployeeDeviceEnrollmentRecord[]> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const rows = await tx.employeeDeviceEnrollment.findMany({
         where: {
           tenantId,
@@ -550,14 +336,14 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     input: CreateEmployeeDeviceEnrollmentInput,
   ): Promise<EmployeeDeviceEnrollmentRecord> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const created = await tx.employeeDeviceEnrollment.create({
         data: {
           tenantId,
           employeeId: input.employeeId,
           deviceId: input.deviceId,
           enrollId: input.enrollId,
-          syncState: 'PENDING_PUSH',
+          syncState: EnrollmentSyncState.PENDING_PUSH,
           syncSource: input.syncSource ?? 'MANUAL',
         },
       });
@@ -583,7 +369,7 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     tenantId: string,
   ): Promise<TelegramGroupConfigWithSecretRecord | null> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const row = await tx.telegramBotConfig.findUnique({
         where: { tenantId },
       });
@@ -603,10 +389,10 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
   }
 
   async upsertTelegramGroupConfig(
-    input: UpsertTelegramGroupConfigInput,
+    input: PersistTelegramGroupConfigInput,
   ): Promise<TelegramGroupConfigWithSecretRecord> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const isEnabled = input.isEnabled ?? true;
       const saved = await tx.telegramBotConfig.upsert({
         where: { tenantId: input.tenantId },
@@ -642,7 +428,7 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
   ): Promise<TelegramOutboxRecord[]> {
     const safeLimit = Math.min(Math.max(limit, 1), 200);
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const rows = await tx.telegramOutbox.findMany({
         where: { tenantId },
         orderBy: { createdAt: 'desc' },
@@ -653,7 +439,12 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
         tenantId: row.tenantId,
         chatId: row.chatId,
         messageType: row.messageType,
-        payloadJson: (row.payloadJson as Record<string, unknown>) ?? {},
+        payloadJson:
+          row.payloadJson &&
+          typeof row.payloadJson === 'object' &&
+          !Array.isArray(row.payloadJson)
+            ? (row.payloadJson as Record<string, unknown>)
+            : {},
         dedupeKey: row.dedupeKey,
         status: String(row.status),
         retryCount: row.retryCount,
@@ -668,9 +459,10 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     input: LogDeliveryAttemptInput,
   ): Promise<DeliveryAttemptRecord> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const retryCount = input.retryCount ?? 0;
       const lastError = input.lastError ?? null;
+      const statusEnum = input.status as OutboxStatus;
       const record = await tx.telegramOutbox.upsert({
         where: {
           tenantId_dedupeKey: {
@@ -685,14 +477,14 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
           payloadJson: {
             channel: input.channel,
             ...input.payload,
-          },
+          } as Prisma.InputJsonValue,
           dedupeKey: input.dedupeKey,
-          status: input.status,
+          status: statusEnum,
           retryCount,
           lastError,
         },
         update: {
-          status: input.status,
+          status: statusEnum,
           retryCount,
           lastError,
         },
@@ -715,7 +507,7 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     effectiveDate: string,
   ): Promise<CachedNbcRateRecord | null> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const targetDate = new Date(`${effectiveDate}T00:00:00.000Z`);
       const row = await tx.statutoryParameterTable.findFirst({
         where: {
@@ -723,14 +515,19 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
           paramKey: 'NBC_USD_KHR_RATE',
           status: 'PUBLISHED',
           validFrom: { lte: targetDate },
-          OR: [{ validTo: null }, { validTo: { gte: targetDate } }],
+          OR: [{ validTo: null }, { validTo: { gt: targetDate } }],
         },
-        orderBy: { validFrom: 'desc' },
+        orderBy: [{ validFrom: 'desc' }, { version: 'desc' }],
       });
       if (!row) {
         return null;
       }
-      const value = row.valueJson ?? {};
+      const value =
+        row.valueJson &&
+        typeof row.valueJson === 'object' &&
+        !Array.isArray(row.valueJson)
+          ? (row.valueJson as Record<string, unknown>)
+          : {};
       const usdToKhr =
         typeof value.usdToKhr === 'string' || typeof value.usdToKhr === 'number'
           ? String(value.usdToKhr)
@@ -749,6 +546,10 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     }, tenantId);
   }
 
+  /**
+   * Appends a new effective-dated NBC FX row and closes any prior open-ended/overlapping
+   * `validTo` (or marks same-day revisions `SUPERSEDED`) WITHOUT mutating historical `valueJson` in place.
+   */
   async upsertNbcRate(
     tenantId: string,
     effectiveDate: string,
@@ -756,43 +557,85 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     source: string,
   ): Promise<CachedNbcRateRecord> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as IntegrationsTxClient;
+      const tx = asPrismaTx(rawTx);
       const startOfDay = new Date(`${effectiveDate}T00:00:00.000Z`);
-      const endOfDay = new Date(`${effectiveDate}T23:59:59.999Z`);
-      const existing = await tx.statutoryParameterTable.findFirst({
-        where: {
-          tenantId,
-          paramKey: 'NBC_USD_KHR_RATE',
-          status: 'PUBLISHED',
-          validFrom: { lte: startOfDay },
-          OR: [{ validTo: null }, { validTo: { gte: startOfDay } }],
-        },
-        orderBy: { validFrom: 'desc' },
-      });
 
-      const payload = { usdToKhr, source, effectiveDate };
-      const saved = existing
-        ? await tx.statutoryParameterTable.update({
-            where: { paramId: existing.paramId },
-            data: { valueJson: payload },
-          })
-        : await tx.statutoryParameterTable.create({
+      const [coveringRow, nextFutureRow] = await Promise.all([
+        tx.statutoryParameterTable.findFirst({
+          where: {
+            tenantId,
+            paramKey: 'NBC_USD_KHR_RATE',
+            status: 'PUBLISHED',
+            validFrom: { lte: startOfDay },
+            OR: [{ validTo: null }, { validTo: { gt: startOfDay } }],
+          },
+          orderBy: [{ validFrom: 'desc' }, { version: 'desc' }],
+        }),
+        tx.statutoryParameterTable.findFirst({
+          where: {
+            tenantId,
+            paramKey: 'NBC_USD_KHR_RATE',
+            status: 'PUBLISHED',
+            validFrom: { gt: startOfDay },
+          },
+          orderBy: { validFrom: 'asc' },
+        }),
+      ]);
+
+      let nextVersion = 1;
+      let supersedesId: string | null = null;
+      const nextValidTo: Date | null = nextFutureRow
+        ? nextFutureRow.validFrom
+        : null;
+
+      if (coveringRow) {
+        nextVersion = coveringRow.version + 1;
+        supersedesId = coveringRow.paramId;
+
+        if (coveringRow.validFrom.getTime() === startOfDay.getTime()) {
+          // Same effectiveDate re-published: retire prior row as SUPERSEDED without mutating valueJson
+          await tx.statutoryParameterTable.update({
+            where: { paramId: coveringRow.paramId },
             data: {
-              tenantId,
-              paramKey: 'NBC_USD_KHR_RATE',
-              valueJson: payload,
-              validFrom: startOfDay,
-              validTo: endOfDay,
-              status: 'PUBLISHED',
-              version: 1,
+              status: 'SUPERSEDED',
+              validTo: startOfDay,
             },
           });
+        } else {
+          // Earlier open-ended (or overlapping) row: close its [validFrom, startOfDay) window, preserving historical valueJson
+          await tx.statutoryParameterTable.update({
+            where: { paramId: coveringRow.paramId },
+            data: {
+              validTo: startOfDay,
+            },
+          });
+        }
+      }
+
+      const payload: Prisma.InputJsonObject = {
+        usdToKhr,
+        source,
+        effectiveDate,
+      };
+
+      const created = await tx.statutoryParameterTable.create({
+        data: {
+          tenantId,
+          paramKey: 'NBC_USD_KHR_RATE',
+          valueJson: payload,
+          validFrom: startOfDay,
+          validTo: nextValidTo,
+          status: 'PUBLISHED',
+          version: nextVersion,
+          supersedesId,
+        },
+      });
 
       return {
         effectiveDate,
         usdToKhr,
         source,
-        fetchedAt: saved.createdAt,
+        fetchedAt: created.createdAt,
       };
     }, tenantId);
   }

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
@@ -58,9 +59,18 @@ export class BreakGlassJitService {
       );
     }
 
-    if (input.grantedScopes.length === 0) {
+    const normalizedScopes = input.grantedScopes
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (normalizedScopes.length === 0) {
       throw new BadRequestException(
         'Break-glass elevation requires at least one explicit scope.',
+      );
+    }
+
+    if (normalizedScopes.some((scope) => scope.includes('*'))) {
+      throw new BadRequestException(
+        'Break-glass elevation forbids wildcard (*) scopes; specify explicit permission targets (ADM-15).',
       );
     }
 
@@ -72,7 +82,7 @@ export class BreakGlassJitService {
       approverUserId: input.approverUserId ?? null,
       reason: input.reason.trim(),
       ttlMinutes: input.ttlMinutes,
-      grantedScopes: input.grantedScopes,
+      grantedScopes: normalizedScopes,
       status,
       expiresAt,
     });
@@ -91,16 +101,60 @@ export class BreakGlassJitService {
       throw new NotFoundException('Break-glass lease not found.');
     }
 
+    if (existing.status !== 'PENDING_APPROVAL') {
+      throw new ConflictException(
+        `Break-glass lease cannot be approved from status '${existing.status}'.`,
+      );
+    }
+
     if (existing.requesterUserId === approverUserId) {
       throw new ForbiddenException(
         'Break-glass elevation requires dual-custody approval by a different administrator.',
       );
     }
 
+    // Mint fresh lease expiration window at approval time (`now + ttlMinutes`)
+    const approvedExpiresAt = new Date(
+      Date.now() + existing.ttlMinutes * 60_000,
+    );
+
     return this.authRbacRepo.approveBreakGlassLease(
       tenantId,
       leaseId,
       approverUserId,
+      approvedExpiresAt,
+    );
+  }
+
+  async revokeEmergencyLease(
+    tenantId: string,
+    leaseId: string,
+    actorUserId: string,
+    reason?: string,
+  ): Promise<BreakGlassLeaseRecord> {
+    const existing = await this.authRbacRepo.findBreakGlassLeaseById(
+      tenantId,
+      leaseId,
+    );
+    if (!existing) {
+      throw new NotFoundException('Break-glass lease not found.');
+    }
+
+    if (existing.status === 'REVOKED') {
+      throw new ConflictException('Break-glass lease is already revoked.');
+    }
+
+    if (!this.authRbacRepo.revokeBreakGlassLease) {
+      throw new BadRequestException(
+        'Break-glass lease revocation is not supported by the active repository.',
+      );
+    }
+
+    return this.authRbacRepo.revokeBreakGlassLease(
+      tenantId,
+      leaseId,
+      actorUserId,
+      reason?.trim() || 'Manual early revocation',
     );
   }
 }

@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 
 export type EducationTier = 'HIGH_SCHOOL' | 'ASSOCIATE' | 'BACHELOR' | 'MASTER' | 'PHD';
 export type CandidateRankTier = 'A' | 'B' | 'C' | 'D';
@@ -87,29 +88,44 @@ export const BM25_PLUS_DEFAULTS: Bm25PlusParams = {
   avgDocLength: 350,
 };
 
+const DEFAULT_RECENCY: RecencyMultipliers = {
+  current: 1.2,
+  recent: 1.0,
+  older: 0.8,
+};
+
 export const DEFAULT_RUBRIC_WEIGHTS: RubricConfig = {
   detWeight: 0.45,
   bm25Weight: 0.3,
   semanticWeight: 0.25,
   knockoutSkills: [],
   preferredEducationTier: 'BACHELOR',
-  recencyMultipliers: {
-    current: 1.2,
-    recent: 1.0,
-    older: 0.8,
-  },
+  recencyMultipliers: { ...DEFAULT_RECENCY },
 };
 
 export const DETERMINISTIC_EMBEDDING_LABEL =
   'Deterministic 384d bilingual hash embedding (pluggable ONNX_MODEL_PATH hook)';
 
 /**
+ * Normalizes bilingual EN/KM text to NFC and strips zero-width characters
+ * (`U+200B` ZWSP, `U+200C` ZWNJ, `U+200D` ZWJ, `U+FEFF` BOM) so Khmer word-segmented
+ * text matches canonical skill aliases and headers reliably.
+ */
+export function normalizeBilingualText(raw: string): string {
+  return raw.normalize('NFC').replace(/[\u200B-\u200D\uFEFF]/g, '');
+}
+
+/**
  * Normalizes rubric weights from either flat keys (`detWeight`/`bm25Weight`/`semanticWeight`)
- * or nested keys (`weights.{det,bm25,sem}`), defaulting to 0.45 / 0.30 / 0.25.
+ * or nested keys (`weights.{det,bm25,sem}`), defaulting to 0.45 / 0.30 / 0.25 and clamping
+ * all weights and recency multipliers `>= 0`.
  */
 export function normalizeRubricConfig(raw: unknown): RubricConfig {
   if (!raw || typeof raw !== 'object') {
-    return { ...DEFAULT_RUBRIC_WEIGHTS };
+    return {
+      ...DEFAULT_RUBRIC_WEIGHTS,
+      recencyMultipliers: { ...DEFAULT_RECENCY },
+    };
   }
 
   const obj = raw as Record<string, unknown>;
@@ -125,13 +141,13 @@ export function normalizeRubricConfig(raw: unknown): RubricConfig {
   ): number => {
     const flatVal = obj[flatKey];
     if (typeof flatVal === 'number' && Number.isFinite(flatVal)) {
-      return flatVal;
+      return Math.max(0, flatVal);
     }
     const nestedVal = nested?.[nestedKey];
     if (typeof nestedVal === 'number' && Number.isFinite(nestedVal)) {
-      return nestedVal;
+      return Math.max(0, nestedVal);
     }
-    return fallback;
+    return Math.max(0, fallback);
   };
 
   const preferredRaw = obj.preferredEducationTier;
@@ -160,15 +176,15 @@ export function normalizeRubricConfig(raw: unknown): RubricConfig {
     recencyMultipliers: {
       current:
         typeof recencyRaw?.current === 'number' && Number.isFinite(recencyRaw.current)
-          ? recencyRaw.current
+          ? Math.max(0, recencyRaw.current)
           : DEFAULT_RECENCY.current,
       recent:
         typeof recencyRaw?.recent === 'number' && Number.isFinite(recencyRaw.recent)
-          ? recencyRaw.recent
+          ? Math.max(0, recencyRaw.recent)
           : DEFAULT_RECENCY.recent,
       older:
         typeof recencyRaw?.older === 'number' && Number.isFinite(recencyRaw.older)
-          ? recencyRaw.older
+          ? Math.max(0, recencyRaw.older)
           : DEFAULT_RECENCY.older,
     },
   };
@@ -219,13 +235,21 @@ const EDUCATION_RANK: Record<EducationTier, number> = {
   PHD: 5,
 };
 
-const DEFAULT_RECENCY: RecencyMultipliers = {
-  current: 1.2,
-  recent: 1.0,
-  older: 0.8,
-};
-
 const VALID_TOKEN_PATTERN = /[a-z0-9\u1780-\u17ff+#]+/i;
+const KHMER_CHAR_PATTERN = /[\u1780-\u17ff]/;
+const ASCII_WORD_CHAR_PATTERN = /[a-z0-9_]/i;
+
+function isPureAscii(value: string): boolean {
+  if (value.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) > 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const KM_WORD_SEGMENTER: Intl.Segmenter | null =
   typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
@@ -237,7 +261,7 @@ function clampScore(value: number): number {
 }
 
 function tokenize(text: string): string[] {
-  const normalized = text.toLowerCase();
+  const normalized = normalizeBilingualText(text).toLowerCase();
   if (KM_WORD_SEGMENTER) {
     const tokens: string[] = [];
     for (const part of KM_WORD_SEGMENTER.segment(normalized)) {
@@ -256,6 +280,58 @@ function tokenize(text: string): string[] {
     .filter((token) => token.length > 0);
 }
 
+/**
+ * Enforces ASCII word boundaries for pure-ASCII skill patterns (so `'ts'`, `'rls'`, `'ppe'`
+ * never false-match inside `"results"`, `"urls"`, `"stopped"`), while preserving substring
+ * matching for patterns containing Khmer script `[\u1780-\u17FF]`.
+ */
+function hasValidSkillBoundary(
+  haystack: string,
+  pattern: string,
+  endIndex: number,
+): boolean {
+  if (KHMER_CHAR_PATTERN.test(pattern) || !isPureAscii(pattern)) {
+    return true;
+  }
+
+  const startIndex = endIndex - pattern.length + 1;
+  if (startIndex < 0) {
+    return false;
+  }
+
+  const firstChar = pattern[0];
+  if (ASCII_WORD_CHAR_PATTERN.test(firstChar) && startIndex > 0) {
+    const prevChar = haystack[startIndex - 1];
+    if (ASCII_WORD_CHAR_PATTERN.test(prevChar)) {
+      return false;
+    }
+  }
+
+  const lastChar = pattern[pattern.length - 1];
+  if (ASCII_WORD_CHAR_PATTERN.test(lastChar) && endIndex + 1 < haystack.length) {
+    const nextChar = haystack[endIndex + 1];
+    if (ASCII_WORD_CHAR_PATTERN.test(nextChar)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function projectSha256Token384(
+  vec: Float64Array,
+  token: string,
+  weight = 1,
+): void {
+  const dim = OFFLINE_MINILM_CONFIG.dimensions;
+  const h = createHash('sha256').update(token).digest();
+  for (let k = 0; k < 4; k += 1) {
+    const idx = ((h[k * 2] << 8) | h[k * 2 + 1]) % dim;
+    const sign = (h[8 + k] & 1) === 0 ? 1 : -1;
+    vec[idx] += sign * weight;
+  }
+}
+
 @Injectable()
 export class HybridScoringTaxonomyService {
   buildAhoCorasickTrie(skills: string[]): AhoCorasickTrieNode {
@@ -266,12 +342,13 @@ export class HybridScoringTaxonomyService {
     };
 
     for (const rawSkill of skills) {
-      const normalized = rawSkill.trim().toLowerCase();
+      const normalized = normalizeBilingualText(rawSkill).trim().toLowerCase();
       if (!normalized) {
         continue;
       }
       let node = root;
-      for (const ch of normalized) {
+      for (let i = 0; i < normalized.length; i += 1) {
+        const ch = normalized[i];
         let next = node.children.get(ch);
         if (!next) {
           next = { children: new Map(), fail: null, outputs: [] };
@@ -312,10 +389,24 @@ export class HybridScoringTaxonomyService {
     customAliases?: Record<string, string[]>,
   ): SkillMatchResult {
     const uniqueRequired = Array.from(
-      new Set(requiredSkills.map((s) => s.trim().toLowerCase()).filter(Boolean)),
+      new Set(
+        requiredSkills
+          .map((s) => normalizeBilingualText(s).trim().toLowerCase())
+          .filter(Boolean),
+      ),
     );
     if (uniqueRequired.length === 0) {
       return { matchedSkills: [], matchCount: 0, coverageRatio: 1 };
+    }
+
+    const normalizedCustomMap = new Map<string, string[]>();
+    if (customAliases) {
+      for (const [rawKey, rawAliases] of Object.entries(customAliases)) {
+        const normKey = normalizeBilingualText(rawKey).trim().toLowerCase();
+        if (normKey && Array.isArray(rawAliases)) {
+          normalizedCustomMap.set(normKey, rawAliases);
+        }
+      }
     }
 
     const aliasToCanonical = new Map<string, string>();
@@ -326,15 +417,10 @@ export class HybridScoringTaxonomyService {
       triePatterns.push(canonical);
 
       const defaultAliases = DEFAULT_BILINGUAL_SKILL_ALIASES[canonical] ?? [];
-      const extraAliases =
-        customAliases?.[canonical] ??
-        customAliases?.[
-          Object.keys(customAliases ?? {}).find((k) => k.trim().toLowerCase() === canonical) ?? ''
-        ] ??
-        [];
+      const extraAliases = normalizedCustomMap.get(canonical) ?? [];
 
       for (const alias of [...defaultAliases, ...extraAliases]) {
-        const normalizedAlias = alias.trim().toLowerCase();
+        const normalizedAlias = normalizeBilingualText(alias).trim().toLowerCase();
         if (!normalizedAlias) continue;
         aliasToCanonical.set(normalizedAlias, canonical);
         triePatterns.push(normalizedAlias);
@@ -342,16 +428,20 @@ export class HybridScoringTaxonomyService {
     }
 
     const root = this.buildAhoCorasickTrie(triePatterns);
-    const haystack = text.toLowerCase();
+    const haystack = normalizeBilingualText(text).toLowerCase();
     const matched = new Set<string>();
 
     let node: AhoCorasickTrieNode = root;
-    for (const ch of haystack) {
+    for (let i = 0; i < haystack.length; i += 1) {
+      const ch = haystack[i];
       while (node !== root && !node.children.has(ch)) {
         node = node.fail ?? root;
       }
       node = node.children.get(ch) ?? root;
       for (const out of node.outputs) {
+        if (!hasValidSkillBoundary(haystack, out, i)) {
+          continue;
+        }
         const canonical = aliasToCanonical.get(out);
         if (canonical) {
           matched.add(canonical);
@@ -367,6 +457,10 @@ export class HybridScoringTaxonomyService {
     };
   }
 
+  /**
+   * Lv & Zhai (2011) BM25+ lexical scoring with `Intl.Segmenter('km')` Khmer word segmentation.
+   * Applies the lower-bound `+ delta` strictly when `tf > 0` so zero-match CVs score `0`.
+   */
   computeBm25PlusScore(
     queryText: string,
     documentText: string,
@@ -393,8 +487,7 @@ export class HybridScoringTaxonomyService {
 
     for (const term of queryTerms) {
       const tf = tfMap.get(term) ?? 0;
-      if (tf === 0) {
-        rawSum += baseIdf * params.delta;
+      if (tf <= 0) {
         continue;
       }
       const numerator = tf * (params.k1 + 1);
@@ -406,27 +499,45 @@ export class HybridScoringTaxonomyService {
     return clampScore((rawSum / Math.max(0.0001, maxPossible)) * 100);
   }
 
+  /**
+   * Canonical 384-dimensional L2-normalized bilingual feature-hashed embedding.
+   * Uses identical SHA-256 4-projection signed hashing as `prisma/seed-jl-v1.ts`
+   * (`buildDeterministicEmbedding384`) for 1:1 cosine similarity with seeded CVs,
+   * while also indexing `Intl.Segmenter('km')` Khmer sub-words for unspaced Khmer queries.
+   */
   computeLocalHashEmbedding384(text: string): number[] {
     const dims = OFFLINE_MINILM_CONFIG.dimensions;
-    const vector = new Array<number>(dims).fill(0);
-    const tokens = tokenize(text);
+    const vec = new Float64Array(dims);
+    const normalized = normalizeBilingualText(text).toLowerCase();
+    const rawTokens = normalized
+      .split(/[^a-z0-9\u1780-\u17ff]+/)
+      .filter((t) => t.length >= 2);
 
-    for (const token of tokens) {
-      let hash = 2166136261;
-      for (let i = 0; i < token.length; i += 1) {
-        hash ^= token.charCodeAt(i);
-        hash = Math.imul(hash, 16777619);
+    if (rawTokens.length === 0) {
+      return new Array<number>(dims).fill(0);
+    }
+
+    for (const tok of rawTokens) {
+      projectSha256Token384(vec, tok, 1);
+      if (KM_WORD_SEGMENTER && KHMER_CHAR_PATTERN.test(tok)) {
+        for (const part of KM_WORD_SEGMENTER.segment(tok)) {
+          const seg = part.segment.trim();
+          if (seg.length >= 2 && seg !== tok && KHMER_CHAR_PATTERN.test(seg)) {
+            projectSha256Token384(vec, seg, 0.5);
+          }
+        }
       }
-      const index = Math.abs(hash) % dims;
-      const sign = hash & 1 ? 1 : -1;
-      vector[index] += sign;
     }
 
-    const norm = Math.sqrt(vector.reduce((sum, v) => sum + v * v, 0));
-    if (norm === 0) {
-      return vector;
+    let normSq = 0;
+    for (let i = 0; i < dims; i += 1) {
+      normSq += vec[i] * vec[i];
     }
-    return vector.map((v) => Number((v / norm).toFixed(6)));
+    const norm = Math.sqrt(normSq);
+    if (norm === 0) {
+      return new Array<number>(dims).fill(0);
+    }
+    return Array.from(vec, (v) => Number((v / norm).toFixed(6)));
   }
 
   computeCosineSimilarity(a: number[], b: number[]): number {
@@ -481,17 +592,47 @@ export class HybridScoringTaxonomyService {
   evaluateCandidate(input: HybridEvaluationInput): HybridEvaluationResult {
     const startedAt = Date.now();
     const rubric = normalizeRubricConfig(input.rubric);
-    const skillMatch = this.matchSkillsWithTrie(
+
+    const normalizedRequired = Array.from(
+      new Set(
+        input.requiredSkills
+          .map((s) => normalizeBilingualText(s).trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    );
+    const requiredSet = new Set(normalizedRequired);
+
+    const knockoutList = Array.from(
+      new Set(
+        (rubric.knockoutSkills ?? [])
+          .map((s) => normalizeBilingualText(s).trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    );
+
+    const combinedTrieTargets = Array.from(
+      new Set([...normalizedRequired, ...knockoutList]),
+    );
+    const combinedMatch = this.matchSkillsWithTrie(
       input.cvText,
-      input.requiredSkills,
+      combinedTrieTargets,
       input.skillAliases,
     );
 
-    const knockoutList = (rubric.knockoutSkills ?? [])
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
+    const matchedRequiredSkills = combinedMatch.matchedSkills.filter((s) =>
+      requiredSet.has(s),
+    );
+    const skillMatch: SkillMatchResult = {
+      matchedSkills: matchedRequiredSkills,
+      matchCount: matchedRequiredSkills.length,
+      coverageRatio:
+        normalizedRequired.length === 0
+          ? 1
+          : matchedRequiredSkills.length / normalizedRequired.length,
+    };
+
     const missingKnockoutSkills = knockoutList.filter(
-      (req) => !skillMatch.matchedSkills.includes(req),
+      (req) => !combinedMatch.matchedSkills.includes(req),
     );
     const knockoutPassed = missingKnockoutSkills.length === 0;
 
@@ -507,11 +648,16 @@ export class HybridScoringTaxonomyService {
         ? 100
         : (EDUCATION_RANK[candidateEdu] / EDUCATION_RANK[preferredEdu]) * 100;
 
-    const rawDet = (skillMatch.coverageRatio * 80 + (educationScore / 100) * 20) * recencyMultiplier;
+    const rawDet =
+      (skillMatch.coverageRatio * 80 + (educationScore / 100) * 20) * recencyMultiplier;
     const detScore = clampScore(rawDet);
 
     const queryText = [input.jobDescriptionText, ...input.requiredSkills].join(' ');
-    const bm25Score = this.computeBm25PlusScore(queryText, input.cvText, BM25_PLUS_DEFAULTS);
+    const bm25Score = this.computeBm25PlusScore(
+      queryText,
+      input.cvText,
+      BM25_PLUS_DEFAULTS,
+    );
 
     const cvEmbedding =
       input.cvEmbedding && input.cvEmbedding.length === OFFLINE_MINILM_CONFIG.dimensions
@@ -522,30 +668,34 @@ export class HybridScoringTaxonomyService {
         ? input.jobEmbedding
         : this.computeLocalHashEmbedding384(queryText);
 
-    const semanticScore = clampScore(this.computeCosineSimilarity(cvEmbedding, jobEmbedding) * 100);
+    const semanticScore = clampScore(
+      this.computeCosineSimilarity(cvEmbedding, jobEmbedding) * 100,
+    );
 
-    const totalWeight =
-      Math.max(0, rubric.detWeight) +
-      Math.max(0, rubric.bm25Weight) +
-      Math.max(0, rubric.semanticWeight);
+    const detWeight = Math.max(0, rubric.detWeight);
+    const bm25Weight = Math.max(0, rubric.bm25Weight);
+    const semanticWeight = Math.max(0, rubric.semanticWeight);
+    const totalWeight = detWeight + bm25Weight + semanticWeight;
     const safeWeight = totalWeight > 0 ? totalWeight : 1;
 
     const compositeScore = clampScore(
-      (detScore * rubric.detWeight +
-        bm25Score * rubric.bm25Weight +
-        semanticScore * rubric.semanticWeight) /
+      (detScore * detWeight +
+        bm25Score * bm25Weight +
+        semanticScore * semanticWeight) /
         safeWeight,
     );
 
     const rankTier = this.assignRankTier(compositeScore, knockoutPassed);
 
-    const onnxLoaded = Boolean(process.env.ONNX_MODEL_PATH && input.cvEmbedding && input.jobEmbedding);
+    const onnxLoaded = Boolean(
+      process.env.ONNX_MODEL_PATH && input.cvEmbedding && input.jobEmbedding,
+    );
     const embeddingLabel = onnxLoaded
       ? `ONNX MiniLM-L12-v2 (${process.env.ONNX_MODEL_PATH})`
       : DETERMINISTIC_EMBEDDING_LABEL;
 
     const explainLines = [
-      `Aho-Corasick (EN/KM) matched ${skillMatch.matchCount}/${input.requiredSkills.length} required skills.`,
+      `Aho-Corasick (EN/KM) matched ${skillMatch.matchCount}/${normalizedRequired.length} required skills.`,
       `Deterministic S_det=${detScore} (recency=${recencyMultiplier}x, education=${candidateEdu}).`,
       `BM25+ (k1=${BM25_PLUS_DEFAULTS.k1}, b=${BM25_PLUS_DEFAULTS.b}, delta=${BM25_PLUS_DEFAULTS.delta}, Intl.Segmenter('km'))=${bm25Score}.`,
       `${embeddingLabel} semantic=${semanticScore}.`,

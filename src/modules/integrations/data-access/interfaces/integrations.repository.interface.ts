@@ -34,8 +34,10 @@ export interface BiometricDeviceRecord {
   syncMode: string;
   fieldMapProfile: string;
   hwFingerprint: string | null;
+  allowedCidrs?: string[];
   firmwareVersion: string | null;
   lastSeenIp: string | null;
+  lastHeartbeatAt?: Date | null;
   isActive: boolean;
 }
 
@@ -46,6 +48,8 @@ export interface CreateBiometricDeviceInput {
   protocol?: string;
   syncMode?: string;
   fieldMapProfile?: string;
+  hwFingerprint?: string | null;
+  allowedCidrs?: string[];
   firmwareVersion?: string | null;
   isActive?: boolean;
 }
@@ -57,6 +61,8 @@ export interface UpdateBiometricDeviceInput {
   deviceStatus?: string;
   syncMode?: string;
   fieldMapProfile?: string;
+  hwFingerprint?: string | null;
+  allowedCidrs?: string[];
   firmwareVersion?: string | null;
   isActive?: boolean;
 }
@@ -131,6 +137,14 @@ export interface EmployeeDeviceEnrollmentRecord {
 }
 
 export interface UpsertTelegramGroupConfigInput {
+  tenantId: string;
+  botTokenEnc?: string | null;
+  botUsername: string;
+  hrGroupChatId: string | null;
+  isEnabled?: boolean;
+}
+
+export interface PersistTelegramGroupConfigInput {
   tenantId: string;
   botTokenEnc: string;
   botUsername: string;
@@ -236,7 +250,7 @@ export interface IIntegrationsRepository {
     tenantId: string,
   ): Promise<TelegramGroupConfigWithSecretRecord | null>;
   upsertTelegramGroupConfig(
-    input: UpsertTelegramGroupConfigInput,
+    input: PersistTelegramGroupConfigInput,
   ): Promise<TelegramGroupConfigWithSecretRecord>;
   listTelegramOutbox(
     tenantId: string,

@@ -4,6 +4,116 @@ import { ClsService } from 'nestjs-cls';
 
 export const TENANT_ID_CLS_KEY = 'tenantId';
 
+const PAAS_SHARED_PUBLIC_SUFFIXES = new Set([
+  'up.railway.app',
+  'railway.app',
+  'vercel.app',
+  'onrender.com',
+  'fly.dev',
+  'netlify.app',
+  'pages.dev',
+  'github.io',
+]);
+
+function extractHostname(rawUrlOrDomain?: string): string | null {
+  const trimmed = rawUrlOrDomain?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const withScheme = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : `https://${trimmed}`;
+  try {
+    const host = new URL(withScheme).hostname.toLowerCase();
+    return host || null;
+  } catch {
+    return null;
+  }
+}
+
+function isIpOrLocalhost(host: string): boolean {
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.startsWith('[') ||
+    host.includes(':')
+  ) {
+    return true;
+  }
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host);
+}
+
+function getParentDomainIfSubdomain(host: string): string | null {
+  if (isIpOrLocalhost(host)) {
+    return null;
+  }
+  const labels = host.split('.').filter(Boolean);
+  if (labels.length < 3) {
+    return null;
+  }
+  const parent = labels.slice(1).join('.');
+  if (PAAS_SHARED_PUBLIC_SUFFIXES.has(parent)) {
+    return null;
+  }
+  return parent;
+}
+
+/**
+ * Validates in `NODE_ENV === 'production'` that when `CORS_ORIGIN` (e.g. `https://app.nexhr.io`)
+ * and the API origin (e.g. `https://api.nexhr.io`) are sibling subdomains of a shared parent
+ * domain (`nexhr.io`), `COOKIE_DOMAIN` (e.g. `.nexhr.io`) is configured to cover that parent.
+ */
+export function validateSiblingSubdomainCookieDomain(params: {
+  corsOriginsRaw?: string;
+  apiOriginRaw?: string;
+  cookieDomainRaw?: string;
+}): void {
+  const apiHost = extractHostname(params.apiOriginRaw);
+  if (!apiHost) {
+    return;
+  }
+  const apiParent = getParentDomainIfSubdomain(apiHost);
+  if (!apiParent) {
+    return;
+  }
+
+  const corsEntries = (params.corsOriginsRaw ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (const corsEntry of corsEntries) {
+    const corsHost = extractHostname(corsEntry);
+    if (!corsHost || corsHost === apiHost) {
+      continue;
+    }
+    const corsParent = getParentDomainIfSubdomain(corsHost);
+    if (!corsParent || corsParent !== apiParent) {
+      continue;
+    }
+
+    const normalizedCookieDomain = (params.cookieDomainRaw ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/^\.+/, '');
+
+    if (!normalizedCookieDomain) {
+      throw new Error(
+        `FATAL COOKIE CONFIG: CORS_ORIGIN ("${corsEntry}") and API origin ("${apiHost}") are sibling subdomains of "${apiParent}", so COOKIE_DOMAIN (e.g. ".${apiParent}") must be configured in NODE_ENV=production.`,
+      );
+    }
+
+    if (
+      normalizedCookieDomain !== apiParent &&
+      !apiParent.endsWith(`.${normalizedCookieDomain}`)
+    ) {
+      throw new Error(
+        `FATAL COOKIE CONFIG: COOKIE_DOMAIN ("${params.cookieDomainRaw?.trim()}") does not match sibling subdomain parent "${apiParent}" shared by "${corsHost}" and "${apiHost}".`,
+      );
+    }
+  }
+}
+
 /**
  * Multi-tenant Prisma service enforcing PostgreSQL Row-Level Security (RLS)
  * via transaction-local `app.current_tenant_id` session configuration.
@@ -21,25 +131,48 @@ export class TenantPrismaService
   }
 
   async onModuleInit(): Promise<void> {
-    // In dev/test/CLI (e.g. openapi:export, build), connections open lazily so
-    // bootstrapping the Nest DI container does not require a live PostgreSQL instance.
+    const isProd = process.env.NODE_ENV === 'production';
     const isProdOrRailway =
-      process.env.NODE_ENV === 'production' ||
-      Boolean(process.env.RAILWAY_ENVIRONMENT?.trim());
+      isProd || Boolean(process.env.RAILWAY_ENVIRONMENT?.trim());
 
-    if (isProdOrRailway) {
-      if (process.env.SKIP_RLS_ROLE_CHECK === 'true') {
-        throw new Error(
-          'FATAL RLS GUARD: SKIP_RLS_ROLE_CHECK=true is strictly forbidden when NODE_ENV=production or RAILWAY_ENVIRONMENT is set.',
-        );
-      }
-      await this.assertLeastPrivilegeRole();
+    if (isProd) {
+      validateSiblingSubdomainCookieDomain({
+        corsOriginsRaw:
+          process.env.CORS_ORIGIN ??
+          process.env.ALLOWED_ORIGINS ??
+          process.env.WEB_ORIGIN ??
+          process.env.APP_ORIGIN,
+        apiOriginRaw:
+          process.env.API_ORIGIN ??
+          process.env.API_BASE_URL ??
+          process.env.API_PUBLIC_URL ??
+          process.env.PUBLIC_API_URL ??
+          process.env.API_URL ??
+          process.env.RAILWAY_PUBLIC_DOMAIN,
+        cookieDomainRaw: process.env.COOKIE_DOMAIN,
+      });
     }
+
+    if (isProdOrRailway && process.env.SKIP_RLS_ROLE_CHECK === 'true') {
+      throw new Error(
+        'FATAL RLS GUARD: SKIP_RLS_ROLE_CHECK=true is strictly forbidden when NODE_ENV=production or RAILWAY_ENVIRONMENT is set.',
+      );
+    }
+
+    if (process.env.NODE_ENV === 'test') {
+      return;
+    }
+
+    if (!isProdOrRailway && process.env.SKIP_RLS_ROLE_CHECK === 'true') {
+      return;
+    }
+
+    await this.assertLeastPrivilegeRole();
   }
 
   /**
-   * Production startup guard preventing accidental boot with a PostgreSQL
-   * superuser or BYPASSRLS role, which would silently bypass tenant RLS policies.
+   * Startup guard preventing accidental execution with a PostgreSQL superuser
+   * or BYPASSRLS role, which would silently bypass tenant FORCE RLS policies.
    */
   async assertLeastPrivilegeRole(): Promise<void> {
     const rows = await this.$queryRaw<
@@ -49,13 +182,13 @@ export class TenantPrismaService
     const role = rows[0];
     if (!role) {
       throw new Error(
-        'FATAL RLS GUARD: Could not verify PostgreSQL current_user privileges in pg_roles. Refusing to boot in production.',
+        'FATAL RLS GUARD: Could not verify PostgreSQL current_user privileges in pg_roles. Refusing to boot.',
       );
     }
 
     if (role.rolsuper === true || role.rolbypassrls === true) {
       throw new Error(
-        `FATAL RLS GUARD: Refusing to boot in production with privileged DB role (rolsuper=${String(role.rolsuper)}, rolbypassrls=${String(role.rolbypassrls)}). Connect DATABASE_URL as least-privilege role "nexhr_app" (NOSUPERUSER NOBYPASSRLS).`,
+        `FATAL RLS GUARD: Refusing to boot with privileged DB role (rolsuper=${String(role.rolsuper)}, rolbypassrls=${String(role.rolbypassrls)}). Connect DATABASE_URL as least-privilege role "nexhr_app" (NOSUPERUSER NOBYPASSRLS).`,
       );
     }
   }
@@ -68,8 +201,13 @@ export class TenantPrismaService
    * Resolves the active tenant identifier from `tenantIdOverride` or CLS context.
    */
   resolveTenantId(tenantIdOverride?: string): string {
-    const tenantId = tenantIdOverride ?? this.cls.get<string>(TENANT_ID_CLS_KEY);
-    if (!tenantId || typeof tenantId !== 'string' || tenantId.trim().length === 0) {
+    const tenantId =
+      tenantIdOverride ?? this.cls.get<string>(TENANT_ID_CLS_KEY);
+    if (
+      !tenantId ||
+      typeof tenantId !== 'string' ||
+      tenantId.trim().length === 0
+    ) {
       throw new Error(
         'Tenant context missing: provide tenantIdOverride or set CLS key "tenantId".',
       );

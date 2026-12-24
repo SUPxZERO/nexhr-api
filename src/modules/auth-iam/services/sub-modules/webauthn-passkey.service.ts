@@ -18,10 +18,12 @@ export interface StoredPasskeyCredential {
   id: string;
   publicKeyB64: string;
   counter: number;
+  deviceName?: string | null;
   transports?: AuthenticatorTransport[];
   deviceType?: string;
   backedUp?: boolean;
   createdAt: string;
+  lastUsedAt?: string | null;
 }
 
 export interface PasskeyVerificationInput {
@@ -160,6 +162,7 @@ export class WebAuthnPasskeyService {
   async verifyRegistration(
     response: RegistrationResponseJSON,
     expectedChallenge: string,
+    deviceName?: string,
   ): Promise<{
     verified: boolean;
     credential?: StoredPasskeyCredential;
@@ -180,22 +183,28 @@ export class WebAuthnPasskeyService {
     const { credential, credentialDeviceType, credentialBackedUp } =
       verification.registrationInfo;
 
+    const trimmedName = deviceName?.trim().slice(0, 128) || null;
+
     return {
       verified: true,
       credential: {
         id: credential.id,
         publicKeyB64: Buffer.from(credential.publicKey).toString('base64url'),
         counter: credential.counter,
+        deviceName: trimmedName ?? credentialDeviceType ?? null,
         transports: credential.transports as AuthenticatorTransport[] | undefined,
         deviceType: credentialDeviceType,
         backedUp: credentialBackedUp,
         createdAt: new Date().toISOString(),
+        lastUsedAt: null,
       },
     };
   }
 
   async createAuthenticationOptions(
-    allowedCredentials: StoredPasskeyCredential[],
+    allowedCredentials: Array<
+      Pick<StoredPasskeyCredential, 'id' | 'transports'>
+    >,
   ) {
     const { rpID } = this.getRpConfig();
     return generateAuthenticationOptions({
@@ -275,7 +284,8 @@ export class WebAuthnPasskeyService {
     if (this.authRbacRepo) {
       const account = await this.authRbacRepo.findUserAccountById(input.userId);
       if (account && Array.isArray(account.webauthnCredentialsJson)) {
-        const existing = account.webauthnCredentialsJson as StoredPasskeyCredential[];
+        const existing =
+          account.webauthnCredentialsJson as StoredPasskeyCredential[];
         const remaining = existing.filter((c) => c && c.id !== input.deviceId);
         if (remaining.length === existing.length) {
           return {
@@ -291,19 +301,21 @@ export class WebAuthnPasskeyService {
           account.passkeySignCount,
         );
       }
-      await this.authRbacRepo.logSecurityEvent({
-        tenantId: input.tenantId,
-        actorUserId: input.userId,
-        action: 'PASSKEY_REVOKED',
-        entityType: 'WEBAUTHN_CREDENTIAL',
-        entityId: input.deviceId,
-        summaryEn: `Trusted passkey device revoked (${input.reason})`,
-        details: {
-          deviceId: input.deviceId,
-          reason: input.reason,
-          revokedAt,
-        },
-      });
+      if (input.tenantId) {
+        await this.authRbacRepo.logSecurityEvent({
+          tenantId: input.tenantId,
+          actorUserId: input.userId,
+          action: 'PASSKEY_REVOKED',
+          entityType: 'WEBAUTHN_CREDENTIAL',
+          entityId: input.deviceId,
+          summaryEn: `Trusted passkey device revoked (${input.reason})`,
+          details: {
+            deviceId: input.deviceId,
+            reason: input.reason,
+            revokedAt,
+          },
+        });
+      }
     }
 
     return {

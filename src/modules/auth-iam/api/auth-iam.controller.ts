@@ -2,10 +2,12 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   ForbiddenException,
   Get,
   HttpCode,
   HttpStatus,
+  Param,
   Post,
   Req,
   Res,
@@ -16,11 +18,15 @@ import {
   ApiCreatedResponse,
   ApiForbiddenResponse,
   ApiNoContentResponse,
+  ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiParam,
   ApiTags,
+  ApiTooManyRequestsResponse,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON,
@@ -43,15 +49,25 @@ import {
   SwitchTenantRequestDto,
   TelegramResetConfirmDto,
   TelegramResetRequestDto,
+  TotpDisableRequestDto,
+  TotpDisableResponseDto,
+  TotpSetupRequestDto,
   TotpSetupResponseDto,
   TotpVerifyRequestDto,
   TotpVerifyResponseDto,
+  WebAuthnCreationOptionsResponseDto,
+  WebAuthnCredentialSummaryDto,
   WebAuthnEmailRequestDto,
+  WebAuthnLoginVerifyRequestDto,
+  WebAuthnRegisterVerifyRequestDto,
+  WebAuthnRequestOptionsResponseDto,
   WebAuthnVerifyResponseDto,
   loginRequestSchema,
   switchTenantSchema,
   telegramResetConfirmSchema,
   telegramResetRequestSchema,
+  totpDisableSchema,
+  totpSetupSchema,
   totpVerifySchema,
   webAuthnLoginOptionsSchema,
   webAuthnLoginVerifySchema,
@@ -102,15 +118,28 @@ export class AuthIamController {
   }
 
   @Public()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('login')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Authenticate with email/password (and optional TOTP) and set cookies',
+    summary:
+      'Authenticate with email/password (and optional TOTP) and set cookies',
   })
   @ApiBody({ type: LoginRequestDto })
   @ApiOkResponse({ type: AuthSessionResponseDto })
-  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid login payload' })
-  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Invalid credentials or TOTP code' })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid login payload',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description:
+      'Invalid credentials, TOTP code, or account temporarily locked',
+  })
+  @ApiTooManyRequestsResponse({
+    type: ProblemDetailsDto,
+    description: 'Too many authentication attempts',
+  })
   async login(
     @Body() body: unknown,
     @Req() req: AuthRequestLike,
@@ -150,8 +179,14 @@ export class AuthIamController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Rotate session tokens using CSRF check and RTR' })
   @ApiOkResponse({ type: AuthSessionResponseDto })
-  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'Invalid or missing CSRF token / origin' })
-  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Invalid, expired, or reused token' })
+  @ApiForbiddenResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid or missing CSRF token / origin',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid, expired, or reused token',
+  })
   async refresh(
     @Req() req: AuthRequestLike,
     @Res({ passthrough: true }) res: AuthResponseLike,
@@ -166,6 +201,14 @@ export class AuthIamController {
       !csrfHeader ||
       !this.leanAuthRtr.safeEqualString(csrfHeader, csrfCookie)
     ) {
+      // Clear stale auth/session-hint cookies when nexhr_access is absent or expired
+      const accessToken = req.cookies?.[ACCESS_COOKIE_NAME];
+      const validAccess = accessToken
+        ? await this.leanAuthRtr.verifyToken(accessToken)
+        : null;
+      if (!validAccess || validAccess.typ !== 'access') {
+        this.clearAuthCookies(res);
+      }
       throw new ForbiddenException('Invalid or missing CSRF token.');
     }
 
@@ -205,7 +248,10 @@ export class AuthIamController {
     summary: 'Revoke active session and clear authentication cookies',
   })
   @ApiNoContentResponse({ description: 'Logged out successfully' })
-  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Authentication required',
+  })
   async logout(
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: AuthRequestLike,
@@ -224,10 +270,14 @@ export class AuthIamController {
   @AllowAuthenticated()
   @Get('me')
   @ApiOperation({
-    summary: 'Return current authenticated user, active tenant context, and memberships',
+    summary:
+      'Return current authenticated user, active tenant context, and memberships',
   })
   @ApiOkResponse({ type: AuthMeUserResponseDto })
-  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Authentication required',
+  })
   async getMe(
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: AuthRequestLike,
@@ -251,9 +301,18 @@ export class AuthIamController {
   })
   @ApiBody({ type: SwitchTenantRequestDto })
   @ApiOkResponse({ type: AuthSessionResponseDto })
-  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid tenant switch payload' })
-  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'User is not an active member of target tenant' })
-  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid tenant switch payload',
+  })
+  @ApiForbiddenResponse({
+    type: ProblemDetailsDto,
+    description: 'User is not an active member of target tenant',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Authentication required',
+  })
   async switchTenant(
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: unknown,
@@ -295,19 +354,36 @@ export class AuthIamController {
   @Post('webauthn/register/options')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Generate WebAuthn registration options' })
-  @ApiOkResponse({ description: 'PublicKeyCredentialCreationOptionsJSON' })
-  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
-  async webAuthnRegisterOptions(@CurrentUser() user: AuthenticatedUser) {
-    return this.authIamService.createWebAuthnRegistrationOptions(user.userId);
+  @ApiOkResponse({
+    type: WebAuthnCreationOptionsResponseDto,
+    description: 'PublicKeyCredentialCreationOptionsJSON',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Authentication required',
+  })
+  async webAuthnRegisterOptions(
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<WebAuthnCreationOptionsResponseDto> {
+    return (await this.authIamService.createWebAuthnRegistrationOptions(
+      user.userId,
+    )) as WebAuthnCreationOptionsResponseDto;
   }
 
   @AllowAuthenticated()
   @Post('webauthn/register/verify')
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Verify WebAuthn registration attestation' })
+  @ApiBody({ type: WebAuthnRegisterVerifyRequestDto })
   @ApiCreatedResponse({ type: WebAuthnVerifyResponseDto })
-  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid WebAuthn registration payload' })
-  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Verification failed' })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid WebAuthn registration payload',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Verification failed',
+  })
   async webAuthnRegisterVerify(
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: unknown,
@@ -319,32 +395,111 @@ export class AuthIamController {
     return this.authIamService.verifyWebAuthnRegistration(
       user.userId,
       parsed.data.response as unknown as RegistrationResponseJSON,
+      parsed.data.deviceName,
+    );
+  }
+
+  @AllowAuthenticated()
+  @Get('webauthn/credentials')
+  @ApiOperation({
+    summary: 'List enrolled WebAuthn passkeys / trusted devices for current user',
+  })
+  @ApiOkResponse({ type: [WebAuthnCredentialSummaryDto] })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Authentication required',
+  })
+  async listWebAuthnCredentials(
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<WebAuthnCredentialSummaryDto[]> {
+    return this.authIamService.listWebAuthnCredentials(user.userId);
+  }
+
+  @AllowAuthenticated()
+  @Delete('webauthn/credentials/:credentialId')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Revoke and delete an enrolled WebAuthn passkey for current user',
+  })
+  @ApiParam({ name: 'credentialId', type: String })
+  @ApiOkResponse({ type: OkResponseDto })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid credential ID',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Authentication required',
+  })
+  @ApiNotFoundResponse({
+    type: ProblemDetailsDto,
+    description: 'Passkey credential not found',
+  })
+  async deleteWebAuthnCredential(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('credentialId') credentialId: string,
+  ): Promise<OkResponseDto> {
+    return this.authIamService.deleteWebAuthnCredential(
+      user.userId,
+      credentialId,
+      user.tenantId,
     );
   }
 
   @Public()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('webauthn/login/options')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Generate WebAuthn authentication options' })
+  @ApiOperation({
+    summary:
+      'Generate WebAuthn authentication options without leaking account existence',
+  })
   @ApiBody({ type: WebAuthnEmailRequestDto })
-  @ApiOkResponse({ description: 'PublicKeyCredentialRequestOptionsJSON' })
-  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid email payload' })
-  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Account not found or inactive' })
-  async webAuthnLoginOptions(@Body() body: unknown) {
+  @ApiOkResponse({
+    type: WebAuthnRequestOptionsResponseDto,
+    description: 'PublicKeyCredentialRequestOptionsJSON',
+  })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid email payload',
+  })
+  @ApiTooManyRequestsResponse({
+    type: ProblemDetailsDto,
+    description: 'Too many requests',
+  })
+  async webAuthnLoginOptions(
+    @Body() body: unknown,
+  ): Promise<WebAuthnRequestOptionsResponseDto> {
     const parsed = webAuthnLoginOptionsSchema.safeParse(body);
     if (!parsed.success) {
       throw new BadRequestException('Invalid email payload.');
     }
-    return this.authIamService.createWebAuthnLoginOptions(parsed.data.email);
+    return (await this.authIamService.createWebAuthnLoginOptions(
+      parsed.data.email,
+    )) as WebAuthnRequestOptionsResponseDto;
   }
 
   @Public()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('webauthn/login/verify')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Verify WebAuthn passkey assertion and start session' })
+  @ApiOperation({
+    summary: 'Verify WebAuthn passkey assertion and start session',
+  })
+  @ApiBody({ type: WebAuthnLoginVerifyRequestDto })
   @ApiOkResponse({ type: AuthSessionResponseDto })
-  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid WebAuthn login payload' })
-  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Assertion invalid or replay detected' })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid WebAuthn login payload',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Assertion invalid or replay detected',
+  })
+  @ApiTooManyRequestsResponse({
+    type: ProblemDetailsDto,
+    description: 'Too many requests',
+  })
   async webAuthnLoginVerify(
     @Body() body: unknown,
     @Req() req: AuthRequestLike,
@@ -383,23 +538,53 @@ export class AuthIamController {
   @Post('totp/setup')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Generate and store pending encrypted TOTP secret' })
+  @ApiBody({ type: TotpSetupRequestDto, required: false })
   @ApiOkResponse({ type: TotpSetupResponseDto })
-  @ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'MFA already enabled; step-up required' })
-  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid TOTP setup payload',
+  })
+  @ApiForbiddenResponse({
+    type: ProblemDetailsDto,
+    description: 'MFA already enabled; step-up required',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Authentication required or invalid current password',
+  })
   async totpSetup(
     @CurrentUser() user: AuthenticatedUser,
+    @Body() body?: unknown,
   ): Promise<TotpSetupResponseDto> {
-    return this.authIamService.setupTotp(user.userId);
+    const parsed = totpSetupSchema.safeParse(body ?? {});
+    if (!parsed.success) {
+      throw new BadRequestException('Invalid TOTP setup payload.');
+    }
+    return this.authIamService.setupTotp(
+      user.userId,
+      parsed.data.currentPassword,
+    );
   }
 
   @AllowAuthenticated()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('totp/verify')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Verify TOTP code and enable MFA' })
   @ApiBody({ type: TotpVerifyRequestDto })
   @ApiOkResponse({ type: TotpVerifyResponseDto })
-  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid TOTP payload or setup not initiated' })
-  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Invalid or replayed TOTP code' })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid TOTP payload or setup not initiated',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid or replayed TOTP code',
+  })
+  @ApiTooManyRequestsResponse({
+    type: ProblemDetailsDto,
+    description: 'Too many TOTP verification attempts',
+  })
   async totpVerify(
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: unknown,
@@ -408,18 +593,67 @@ export class AuthIamController {
     if (!parsed.success) {
       throw new BadRequestException('Invalid TOTP code payload.');
     }
-    return this.authIamService.verifyAndEnableTotp(user.userId, parsed.data.code);
+    return this.authIamService.verifyAndEnableTotp(
+      user.userId,
+      parsed.data.code,
+    );
+  }
+
+  @AllowAuthenticated()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  @Post('totp/disable')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Disable TOTP MFA after step-up password and current TOTP code verification',
+  })
+  @ApiBody({ type: TotpDisableRequestDto })
+  @ApiOkResponse({ type: TotpDisableResponseDto })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid TOTP disable payload or MFA not enabled',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid password, TOTP code, or account locked',
+  })
+  @ApiTooManyRequestsResponse({
+    type: ProblemDetailsDto,
+    description: 'Too many TOTP disable attempts',
+  })
+  async totpDisable(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: unknown,
+  ): Promise<TotpDisableResponseDto> {
+    const parsed = totpDisableSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException('Invalid TOTP disable payload.');
+    }
+    return this.authIamService.disableTotp(
+      user.userId,
+      parsed.data.password,
+      parsed.data.totpCode,
+      user.tenantId,
+    );
   }
 
   // --- Telegram Password Reset ---
 
   @Public()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('password-reset/telegram/request')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Request password reset OTP via linked Telegram' })
   @ApiBody({ type: TelegramResetRequestDto })
   @ApiOkResponse({ type: OkResponseDto })
-  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid reset request payload' })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid reset request payload',
+  })
+  @ApiTooManyRequestsResponse({
+    type: ProblemDetailsDto,
+    description: 'Too many password reset requests',
+  })
   async telegramResetRequest(@Body() body: unknown): Promise<OkResponseDto> {
     const parsed = telegramResetRequestSchema.safeParse(body);
     if (!parsed.success) {
@@ -429,13 +663,24 @@ export class AuthIamController {
   }
 
   @Public()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('password-reset/telegram/confirm')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Confirm Telegram OTP and reset password' })
   @ApiBody({ type: TelegramResetConfirmDto })
   @ApiOkResponse({ type: OkResponseDto })
-  @ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid reset confirmation payload' })
-  @ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Invalid or expired reset code' })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid reset confirmation payload',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid or expired reset code',
+  })
+  @ApiTooManyRequestsResponse({
+    type: ProblemDetailsDto,
+    description: 'Too many password reset confirmation attempts',
+  })
   async telegramResetConfirm(@Body() body: unknown): Promise<OkResponseDto> {
     const parsed = telegramResetConfirmSchema.safeParse(body);
     if (!parsed.success) {

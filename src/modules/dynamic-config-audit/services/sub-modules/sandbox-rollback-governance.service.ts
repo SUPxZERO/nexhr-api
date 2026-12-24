@@ -1,5 +1,7 @@
 import {
   BadRequestException,
+  ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   NotFoundException,
@@ -149,33 +151,61 @@ export class SandboxRollbackGovernanceService {
       throw new NotFoundException(`Snapshot "${snapshotId}" not found.`);
     }
 
-    const frozen = await this.knowledgePrep.freezeSnapshot<Record<string, unknown>>({
+    if (source.status !== 'SANDBOXED' && source.status !== 'DRAFT') {
+      throw new ConflictException(
+        `Snapshot "${snapshotId}" cannot be frozen from status "${source.status}" (expected SANDBOXED or DRAFT).`,
+      );
+    }
+
+    const workflows =
+      (await this.repository.findRulePublishWorkflowsForSnapshot?.(
+        tenantId,
+        source.snapshotId,
+        source.changeRequestId,
+      )) ?? [];
+
+    const rejectedWorkflow = workflows.find((wf) => wf.decision === 'REJECTED');
+    if (rejectedWorkflow) {
+      throw new ForbiddenException(
+        `Cannot freeze snapshot "${snapshotId}" because rule.publish workflow "${rejectedWorkflow.workflowId}" was REJECTED.`,
+      );
+    }
+
+    const creatorId = source.createdByUserId ?? null;
+    const approvedWorkflow =
+      workflows.find(
+        (wf) =>
+          wf.decision === 'APPROVED' &&
+          (!creatorId || wf.approverId !== creatorId),
+      ) ?? null;
+
+    // Four-Eyes SoD: frozenBy !== createdBy OR an APPROVED ApprovalWorkflowInstance for rule.publish
+    if (creatorId && actorUserId === creatorId && !approvedWorkflow) {
+      throw new ForbiddenException(
+        'Four-Eyes SoD violation: snapshot creator cannot freeze their own snapshot without an APPROVED rule.publish workflow instance.',
+      );
+    }
+
+    // Promotes SANDBOXED -> PUBLISHED (preserving isStatutoryOverride, supersedesId, revertOfId),
+    // marks prior PUBLISHED snapshots SUPERSEDED (validTo = now), updates linked ChangeRequest -> PUBLISHED,
+    // and appends SNAPSHOT_FROZEN WORM entry inside a single transaction.
+    return this.knowledgePrep.freezeSnapshot<Record<string, unknown>>({
       tenantId,
       moduleKey: source.moduleKey,
       payload: source.rulePayload,
       validFrom: source.validFrom,
       validTo: source.validTo,
-      createdBy: actorUserId,
+      createdBy: creatorId ?? actorUserId,
+      frozenBy: actorUserId,
+      snapshotId: source.snapshotId,
+      isStatutoryOverride: source.isStatutoryOverride,
+      supersedesId: source.supersedesId,
+      revertOfId: source.revertOfId,
+      approvalWorkflowId:
+        approvedWorkflow?.workflowId ?? source.approvalWorkflowId ?? null,
+      changeRequestId: source.changeRequestId ?? null,
+      recordWormAudit: true,
     });
-
-    await this.knowledgePrep.appendWormRecord({
-      tenantId,
-      moduleKey: source.moduleKey,
-      snapshotId: frozen.snapshotId,
-      action: 'SNAPSHOT_FROZEN',
-      actorId: actorUserId,
-      beforeState: {
-        sourceSnapshotId: source.snapshotId,
-        sourceStatus: source.status,
-      },
-      afterState: {
-        frozenSnapshotId: frozen.snapshotId,
-        frozenHash: frozen.frozenHash,
-        version: frozen.version,
-      },
-    });
-
-    return frozen;
   }
 
   async prepareRollbackSnapshot(

@@ -13,6 +13,8 @@ export type PunchSourceKey =
   | 'TELEGRAM'
   | 'MANUAL_ADJUSTED';
 
+export type PunchDirectionKey = 'IN' | 'OUT' | 'AUTO';
+
 export type FsmStateKey =
   | 'CHECKED_IN'
   | 'MEAL_BREAK_OUT'
@@ -26,6 +28,8 @@ export type LeaveStatusKey =
   | 'APPROVED'
   | 'REJECTED'
   | 'CANCELLED';
+
+export type ExceptionResolutionAction = 'APPROVE' | 'REJECT';
 
 export interface PolicyOverrideRecord {
   overrideId: string;
@@ -164,6 +168,8 @@ export interface PunchListQuery {
   tenantId: string;
   employeeId?: string;
   branchId?: string;
+  departmentId?: string;
+  managerEmployeeId?: string;
   fromDate?: Date;
   toDate?: Date;
   limit?: number;
@@ -194,6 +200,7 @@ export interface UpsertDailyAttendanceSummaryInput {
   tenantId: string;
   employeeId: string;
   workDate: Date;
+  status?: string;
   attendanceMode: AttendanceModeKey;
   scanCount: number;
   presentDayFraction: string;
@@ -218,12 +225,45 @@ export interface CreateAttendanceExceptionInput {
 export interface UserEmployeeScopeRecord {
   employeeId: string;
   branchId: string;
+  departmentId?: string | null;
+}
+
+export interface EmployeeScopeTargetRecord {
+  employeeId: string;
+  userId: string | null;
+  branchId: string;
+  departmentId: string;
+  managerId: string | null;
+}
+
+export interface LeaveRequestScopeTargetRecord {
+  leaveId: string;
+  status: LeaveStatusKey;
+  employeeId: string;
+  userId: string | null;
+  branchId: string | null;
+  departmentId: string | null;
+  managerId: string | null;
+  requesterId: string | null;
+}
+
+export interface AttendanceExceptionScopeTargetRecord {
+  exceptionId: string;
+  status: string;
+  employeeId: string | null;
+  userId: string | null;
+  branchId: string | null;
+  departmentId: string | null;
+  managerId: string | null;
 }
 
 export interface DailyAttendanceSummaryRecord {
   summaryId: string;
   tenantId: string;
   employeeId: string;
+  employeeCode: string | null;
+  fullNameEn: string | null;
+  fullNameKh: string | null;
   workDate: Date;
   version: number;
   status: string;
@@ -245,6 +285,9 @@ export interface DailyAttendanceSummaryRecord {
 export interface SummaryListQuery {
   tenantId: string;
   employeeId?: string;
+  branchId?: string;
+  departmentId?: string;
+  managerEmployeeId?: string;
   fromDate?: Date;
   toDate?: Date;
   status?: string;
@@ -255,6 +298,9 @@ export interface AttendanceExceptionRecord {
   exceptionId: string;
   tenantId: string;
   employeeId: string | null;
+  employeeCode: string | null;
+  fullNameEn: string | null;
+  fullNameKh: string | null;
   rawLogId: string | null;
   workDate: Date;
   exceptionType: string;
@@ -266,9 +312,26 @@ export interface AttendanceExceptionRecord {
 export interface ExceptionListQuery {
   tenantId: string;
   employeeId?: string;
+  branchId?: string;
+  departmentId?: string;
+  managerEmployeeId?: string;
   status?: string;
   exceptionType?: string;
   limit?: number;
+}
+
+export interface ResolveAttendanceExceptionInput {
+  tenantId: string;
+  exceptionId: string;
+  actorUserId: string;
+  action: ExceptionResolutionAction;
+  resolutionNote: string;
+}
+
+export interface ResolveAttendanceExceptionResult {
+  exception: AttendanceExceptionRecord;
+  summary: DailyAttendanceSummaryRecord | null;
+  auditAction: string;
 }
 
 export interface LeaveTypeRecord {
@@ -305,6 +368,9 @@ export interface LeaveBalanceRecord {
 export interface LeaveBalanceListQuery {
   tenantId: string;
   employeeId?: string;
+  branchId?: string;
+  departmentId?: string;
+  managerEmployeeId?: string;
   leaveTypeId?: string;
   year?: number;
 }
@@ -327,6 +393,9 @@ export interface LeaveRequestRecord {
 export interface LeaveRequestListQuery {
   tenantId: string;
   employeeId?: string;
+  branchId?: string;
+  departmentId?: string;
+  managerEmployeeId?: string;
   status?: LeaveStatusKey;
   limit?: number;
 }
@@ -362,6 +431,20 @@ export interface RejectLeaveRequestInput {
   leaveId: string;
   approverUserId: string;
   comment?: string;
+}
+
+export interface CancelLeaveRequestInput {
+  tenantId: string;
+  leaveId: string;
+  actorUserId: string;
+  allowApprovedCancel: boolean;
+  reason?: string;
+}
+
+export interface CancelLeaveRequestResult {
+  leave: LeaveRequestRecord;
+  refundedRemainingDays: string | null;
+  auditAction: string;
 }
 
 export interface LeaveOverlapQuery {
@@ -436,6 +519,12 @@ export interface IAttendanceRepository {
     query: DailyScheduleListQuery,
   ): Promise<SavedDailyScheduleRecord[]>;
 
+  findDailyScheduleForDate?(
+    tenantId: string,
+    employeeId: string,
+    workDate: Date,
+  ): Promise<SavedDailyScheduleRecord | null>;
+
   listShiftTemplates(
     tenantId: string,
     branchId?: string,
@@ -449,11 +538,25 @@ export interface IAttendanceRepository {
     input: AppendPunchInput,
   ): Promise<AppendPunchResult>;
 
+  findPunchByIdempotencyKey?(
+    tenantId: string,
+    idempotencyKey: string,
+  ): Promise<AttendancePunchRecord | null>;
+
+  consumeQrStepNonce?(
+    tenantId: string,
+    branchId: string,
+    employeeId: string,
+    stepCounter: number,
+    ttlSeconds?: number,
+  ): Promise<boolean>;
+
   listPunches(query: PunchListQuery): Promise<AttendancePunchRecord[]>;
 
   findLatestPunch(
     tenantId: string,
     employeeId: string,
+    beforeOrAt?: Date,
   ): Promise<AttendancePunchRecord | null>;
 
   findPunchesForDay(
@@ -467,6 +570,21 @@ export interface IAttendanceRepository {
     userId: string,
   ): Promise<UserEmployeeScopeRecord | null>;
 
+  findEmployeeScopeTarget?(
+    tenantId: string,
+    employeeId: string,
+  ): Promise<EmployeeScopeTargetRecord | null>;
+
+  findLeaveRequestScopeTarget?(
+    tenantId: string,
+    leaveId: string,
+  ): Promise<LeaveRequestScopeTargetRecord | null>;
+
+  findAttendanceExceptionScopeTarget?(
+    tenantId: string,
+    exceptionId: string,
+  ): Promise<AttendanceExceptionScopeTargetRecord | null>;
+
   checkBranchGeofencePostgis(
     query: BranchGeofencePostgisQuery,
   ): Promise<BranchGeofencePostgisResult | null>;
@@ -478,6 +596,10 @@ export interface IAttendanceRepository {
   createAttendanceException(
     input: CreateAttendanceExceptionInput,
   ): Promise<AttendanceExceptionRecord>;
+
+  resolveAttendanceExceptionAtomic?(
+    input: ResolveAttendanceExceptionInput,
+  ): Promise<ResolveAttendanceExceptionResult>;
 
   listSummaries(
     query: SummaryListQuery,
@@ -522,6 +644,10 @@ export interface IAttendanceRepository {
   rejectLeaveRequestAtomic(
     input: RejectLeaveRequestInput,
   ): Promise<LeaveRequestRecord>;
+
+  cancelLeaveRequestAtomic?(
+    input: CancelLeaveRequestInput,
+  ): Promise<CancelLeaveRequestResult>;
 
   findHolidayCalendar(
     tenantId: string,

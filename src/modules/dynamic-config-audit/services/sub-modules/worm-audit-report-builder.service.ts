@@ -1,4 +1,11 @@
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Inject,
+  Injectable,
+  Optional,
+} from '@nestjs/common';
+import { DynamicRbacEngineService } from '../../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import {
   DYNAMIC_CONFIG_REPOSITORY,
   type AllowedReportEntity,
@@ -8,109 +15,376 @@ import {
   type PaginatedWormAuditLogsResult,
   type ReadOnlyReportQueryInput,
   type ReadOnlyReportQueryResult,
+  type ReportScopeContext,
+  type ReportScopeTier,
   type WormAuditEntryRecord,
 } from '../../data-access/interfaces/dynamic-config.repository.interface';
 
 const MAX_REPORT_LIMIT = 500;
 const GENESIS_HASH = '0'.repeat(64);
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ISO_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})?$/;
+
+export const REPORT_ENTITY_DOMAIN_PERMISSION: Readonly<
+  Record<AllowedReportEntity, string>
+> = {
+  employees: 'core-hr:employees:read',
+  attendance_punches: 'attendance:punches:read',
+  daily_attendance_summaries: 'attendance:summaries:read',
+  leave_requests: 'leave:requests:read',
+  payroll_cycles: 'payroll:cycles:read',
+  worm_audit_logs: 'audit:worm:read',
+  change_requests: 'config:snapshots:read',
+  custom_field_definitions: 'config:custom-fields:read',
+};
+
+const SCOPE_RANK: Readonly<Record<ReportScopeTier, number>> = {
+  SELF: 1,
+  GROUP: 2,
+  BRANCH: 3,
+  TENANT: 4,
+};
+
+function minReportScope(
+  a: ReportScopeTier,
+  b: ReportScopeTier,
+): ReportScopeTier {
+  return SCOPE_RANK[a] <= SCOPE_RANK[b] ? a : b;
+}
+
+type ColumnKind =
+  | 'uuid'
+  | 'string'
+  | 'int'
+  | 'bigint'
+  | 'decimal'
+  | 'boolean'
+  | 'date'
+  | 'enum';
+
+interface ReportColumnSchema {
+  readonly kind: ColumnKind;
+  readonly nullable?: boolean;
+  readonly enumValues?: ReadonlySet<string>;
+}
+
+const PUNCH_SOURCE_VALUES = new Set([
+  'DEVICE_WS',
+  'ADMS',
+  'TCP',
+  'PWA',
+  'QR',
+  'TELEGRAM',
+  'MANUAL_ADJUSTED',
+]);
+const FSM_STATE_VALUES = new Set([
+  'CHECKED_IN',
+  'MEAL_BREAK_OUT',
+  'MEAL_BREAK_IN',
+  'CHECKED_OUT',
+  'OVERTIME_OUT',
+]);
+const ATTENDANCE_MODE_VALUES = new Set([
+  'FIXED_SHIFT',
+  'MULTI_SEGMENT_SPLIT',
+  'CROSS_DAY_CONTINUOUS',
+  'OPEN_FLEX_HOURS',
+  'SINGLE_SCAN_PRESENCE',
+  'N_SCAN_PRESENCE',
+  'AUTO_MATCH_SHIFT_POOL',
+  'EXEMPT_AUTO_PRESENT',
+]);
+const LEAVE_STATUS_VALUES = new Set([
+  'DRAFT',
+  'PENDING',
+  'APPROVED',
+  'REJECTED',
+  'CANCELLED',
+]);
+const PAYROLL_CYCLE_TYPE_VALUES = new Set([
+  'MONTHLY',
+  'BIMONTHLY_15D',
+  'WEEKLY',
+  'TEN_DAY',
+  'OFF_CYCLE',
+  'CUSTOM',
+]);
+const PAYROLL_CYCLE_STATUS_VALUES = new Set([
+  'DRAFT',
+  'CALCULATED',
+  'RECONCILED',
+  'APPROVED',
+  'LOCKED',
+  'PAID',
+  'VOIDED',
+]);
+const CHANGE_REQUEST_STATUS_VALUES = new Set([
+  'DRAFT',
+  'SANDBOXED',
+  'PENDING_APPROVAL',
+  'APPROVED',
+  'PUBLISHED',
+  'REJECTED',
+  'INVALIDATED',
+  'CANCELLED',
+]);
+
+const REPORT_COLUMN_SCHEMAS: Readonly<
+  Record<AllowedReportEntity, Readonly<Record<string, ReportColumnSchema>>>
+> = {
+  employees: {
+    employeeId: { kind: 'uuid' },
+    employeeCode: { kind: 'string' },
+    fullNameEn: { kind: 'string' },
+    fullNameKh: { kind: 'string' },
+    branchId: { kind: 'uuid' },
+    departmentId: { kind: 'uuid' },
+    status: { kind: 'string' },
+    hireDate: { kind: 'date' },
+    terminationDate: { kind: 'date', nullable: true },
+    createdAt: { kind: 'date' },
+  },
+  attendance_punches: {
+    punchId: { kind: 'uuid' },
+    employeeId: { kind: 'uuid' },
+    branchId: { kind: 'uuid' },
+    source: { kind: 'enum', enumValues: PUNCH_SOURCE_VALUES },
+    fsmState: { kind: 'enum', nullable: true, enumValues: FSM_STATE_VALUES },
+    punchedAt: { kind: 'date' },
+    overtimeMinutes: { kind: 'int' },
+    nightMinutes2205: { kind: 'int' },
+    riskScore: { kind: 'int' },
+    createdAt: { kind: 'date' },
+  },
+  daily_attendance_summaries: {
+    summaryId: { kind: 'uuid' },
+    employeeId: { kind: 'uuid' },
+    workDate: { kind: 'date' },
+    status: { kind: 'string' },
+    attendanceMode: { kind: 'enum', enumValues: ATTENDANCE_MODE_VALUES },
+    workedMinutes: { kind: 'int', nullable: true },
+    dayNormalMinutes: { kind: 'int' },
+    night2205NormalMinutes: { kind: 'int' },
+    dayOtMinutes: { kind: 'int' },
+    nightOt2205Minutes: { kind: 'int' },
+    lateMinutes: { kind: 'int' },
+    earlyLeaveMinutes: { kind: 'int' },
+    createdAt: { kind: 'date' },
+  },
+  leave_requests: {
+    leaveId: { kind: 'uuid' },
+    employeeId: { kind: 'uuid' },
+    leaveTypeId: { kind: 'uuid', nullable: true },
+    startDate: { kind: 'date' },
+    endDate: { kind: 'date' },
+    totalDays: { kind: 'decimal' },
+    status: { kind: 'enum', enumValues: LEAVE_STATUS_VALUES },
+    createdAt: { kind: 'date' },
+  },
+  payroll_cycles: {
+    cycleId: { kind: 'uuid' },
+    branchId: { kind: 'uuid', nullable: true },
+    cycleCode: { kind: 'string' },
+    cycleType: { kind: 'enum', enumValues: PAYROLL_CYCLE_TYPE_VALUES },
+    periodMonth: { kind: 'string' },
+    serviceStartDate: { kind: 'date' },
+    serviceEndDate: { kind: 'date' },
+    cycleStatus: { kind: 'enum', enumValues: PAYROLL_CYCLE_STATUS_VALUES },
+    lockedAt: { kind: 'date', nullable: true },
+    createdAt: { kind: 'date' },
+  },
+  worm_audit_logs: {
+    auditId: { kind: 'uuid' },
+    tenantSeq: { kind: 'bigint' },
+    actorUserId: { kind: 'uuid' },
+    actorKind: { kind: 'string' },
+    action: { kind: 'string' },
+    entityType: { kind: 'string' },
+    entityId: { kind: 'uuid', nullable: true },
+    isStatutoryOverride: { kind: 'boolean' },
+    prevHash: { kind: 'string' },
+    rowHash: { kind: 'string' },
+    createdAt: { kind: 'date' },
+  },
+  change_requests: {
+    changeRequestId: { kind: 'uuid' },
+    entityType: { kind: 'string' },
+    entityId: { kind: 'string', nullable: true },
+    baseVersion: { kind: 'int' },
+    status: { kind: 'enum', enumValues: CHANGE_REQUEST_STATUS_VALUES },
+    effectiveFrom: { kind: 'date' },
+    requestedById: { kind: 'uuid' },
+    createdAt: { kind: 'date' },
+  },
+  custom_field_definitions: {
+    fieldDefId: { kind: 'uuid' },
+    entityType: { kind: 'string' },
+    fieldKey: { kind: 'string' },
+    labelEn: { kind: 'string' },
+    labelKh: { kind: 'string' },
+    dataType: { kind: 'string' },
+    sensitivity: { kind: 'string' },
+    version: { kind: 'int' },
+    createdAt: { kind: 'date' },
+  },
+};
 
 const ALLOWED_REPORT_FIELDS: Record<AllowedReportEntity, ReadonlySet<string>> = {
-  employees: new Set([
-    'employeeId',
-    'employeeCode',
-    'fullNameEn',
-    'fullNameKh',
-    'branchId',
-    'departmentId',
-    'status',
-    'hireDate',
-    'terminationDate',
-    'createdAt',
-  ]),
-  attendance_punches: new Set([
-    'punchId',
-    'employeeId',
-    'branchId',
-    'source',
-    'fsmState',
-    'punchedAt',
-    'overtimeMinutes',
-    'nightMinutes2205',
-    'riskScore',
-    'createdAt',
-  ]),
-  daily_attendance_summaries: new Set([
-    'summaryId',
-    'employeeId',
-    'workDate',
-    'status',
-    'attendanceMode',
-    'workedMinutes',
-    'dayNormalMinutes',
-    'night2205NormalMinutes',
-    'dayOtMinutes',
-    'nightOt2205Minutes',
-    'lateMinutes',
-    'earlyLeaveMinutes',
-    'createdAt',
-  ]),
-  leave_requests: new Set([
-    'leaveId',
-    'employeeId',
-    'leaveTypeId',
-    'startDate',
-    'endDate',
-    'totalDays',
-    'status',
-    'createdAt',
-  ]),
-  payroll_cycles: new Set([
-    'cycleId',
-    'branchId',
-    'cycleCode',
-    'cycleType',
-    'periodMonth',
-    'serviceStartDate',
-    'serviceEndDate',
-    'cycleStatus',
-    'lockedAt',
-    'createdAt',
-  ]),
-  worm_audit_logs: new Set([
-    'auditId',
-    'tenantSeq',
-    'actorUserId',
-    'actorKind',
-    'action',
-    'entityType',
-    'entityId',
-    'isStatutoryOverride',
-    'prevHash',
-    'rowHash',
-    'createdAt',
-  ]),
-  change_requests: new Set([
-    'changeRequestId',
-    'entityType',
-    'entityId',
-    'baseVersion',
-    'status',
-    'effectiveFrom',
-    'requestedById',
-    'createdAt',
-  ]),
-  custom_field_definitions: new Set([
-    'fieldDefId',
-    'entityType',
-    'fieldKey',
-    'labelEn',
-    'labelKh',
-    'dataType',
-    'sensitivity',
-    'version',
-    'createdAt',
-  ]),
+  employees: new Set(Object.keys(REPORT_COLUMN_SCHEMAS.employees)),
+  attendance_punches: new Set(
+    Object.keys(REPORT_COLUMN_SCHEMAS.attendance_punches),
+  ),
+  daily_attendance_summaries: new Set(
+    Object.keys(REPORT_COLUMN_SCHEMAS.daily_attendance_summaries),
+  ),
+  leave_requests: new Set(Object.keys(REPORT_COLUMN_SCHEMAS.leave_requests)),
+  payroll_cycles: new Set(Object.keys(REPORT_COLUMN_SCHEMAS.payroll_cycles)),
+  worm_audit_logs: new Set(Object.keys(REPORT_COLUMN_SCHEMAS.worm_audit_logs)),
+  change_requests: new Set(Object.keys(REPORT_COLUMN_SCHEMAS.change_requests)),
+  custom_field_definitions: new Set(
+    Object.keys(REPORT_COLUMN_SCHEMAS.custom_field_definitions),
+  ),
 };
+
+function validateAndCoerceFilterValue(
+  entity: AllowedReportEntity,
+  field: string,
+  schema: ReportColumnSchema,
+  value: unknown,
+): unknown {
+  if (value === null) {
+    if (!schema.nullable) {
+      throw new BadRequestException(
+        `Filter "${field}" on report entity "${entity}" does not accept null.`,
+      );
+    }
+    return null;
+  }
+
+  switch (schema.kind) {
+    case 'uuid': {
+      if (typeof value !== 'string' || !UUID_RE.test(value)) {
+        throw new BadRequestException(
+          `Filter "${field}" on report entity "${entity}" must be a valid UUID.`,
+        );
+      }
+      return value;
+    }
+
+    case 'string': {
+      if (typeof value !== 'string') {
+        throw new BadRequestException(
+          `Filter "${field}" on report entity "${entity}" must be a string.`,
+        );
+      }
+      return value;
+    }
+
+    case 'boolean': {
+      if (typeof value !== 'boolean') {
+        throw new BadRequestException(
+          `Filter "${field}" on report entity "${entity}" must be a boolean.`,
+        );
+      }
+      return value;
+    }
+
+    case 'int': {
+      if (typeof value === 'number' && Number.isSafeInteger(value)) {
+        return value;
+      }
+      if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) {
+        const parsed = Number.parseInt(value.trim(), 10);
+        if (Number.isSafeInteger(parsed)) {
+          return parsed;
+        }
+      }
+      throw new BadRequestException(
+        `Filter "${field}" on report entity "${entity}" must be a valid integer.`,
+      );
+    }
+
+    case 'bigint': {
+      if (
+        typeof value === 'number' &&
+        Number.isSafeInteger(value) &&
+        value >= 0
+      ) {
+        return BigInt(value);
+      }
+      if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+        return BigInt(value.trim());
+      }
+      throw new BadRequestException(
+        `Filter "${field}" on report entity "${entity}" must be a non-negative integer or digit string.`,
+      );
+    }
+
+    case 'decimal': {
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        return value;
+      }
+      if (
+        typeof value === 'string' &&
+        /^-?\d+(\.\d+)?$/.test(value.trim())
+      ) {
+        return value.trim();
+      }
+      throw new BadRequestException(
+        `Filter "${field}" on report entity "${entity}" must be a valid decimal number.`,
+      );
+    }
+
+    case 'date': {
+      if (value instanceof Date && !Number.isNaN(value.getTime())) {
+        return value;
+      }
+      if (
+        typeof value === 'string' &&
+        (ISO_DATE_ONLY_RE.test(value.trim()) ||
+          ISO_DATETIME_RE.test(value.trim()))
+      ) {
+        const normalized = ISO_DATE_ONLY_RE.test(value.trim())
+          ? `${value.trim()}T00:00:00.000Z`
+          : value.trim();
+        const parsed = new Date(normalized);
+        if (!Number.isNaN(parsed.getTime())) {
+          return parsed;
+        }
+      }
+      throw new BadRequestException(
+        `Filter "${field}" on report entity "${entity}" must be a valid ISO-8601 date or datetime string.`,
+      );
+    }
+
+    case 'enum': {
+      if (typeof value !== 'string' || !schema.enumValues?.has(value)) {
+        const allowed = schema.enumValues
+          ? Array.from(schema.enumValues).join(', ')
+          : '';
+        throw new BadRequestException(
+          `Filter "${field}" on report entity "${entity}" must be one of: ${allowed}.`,
+        );
+      }
+      return value;
+    }
+  }
+}
+
+function sanitizeRowsBigInt(
+  rows: Record<string, unknown>[],
+): Record<string, unknown>[] {
+  return rows.map((row) => {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(row)) {
+      out[key] = typeof val === 'bigint' ? val.toString() : val;
+    }
+    return out;
+  });
+}
 
 export interface ChainVerificationResult {
   valid: boolean;
@@ -125,6 +399,8 @@ export class WormAuditReportBuilderService {
   constructor(
     @Inject(DYNAMIC_CONFIG_REPOSITORY)
     private readonly repository: IDynamicConfigRepository,
+    @Optional()
+    private readonly dynamicRbac?: DynamicRbacEngineService,
   ) {}
 
   listAuditLogs(
@@ -141,13 +417,17 @@ export class WormAuditReportBuilderService {
     tenantId: string,
   ): Promise<ChainVerificationResult> {
     const verification = await this.repository.verifyWormAuditChainDb(tenantId);
+    const resolvedHeadHash =
+      verification.headHash !== undefined
+        ? verification.headHash
+        : verification.isValid && verification.totalRows === 0
+          ? GENESIS_HASH
+          : null;
+
     return {
       valid: verification.isValid,
       entryCount: verification.totalRows,
-      headHash:
-        verification.isValid && verification.totalRows === 0
-          ? GENESIS_HASH
-          : null,
+      headHash: resolvedHeadHash,
       brokenAtId: verification.brokenAuditId,
       reason: verification.reason,
     };
@@ -243,23 +523,124 @@ export class WormAuditReportBuilderService {
       );
     }
 
+    let validatedFilters: Record<string, unknown> | undefined;
     if (input.filters) {
-      for (const filterField of Object.keys(input.filters)) {
+      validatedFilters = {};
+      const entitySchema = REPORT_COLUMN_SCHEMAS[input.entity];
+      for (const [filterField, rawVal] of Object.entries(input.filters)) {
         if (!allowedFields.has(filterField)) {
           throw new BadRequestException(
             `Filter field "${filterField}" is not allowlisted on report entity "${input.entity}". Allowed fields: ${allowedList}.`,
           );
         }
+        validatedFilters[filterField] = validateAndCoerceFilterValue(
+          input.entity,
+          filterField,
+          entitySchema[filterField],
+          rawVal,
+        );
       }
     }
+
+    const resolvedScopeContext = await this.enforceDomainRbacAndResolveScope(
+      input.tenantId,
+      input.entity,
+      input.scopeContext,
+    );
 
     const boundedLimit = Math.min(Math.max(1, input.limit), MAX_REPORT_LIMIT);
     const boundedOffset = Math.max(0, input.offset);
 
-    return this.repository.executeReadOnlyReportQuery({
+    const result = await this.repository.executeReadOnlyReportQuery({
       ...input,
+      ...(validatedFilters !== undefined ? { filters: validatedFilters } : {}),
+      ...(resolvedScopeContext ? { scopeContext: resolvedScopeContext } : {}),
       limit: boundedLimit,
       offset: boundedOffset,
     });
+
+    return {
+      ...result,
+      rows: sanitizeRowsBigInt(result.rows),
+    };
+  }
+
+  private async enforceDomainRbacAndResolveScope(
+    tenantId: string,
+    entity: AllowedReportEntity,
+    callerScope?: ReportScopeContext,
+  ): Promise<ReportScopeContext | undefined> {
+    if (!callerScope) {
+      return undefined;
+    }
+
+    let effectiveScope: ReportScopeTier = callerScope.effectiveScope;
+    const requiredDomainPermission = REPORT_ENTITY_DOMAIN_PERMISSION[entity];
+
+    if (this.dynamicRbac) {
+      const domainDecision = await this.dynamicRbac.evaluatePermission({
+        tenantId,
+        userId: callerScope.actorUserId,
+        permissionTarget: requiredDomainPermission,
+        requestedScope: 'SELF',
+        ...(entity === 'worm_audit_logs'
+          ? { fieldSensitivity: 'Sensitive' as const }
+          : {}),
+        context: {
+          actorEmployeeId: callerScope.actorEmployeeId,
+          branchId: callerScope.actorBranchId,
+          departmentId: callerScope.actorDepartmentId,
+        },
+      });
+
+      if (!domainDecision.allowed || !domainDecision.effectiveScope) {
+        throw new ForbiddenException(
+          `Access denied (${domainDecision.decisionCode}) for report entity "${entity}" (requires ${requiredDomainPermission}).`,
+        );
+      }
+
+      effectiveScope = minReportScope(
+        callerScope.effectiveScope,
+        domainDecision.effectiveScope,
+      );
+    }
+
+    if (effectiveScope === 'BRANCH' && !callerScope.actorBranchId) {
+      throw new ForbiddenException(
+        `BRANCH scope report query on "${entity}" requires an assigned employee branch.`,
+      );
+    }
+
+    if (effectiveScope === 'GROUP' && !callerScope.actorDepartmentId) {
+      throw new ForbiddenException(
+        `GROUP scope report query on "${entity}" requires an assigned employee department.`,
+      );
+    }
+
+    if (
+      effectiveScope === 'SELF' &&
+      (entity === 'attendance_punches' ||
+        entity === 'daily_attendance_summaries' ||
+        entity === 'leave_requests') &&
+      !callerScope.actorEmployeeId
+    ) {
+      throw new ForbiddenException(
+        `SELF scope report query on "${entity}" requires a linked employee profile.`,
+      );
+    }
+
+    if (
+      entity === 'payroll_cycles' &&
+      (effectiveScope === 'SELF' || effectiveScope === 'GROUP')
+    ) {
+      throw new ForbiddenException(
+        `Insufficient scope (${effectiveScope}) to query report entity "payroll_cycles" (requires BRANCH or TENANT scope).`,
+      );
+    }
+
+    return {
+      ...callerScope,
+      effectiveScope,
+    };
   }
 }

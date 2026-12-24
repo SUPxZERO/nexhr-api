@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import type { TenantPrismaService } from '../core/prisma/tenant-prisma.service';
 import type {
   DeviceProtocolProfile,
@@ -11,7 +12,16 @@ import type {
   SaveRawLogInput,
 } from './device-gateway.types';
 
-function normalizeProfile(raw: string | null | undefined): DeviceProtocolProfile {
+export const STALE_IN_FLIGHT_COMMAND_TIMEOUT_MS = 60_000;
+export const MAX_DEVICE_COMMAND_ATTEMPTS = 5;
+
+function asPrismaTx(rawTx: unknown): Prisma.TransactionClient {
+  return rawTx as Prisma.TransactionClient;
+}
+
+function normalizeProfile(
+  raw: string | null | undefined,
+): DeviceProtocolProfile {
   const upper = (raw ?? 'TIMMY_V1').trim().toUpperCase();
   if (upper === 'TIMMY_ALT') return 'TIMMY_ALT';
   if (upper === 'TM20') return 'TM20';
@@ -52,6 +62,44 @@ function mapPrismaCmdToOutbound(
   };
 }
 
+async function requeueStaleInFlightInTx(
+  tx: Prisma.TransactionClient,
+  tenantId: string,
+  deviceId: string,
+  now: Date,
+): Promise<number> {
+  // Commands that exceeded max attempts while stale in IN_FLIGHT transition to FAILED
+  await tx.deviceCommandQueue.updateMany({
+    where: {
+      tenantId,
+      deviceId,
+      status: 'IN_FLIGHT',
+      nextRetryAt: { lte: now },
+      attempts: { gte: MAX_DEVICE_COMMAND_ATTEMPTS },
+    },
+    data: {
+      status: 'FAILED',
+      lastError: 'stale_in_flight_max_attempts_exceeded',
+    },
+  });
+
+  // Requeue remaining stale IN_FLIGHT (> 60s lease expired) commands back to PENDING
+  const requeued = await tx.deviceCommandQueue.updateMany({
+    where: {
+      tenantId,
+      deviceId,
+      status: 'IN_FLIGHT',
+      nextRetryAt: { lte: now },
+      attempts: { lt: MAX_DEVICE_COMMAND_ATTEMPTS },
+    },
+    data: {
+      status: 'PENDING',
+    },
+  });
+
+  return requeued.count;
+}
+
 /**
  * Prisma-backed device gateway store enforcing RLS via TenantPrismaService.
  * Uses PostgreSQL `resolve_biometric_device_tenant(serial)` SECURITY DEFINER lookup
@@ -59,6 +107,11 @@ function mapPrismaCmdToOutbound(
  */
 export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
   constructor(private readonly prisma: TenantPrismaService) {}
+
+  async pingDatabase(): Promise<boolean> {
+    await this.prisma.$queryRaw`SELECT 1`;
+    return true;
+  }
 
   async resolveBiometricDeviceTenant(
     serialNumber: string,
@@ -94,11 +147,7 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
     enrollId: number,
   ): Promise<boolean> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as {
-        employeeDeviceEnrollment: {
-          findFirst: (args: unknown) => Promise<{ enrollmentId: string } | null>;
-        };
-      };
+      const tx = asPrismaTx(rawTx);
       const found = await tx.employeeDeviceEnrollment.findFirst({
         where: {
           tenantId,
@@ -114,21 +163,20 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
 
   async saveRawLog(input: SaveRawLogInput): Promise<SavedRawLogResult> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as {
-        biometricRawLog: {
-          findFirst: (args: unknown) => Promise<{ rawLogId: string } | null>;
-          create: (args: unknown) => Promise<{ rawLogId: string }>;
-        };
-      };
+      const tx = asPrismaTx(rawTx);
       const existing = await tx.biometricRawLog.findFirst({
         where: {
           tenantId: input.tenantId,
           dedupKey: input.dedupKey,
         },
-        select: { rawLogId: true },
+        select: { rawLogId: true, mapStatus: true },
       });
       if (existing) {
-        return { rawLogId: existing.rawLogId, duplicate: true };
+        return {
+          rawLogId: existing.rawLogId,
+          duplicate: true,
+          mapStatus: String(existing.mapStatus),
+        };
       }
       const created = await tx.biometricRawLog.create({
         data: {
@@ -144,13 +192,28 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
               ? BigInt(input.logIndex)
               : null,
           dedupKey: input.dedupKey,
-          rawPayload: input.rawPayload,
+          rawPayload: input.rawPayload as Prisma.InputJsonValue,
           mapStatus: input.mapStatus,
         },
-        select: { rawLogId: true },
+        select: { rawLogId: true, mapStatus: true },
       });
-      return { rawLogId: created.rawLogId, duplicate: false };
+      return {
+        rawLogId: created.rawLogId,
+        duplicate: false,
+        mapStatus: String(created.mapStatus),
+      };
     }, input.tenantId);
+  }
+
+  async requeueStaleInFlightCommands(
+    tenantId: string,
+    deviceId: string,
+    asOf: Date = new Date(),
+  ): Promise<number> {
+    return this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = asPrismaTx(rawTx);
+      return requeueStaleInFlightInTx(tx, tenantId, deviceId, asOf);
+    }, tenantId);
   }
 
   async fetchPendingCommands(
@@ -158,26 +221,16 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
     deviceId: string,
   ): Promise<PendingDeviceCommand[]> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as {
-        deviceCommandQueue: {
-          findMany: (args: unknown) => Promise<
-            Array<{
-              commandId: string;
-              tenantId: string;
-              deviceId: string;
-              cmd: string;
-              payloadRefJson: unknown;
-            }>
-          >;
-          updateMany: (args: unknown) => Promise<unknown>;
-        };
-      };
+      const tx = asPrismaTx(rawTx);
+      const now = new Date();
+      await requeueStaleInFlightInTx(tx, tenantId, deviceId, now);
+
       const rows = await tx.deviceCommandQueue.findMany({
         where: {
           tenantId,
           deviceId,
           status: 'PENDING',
-          nextRetryAt: { lte: new Date() },
+          nextRetryAt: { lte: now },
         },
         orderBy: { createdAt: 'asc' },
         take: 20,
@@ -198,6 +251,9 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
           data: {
             status: 'IN_FLIGHT',
             attempts: { increment: 1 },
+            nextRetryAt: new Date(
+              now.getTime() + STALE_IN_FLIGHT_COMMAND_TIMEOUT_MS,
+            ),
           },
         });
       }
@@ -205,7 +261,7 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
         commandId: row.commandId,
         tenantId: row.tenantId,
         deviceId: row.deviceId,
-        command: mapPrismaCmdToOutbound(row.cmd, row.payloadRefJson),
+        command: mapPrismaCmdToOutbound(String(row.cmd), row.payloadRefJson),
       }));
     }, tenantId);
   }
@@ -218,11 +274,7 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
     ackedAt: Date;
   }): Promise<void> {
     await this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as {
-        deviceCommandQueue: {
-          update: (args: unknown) => Promise<unknown>;
-        };
-      };
+      const tx = asPrismaTx(rawTx);
       await tx.deviceCommandQueue.update({
         where: { commandId: input.commandId },
         data: {
@@ -242,18 +294,16 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
     firmwareVersion?: string;
   }): Promise<void> {
     await this.prisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as {
-        biometricDevice: {
-          update: (args: unknown) => Promise<unknown>;
-        };
-      };
+      const tx = asPrismaTx(rawTx);
       await tx.biometricDevice.update({
         where: { deviceId: input.deviceId },
         data: {
           lastHeartbeatAt: new Date(),
           ...(input.remoteIp ? { lastSeenIp: input.remoteIp } : {}),
           ...(input.modelName ? { modelName: input.modelName } : {}),
-          ...(input.firmwareVersion ? { firmwareVersion: input.firmwareVersion } : {}),
+          ...(input.firmwareVersion
+            ? { firmwareVersion: input.firmwareVersion }
+            : {}),
         },
       });
     }, input.tenantId);

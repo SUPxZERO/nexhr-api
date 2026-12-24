@@ -1,246 +1,779 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsBoolean,
+  IsIn,
+  IsInt,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Matches,
+  Max,
+  MaxLength,
+  Min,
+  ValidateNested,
+} from 'class-validator';
+import {
+  ProblemDetailsDto,
+  ProblemDetailsErrorDto,
+} from '../../../../common/dto/problem-details.dto';
 import type { FormulaNode } from '../../services/sub-modules/statutory-inheritance-formula.service';
 
+export {
+  ProblemDetailsDto,
+  ProblemDetailsDto as PayrollProblemDetailsDto,
+  ProblemDetailsErrorDto,
+  ProblemDetailsErrorDto as PayrollProblemDetailsErrorDto,
+};
+
+const NON_NEGATIVE_DECIMAL_RE = /^\d+(\.\d{1,6})?$/;
+const STRICT_POSITIVE_DECIMAL_RE = /^(?:0\.\d*[1-9]\d*|[1-9]\d*(?:\.\d{1,6})?)$/;
+const SIGNED_DECIMAL_RE = /^-?\d+(\.\d{1,6})?$/;
+const PERIOD_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+const ISO_DATE_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+
+// ---------------------------------------------------------------------------
+// Formula AST Recursive Sub-DTO (replaces bare `Object` on formulaAst & ast)
+// ---------------------------------------------------------------------------
+
+export class FormulaAstNodeDto implements FormulaNode {
+  @ApiProperty({
+    type: String,
+    enum: ['CONST', 'VAR', 'ADD', 'SUB', 'MUL', 'DIV', 'MIN', 'MAX'],
+    example: 'MUL',
+  })
+  @IsIn(['CONST', 'VAR', 'ADD', 'SUB', 'MUL', 'DIV', 'MIN', 'MAX'])
+  op!: 'CONST' | 'VAR' | 'ADD' | 'SUB' | 'MUL' | 'DIV' | 'MIN' | 'MAX';
+
+  @ApiPropertyOptional({ type: String, example: '0.05' })
+  @IsOptional()
+  @IsString()
+  @Matches(SIGNED_DECIMAL_RE, {
+    message: 'Formula CONST value must be a finite decimal string',
+  })
+  value?: string;
+
+  @ApiPropertyOptional({ type: String, example: 'BASE_SALARY' })
+  @IsOptional()
+  @IsString()
+  @Matches(/^[A-Za-z_][A-Za-z0-9_]*$/)
+  name?: string;
+
+  @ApiPropertyOptional({ type: () => [FormulaAstNodeDto] })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(64)
+  @ValidateNested({ each: true })
+  @Type(() => FormulaAstNodeDto)
+  args?: FormulaAstNodeDto[];
+}
+
+// ---------------------------------------------------------------------------
+// Request DTOs (with strict class-validator decorators)
+// ---------------------------------------------------------------------------
+
 export class StatutoryPreviewDto {
-  @ApiProperty({ example: '1200000', description: 'Base salary in KHR (decimal string)' })
+  @ApiProperty({
+    type: String,
+    example: '1200000',
+    description: 'Base salary in KHR (non-negative decimal string)',
+  })
+  @IsString()
+  @Matches(NON_NEGATIVE_DECIMAL_RE, {
+    message: 'baseSalaryKhr must be a non-negative decimal string',
+  })
   baseSalaryKhr!: string;
 
-  @ApiPropertyOptional({ example: '200000' })
+  @ApiPropertyOptional({ type: String, example: '200000' })
+  @IsOptional()
+  @IsString()
+  @Matches(NON_NEGATIVE_DECIMAL_RE, {
+    message: 'allowancesKhr must be a non-negative decimal string',
+  })
   allowancesKhr?: string;
 
-  @ApiPropertyOptional({ example: '0' })
+  @ApiPropertyOptional({ type: String, example: '0' })
+  @IsOptional()
+  @IsString()
+  @Matches(SIGNED_DECIMAL_RE)
   overtimePayKhr?: string;
 
-  @ApiPropertyOptional({ example: '0' })
+  @ApiPropertyOptional({ type: String, example: '0' })
+  @IsOptional()
+  @IsString()
+  @Matches(NON_NEGATIVE_DECIMAL_RE, {
+    message: 'bonusKhr must be a non-negative decimal string',
+  })
   bonusKhr?: string;
 
-  @ApiPropertyOptional({ example: '0' })
+  @ApiPropertyOptional({ type: String, example: '0' })
+  @IsOptional()
+  @IsString()
+  @Matches(NON_NEGATIVE_DECIMAL_RE, {
+    message: 'fringeBenefitAmountKhr must be a non-negative decimal string',
+  })
   fringeBenefitAmountKhr?: string;
 
-  @ApiPropertyOptional({ example: 1 })
+  @ApiPropertyOptional({ type: Number, example: 1 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(30)
   dependentsCount?: number;
 
-  @ApiPropertyOptional({ enum: ['RESIDENT', 'NON_RESIDENT'], default: 'RESIDENT' })
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['RESIDENT', 'NON_RESIDENT'],
+    default: 'RESIDENT',
+  })
+  @IsOptional()
+  @IsIn(['RESIDENT', 'NON_RESIDENT'])
   residencyStatus?: 'RESIDENT' | 'NON_RESIDENT';
 
-  @ApiPropertyOptional({ enum: ['UDC', 'FDC'], default: 'UDC' })
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['UDC', 'FDC'],
+    default: 'UDC',
+  })
+  @IsOptional()
+  @IsIn(['UDC', 'FDC'])
   contractType?: 'UDC' | 'FDC';
 
-  @ApiPropertyOptional({ default: true })
+  @ApiPropertyOptional({ type: Boolean, default: true })
+  @IsOptional()
+  @IsBoolean()
   enableSalaryTax?: boolean;
 
-  @ApiPropertyOptional({ default: true })
+  @ApiPropertyOptional({ type: Boolean, default: true })
+  @IsOptional()
+  @IsBoolean()
   enableSeniority?: boolean;
 
-  @ApiPropertyOptional({ example: 156 })
+  @ApiPropertyOptional({ type: Number, example: 156 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(366)
   workedDaysInSemester?: number;
 
-  @ApiPropertyOptional({ example: 12 })
+  @ApiPropertyOptional({ type: Number, example: 12 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(1200)
   tenureMonths?: number;
 
   @ApiPropertyOptional({
     type: [String],
     example: ['1200000', '1200000', '1200000', '1200000', '1200000', '1200000'],
   })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(12)
+  @IsString({ each: true })
+  @Matches(NON_NEGATIVE_DECIMAL_RE, { each: true })
   opening6mWageHistoryKhr?: string[];
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
   isSeniorityPayoutMonth?: boolean;
 
-  @ApiPropertyOptional({ example: '0' })
+  @ApiPropertyOptional({ type: String, example: '0' })
+  @IsOptional()
+  @IsString()
+  @Matches(NON_NEGATIVE_DECIMAL_RE)
   priorFdcGrossWagesTotalKhr?: string;
 
-  @ApiPropertyOptional({ example: '0' })
+  @ApiPropertyOptional({ type: String, example: '0' })
+  @IsOptional()
+  @IsString()
+  @Matches(NON_NEGATIVE_DECIMAL_RE)
   currentFdcGrossWagesTotalKhr?: string;
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
   isFdcFinalSettlement?: boolean;
 
-  @ApiPropertyOptional({ example: '0' })
+  @ApiPropertyOptional({ type: String, example: '0' })
+  @IsOptional()
+  @IsString()
+  @Matches(NON_NEGATIVE_DECIMAL_RE, {
+    message: 'loanDeductionKhr must be non-negative',
+  })
   loanDeductionKhr?: string;
 
-  @ApiPropertyOptional({ example: '0' })
+  @ApiPropertyOptional({ type: String, example: '0' })
+  @IsOptional()
+  @IsString()
+  @Matches(NON_NEGATIVE_DECIMAL_RE, {
+    message: 'advanceDeductionKhr must be non-negative',
+  })
   advanceDeductionKhr?: string;
 }
 
 export class CalculatePayrollCycleDto {
-  @ApiProperty({ example: '00000000-0000-0000-0000-000000000010' })
+  @ApiProperty({ type: String, format: 'uuid', example: '00000000-0000-0000-0000-000000000010' })
+  @IsString()
+  @IsNotEmpty()
   cycleId!: string;
 
-  @ApiProperty({ example: '2026-12' })
+  @ApiProperty({ type: String, example: '2026-12' })
+  @IsString()
+  @Matches(PERIOD_MONTH_RE, { message: 'periodMonth must be YYYY-MM' })
   periodMonth!: string;
 
-  @ApiProperty({ example: 'MAIN' })
+  @ApiProperty({ type: String, example: 'MAIN' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(32)
   cycleCode!: string;
 
   @ApiProperty({
+    type: String,
     example: '4050.00',
     description: 'Official NBC USD/KHR exchange rate (must be strictly > 0; missing/invalid returns 422)',
   })
+  @IsString()
+  @IsNotEmpty()
   nbcUsdKhrRate!: string;
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
   isSeniorityPayoutMonth?: boolean;
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
   isFdcFinalSettlement?: boolean;
+}
+
+export class CalculateFinalSettlementDto {
+  @ApiProperty({
+    type: String,
+    format: 'uuid',
+    description: 'Target terminating/offboarded employee UUID',
+  })
+  @IsUUID()
+  employeeId!: string;
+
+  @ApiProperty({
+    type: String,
+    format: 'date',
+    example: '2026-12-18',
+    description: 'Employee effective termination / contract expiry date (YYYY-MM-DD)',
+  })
+  @IsString()
+  @Matches(ISO_DATE_RE, { message: 'terminationDate must be YYYY-MM-DD' })
+  terminationDate!: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    example: '4050.00',
+    description: 'Optional NBC USD/KHR exchange rate override (defaults to cycle rate)',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(STRICT_POSITIVE_DECIMAL_RE)
+  nbcUsdKhrRate?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    example: '5.50',
+    description: 'Optional unused Annual Leave days override (defaults to live LeaveBalance AL ledger)',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(NON_NEGATIVE_DECIMAL_RE)
+  unusedAnnualLeaveDays?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    example: '405000',
+    description: 'Optional unpaid StaffAdvance balance override in KHR (defaults to sum of active StaffAdvances)',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(NON_NEGATIVE_DECIMAL_RE)
+  unpaidAdvanceOverrideKhr?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    example: '0',
+    description: 'Optional accelerated pre-2019 seniority back-pay days on non-fault UDC exit',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(NON_NEGATIVE_DECIMAL_RE)
+  includePre2019BackPayDays?: string;
+
+  @ApiPropertyOptional({
+    type: Boolean,
+    default: true,
+    description: 'Persist final settlement Payslip, LineItems, FIFO StaffAdvance deduction, and RuleExecutionTrace into the cycle',
+  })
+  @IsOptional()
+  @IsBoolean()
+  persistToCycle?: boolean;
 }
 
 export class ApprovePayrollCycleDto {
   @ApiPropertyOptional({
     type: [String],
     default: [],
-    description: 'Any blocking reconciliation errors (must be empty to lock cycle)',
+    description: 'Optional additional client reconciliation flags (server-side reconciliation always executes unconditionally)',
   })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
   blockingErrors?: string[];
 }
 
+export class MarkPayrollCyclePaidDto {
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    example: 'ABA-BATCH-202612-001',
+    description: 'Optional bank disbursement / Bakong batch reference',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  paymentReference?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    example: 'Disbursed via ABA Corporate IBanking',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  paidNote?: string | null;
+}
+
 export class ExportBankFileDto {
-  @ApiPropertyOptional({ example: '2026-12' })
+  @ApiPropertyOptional({ type: String, example: '2026-12' })
+  @IsOptional()
+  @IsString()
+  @Matches(PERIOD_MONTH_RE)
   periodMonth?: string;
 
-  @ApiProperty({ enum: ['ABA', 'ACLEDA', 'CANADIA', 'WING', 'SATHAPANA'] })
+  @ApiProperty({
+    type: String,
+    enum: ['ABA', 'ACLEDA', 'CANADIA', 'WING', 'SATHAPANA'],
+  })
+  @IsIn(['ABA', 'ACLEDA', 'CANADIA', 'WING', 'SATHAPANA'])
   bankCode!: 'ABA' | 'ACLEDA' | 'CANADIA' | 'WING' | 'SATHAPANA';
 }
 
 export class ExportGlJournalDto {
-  @ApiPropertyOptional({ example: '2026-12' })
+  @ApiPropertyOptional({ type: String, example: '2026-12' })
+  @IsOptional()
+  @IsString()
+  @Matches(PERIOD_MONTH_RE)
   periodMonth?: string;
 }
 
 export class ExportStatutoryDto {
-  @ApiPropertyOptional({ example: '2026-12' })
+  @ApiPropertyOptional({ type: String, example: '2026-12' })
+  @IsOptional()
+  @IsString()
+  @Matches(PERIOD_MONTH_RE)
   periodMonth?: string;
 }
 
 export class CreatePayrollCycleDto {
-  @ApiProperty({ example: '2026-12', description: 'Payroll period month (YYYY-MM)' })
+  @ApiProperty({ type: String, example: '2026-12', description: 'Payroll period month (YYYY-MM)' })
+  @IsString()
+  @Matches(PERIOD_MONTH_RE, { message: 'periodMonth must be YYYY-MM' })
   periodMonth!: string;
 
-  @ApiProperty({ example: 'MAIN', description: 'Unique cycle code within the period' })
+  @ApiProperty({ type: String, example: 'MAIN', description: 'Unique cycle code within the period' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(32)
   cycleCode!: string;
 
   @ApiPropertyOptional({
+    type: String,
     enum: ['MONTHLY', 'BIMONTHLY_15D', 'WEEKLY', 'TEN_DAY', 'OFF_CYCLE', 'CUSTOM'],
     default: 'MONTHLY',
   })
+  @IsOptional()
+  @IsIn(['MONTHLY', 'BIMONTHLY_15D', 'WEEKLY', 'TEN_DAY', 'OFF_CYCLE', 'CUSTOM'])
   cycleType?: string;
 
-  @ApiPropertyOptional({ type: String, nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  @IsOptional()
+  @IsUUID()
   branchId?: string | null;
 
-  @ApiPropertyOptional({ type: String, nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  @IsOptional()
+  @IsUUID()
   payGroupId?: string | null;
 
-  @ApiPropertyOptional({ example: 30, default: 30 })
+  @ApiPropertyOptional({ type: Number, example: 30, default: 30 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(366)
   payCycleDays?: number;
 
-  @ApiPropertyOptional({ example: '2026-12-01' })
+  @ApiPropertyOptional({ type: String, format: 'date', example: '2026-12-01' })
+  @IsOptional()
+  @IsString()
+  @Matches(ISO_DATE_RE)
   serviceStartDate?: string;
 
-  @ApiPropertyOptional({ example: '2026-12-31' })
+  @ApiPropertyOptional({ type: String, format: 'date', example: '2026-12-31' })
+  @IsOptional()
+  @IsString()
+  @Matches(ISO_DATE_RE)
   serviceEndDate?: string;
 
   @ApiProperty({
+    type: String,
     example: '4050.00',
     description: 'Official NBC USD/KHR exchange rate (must be strictly > 0)',
   })
+  @IsString()
+  @IsNotEmpty()
   nbcUsdKhrRate!: string;
 
-  @ApiPropertyOptional({ type: String, nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  @IsOptional()
+  @IsUUID()
   snapshotId?: string | null;
 }
 
-// ---------------------------------------------------------------------------
-// OpenAPI ProblemDetails & Typed Response DTOs (Zero Untyped 2xx)
-// ---------------------------------------------------------------------------
+export class CreatePayGroupDto {
+  @ApiProperty({ type: String, example: 'HQ-MONTHLY' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(32)
+  code!: string;
 
-export class PayrollProblemDetailsErrorDto {
-  @ApiPropertyOptional({ example: 'nbcUsdKhrRate' })
-  field?: string;
+  @ApiProperty({ type: String, example: 'Headquarters Monthly Staff' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
+  nameEn!: string;
 
-  @ApiPropertyOptional({ example: 'PAYROLL_FX_RATE_MISSING' })
-  code?: string;
+  @ApiProperty({ type: String, example: 'បុគ្គលិកប្រចាំខែទីស្នាក់ការកណ្តាល' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
+  nameKh!: string;
 
-  @ApiProperty({ example: 'NBC USD/KHR exchange rate must be strictly greater than 0.' })
-  message!: string;
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['MONTHLY', 'BIMONTHLY_15D', 'WEEKLY', 'TEN_DAY', 'OFF_CYCLE', 'CUSTOM'],
+    default: 'MONTHLY',
+  })
+  @IsOptional()
+  @IsIn(['MONTHLY', 'BIMONTHLY_15D', 'WEEKLY', 'TEN_DAY', 'OFF_CYCLE', 'CUSTOM'])
+  cycleType?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['FIXED_26', 'CALENDAR_DAYS', 'SCHEDULED_WORKING_DAYS'],
+    default: 'FIXED_26',
+  })
+  @IsOptional()
+  @IsIn(['FIXED_26', 'CALENDAR_DAYS', 'SCHEDULED_WORKING_DAYS'])
+  divisorMode?: string;
+
+  @ApiPropertyOptional({ type: String, example: 'USD', default: 'USD' })
+  @IsOptional()
+  @IsIn(['USD', 'KHR'])
+  defaultCurrency?: string;
+
+  @ApiPropertyOptional({ type: Boolean, default: true })
+  @IsOptional()
+  @IsBoolean()
+  mtdTaxTrueUp?: boolean;
+
+  @ApiPropertyOptional({ type: String, example: '0', default: '0' })
+  @IsOptional()
+  @IsString()
+  @Matches(NON_NEGATIVE_DECIMAL_RE)
+  minNetPayKhr?: string;
 }
 
-export class PayrollProblemDetailsDto {
-  @ApiProperty({ example: 'https://docs.nexhr.io/problems/http-409' })
-  type!: string;
+export class CreatePayrollComponentDto {
+  @ApiProperty({ type: String, example: 'ATTENDANCE_BONUS' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
+  @Matches(/^[A-Za-z][A-Za-z0-9_]*$/)
+  code!: string;
 
-  @ApiProperty({ example: 'CONFLICT' })
-  title!: string;
+  @ApiProperty({ type: String, example: 'Attendance Bonus' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
+  nameEn!: string;
 
-  @ApiProperty({ example: 409 })
-  status!: number;
+  @ApiProperty({ type: String, example: 'ប្រាក់រង្វាន់វត្តមាន' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
+  nameKh!: string;
 
-  @ApiProperty({ example: 'Payroll cycle cannot be recalculated in LOCKED status.' })
-  detail!: string;
+  @ApiProperty({
+    type: String,
+    enum: ['EARNING', 'STATUTORY', 'DEDUCTION', 'EMPLOYER_CONTRIB'],
+  })
+  @IsIn(['EARNING', 'STATUTORY', 'DEDUCTION', 'EMPLOYER_CONTRIB'])
+  phase!: 'EARNING' | 'STATUTORY' | 'DEDUCTION' | 'EMPLOYER_CONTRIB';
 
-  @ApiProperty({ example: '/api/v1/payroll/cycles/calculate' })
-  instance!: string;
+  @ApiProperty({
+    type: String,
+    enum: [
+      'FIXED',
+      'RATE_X_METRIC',
+      'PERCENT_OF',
+      'TIERED_BRACKET',
+      'FORMULA_AST',
+      'STATUTORY_NSSF',
+      'STATUTORY_TOS',
+      'STATUTORY_PRAKAS443',
+      'STATUTORY_FDC',
+    ],
+  })
+  @IsIn([
+    'FIXED',
+    'RATE_X_METRIC',
+    'PERCENT_OF',
+    'TIERED_BRACKET',
+    'FORMULA_AST',
+    'STATUTORY_NSSF',
+    'STATUTORY_TOS',
+    'STATUTORY_PRAKAS443',
+    'STATUTORY_FDC',
+  ])
+  calcMode!:
+    | 'FIXED'
+    | 'RATE_X_METRIC'
+    | 'PERCENT_OF'
+    | 'TIERED_BRACKET'
+    | 'FORMULA_AST'
+    | 'STATUTORY_NSSF'
+    | 'STATUTORY_TOS'
+    | 'STATUTORY_PRAKAS443'
+    | 'STATUTORY_FDC';
 
-  @ApiPropertyOptional({ type: [PayrollProblemDetailsErrorDto] })
-  errors?: PayrollProblemDetailsErrorDto[];
+  @ApiPropertyOptional({
+    type: () => FormulaAstNodeDto,
+    nullable: true,
+    description: 'Safe decimal.js AST DAG node (max depth 8, max nodes 64; zero eval)',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => FormulaAstNodeDto)
+  formulaAst?: FormulaAstNodeDto | null;
+
+  @ApiPropertyOptional({ type: [String], default: [] })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  dependsOnCodes?: string[];
+
+  @ApiPropertyOptional({ type: String, example: 'KHR', default: 'KHR' })
+  @IsOptional()
+  @IsIn(['USD', 'KHR'])
+  currency?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['TAXABLE_TOS', 'FRINGE_BENEFIT_20PCT', 'TAX_EXEMPT'],
+    default: 'TAXABLE_TOS',
+  })
+  @IsOptional()
+  @IsIn(['TAXABLE_TOS', 'FRINGE_BENEFIT_20PCT', 'TAX_EXEMPT'])
+  taxTreatment?: 'TAXABLE_TOS' | 'FRINGE_BENEFIT_20PCT' | 'TAX_EXEMPT';
+
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
+  nssfIncludable?: boolean;
+
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
+  seniorityBaseIncludable?: boolean;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['CARRY_FORWARD', 'PARTIAL', 'WRITE_OFF_APPROVAL', 'BLOCK'],
+    default: 'CARRY_FORWARD',
+  })
+  @IsOptional()
+  @IsIn(['CARRY_FORWARD', 'PARTIAL', 'WRITE_OFF_APPROVAL', 'BLOCK'])
+  shortfallPolicy?: 'CARRY_FORWARD' | 'PARTIAL' | 'WRITE_OFF_APPROVAL' | 'BLOCK';
+
+  @ApiPropertyOptional({ type: Number, example: 100, default: 100 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(10000)
+  priorityOrder?: number;
+
+  @ApiPropertyOptional({ type: Boolean, default: true })
+  @IsOptional()
+  @IsBoolean()
+  visibleOnPayslip?: boolean;
+}
+
+export class ValidateFormulaAstDto {
+  @ApiProperty({
+    type: () => FormulaAstNodeDto,
+    description: 'Pure decimal.js AST DAG root node (depth <= 8, nodes <= 64)',
+  })
+  @ValidateNested()
+  @Type(() => FormulaAstNodeDto)
+  ast!: FormulaAstNodeDto;
+}
+
+// ---------------------------------------------------------------------------
+// Strict OpenAPI 3.1 Nested Response DTOs (ZERO bare `type: Object` fields!)
+// ---------------------------------------------------------------------------
+
+export class StatutoryNssfParametersDto {
+  @ApiProperty({ type: [String], example: ['200000', '1200000'] })
+  riskHealthClampKhr!: string[];
+
+  @ApiProperty({ type: String, example: '0.008' })
+  riskEmployerRate!: string;
+
+  @ApiProperty({ type: String, example: '0.026' })
+  healthEmployerRate!: string;
+
+  @ApiProperty({ type: String, example: '31200' })
+  healthEmployerCapKhr!: string;
+
+  @ApiProperty({ type: [String], example: ['400000', '1200000'] })
+  pensionClampKhr!: string[];
+
+  @ApiProperty({ type: String, example: '0.020' })
+  pensionEmployeeRate!: string;
+
+  @ApiProperty({ type: String, example: '0.020' })
+  pensionEmployerRate!: string;
+}
+
+export class StatutoryPrakas443ParametersDto {
+  @ApiProperty({ type: String, example: '156' })
+  workingDaysDivisor!: string;
+
+  @ApiProperty({ type: Number, example: 156 })
+  semesterDaysBase!: number;
+
+  @ApiProperty({ type: Number, example: 78 })
+  midSemesterMinDays!: number;
+
+  @ApiProperty({ type: Number, example: 6 })
+  minTenureMonths!: number;
+
+  @ApiProperty({ type: String, example: '4000000' })
+  annualExemptionCapKhr!: string;
+}
+
+export class StatutoryFdcParametersDto {
+  @ApiProperty({ type: String, example: '0.05' })
+  severanceRate!: string;
+}
+
+export class StatutoryGdtTosBracketDto {
+  @ApiProperty({ type: String, example: '0' })
+  minInclusiveKhr!: string;
+
+  @ApiProperty({ type: String, nullable: true, example: '1500000' })
+  maxInclusiveKhr!: string | null;
+
+  @ApiProperty({ type: String, example: '0.00' })
+  rate!: string;
+
+  @ApiProperty({ type: String, example: '0' })
+  deductionKhr!: string;
+}
+
+export class StatutoryGdtTosParametersDto {
+  @ApiProperty({ type: String, example: '150000' })
+  dependentReliefKhr!: string;
+
+  @ApiProperty({ type: String, example: '0.20' })
+  nonResidentRate!: string;
+
+  @ApiProperty({ type: String, example: '0.20' })
+  fbtEmployerRate!: string;
+
+  @ApiProperty({ type: () => [StatutoryGdtTosBracketDto] })
+  bracketsKhr!: StatutoryGdtTosBracketDto[];
 }
 
 export class StatutoryParametersResponseDto {
-  @ApiProperty({ example: 'KH-MLVT-GDT-2026.1' })
+  @ApiProperty({ type: String, example: 'KH-MLVT-GDT-2026.1' })
   rulesetVersion!: string;
 
-  @ApiProperty({ example: 'decimal.js (ROUND_HALF_EVEN)' })
+  @ApiProperty({ type: String, example: 'decimal.js (ROUND_HALF_EVEN)' })
   precisionEngine!: string;
 
-  @ApiProperty({ type: Object })
-  nssf!: Record<string, unknown>;
+  @ApiProperty({ type: () => StatutoryNssfParametersDto })
+  nssf!: StatutoryNssfParametersDto;
 
-  @ApiProperty({ type: Object })
-  prakas443!: Record<string, unknown>;
+  @ApiProperty({ type: () => StatutoryPrakas443ParametersDto })
+  prakas443!: StatutoryPrakas443ParametersDto;
 
-  @ApiProperty({ type: Object })
-  fdc!: Record<string, unknown>;
+  @ApiProperty({ type: () => StatutoryFdcParametersDto })
+  fdc!: StatutoryFdcParametersDto;
 
-  @ApiProperty({ type: Object })
-  gdtTos!: Record<string, unknown>;
+  @ApiProperty({ type: () => StatutoryGdtTosParametersDto })
+  gdtTos!: StatutoryGdtTosParametersDto;
 
-  @ApiProperty({ example: '100' })
+  @ApiProperty({ type: String, example: '100' })
   netRoundingKhr!: string;
 }
 
 export class PayGroupResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   payGroupId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
-  @ApiProperty({ example: 'HQ-MONTHLY' })
+  @ApiProperty({ type: String, example: 'HQ-MONTHLY' })
   code!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   nameEn!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   nameKh!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   cycleType!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   divisorMode!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   defaultCurrency!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   mtdTaxTrueUp!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   minNetPayKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   version!: number;
 
   @ApiProperty({ type: String, format: 'date-time' })
@@ -248,25 +781,25 @@ export class PayGroupResponseDto {
 }
 
 export class PayrollComponentResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   componentId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   code!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   nameEn!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   nameKh!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   phase!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   calcMode!: string;
 
   @ApiProperty({ type: String, nullable: true })
@@ -275,37 +808,37 @@ export class PayrollComponentResponseDto {
   @ApiProperty({ type: [String] })
   dependsOnCodes!: string[];
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   currency!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   taxTreatment!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   nssfIncludable!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   seniorityBaseIncludable!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   shortfallPolicy!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   priorityOrder!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   isSystemLocked!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   isEnabled!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   visibleOnPayslip!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   version!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   status!: string;
 
   @ApiProperty({ type: String, format: 'date-time' })
@@ -313,13 +846,13 @@ export class PayrollComponentResponseDto {
 }
 
 export class FormulaValidationResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   valid!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   depth!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   nodeCount!: number;
 
   @ApiProperty({ type: [String] })
@@ -330,31 +863,31 @@ export class FormulaValidationResponseDto {
 }
 
 export class PayrollCycleResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   cycleId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
-  @ApiProperty({ type: String, nullable: true })
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
   branchId!: string | null;
 
-  @ApiProperty({ type: String, nullable: true })
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
   payGroupId!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   snapshotId!: string;
 
-  @ApiProperty({ example: '2026-12' })
+  @ApiProperty({ type: String, example: '2026-12' })
   periodMonth!: string;
 
-  @ApiProperty({ example: 'MAIN' })
+  @ApiProperty({ type: String, example: 'MAIN' })
   cycleCode!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   cycleType!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   payCycleDays!: number;
 
   @ApiProperty({ type: String, format: 'date-time' })
@@ -363,19 +896,19 @@ export class PayrollCycleResponseDto {
   @ApiProperty({ type: String, format: 'date-time' })
   serviceEndDate!: Date;
 
-  @ApiProperty({ example: '4050.00' })
+  @ApiProperty({ type: String, example: '4050.00' })
   nbcUsdKhrRate!: string;
 
-  @ApiProperty({ example: 'DRAFT' })
+  @ApiProperty({ type: String, example: 'DRAFT' })
   cycleStatus!: string;
 
-  @ApiProperty({ example: '0' })
+  @ApiProperty({ type: String, example: '0' })
   totalDisbursement!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   preparerId!: string;
 
-  @ApiProperty({ type: String, nullable: true })
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
   approverId!: string | null;
 
   @ApiProperty({ type: String, nullable: true })
@@ -390,229 +923,390 @@ export class PayrollCycleResponseDto {
   @ApiProperty({ type: String, format: 'date-time' })
   updatedAt!: Date;
 
-  @ApiPropertyOptional({ example: 30 })
+  @ApiPropertyOptional({ type: Number, example: 30 })
   payslipCount?: number;
 }
 
 export class StatutoryPreviewResponseDto {
-  @ApiProperty({ example: 'KH-MLVT-GDT-2026.1' })
+  @ApiProperty({ type: String, example: 'KH-MLVT-GDT-2026.1' })
   snapshotVersion!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   isStatutoryOverride!: boolean;
 
-  @ApiProperty({ example: 'UDC' })
+  @ApiProperty({ type: String, example: 'UDC' })
   contractType!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   grossSalaryKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   nssfRiskHealthBaseKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   nssfPensionBaseKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   nssfEmployeeKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   gdtBracketRate!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   gdtDependentReliefKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   gdtTosTaxKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   fbtEmployerTaxKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   prakas443EntitledDays!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   prakas443GrossKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   prakas443TaxExemptKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   fdcSeveranceKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   netPayExactKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   netPayRoundedKhr!: string;
 }
 
 export class CycleVarianceResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   hasPreviousCycle!: boolean;
 
   @ApiProperty({ type: String, nullable: true })
   previousPeriodMonth!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   previousTotalKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   currentTotalKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   varianceAmountKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   varianceRatio!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   flaggedAnomaly!: boolean;
 }
 
+export class PipelineStageTimingsDto {
+  @ApiProperty({ type: Number, example: 0.42 })
+  facts!: number;
+
+  @ApiProperty({ type: Number, example: 1.85 })
+  rule!: number;
+
+  @ApiProperty({ type: Number, example: 0.05 })
+  filter!: number;
+
+  @ApiProperty({ type: Number, example: 0.12 })
+  rank!: number;
+
+  @ApiProperty({ type: Number, example: 0.08 })
+  explain!: number;
+
+  @ApiProperty({ type: Number, example: 2.52 })
+  total!: number;
+}
+
 export class PipelineTraceSummaryDto {
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   traceId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   snapshotId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   frozenHash!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   ruleMatchesCount!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   filteredCount!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   rankedCount!: number;
 
-  @ApiProperty({ type: Object })
-  stageTimingsMs!: Record<string, number>;
+  @ApiProperty({ type: () => PipelineStageTimingsDto })
+  stageTimingsMs!: PipelineStageTimingsDto;
 }
 
 export class CalculateCycleSampleDto {
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   employeeId!: string;
 
-  @ApiProperty({ type: Object })
-  explain!: Record<string, unknown>;
+  @ApiProperty({ type: () => StatutoryPreviewResponseDto })
+  explain!: StatutoryPreviewResponseDto;
 }
 
 export class CalculatePayrollCycleResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   cycleId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   periodMonth!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   snapshotVersionTag!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   processedEmployees!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   savedLineItems!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   totalDisbursementKhr!: string;
 
-  @ApiProperty({ type: CycleVarianceResponseDto })
+  @ApiProperty({ type: () => CycleVarianceResponseDto })
   variance!: CycleVarianceResponseDto;
 
-  @ApiProperty({ type: PipelineTraceSummaryDto })
+  @ApiProperty({ type: () => PipelineTraceSummaryDto })
   pipelineTrace!: PipelineTraceSummaryDto;
 
-  @ApiProperty({ type: [CalculateCycleSampleDto] })
+  @ApiProperty({ type: () => [CalculateCycleSampleDto] })
   sampleCalculations!: CalculateCycleSampleDto[];
 }
 
+export class FinalSettlementResponseDto {
+  @ApiProperty({ type: String, format: 'uuid' })
+  cycleId!: string;
+
+  @ApiProperty({ type: Number, nullable: true })
+  payslipSeq!: number | null;
+
+  @ApiProperty({ type: Boolean })
+  persisted!: boolean;
+
+  @ApiProperty({ type: String, format: 'uuid' })
+  employeeId!: string;
+
+  @ApiProperty({ type: String, example: 'JL-009' })
+  employeeCode!: string;
+
+  @ApiProperty({ type: String, enum: ['UDC', 'FDC'] })
+  contractType!: 'UDC' | 'FDC';
+
+  @ApiProperty({ type: String, format: 'date', example: '2026-12-18' })
+  terminationDate!: string;
+
+  @ApiProperty({ type: String, example: 'KH-MLVT-GDT-2026.1' })
+  snapshotVersionTag!: string;
+
+  @ApiProperty({ type: String, example: '4050.00' })
+  nbcUsdKhrRate!: string;
+
+  @ApiProperty({ type: Number, example: 16 })
+  activeServiceDays!: number;
+
+  @ApiProperty({ type: Number, example: 26 })
+  divisorDays!: number;
+
+  @ApiProperty({ type: String, example: '0.615385' })
+  prorationFactor!: string;
+
+  @ApiProperty({ type: String })
+  proRataBaseSalaryKhr!: string;
+
+  @ApiProperty({ type: String })
+  overtimeAndAllowancesKhr!: string;
+
+  @ApiProperty({ type: String })
+  unusedAnnualLeaveDays!: string;
+
+  @ApiProperty({ type: String })
+  unusedLeaveEncashmentKhr!: string;
+
+  @ApiProperty({ type: String })
+  fdcSeveranceKhr!: string;
+
+  @ApiProperty({ type: String })
+  udcTerminationSeniorityDays!: string;
+
+  @ApiProperty({ type: String })
+  udcTerminationSeniorityKhr!: string;
+
+  @ApiProperty({ type: String })
+  udcTerminationSeniorityTaxExemptKhr!: string;
+
+  @ApiProperty({ type: String })
+  grossTaxableSettlementKhr!: string;
+
+  @ApiProperty({ type: String })
+  nssfEmployeeKhr!: string;
+
+  @ApiProperty({ type: String })
+  nssfEmployerKhr!: string;
+
+  @ApiProperty({ type: String })
+  gdtTosTaxKhr!: string;
+
+  @ApiProperty({ type: String })
+  totalUnpaidAdvanceKhr!: string;
+
+  @ApiProperty({ type: String })
+  appliedAdvanceDeductionKhr!: string;
+
+  @ApiProperty({ type: String })
+  unrecoveredAdvanceShortfallKhr!: string;
+
+  @ApiProperty({ type: String })
+  loanDeductionKhr!: string;
+
+  @ApiProperty({ type: String })
+  netSettlementExactKhr!: string;
+
+  @ApiProperty({ type: String })
+  netSettlementRoundedKhr!: string;
+}
+
 export class PdfQueueSummaryDto {
-  @ApiProperty({ example: 'payroll-pdf-generate' })
+  @ApiProperty({ type: String, example: 'payroll-pdf-generate' })
   queue!: string;
 
-  @ApiProperty({ example: 4 })
+  @ApiProperty({ type: Number, example: 4 })
   concurrency!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   enqueuedCount!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   dispatched!: boolean;
 }
 
 export class ApprovePayrollCycleResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   cycleId!: string;
 
-  @ApiProperty({ example: 'LOCKED' })
+  @ApiProperty({ type: String, example: 'LOCKED' })
   status!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   approverId!: string;
 
   @ApiProperty({ type: String, format: 'date-time' })
   lockedAt!: Date;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   auditId!: string;
 
-  @ApiProperty({ type: PdfQueueSummaryDto })
+  @ApiProperty({ type: () => PdfQueueSummaryDto })
   pdfQueue!: PdfQueueSummaryDto;
 }
 
+export class MarkPayrollCyclePaidResponseDto {
+  @ApiProperty({ type: String, format: 'uuid' })
+  cycleId!: string;
+
+  @ApiProperty({ type: String, example: 'PAID' })
+  status!: string;
+
+  @ApiProperty({ type: String, format: 'uuid' })
+  paidByUserId!: string;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  paidAt!: Date;
+
+  @ApiProperty({ type: String })
+  totalDisbursementKhr!: string;
+
+  @ApiProperty({ type: String, format: 'uuid' })
+  auditId!: string;
+}
+
 export class PayslipLineItemResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   payslipSeq!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   lineSeq!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   componentCode!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   componentVer!: number;
 
-  @ApiProperty({ enum: ['EARNING', 'STATUTORY', 'DEDUCTION', 'EMPLOYER_CONTRIB'] })
+  @ApiProperty({
+    type: String,
+    enum: ['EARNING', 'STATUTORY', 'DEDUCTION', 'EMPLOYER_CONTRIB'],
+  })
   phase!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   qty!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   rate!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   currency!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   amountNative!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   amountKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   fxRate!: string;
 
   @ApiProperty({ type: String, nullable: true })
   explainText!: string | null;
 }
 
+export class PayslipNssfContributionsDto {
+  @ApiPropertyOptional({ type: String })
+  clampedWageKhr?: string;
+
+  @ApiPropertyOptional({ type: String })
+  riskHealthBaseKhr?: string;
+
+  @ApiPropertyOptional({ type: String })
+  pensionBaseKhr?: string;
+
+  @ApiProperty({ type: String, example: '9600' })
+  riskEmployerKhr!: string;
+
+  @ApiProperty({ type: String, example: '31200' })
+  healthEmployerKhr!: string;
+
+  @ApiPropertyOptional({ type: String, example: '0' })
+  healthEmployeeKhr?: string;
+
+  @ApiProperty({ type: String, example: '24000' })
+  pensionEmployeeKhr!: string;
+
+  @ApiProperty({ type: String, example: '24000' })
+  pensionEmployerKhr!: string;
+}
+
 export class PayslipDetailResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   payslipId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   cycleId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   payslipSeq!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
   @ApiProperty({ type: String, nullable: true })
@@ -621,19 +1315,19 @@ export class PayslipDetailResponseDto {
   @ApiProperty({ type: String, nullable: true })
   companyNameKh!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   employeeId!: string;
 
-  @ApiProperty({ type: String, nullable: true })
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
   employeeUserId!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   employeeCode!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   fullNameEn!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   fullNameKh!: string;
 
   @ApiProperty({ type: String, nullable: true })
@@ -654,258 +1348,190 @@ export class PayslipDetailResponseDto {
   @ApiProperty({ type: String, nullable: true })
   bankAccountMasked!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   periodMonth!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   nbcUsdKhrRate!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   currency!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   grossPayKhr!: string;
 
-  @ApiProperty({ type: Object })
-  nssfContributions!: Record<string, unknown>;
+  @ApiProperty({ type: () => PayslipNssfContributionsDto })
+  nssfContributions!: PayslipNssfContributionsDto;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   gdtTosTax!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   fbtEmployerTax!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   seniorityIndemnity!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   fdcSeverance!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   loanDeduction!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   advanceDeduction!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   netPay!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   netPayRoundedKhr!: string;
 
   @ApiProperty({ type: String, nullable: true })
   snapshotSetHash!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   status!: string;
 
   @ApiProperty({ type: String, nullable: true })
   pdfObjectKey!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   isReversed!: boolean;
 
   @ApiProperty({ type: String, format: 'date-time' })
   createdAt!: Date;
 
-  @ApiProperty({ type: [PayslipLineItemResponseDto] })
+  @ApiProperty({ type: () => [PayslipLineItemResponseDto] })
   lineItems!: PayslipLineItemResponseDto[];
 }
 
+export class PayrollTraceFactsSummaryDto {
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  cycleId?: string;
+
+  @ApiProperty({ type: String, example: 'UDC' })
+  contractType!: string;
+
+  @ApiPropertyOptional({ type: String, example: 'RESIDENT' })
+  residencyStatus?: string;
+
+  @ApiPropertyOptional({ type: String, example: 'USD' })
+  salaryCurrency?: string;
+
+  @ApiPropertyOptional({ type: String, example: '[REDACTED]' })
+  baseSalaryRedacted?: string;
+
+  @ApiPropertyOptional({ type: String, example: '1.000000' })
+  prorationFactor?: string;
+
+  @ApiPropertyOptional({ type: Number, example: 26 })
+  activeServiceDays?: number;
+
+  @ApiPropertyOptional({ type: Number, example: 26 })
+  divisorDays?: number;
+
+  @ApiProperty({ type: Number, example: 1 })
+  dependentsCount!: number;
+
+  @ApiPropertyOptional({ type: Number, nullable: true })
+  tenureMonths?: number | null;
+
+  @ApiPropertyOptional({ type: Number })
+  workedDaysInSemester?: number;
+}
+
+export class PayrollTraceExplainDto extends StatutoryPreviewResponseDto {
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  pipelineTraceId?: string;
+
+  @ApiPropertyOptional({ type: String })
+  unusedLeaveEncashmentKhr?: string;
+
+  @ApiPropertyOptional({ type: String })
+  appliedAdvanceDeductionKhr?: string;
+
+  @ApiPropertyOptional({ type: String })
+  unrecoveredAdvanceShortfallKhr?: string;
+}
+
 export class RuleTraceResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   snapshotId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   traceSeq!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   targetRecordId!: string;
 
-  @ApiProperty({ type: Object })
-  factsSummary!: Record<string, unknown>;
+  @ApiProperty({ type: () => PayrollTraceFactsSummaryDto })
+  factsSummary!: PayrollTraceFactsSummaryDto;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   filterVerdict!: string;
 
   @ApiProperty({ type: Number, nullable: true })
   rankPosition!: number | null;
 
-  @ApiProperty({ type: Object })
-  explainJson!: Record<string, unknown>;
+  @ApiProperty({ type: () => PayrollTraceExplainDto })
+  explainJson!: PayrollTraceExplainDto;
 
   @ApiProperty({ type: String, format: 'date-time' })
   executedAt!: Date;
 }
 
 export class PayslipExplainResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   payslipId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   cycleId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'uuid' })
   employeeId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   employeeCode!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   periodMonth!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   netPayRoundedKhr!: string;
 
-  @ApiProperty({ type: [PayslipLineItemResponseDto] })
+  @ApiProperty({ type: () => [PayslipLineItemResponseDto] })
   lineItems!: PayslipLineItemResponseDto[];
 
-  @ApiProperty({ type: RuleTraceResponseDto, nullable: true })
+  @ApiProperty({ type: () => RuleTraceResponseDto, nullable: true })
   trace!: RuleTraceResponseDto | null;
 }
 
 export class ExportArtifactResponseDto {
-  @ApiProperty({ enum: ['NSSF_PORTAL', 'GDT_ETAX', 'BAKONG_KHQR', 'BANK_CSV', 'GL_JOURNAL'] })
+  @ApiProperty({
+    type: String,
+    enum: ['NSSF_PORTAL', 'GDT_ETAX', 'BAKONG_KHQR', 'BANK_CSV', 'GL_JOURNAL'],
+  })
   exportType!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   batchId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   filename!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   mimeType!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   recordCount!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   totalAmountKhr!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   sha256Checksum!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   content!: string;
-}
-
-export class CreatePayGroupDto {
-  @ApiProperty({ example: 'HQ-MONTHLY' })
-  code!: string;
-
-  @ApiProperty({ example: 'Headquarters Monthly Staff' })
-  nameEn!: string;
-
-  @ApiProperty({ example: 'បុគ្គលិកប្រចាំខែទីស្នាក់ការកណ្តាល' })
-  nameKh!: string;
-
-  @ApiPropertyOptional({
-    enum: ['MONTHLY', 'BIMONTHLY_15D', 'WEEKLY', 'TEN_DAY', 'OFF_CYCLE', 'CUSTOM'],
-    default: 'MONTHLY',
-  })
-  cycleType?: string;
-
-  @ApiPropertyOptional({
-    enum: ['FIXED_26', 'CALENDAR_DAYS', 'SCHEDULED_WORKING_DAYS'],
-    default: 'FIXED_26',
-  })
-  divisorMode?: string;
-
-  @ApiPropertyOptional({ example: 'USD', default: 'USD' })
-  defaultCurrency?: string;
-
-  @ApiPropertyOptional({ default: true })
-  mtdTaxTrueUp?: boolean;
-
-  @ApiPropertyOptional({ example: '0', default: '0' })
-  minNetPayKhr?: string;
-}
-
-export class CreatePayrollComponentDto {
-  @ApiProperty({ example: 'ATTENDANCE_BONUS' })
-  code!: string;
-
-  @ApiProperty({ example: 'Attendance Bonus' })
-  nameEn!: string;
-
-  @ApiProperty({ example: 'ប្រាក់រង្វាន់វត្តមាន' })
-  nameKh!: string;
-
-  @ApiProperty({ enum: ['EARNING', 'STATUTORY', 'DEDUCTION', 'EMPLOYER_CONTRIB'] })
-  phase!: 'EARNING' | 'STATUTORY' | 'DEDUCTION' | 'EMPLOYER_CONTRIB';
-
-  @ApiProperty({
-    enum: [
-      'FIXED',
-      'RATE_X_METRIC',
-      'PERCENT_OF',
-      'TIERED_BRACKET',
-      'FORMULA_AST',
-      'STATUTORY_NSSF',
-      'STATUTORY_TOS',
-      'STATUTORY_PRAKAS443',
-      'STATUTORY_FDC',
-    ],
-  })
-  calcMode!:
-    | 'FIXED'
-    | 'RATE_X_METRIC'
-    | 'PERCENT_OF'
-    | 'TIERED_BRACKET'
-    | 'FORMULA_AST'
-    | 'STATUTORY_NSSF'
-    | 'STATUTORY_TOS'
-    | 'STATUTORY_PRAKAS443'
-    | 'STATUTORY_FDC';
-
-  @ApiPropertyOptional({
-    description: 'Safe decimal.js AST DAG node (max depth 8, max nodes 64; zero eval)',
-    example: { op: 'MUL', args: [{ op: 'VAR', name: 'BASE_SALARY' }, { op: 'CONST', value: '0.05' }] },
-  })
-  formulaAst?: FormulaNode | null;
-
-  @ApiPropertyOptional({ type: [String], default: [] })
-  dependsOnCodes?: string[];
-
-  @ApiPropertyOptional({ example: 'KHR', default: 'KHR' })
-  currency?: string;
-
-  @ApiPropertyOptional({
-    enum: ['TAXABLE_TOS', 'FRINGE_BENEFIT_20PCT', 'TAX_EXEMPT'],
-    default: 'TAXABLE_TOS',
-  })
-  taxTreatment?: 'TAXABLE_TOS' | 'FRINGE_BENEFIT_20PCT' | 'TAX_EXEMPT';
-
-  @ApiPropertyOptional({ default: false })
-  nssfIncludable?: boolean;
-
-  @ApiPropertyOptional({ default: false })
-  seniorityBaseIncludable?: boolean;
-
-  @ApiPropertyOptional({
-    enum: ['CARRY_FORWARD', 'PARTIAL', 'WRITE_OFF_APPROVAL', 'BLOCK'],
-    default: 'CARRY_FORWARD',
-  })
-  shortfallPolicy?: 'CARRY_FORWARD' | 'PARTIAL' | 'WRITE_OFF_APPROVAL' | 'BLOCK';
-
-  @ApiPropertyOptional({ example: 100, default: 100 })
-  priorityOrder?: number;
-
-  @ApiPropertyOptional({ default: true })
-  visibleOnPayslip?: boolean;
-}
-
-export class ValidateFormulaAstDto {
-  @ApiProperty({
-    description: 'Pure decimal.js AST DAG root node (depth <= 8, nodes <= 64)',
-    example: {
-      op: 'MIN',
-      args: [
-        { op: 'MAX', args: [{ op: 'VAR', name: 'GROSS' }, { op: 'CONST', value: '400000' }] },
-        { op: 'CONST', value: '1200000' },
-      ],
-    },
-  })
-  ast!: FormulaNode;
 }

@@ -1,15 +1,24 @@
+import { plainToInstance } from 'class-transformer';
+import { validateSync } from 'class-validator';
+import { PATH_METADATA } from '@nestjs/common/constants';
 import { describe, expect, it } from 'vitest';
 import {
   REQUIRE_PERMISSION_KEY,
   type PermissionRequirement,
 } from '../../../common/decorators';
+import { ProblemDetailsDto as CanonicalProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import {
+  CreateBiometricDeviceDto,
+  ProblemDetailsDto as ReExportedProblemDetailsDto,
+} from './dto/integrations.dto';
 import { IntegrationsController } from './integrations.controller';
 
-describe('IntegrationsController RBAC metadata (SEC-01)', () => {
-  it('declares canonical @RequirePermission on every route handler', () => {
+describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
+  it('declares canonical @RequirePermission on every route handler including approve & quarantine', () => {
     const allowed = new Set([
       'integrations:devices:read',
       'integrations:devices:write',
+      'integrations:devices:approve',
       'integrations:telegram:read',
       'integrations:telegram:write',
       'integrations:fx:read',
@@ -21,7 +30,7 @@ describe('IntegrationsController RBAC metadata (SEC-01)', () => {
       (name) => name !== 'constructor',
     );
 
-    expect(methods.length).toBe(16);
+    expect(methods.length).toBe(18);
     for (const methodName of methods) {
       const handler = proto[methodName as keyof IntegrationsController];
       const meta = Reflect.getMetadata(
@@ -34,5 +43,56 @@ describe('IntegrationsController RBAC metadata (SEC-01)', () => {
         `Unexpected permission "${meta!.target}" on ${methodName}`,
       ).toBe(true);
     }
+
+    const approveMeta = Reflect.getMetadata(
+      REQUIRE_PERMISSION_KEY,
+      proto.approveDevice,
+    ) as PermissionRequirement;
+    const quarantineMeta = Reflect.getMetadata(
+      REQUIRE_PERMISSION_KEY,
+      proto.quarantineDevice,
+    ) as PermissionRequirement;
+
+    expect(approveMeta).toEqual({
+      target: 'integrations:devices:approve',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
+    expect(quarantineMeta).toEqual({
+      target: 'integrations:devices:approve',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
+
+    // Serial lookup MUST live under devices/by-serial/:serialNumber so it never collides with devices/:id
+    expect(Reflect.getMetadata(PATH_METADATA, proto.getDeviceBySerial)).toBe(
+      'devices/by-serial/:serialNumber',
+    );
+  });
+
+  it('uses canonical ProblemDetailsDto and validates BiometricProtocol + fieldMapProfile (including TM20) via @IsEnum', () => {
+    expect(ReExportedProblemDetailsDto).toBe(CanonicalProblemDetailsDto);
+
+    const validTm20 = plainToInstance(CreateBiometricDeviceDto, {
+      branchId: '44444444-4444-4444-8444-444444444444',
+      serialNumber: 'TM20-001',
+      modelName: 'TM20',
+      protocol: 'TIMMY_AIFACE_WS',
+      fieldMapProfile: 'TM20',
+      hwFingerprint: 'sha256-fp-1',
+      allowedCidrs: ['203.0.113.10/32', '2001:db8::/48'],
+    });
+    expect(validateSync(validTm20)).toHaveLength(0);
+
+    const invalidProtocol = plainToInstance(CreateBiometricDeviceDto, {
+      branchId: '44444444-4444-4444-8444-444444444444',
+      serialNumber: 'TM-BAD',
+      protocol: 'TIMMY_WS', // invalid non-schema enum string
+      fieldMapProfile: 'UNKNOWN_PROFILE',
+    });
+    const errors = validateSync(invalidProtocol);
+    expect(errors.map((e) => e.property)).toEqual(
+      expect.arrayContaining(['protocol', 'fieldMapProfile']),
+    );
   });
 });

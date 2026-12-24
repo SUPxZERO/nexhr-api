@@ -3,9 +3,11 @@ import {
   CallHandler,
   ConflictException,
   ExecutionContext,
+  HttpException,
   Injectable,
   Logger,
   NestInterceptor,
+  ServiceUnavailableException,
   StreamableFile,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -22,6 +24,20 @@ const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const IN_PROGRESS_STATUS_CODE = 0;
+
+/**
+ * Auth endpoints that issue/clear session cookies or user-private MFA secrets
+ * MUST bypass response-body replay so Set-Cookie headers are never dropped
+ * and cross-session auth artifacts are never cached in idempotency_records.
+ */
+const BYPASSED_AUTH_PATH_RE =
+  /^(?:\/api\/v\d+)?\/auth\/(?:login|refresh|logout|switch-tenant|totp\/setup|webauthn(?:\/.*)?)$/i;
+
+export function isBypassedAuthEndpoint(rawPath: string): boolean {
+  const withoutQuery = (rawPath || '/').split('?')[0].trim();
+  const normalized = withoutQuery.replace(/\/+$/, '') || '/';
+  return BYPASSED_AUTH_PATH_RE.test(normalized);
+}
 
 function canonicalize(value: unknown): unknown {
   if (value === null || typeof value !== 'object') {
@@ -41,13 +57,15 @@ function canonicalize(value: unknown): unknown {
   return sorted;
 }
 
-function computeRequestHash(
+export function computeRequestHash(
   method: string,
   path: string,
   body: unknown,
+  userId?: string | null,
 ): string {
   const payload = JSON.stringify(
     canonicalize({
+      userId: userId ?? 'anonymous',
       method: method.toUpperCase(),
       path,
       body: body ?? null,
@@ -67,10 +85,14 @@ function isBinaryResponse(value: unknown): boolean {
 /**
  * DI-managed PostgreSQL-backed Idempotency-Key interceptor for mutating HTTP requests.
  *
- * - Non-mutating requests or requests without `Idempotency-Key` pass through untouched.
+ * - Non-mutating requests, requests without `Idempotency-Key`, and `/api/v1/auth/*`
+ *   cookie-issuing / MFA-setup endpoints pass through untouched.
+ * - Includes `userId` in `computeRequestHash` so two users in the same tenant
+ *   can never replay each other's responses on colliding idempotency keys.
  * - Acquires an atomic `IN_PROGRESS` lock row (`statusCode = 0`) scoped by `(tenantId, idempotencyKey)`.
+ * - Fails closed (`503 ServiceUnavailableException`) on non-`P2002` database errors.
  * - Concurrent duplicate requests receive RFC 9457 `409 Conflict`.
- * - Payload hash mismatches receive RFC 9457 `409 Conflict`.
+ * - Payload/actor hash mismatches receive RFC 9457 `409 Conflict`.
  * - Completed requests replay the stored status & JSON body.
  * - `StreamableFile` / `Buffer` responses skip JSON serialization safely.
  */
@@ -92,12 +114,17 @@ export class IdempotencyInterceptor implements NestInterceptor {
     const request = http.getRequest<
       Request & {
         idempotencyKey?: string;
-        user?: { tenantId?: string };
+        user?: { tenantId?: string; userId?: string };
       }
     >();
     const response = http.getResponse<Response>();
 
     if (!request || !MUTATING_METHODS.has(request.method.toUpperCase())) {
+      return next.handle();
+    }
+
+    const rawUrl = request.originalUrl ?? request.url ?? request.path ?? '/';
+    if (isBypassedAuthEndpoint(rawUrl)) {
       return next.handle();
     }
 
@@ -123,12 +150,15 @@ export class IdempotencyInterceptor implements NestInterceptor {
       return next.handle();
     }
 
-    const requestPath = (request.originalUrl ?? request.url ?? '/').slice(0, 255);
+    const userId =
+      this.cls.get<string>('userId') ?? request.user?.userId ?? 'anonymous';
+    const requestPath = rawUrl.slice(0, 255);
     const requestMethod = request.method.toUpperCase();
     const requestHash = computeRequestHash(
       requestMethod,
       requestPath,
       request.body,
+      userId,
     );
 
     return from(
@@ -152,7 +182,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
             type: 'https://docs.nexhr.io/problems/idempotency-conflict',
             title: 'Idempotency-Key Conflict',
             detail:
-              'The supplied Idempotency-Key was already used with a different request payload.',
+              'The supplied Idempotency-Key was already used with a different request payload or actor.',
           });
         }
 
@@ -218,14 +248,22 @@ export class IdempotencyInterceptor implements NestInterceptor {
       }, params.tenantId);
       return { action: 'acquired' };
     } catch (err) {
+      if (err instanceof HttpException) {
+        throw err;
+      }
       const code = (err as { code?: string })?.code;
       if (code !== 'P2002') {
-        this.logger.warn(
-          `Failed to acquire idempotency lock for key "${params.idempotencyKey}": ${
+        this.logger.error(
+          `Failed to acquire idempotency lock for key "${params.idempotencyKey}" (failing closed): ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
-        return { action: 'acquired' };
+        throw new ServiceUnavailableException({
+          type: 'https://docs.nexhr.io/problems/idempotency-store-unavailable',
+          title: 'Idempotency Store Unavailable',
+          detail:
+            'Unable to persist idempotency state due to temporary database unavailability. Please retry shortly.',
+        });
       }
     }
 
@@ -278,12 +316,20 @@ export class IdempotencyInterceptor implements NestInterceptor {
         };
       }, params.tenantId);
     } catch (err) {
-      this.logger.warn(
-        `Failed to inspect existing idempotency key "${params.idempotencyKey}": ${
+      if (err instanceof HttpException) {
+        throw err;
+      }
+      this.logger.error(
+        `Failed to inspect existing idempotency key "${params.idempotencyKey}" (failing closed): ${
           err instanceof Error ? err.message : String(err)
         }`,
       );
-      return { action: 'conflict-in-progress' };
+      throw new ServiceUnavailableException({
+        type: 'https://docs.nexhr.io/problems/idempotency-store-unavailable',
+        title: 'Idempotency Store Unavailable',
+        detail:
+          'Unable to verify idempotency state due to temporary database unavailability. Please retry shortly.',
+      });
     }
   }
 

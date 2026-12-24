@@ -1,17 +1,24 @@
-import { ForbiddenException } from '@nestjs/common';
+import 'reflect-metadata';
+import { ForbiddenException, HttpStatus } from '@nestjs/common';
+import { HTTP_CODE_METADATA } from '@nestjs/common/constants';
 import { describe, expect, it, vi } from 'vitest';
+import { REQUIRE_PERMISSION_KEY } from '../../../common/decorators';
 import type { DynamicRbacEngineService } from '../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import type { RecruitmentService } from '../services/recruitment.service';
+import * as RecruitmentDtos from './dto/recruitment.dto';
 import { RecruitmentController } from './recruitment.controller';
 
-describe('RecruitmentController RBAC', () => {
+describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
   it('gates blindMode=false behind recruitment:pii:unmask (Sensitive) permission', async () => {
     const service = {
       listCandidatesForJob: vi.fn(async () => []),
     } as unknown as RecruitmentService;
 
     const rbacDeny = {
-      evaluatePermission: vi.fn(async () => ({ allowed: false, decisionCode: 'DENY_NO_GRANT' })),
+      evaluatePermission: vi.fn(async () => ({
+        allowed: false,
+        decisionCode: 'DENY_NO_GRANT',
+      })),
     } as unknown as DynamicRbacEngineService;
 
     const controller = new RecruitmentController(service, rbacDeny);
@@ -53,5 +60,170 @@ describe('RecruitmentController RBAC', () => {
         {},
       ),
     ).resolves.toEqual([]);
+  });
+
+  it('decorates query @Post routes with HttpStatus.OK (200) and canonical granular RBAC permissions', () => {
+    const proto = RecruitmentController.prototype;
+
+    expect(Reflect.getMetadata(HTTP_CODE_METADATA, proto.previewBlindScreen)).toBe(
+      HttpStatus.OK,
+    );
+    expect(Reflect.getMetadata(HTTP_CODE_METADATA, proto.semanticSearch)).toBe(
+      HttpStatus.OK,
+    );
+    expect(Reflect.getMetadata(HTTP_CODE_METADATA, proto.semanticQuery)).toBe(
+      HttpStatus.OK,
+    );
+
+    expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.listJobs)).toEqual({
+      target: 'recruitment:jobs:read',
+      scope: 'TENANT',
+    });
+    expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.createJob)).toEqual({
+      target: 'recruitment:jobs:write',
+      scope: 'TENANT',
+    });
+    expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.getJobWithRubric)).toEqual({
+      target: 'recruitment:jobs:read',
+      scope: 'TENANT',
+    });
+    expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.updateJob)).toEqual({
+      target: 'recruitment:jobs:write',
+      scope: 'TENANT',
+    });
+    expect(
+      Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.listCandidatesForJob),
+    ).toEqual({
+      target: 'recruitment:candidates:read',
+      scope: 'TENANT',
+    });
+    expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.uploadCandidateCv)).toEqual({
+      target: 'recruitment:candidates:write',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
+    expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.evaluateCandidate)).toEqual({
+      target: 'recruitment:candidates:write',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
+    expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.transitionStage)).toEqual({
+      target: 'recruitment:candidates:write',
+      scope: 'TENANT',
+    });
+    expect(
+      Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.convertCandidateToEmployee),
+    ).toEqual({
+      target: 'recruitment:candidates:write',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
+    expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.semanticQuery)).toEqual({
+      target: 'recruitment:candidates:read',
+      scope: 'TENANT',
+    });
+    expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.semanticSearch)).toEqual({
+      target: 'recruitment:candidates:read',
+      scope: 'TENANT',
+    });
+    expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.channelAnalytics)).toEqual({
+      target: 'recruitment:analytics:read',
+      scope: 'TENANT',
+    });
+  });
+
+  it('removes duplicate ProblemDetailsDto from recruitment.dto.ts and eliminates bare Object Swagger metadata', () => {
+    expect('ProblemDetailsDto' in RecruitmentDtos).toBe(false);
+    expect('ProblemDetailsErrorDto' in RecruitmentDtos).toBe(false);
+
+    for (const [exportName, exportedVal] of Object.entries(RecruitmentDtos)) {
+      if (typeof exportedVal !== 'function' || !exportedVal.prototype) continue;
+      const fields: string[] =
+        Reflect.getMetadata(
+          'swagger/apiModelPropertiesArray',
+          exportedVal.prototype,
+        ) ?? [];
+      for (const rawField of fields) {
+        const propName = rawField.replace(/^:/, '');
+        const meta = Reflect.getMetadata(
+          'swagger/apiModelProperties',
+          exportedVal.prototype,
+          propName,
+        ) as { type?: unknown } | undefined;
+        expect(
+          meta?.type,
+          `${exportName}.${propName} must declare an explicit non-Object Swagger type`,
+        ).toBeDefined();
+        expect(
+          meta?.type,
+          `${exportName}.${propName} must not use bare Object in @ApiProperty`,
+        ).not.toBe(Object);
+      }
+    }
+  });
+
+  it('delegates semanticQuery and convertCandidateToEmployee to RecruitmentService', async () => {
+    const service = {
+      semanticQueryByText: vi.fn(async () => [
+        {
+          applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+          jobId: '11111111-1111-1111-1111-111111111111',
+          sourceChannel: 'TELEGRAM',
+          stage: 'INTERVIEW',
+          rankTier: 'A',
+          compositeScore: 88.5,
+          cosineSimilarity: 0.91,
+        },
+      ]),
+      convertCandidateToEmployee: vi.fn(async () => ({
+        applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+        jobId: '11111111-1111-1111-1111-111111111111',
+        employeeId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+        employeeCode: 'JL-031',
+        contractId: 'cccccccc-cccc-cccc-cccc-cccccccccccc',
+        contractType: 'UDC',
+        contractStatus: 'RUNNING',
+        branchId: 'dddddddd-dddd-dddd-dddd-dddddddddddd',
+        departmentId: 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee',
+        hireDate: new Date('2026-12-01T00:00:00Z'),
+        validTo: null,
+        hiredCount: 1,
+        headcount: 1,
+        jobStatus: 'CLOSED',
+        jobAutoClosed: true,
+      })),
+    } as unknown as RecruitmentService;
+
+    const controller = new RecruitmentController(service);
+
+    const matches = await controller.semanticQuery('tenant-jl-001', {
+      textQuery: 'Cambodia Labor Law NSSF',
+      jobId: '11111111-1111-1111-1111-111111111111',
+      limit: 5,
+    });
+    expect(matches).toHaveLength(1);
+    expect(service.semanticQueryByText).toHaveBeenCalledWith(
+      'tenant-jl-001',
+      'Cambodia Labor Law NSSF',
+      '11111111-1111-1111-1111-111111111111',
+      5,
+    );
+
+    const converted = await controller.convertCandidateToEmployee(
+      'tenant-jl-001',
+      { userId: 'u-hr-1', tenantId: 'tenant-jl-001' } as never,
+      'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+      {
+        employeeCode: 'JL-031',
+        fullNameEn: 'Chan Dara',
+        fullNameKh: 'ចាន់ ដារ៉ា',
+        branchId: 'dddddddd-dddd-dddd-dddd-dddddddddddd',
+        hireDate: '2026-12-01',
+        contractType: 'UDC',
+        baseSalary: 700,
+      },
+    );
+    expect(converted.jobAutoClosed).toBe(true);
+    expect(service.convertCandidateToEmployee).toHaveBeenCalledTimes(1);
   });
 });

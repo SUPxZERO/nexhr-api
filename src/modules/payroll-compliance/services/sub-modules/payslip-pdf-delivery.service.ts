@@ -33,6 +33,7 @@ export type PayslipQueueDispatcher = PayslipQueueDispatcherPort;
  * - Prepares deterministic BullMQ `payroll-pdf-generate` (concurrency 4) jobs
  *   targeting Typst rendering with Khmer shaping fonts.
  * - Gracefully skips live queue dispatch when Redis/BullMQ is unavailable (e.g. unit tests).
+ * - Streams frozen R2 PDFs once a payslip is LOCKED and `pdfObjectKey` exists.
  * - Renders Khmer-ready PDFs via `TypstPayslipService` and persists to `R2StorageService`.
  */
 @Injectable()
@@ -105,9 +106,29 @@ export class PayslipPdfDeliveryService {
     }
   }
 
+  /**
+   * Attempts to fetch an already-rendered frozen PDF from R2 (or `.local-r2` fallback).
+   * Returns `null` if storage is unconfigured or the object does not exist yet.
+   */
+  async tryFetchStoredPayslipPdf(
+    tenantId: string,
+    objectKey: string,
+  ): Promise<Buffer | null> {
+    if (!this.storageService) {
+      return null;
+    }
+    try {
+      const buf = await this.storageService.getObject(objectKey, tenantId);
+      return buf && buf.byteLength > 0 ? buf : null;
+    } catch {
+      return null;
+    }
+  }
+
   async renderAndStorePayslipPdf(
     objectKey: string,
     input: PayslipRenderInput,
+    tenantId?: string,
   ): Promise<PayslipRenderResult & { objectKey: string; stored: boolean }> {
     if (!this.typstService) {
       throw new Error('TypstPayslipService is not registered');
@@ -116,7 +137,12 @@ export class PayslipPdfDeliveryService {
     let stored = false;
     if (this.storageService) {
       try {
-        await this.storageService.putObject(objectKey, rendered.buffer, rendered.contentType);
+        await this.storageService.putObject(
+          objectKey,
+          rendered.buffer,
+          rendered.contentType,
+          tenantId,
+        );
         stored = true;
       } catch (err) {
         this.logger.warn(

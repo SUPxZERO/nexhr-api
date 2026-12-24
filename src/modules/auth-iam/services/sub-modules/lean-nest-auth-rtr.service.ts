@@ -75,6 +75,22 @@ function decodePemFromEnv(rawValue: string | undefined): string | null {
   return null;
 }
 
+function parseCanonicalHttpOrigin(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed === 'null') {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 interface KeyPairHolder {
   privateKey: CryptoKey;
   publicKey: CryptoKey;
@@ -275,13 +291,18 @@ export class LeanNestAuthRtrService {
   }
 
   validateCsrfOrigin(input: CsrfCheckInput): boolean {
-    const candidate = input.origin ?? input.referer;
-    if (!candidate) {
+    const rawCandidate = input.origin ?? input.referer;
+    if (!rawCandidate) {
+      return false;
+    }
+    const candidateOrigin = parseCanonicalHttpOrigin(rawCandidate);
+    if (!candidateOrigin) {
       return false;
     }
 
-    return input.allowedOrigins.some(
-      (allowed) => candidate === allowed || candidate.startsWith(`${allowed}/`),
-    );
+    return input.allowedOrigins.some((allowed) => {
+      const allowedOrigin = parseCanonicalHttpOrigin(allowed);
+      return allowedOrigin !== null && candidateOrigin === allowedOrigin;
+    });
   }
 }

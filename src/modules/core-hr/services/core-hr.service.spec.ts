@@ -1,9 +1,15 @@
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { describe, expect, it, vi } from 'vitest';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import type {
+  BranchRecord,
   ContractWithPriorTenureRecord,
+  DepartmentRecord,
   EmployeeRecord,
   ICoreHrRepository,
   OffboardingBundleResult,
@@ -14,12 +20,18 @@ import {
   createDepartmentSchema,
   createEmployeeSchema,
   executeOffboardingBundleSchema,
+  importOpeningBalancesSchema,
   listEmployeesQuerySchema,
   saveOpeningBalancesSchema,
+  updateContractSchema,
+  updateEmployeeSchema,
   updateTenantSchema,
 } from '../api/dto/core-hr.dto';
 import { CoreHrService } from './core-hr.service';
-import { BiTemporalContractFdcService } from './sub-modules/bitemporal-contract-fdc.service';
+import {
+  BiTemporalContractFdcService,
+  computeFdcDurationMonths,
+} from './sub-modules/bitemporal-contract-fdc.service';
 import {
   EMPLOYEE_OFFBOARDED_EVENT,
   EmployeeLifecycleService,
@@ -33,33 +45,84 @@ const TEST_TG_KEY = Buffer.alloc(32, 9).toString('base64');
 
 const TENANT_ID = '11111111-1111-4111-8111-111111111111';
 const BRANCH_ID = '22222222-2222-4222-8222-222222222222';
+const BRANCH_2_ID = '22222222-2222-4222-8222-222222222229';
 const DEPT_ID = '33333333-3333-4333-8333-333333333333';
 const EMP_ID = '44444444-4444-4444-8444-444444444444';
 const ACTOR_ID = '55555555-5555-4555-8555-555555555555';
 const CONTRACT_ID = '66666666-6666-4666-8666-666666666666';
 const USER_ID = '77777777-7777-4777-8777-777777777777';
 
+function makeBranch(overrides: Partial<BranchRecord> = {}): BranchRecord {
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  return {
+    branchId: BRANCH_ID,
+    tenantId: TENANT_ID,
+    branchName: 'JL Enterprise PP',
+    isPilot: true,
+    radiusMeters: 150,
+    deviceIps: [],
+    latitude: 11.5564,
+    longitude: 104.9282,
+    geofencePolygon: null,
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+function makeDepartment(
+  overrides: Partial<DepartmentRecord> = {},
+): DepartmentRecord {
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  return {
+    departmentId: DEPT_ID,
+    tenantId: TENANT_ID,
+    branchId: BRANCH_ID,
+    parentDeptId: null,
+    deptName: 'Production',
+    costCenterCode: 'CC-PRODUCTION',
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
 function createMockRepository(): ICoreHrRepository {
   return {
-    findTenantById: vi.fn(),
+    findTenantById: vi.fn().mockResolvedValue({
+      tenantId: TENANT_ID,
+      companyName: 'JL Enterprise',
+      khmerName: 'សិប្បកម្ម ជេអិល',
+      taxId: null,
+      domainSlug: 'jl-enterprise',
+      status: 'ACTIVE',
+      defaultCurrency: 'USD',
+      retentionPolicyJson: null,
+      createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+    }),
     updateTenant: vi.fn(),
     getTenantSummary: vi.fn(),
-    listBranches: vi.fn(),
-    findBranchById: vi.fn(),
+    listBranches: vi.fn().mockResolvedValue([makeBranch()]),
+    findBranchById: vi.fn().mockResolvedValue(makeBranch()),
     createBranch: vi.fn(),
     updateBranch: vi.fn(),
     upsertBranch: vi.fn(),
-    listDepartments: vi.fn(),
-    findDepartmentById: vi.fn(),
+    listDepartments: vi.fn().mockResolvedValue([makeDepartment()]),
+    findDepartmentById: vi.fn().mockResolvedValue(makeDepartment()),
     createDepartment: vi.fn(),
     updateDepartment: vi.fn(),
-    listEmployees: vi.fn(),
+    listCustomFieldDefinitions: vi.fn().mockResolvedValue([]),
+    listEmployees: vi.fn().mockResolvedValue([]),
     findEmployeeById: vi.fn(),
+    findEmployeeByCode: vi.fn(),
     createEmployee: vi.fn(),
+    createEmployeeWithContractAtomic: vi.fn(),
+    importEmployeesWithContractsAtomic: vi.fn(),
     updateEmployee: vi.fn(),
     upsertEmployee: vi.fn(),
     hasActiveTenantMembership: vi.fn().mockResolvedValue(true),
-    findContractsWithPriorTenure: vi.fn(),
+    findContractsWithPriorTenure: vi.fn().mockResolvedValue([]),
     listContractsByEmployeeIds: vi.fn().mockResolvedValue([]),
     findContractById: vi.fn(),
     createContract: vi.fn(),
@@ -128,7 +191,9 @@ function makeEmployee(overrides: Partial<EmployeeRecord> = {}): EmployeeRecord {
     terminationDate: null,
     departureReason: null,
     status: 'ACTIVE',
-    opening6mWageHistory: [{ period: '2025-12', grossWage: 500, currency: 'USD', workedDays: 26 }],
+    opening6mWageHistory: [
+      { period: '2025-12', grossWage: 500, currency: 'USD', workedDays: 26 },
+    ],
     openingWorkedDaysInSemester: 0,
     openingLeaveBalances: null,
     customFields: null,
@@ -173,11 +238,35 @@ function buildService() {
 }
 
 describe('CoreHrService', () => {
-  describe('FDC 24-month cap alerts & H2 guards', () => {
+  describe('FDC 24-month cap alerts, Art. 67/68 statutory guards & status normalization', () => {
+    it('computes exact inclusive calendar-month durations', () => {
+      expect(
+        computeFdcDurationMonths(
+          new Date('2026-01-01T00:00:00.000Z'),
+          new Date('2026-12-31T00:00:00.000Z'),
+        ),
+      ).toBe(12);
+      expect(
+        computeFdcDurationMonths(
+          new Date('2026-07-01T00:00:00.000Z'),
+          new Date('2026-12-31T00:00:00.000Z'),
+        ),
+      ).toBe(6);
+      expect(
+        computeFdcDurationMonths(
+          new Date('2025-01-01T00:00:00.000Z'),
+          new Date('2026-12-31T00:00:00.000Z'),
+        ),
+      ).toBe(24);
+    });
+
     it('returns null alert when cumulative FDC is under 21 months', async () => {
       const { service, repository, fieldEncryption } = buildService();
       vi.mocked(repository.findContractsWithPriorTenure).mockResolvedValue([
-        makeContract({ cumulativeFdcMonths: 12, priorCumulativeFdcMonths: 6 }, fieldEncryption),
+        makeContract(
+          { cumulativeFdcMonths: 12, priorCumulativeFdcMonths: 6 },
+          fieldEncryption,
+        ),
       ]);
 
       const evaluation = await service.evaluateFdcTenure(TENANT_ID, EMP_ID);
@@ -220,7 +309,10 @@ describe('CoreHrService', () => {
     it('returns TACIT_UDC_CONVERSION_PENDING when cumulative FDC reaches 24 months', async () => {
       const { service, repository, fieldEncryption } = buildService();
       vi.mocked(repository.findContractsWithPriorTenure).mockResolvedValue([
-        makeContract({ cumulativeFdcMonths: 18, priorCumulativeFdcMonths: 6 }, fieldEncryption),
+        makeContract(
+          { cumulativeFdcMonths: 18, priorCumulativeFdcMonths: 6 },
+          fieldEncryption,
+        ),
       ]);
 
       const evaluation = await service.evaluateFdcTenure(TENANT_ID, EMP_ID);
@@ -228,6 +320,110 @@ describe('CoreHrService', () => {
       expect(evaluation.remainingMonths).toBe(0);
       expect(evaluation.fdcCapAlert).toBe('TACIT_UDC_CONVERSION_PENDING');
       expect(evaluation.tacitUdcConversionPending).toBe(true);
+    });
+
+    it('rejects FDC contract missing validTo and rejects probationMonths > 3 (Art. 67 & Art. 68)', async () => {
+      const { service } = buildService();
+      await expect(
+        service.createContract({
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+          contractType: 'FDC',
+          payBasis: 'MONTHLY_FIXED',
+          baseSalary: '450.00',
+          validFrom: new Date('2026-01-01T00:00:00.000Z'),
+          validTo: null,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.createContract({
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+          contractType: 'UDC',
+          payBasis: 'MONTHLY_FIXED',
+          baseSalary: '450.00',
+          validFrom: new Date('2026-01-01T00:00:00.000Z'),
+          probationMonths: 4,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      expect(
+        createContractSchema.safeParse({
+          contractType: 'FDC',
+          baseSalary: '450',
+          validFrom: '2026-01-01',
+          validTo: null,
+        }).success,
+      ).toBe(false);
+
+      expect(
+        createContractSchema.safeParse({
+          contractType: 'UDC',
+          baseSalary: '450',
+          validFrom: '2026-01-01',
+          probationMonths: 5,
+        }).success,
+      ).toBe(false);
+    });
+
+    it('maps legacy ACTIVE contract status to RUNNING and rejects bogus statuses', async () => {
+      const parsedActive = createContractSchema.safeParse({
+        contractType: 'UDC',
+        baseSalary: '500',
+        validFrom: '2026-01-01',
+        status: 'ACTIVE',
+      });
+      expect(parsedActive.success).toBe(true);
+      if (parsedActive.success) {
+        expect(parsedActive.data.status).toBe('RUNNING');
+      }
+
+      expect(
+        updateContractSchema.safeParse({ status: 'BOGUS_STATUS' }).success,
+      ).toBe(false);
+
+      const { service, repository, fieldEncryption } = buildService();
+      vi.mocked(repository.findContractsWithPriorTenure).mockResolvedValue([
+        makeContract(
+          {
+            validFrom: new Date('2026-01-01T00:00:00.000Z'),
+            validTo: new Date('2026-12-31T00:00:00.000Z'),
+            status: 'RUNNING',
+          },
+          fieldEncryption,
+        ),
+      ]);
+
+      // Because legacy 'ACTIVE' maps to 'RUNNING', overlap check CANNOT be bypassed!
+      await expect(
+        service.createContract({
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+          contractType: 'UDC',
+          payBasis: 'MONTHLY_FIXED',
+          baseSalary: '500.00',
+          validFrom: new Date('2026-06-01T00:00:00.000Z'),
+          status: 'ACTIVE',
+        }),
+      ).rejects.toThrow(ConflictException);
+    });
+
+    it('computes cumulativeFdcMonths server-side ignoring spoofed client cumulativeFdcMonths: 0', async () => {
+      const { service } = buildService();
+      // Single 24m FDC attempting to spoof cumulativeFdcMonths: 0 must be blocked with 409!
+      await expect(
+        service.createContract({
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+          contractType: 'FDC',
+          payBasis: 'MONTHLY_FIXED',
+          baseSalary: '450.00',
+          validFrom: new Date('2025-01-01T00:00:00.000Z'),
+          validTo: new Date('2026-12-31T00:00:00.000Z'),
+          cumulativeFdcMonths: 0,
+        }),
+      ).rejects.toThrow(ConflictException);
     });
 
     it('rejects contract when validFrom > validTo', async () => {
@@ -252,7 +448,7 @@ describe('CoreHrService', () => {
           {
             validFrom: new Date('2026-01-01'),
             validTo: new Date('2026-12-31'),
-            cumulativeFdcMonths: 6,
+            cumulativeFdcMonths: 12,
             status: 'RUNNING',
           },
           fieldEncryption,
@@ -267,8 +463,7 @@ describe('CoreHrService', () => {
           payBasis: 'MONTHLY_FIXED',
           baseSalary: '500.00',
           validFrom: new Date('2026-06-01'),
-          validTo: new Date('2027-01-01'),
-          cumulativeFdcMonths: 6,
+          validTo: new Date('2026-11-30'),
         }),
       ).rejects.toThrow(ConflictException);
     });
@@ -296,7 +491,7 @@ describe('CoreHrService', () => {
           baseSalary: '520.00',
           validFrom: new Date('2026-07-01'),
           validTo: new Date('2026-12-31'),
-          cumulativeFdcMonths: 6,
+          cumulativeFdcMonths: 0, // ignored in favor of server-computed 6m => 18+6=24m
         }),
       ).rejects.toThrow(ConflictException);
 
@@ -352,8 +547,8 @@ describe('CoreHrService', () => {
     });
   });
 
-  describe('PII & salary encryption/decryption + SEC-17 stripping', () => {
-    it('encrypts nationalId and bankAccount on createEmployee and strips sensitive fields from public view', async () => {
+  describe('AAD-bound PII encryption, legacy v1 compatibility & SEC-17 stripping', () => {
+    it('encrypts nationalId and bankAccount with v2 AAD on createEmployee and decrypts legacy v1 seeded rows', async () => {
       const { service, repository, fieldEncryption } = buildService();
       let capturedInput: Record<string, unknown> | undefined;
 
@@ -377,23 +572,115 @@ describe('CoreHrService', () => {
         hireDate: new Date('2026-01-01'),
       });
 
-      expect(typeof capturedInput?.nationalIdEnc).toBe('string');
-      expect(fieldEncryption.isEncrypted(capturedInput?.nationalIdEnc as string)).toBe(true);
-      expect(fieldEncryption.isEncrypted(capturedInput?.bankAccountEnc as string)).toBe(true);
+      const natEnc = capturedInput?.nationalIdEnc as string;
+      const bankEnc = capturedInput?.bankAccountEnc as string;
+      expect(natEnc.startsWith('v2:')).toBe(true);
+      expect(bankEnc.startsWith('v2:')).toBe(true);
+      expect(
+        fieldEncryption.decrypt(
+          natEnc,
+          FieldEncryptionService.formatAad(
+            TENANT_ID,
+            'employees',
+            'national_id_enc',
+          ),
+        ),
+      ).toBe('0123456789');
+      // Cross-column AAD transplantation must fail GCM auth tag verification
+      expect(() =>
+        fieldEncryption.decrypt(
+          natEnc,
+          FieldEncryptionService.formatAad(
+            TENANT_ID,
+            'employees',
+            'bank_account_enc',
+          ),
+        ),
+      ).toThrow();
+
       expect(created.nationalIdMasked).toBe('******6789');
       expect(created.bankAccountMasked).toBe('******1234');
       expect('nationalIdEnc' in created).toBe(false);
       expect('bankAccountEnc' in created).toBe(false);
-      expect('opening6mWageHistory' in created).toBe(false);
-      expect('devicePin' in created).toBe(false);
     });
 
-    it('strips opening6mWageHistory, devicePin, and contract salary unless includeSensitive is true', async () => {
+    it('decrypts legacy v1 seeded PII rows and safely handles malformed v1:a:b:c user input without 500', async () => {
       const { service, repository, fieldEncryption } = buildService();
+      let capturedNat = '';
+      vi.mocked(repository.createEmployee).mockImplementation(async (input) => {
+        capturedNat = input.nationalIdEnc ?? '';
+        return makeEmployee({
+          nationalIdEnc: input.nationalIdEnc ?? null,
+          // Seeded v1 envelope (no AAD)
+          bankAccountEnc: fieldEncryption.encrypt('1112223334'),
+        });
+      });
+
+      const created = await service.createEmployee({
+        tenantId: TENANT_ID,
+        branchId: BRANCH_ID,
+        departmentId: DEPT_ID,
+        employeeCode: 'EMP-0099',
+        fullNameEn: 'Spoof Check',
+        fullNameKh: 'តេស្ត',
+        nationalIdEnc: 'v1:not-base64-iv:not-tag:ct',
+        hireDate: new Date('2026-01-01'),
+      });
+
+      expect(capturedNat.startsWith('v2:')).toBe(true);
+      expect(created.bankAccountMasked).toBe('******3334');
+    });
+
+    it('strips opening6mWageHistory, devicePin, contract salary, and Sensitive/Personal customFields unless includeSensitive is true', async () => {
+      const { service, repository, fieldEncryption } = buildService();
+      vi.mocked(repository.listCustomFieldDefinitions).mockResolvedValue([
+        {
+          fieldDefId: 'cf-1',
+          tenantId: TENANT_ID,
+          entityType: 'employees',
+          fieldKey: 'legacy_branch_code',
+          labelEn: 'Legacy Branch Code',
+          labelKh: 'កូដសាខាចាស់',
+          dataType: 'STRING',
+          validationJson: null,
+          sensitivity: 'Basic',
+          version: 1,
+        },
+        {
+          fieldDefId: 'cf-2',
+          tenantId: TENANT_ID,
+          entityType: 'employees',
+          fieldKey: 'fdc_24m_cap_flag',
+          labelEn: 'FDC Flag',
+          labelKh: 'សញ្ញា',
+          dataType: 'STRING',
+          validationJson: null,
+          sensitivity: 'Personal',
+          version: 1,
+        },
+        {
+          fieldDefId: 'cf-3',
+          tenantId: TENANT_ID,
+          entityType: 'employees',
+          fieldKey: 'tax_audit_pin',
+          labelEn: 'Tax Audit PIN',
+          labelKh: 'លេខសម្ងាត់',
+          dataType: 'STRING',
+          validationJson: null,
+          sensitivity: 'Sensitive',
+          version: 1,
+        },
+      ]);
+
       vi.mocked(repository.findEmployeeById).mockResolvedValue(
         makeEmployee({
           nationalIdEnc: fieldEncryption.encrypt('0987654321'),
           bankAccountEnc: fieldEncryption.encrypt('1112223334'),
+          customFields: {
+            legacy_branch_code: 'JL-PP-HQ',
+            fdc_24m_cap_flag: 'WARN_90D_CAP',
+            tax_audit_pin: '9999',
+          },
         }),
       );
       vi.mocked(repository.findContractsWithPriorTenure).mockResolvedValue([
@@ -412,6 +699,9 @@ describe('CoreHrService', () => {
       expect(stripped.activeContract?.baseSalary).toBeNull();
       expect('opening6mWageHistory' in stripped).toBe(false);
       expect('devicePin' in stripped).toBe(false);
+      expect(stripped.customFields).toEqual({
+        legacy_branch_code: 'JL-PP-HQ',
+      });
 
       const full = await service.getEmployeeById(TENANT_ID, EMP_ID, {
         includeSensitive: true,
@@ -421,7 +711,58 @@ describe('CoreHrService', () => {
       expect(full.activeContract?.baseSalary).toBe('750.50');
       expect(full.devicePin).toBe('1001');
       expect(full.opening6mWageHistory).toBeTruthy();
+      expect(full.customFields).toEqual({
+        legacy_branch_code: 'JL-PP-HQ',
+        fdc_24m_cap_flag: 'WARN_90D_CAP',
+        tax_audit_pin: '9999',
+      });
       expect(full.fdcTenure.fdcCapAlert).toBe('WARN_90D_CAP');
+    });
+
+    it('validates customFields against tenant custom_field_definitions on create/update', async () => {
+      const { service, repository } = buildService();
+      vi.mocked(repository.listCustomFieldDefinitions).mockResolvedValue([
+        {
+          fieldDefId: 'cf-1',
+          tenantId: TENANT_ID,
+          entityType: 'employees',
+          fieldKey: 'shirt_size',
+          labelEn: 'Shirt Size',
+          labelKh: 'ទំហំអាវ',
+          dataType: 'ENUM',
+          validationJson: { required: true, enumValues: ['S', 'M', 'L', 'XL'] },
+          sensitivity: 'Basic',
+          version: 1,
+        },
+      ]);
+
+      // Rejects missing required custom field
+      await expect(
+        service.createEmployee({
+          tenantId: TENANT_ID,
+          branchId: BRANCH_ID,
+          departmentId: DEPT_ID,
+          employeeCode: 'EMP-CF-1',
+          fullNameEn: 'Test',
+          fullNameKh: 'តេស្ត',
+          hireDate: new Date('2026-01-01'),
+          customFields: null,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      // Rejects invalid enum value or unknown key
+      await expect(
+        service.createEmployee({
+          tenantId: TENANT_ID,
+          branchId: BRANCH_ID,
+          departmentId: DEPT_ID,
+          employeeCode: 'EMP-CF-2',
+          fullNameEn: 'Test',
+          fullNameKh: 'តេស្ត',
+          hireDate: new Date('2026-01-01'),
+          customFields: { shirt_size: 'XXL' },
+        }),
+      ).rejects.toThrow(BadRequestException);
     });
 
     it('attaches fdcAlert summary on listEmployees using a single batched contract query (no N+1)', async () => {
@@ -451,6 +792,250 @@ describe('CoreHrService', () => {
     });
   });
 
+  describe('Org hierarchy cycle guards, branch-dept ownership, Org Tree (PEO-08) & CSV import (PEO-05)', () => {
+    it('blocks self-parenting and multi-hop ancestor cycles on Department.parentDeptId', async () => {
+      const { service, repository } = buildService();
+      const deptA = makeDepartment({
+        departmentId: '30000000-0000-4000-8000-000000000001',
+        parentDeptId: null,
+      });
+      const deptB = makeDepartment({
+        departmentId: '30000000-0000-4000-8000-000000000002',
+        parentDeptId: deptA.departmentId,
+      });
+      vi.mocked(repository.findDepartmentById).mockResolvedValue(deptA);
+      vi.mocked(repository.listDepartments).mockResolvedValue([deptA, deptB]);
+
+      // Self-parenting A -> A
+      await expect(
+        service.updateDepartment(TENANT_ID, deptA.departmentId, {
+          parentDeptId: deptA.departmentId,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      // Multi-hop cycle A -> B -> A
+      await expect(
+        service.updateDepartment(TENANT_ID, deptA.departmentId, {
+          parentDeptId: deptB.departmentId,
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('blocks cross-branch department assignment and Employee.managerId cycles', async () => {
+      const { service, repository } = buildService();
+      vi.mocked(repository.findDepartmentById).mockResolvedValue(
+        makeDepartment({ branchId: BRANCH_2_ID }),
+      );
+
+      await expect(
+        service.createEmployee({
+          tenantId: TENANT_ID,
+          branchId: BRANCH_ID,
+          departmentId: DEPT_ID,
+          employeeCode: 'EMP-XB',
+          fullNameEn: 'Cross Branch',
+          fullNameKh: 'តេស្ត',
+          hireDate: new Date('2026-01-01'),
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      // Manager cycle: empA -> empB -> empA
+      vi.mocked(repository.findDepartmentById).mockResolvedValue(
+        makeDepartment({ branchId: BRANCH_ID }),
+      );
+      const empA = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000001',
+        managerId: null,
+      });
+      const empB = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000002',
+        managerId: empA.employeeId,
+      });
+      vi.mocked(repository.findEmployeeById).mockImplementation(
+        async (_t, id) =>
+          id === empA.employeeId
+            ? empA
+            : id === empB.employeeId
+              ? empB
+              : null,
+      );
+      vi.mocked(repository.listEmployees).mockResolvedValue([empA, empB]);
+
+      await expect(
+        service.updateEmployee(TENANT_ID, empA.employeeId, {
+          managerId: empA.employeeId,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.updateEmployee(TENANT_ID, empA.employeeId, {
+          managerId: empB.employeeId,
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('builds hierarchical OrgTree (PEO-08) with unfiltered tenant status summary counts', async () => {
+      const { service, repository, fieldEncryption } = buildService();
+      const mgr = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000010',
+        employeeCode: 'JL-001',
+        status: 'ACTIVE',
+      });
+      const report = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000011',
+        employeeCode: 'JL-008',
+        managerId: mgr.employeeId,
+        status: 'PROBATION',
+      });
+      const exited = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000012',
+        employeeCode: 'JL-030',
+        status: 'TERMINATED',
+      });
+      vi.mocked(repository.listEmployees).mockResolvedValue([
+        mgr,
+        report,
+        exited,
+      ]);
+      vi.mocked(repository.listContractsByEmployeeIds).mockResolvedValue([
+        makeContract(
+          {
+            employeeId: report.employeeId,
+            cumulativeFdcMonths: 5,
+            priorCumulativeFdcMonths: 18,
+          },
+          fieldEncryption,
+        ),
+      ]);
+
+      const tree = await service.getOrgTree(TENANT_ID, {
+        effectiveScope: 'TENANT',
+        actorUserId: ACTOR_ID,
+        actorEmployeeId: null,
+        actorBranchId: null,
+        actorDepartmentId: null,
+      });
+
+      expect(tree.activeCount).toBe(1);
+      expect(tree.probationCount).toBe(1);
+      expect(tree.terminatedCount).toBe(1);
+      expect(tree.fdcWarningCount).toBe(1);
+      expect(tree.branches).toHaveLength(1);
+      expect(tree.branches[0].departments[0].employees[0].employeeCode).toBe(
+        'JL-001',
+      );
+      expect(
+        tree.branches[0].departments[0].employees[0].directReports[0]
+          .employeeCode,
+      ).toBe('JL-008');
+    });
+
+    it('supports atomic initialContract on createEmployee', async () => {
+      const { service, repository, fieldEncryption } = buildService();
+      vi.mocked(
+        repository.createEmployeeWithContractAtomic,
+      ).mockImplementation(async (input) => ({
+        employee: makeEmployee({ employeeCode: input.employee.employeeCode }),
+        contract: makeContract(
+          {
+            contractType: input.initialContract.contractType,
+            cumulativeFdcMonths: input.initialContract.cumulativeFdcMonths ?? 0,
+            baseSalaryEnc: input.initialContract.baseSalaryEnc,
+          },
+          fieldEncryption,
+        ),
+      }));
+
+      const created = await service.createEmployee({
+        tenantId: TENANT_ID,
+        branchId: BRANCH_ID,
+        departmentId: DEPT_ID,
+        employeeCode: 'JL-099',
+        fullNameEn: 'Atomic Hire',
+        fullNameKh: 'បុគ្គលិកថ្មី',
+        hireDate: new Date('2026-01-01T00:00:00.000Z'),
+        initialContract: {
+          contractType: 'FDC',
+          payBasis: 'MONTHLY_FIXED',
+          baseSalary: '480.00',
+          validFrom: new Date('2026-01-01T00:00:00.000Z'),
+          validTo: new Date('2026-12-31T00:00:00.000Z'),
+        },
+      });
+
+      expect(
+        repository.createEmployeeWithContractAtomic,
+      ).toHaveBeenCalledTimes(1);
+      expect(created.fdcAlert?.totalCumulativeFdcMonths).toBe(12);
+    });
+
+    it('validates CSV preview on dryRun: true and atomically commits on dryRun: false (PEO-05)', async () => {
+      const { service, repository } = buildService();
+      const validCsv = [
+        'employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency',
+        'JL-101,សុខ ដារ៉ា,Sok Dara,M,2026-01-01,JL-PP-HQ,CC-PRODUCTION,FDC,2026-01-01,2026-12-31,450.00,USD',
+        'JL-102,ចាន់ សុភា,"Chan, Sophea",F,2026-02-01,JL Enterprise PP,Production,UDC,2026-02-01,,600,USD',
+      ].join('\r\n');
+
+      const preview = await service.importEmployeesCsv(
+        TENANT_ID,
+        { csvText: validCsv, dryRun: true },
+        ACTOR_ID,
+      );
+      expect(preview.dryRun).toBe(true);
+      expect(preview.valid).toBe(true);
+      expect(preview.totalRows).toBe(2);
+      expect(preview.createdCount).toBe(0);
+      expect(preview.rows[0].computedFdcMonths).toBe(12);
+      expect(preview.rows[1].fullNameEn).toBe('Chan, Sophea');
+      expect(
+        repository.importEmployeesWithContractsAtomic,
+      ).not.toHaveBeenCalled();
+
+      vi.mocked(
+        repository.importEmployeesWithContractsAtomic,
+      ).mockResolvedValue({
+        createdCount: 2,
+        auditId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        employees: [
+          makeEmployee({ employeeCode: 'JL-101' }),
+          makeEmployee({ employeeCode: 'JL-102' }),
+        ],
+      });
+
+      const committed = await service.importEmployeesCsv(
+        TENANT_ID,
+        { csvText: validCsv, dryRun: false },
+        ACTOR_ID,
+      );
+      expect(committed.dryRun).toBe(false);
+      expect(committed.createdCount).toBe(2);
+      expect(committed.auditId).toBe('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+
+      // Invalid CSV (24m FDC cap violation + missing FDC validTo) reports errors on dryRun and throws 400 on commit
+      const invalidCsv = [
+        'employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency',
+        'JL-201,សុខ,Sok,M,2025-01-01,JL-PP-HQ,CC-PRODUCTION,FDC,2025-01-01,2026-12-31,450,USD',
+      ].join('\n');
+
+      const badPreview = await service.importEmployeesCsv(
+        TENANT_ID,
+        { csvText: invalidCsv, dryRun: true },
+        ACTOR_ID,
+      );
+      expect(badPreview.valid).toBe(false);
+      expect(badPreview.invalidRows).toBe(1);
+
+      await expect(
+        service.importEmployeesCsv(
+          TENANT_ID,
+          { csvText: invalidCsv, dryRun: false },
+          ACTOR_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+    });
+  });
+
   describe('Offboarding kill switch & WORM audit', () => {
     it('emits core-hr.employee.offboarded with auditId and forwards actorUserId', async () => {
       const { service, repository, eventEmitter } = buildService();
@@ -465,10 +1050,14 @@ describe('CoreHrService', () => {
         biometricWipeQueued: true,
         auditId: '88888888-8888-4888-8888-888888888888',
       };
-      vi.mocked(repository.executeOffboardingBundle).mockResolvedValue(offboardResult);
+      vi.mocked(repository.executeOffboardingBundle).mockResolvedValue(
+        offboardResult,
+      );
 
       const emitted: unknown[] = [];
-      eventEmitter.on(EMPLOYEE_OFFBOARDED_EVENT, (payload) => emitted.push(payload));
+      eventEmitter.on(EMPLOYEE_OFFBOARDED_EVENT, (payload) =>
+        emitted.push(payload),
+      );
 
       const result = await service.executeOffboardingBundle({
         tenantId: TENANT_ID,
@@ -494,8 +1083,8 @@ describe('CoreHrService', () => {
     });
   });
 
-  describe('Atomic opening balances batch import (H8)', () => {
-    it('rejects the entire batch before DB write if any item is invalid', async () => {
+  describe('Atomic opening balances batch import (H8) & employeeCode lookup', () => {
+    it('rejects the entire batch before DB write if any item is invalid or has non-ISO dates', async () => {
       const { service, repository } = buildService();
 
       await expect(
@@ -519,24 +1108,65 @@ describe('CoreHrService', () => {
         ),
       ).rejects.toThrow(BadRequestException);
 
+      await expect(
+        service.importOpeningBalances(
+          TENANT_ID,
+          [
+            {
+              employeeId: EMP_ID,
+              opening6mWageHistory: [],
+              openingWorkedDaysInSemester: 80,
+              openingLeaveBalances: [
+                {
+                  leaveTypeCode: 'AL',
+                  balanceDays: 10,
+                  asOfDate: '31/12/2026',
+                },
+              ],
+            },
+          ],
+          ACTOR_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
       expect(repository.importOpeningBalancesAtomic).not.toHaveBeenCalled();
     });
 
-    it('delegates valid batch to importOpeningBalancesAtomic with actorUserId', async () => {
+    it('resolves employeeCode lookup and throws NotFoundException for unknown employeeCode', async () => {
       const { service, repository } = buildService();
+      vi.mocked(repository.findEmployeeByCode).mockResolvedValueOnce(null);
+
+      await expect(
+        service.importOpeningBalances(
+          TENANT_ID,
+          [
+            {
+              employeeCode: 'UNKNOWN-999',
+              opening6mWageHistory: [],
+              openingWorkedDaysInSemester: 50,
+              openingLeaveBalances: [],
+            },
+          ],
+          ACTOR_ID,
+        ),
+      ).rejects.toThrow(NotFoundException);
+
+      vi.mocked(repository.findEmployeeByCode).mockResolvedValueOnce(
+        makeEmployee({ employeeId: EMP_ID, employeeCode: 'JL-001' }),
+      );
       vi.mocked(repository.importOpeningBalancesAtomic).mockResolvedValue({
         total: 1,
         succeeded: 1,
         failed: 0,
         auditId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-        results: [{ employeeId: EMP_ID, ok: true }],
+        results: [{ employeeId: EMP_ID, employeeCode: 'JL-001', ok: true }],
       });
 
       const res = await service.importOpeningBalances(
         TENANT_ID,
         [
           {
-            employeeId: EMP_ID,
+            employeeCode: 'JL-001',
             opening6mWageHistory: [],
             openingWorkedDaysInSemester: 120,
             openingLeaveBalances: [],
@@ -548,15 +1178,80 @@ describe('CoreHrService', () => {
       expect(repository.importOpeningBalancesAtomic).toHaveBeenCalledWith(
         TENANT_ID,
         expect.arrayContaining([
-          expect.objectContaining({ employeeId: EMP_ID, openingWorkedDaysInSemester: 120 }),
+          expect.objectContaining({
+            employeeId: EMP_ID,
+            employeeCode: 'JL-001',
+            openingWorkedDaysInSemester: 120,
+          }),
         ]),
         ACTOR_ID,
       );
       expect(res.auditId).toBe('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+      expect(
+        importOpeningBalancesSchema.safeParse({
+          items: [
+            {
+              employeeCode: 'JL-001',
+              opening6mWageHistory: [],
+              openingWorkedDaysInSemester: 100,
+              openingLeaveBalances: [],
+            },
+          ],
+        }).success,
+      ).toBe(true);
     });
   });
 
-  describe('Zero caller-supplied tenantId / actorUserId schemas & PostGIS branch coords', () => {
+  describe('ExtendedEmployeeAssetsService 16-Sprint Master Plan sync & strict DTO schemas', () => {
+    it('matches AGILE_16_SPRINT_MASTER_PLAN.md phases for EXT-01..EXT-08 and ENG-02', () => {
+      const { service } = buildService();
+      const caps = service.listExtendedCapabilities();
+      const phaseByCode = Object.fromEntries(
+        caps.map((c) => [c.code, c.phase]),
+      );
+      expect(phaseByCode).toEqual({
+        'EXT-01': 'R3',
+        'EXT-02': 'R3',
+        'EXT-03': 'R2',
+        'EXT-04': 'R2',
+        'EXT-05': 'R3',
+        'EXT-06': 'R3',
+        'EXT-07': 'R3',
+        'EXT-08': 'R3',
+        'ENG-02': 'R3',
+      });
+    });
+
+    it('enforces ISO YYYY-MM-DD, devicePin /^[0-9]{1,9}$/, and strict status/residencyStatus enums', () => {
+      expect(
+        createEmployeeSchema.safeParse({
+          branchId: BRANCH_ID,
+          departmentId: DEPT_ID,
+          employeeCode: 'E1',
+          fullNameEn: 'Sok',
+          fullNameKh: 'សុខ',
+          hireDate: '2026-02-30', // invalid calendar date
+        }).success,
+      ).toBe(false);
+
+      expect(
+        updateEmployeeSchema.safeParse({ devicePin: 'ABC123' }).success,
+      ).toBe(false);
+      expect(
+        updateEmployeeSchema.safeParse({ devicePin: '1234567890' }).success,
+      ).toBe(false);
+      expect(
+        updateEmployeeSchema.safeParse({ devicePin: '10001' }).success,
+      ).toBe(true);
+
+      expect(
+        updateEmployeeSchema.safeParse({ residencyStatus: 'ALIEN' }).success,
+      ).toBe(false);
+      expect(
+        updateEmployeeSchema.safeParse({ status: 'UNKNOWN_STATE' }).success,
+      ).toBe(false);
+    });
+
     it('accepts optional latitude, longitude, and geofencePolygon on createBranchSchema', () => {
       const parsed = createBranchSchema.safeParse({
         branchName: 'Phnom Penh HQ',
@@ -564,7 +1259,15 @@ describe('CoreHrService', () => {
         longitude: 104.9282,
         geofencePolygon: {
           type: 'Polygon',
-          coordinates: [[[104.92, 11.55], [104.93, 11.55], [104.93, 11.56], [104.92, 11.56], [104.92, 11.55]]],
+          coordinates: [
+            [
+              [104.92, 11.55],
+              [104.93, 11.55],
+              [104.93, 11.56],
+              [104.92, 11.56],
+              [104.92, 11.55],
+            ],
+          ],
         },
       });
       expect(parsed.success).toBe(true);
@@ -572,13 +1275,18 @@ describe('CoreHrService', () => {
 
     it('rejects tenantId and actorUserId on all request & query Zod schemas', () => {
       expect(
-        updateTenantSchema.safeParse({ tenantId: TENANT_ID, companyName: 'X' }).success,
+        updateTenantSchema.safeParse({ tenantId: TENANT_ID, companyName: 'X' })
+          .success,
       ).toBe(false);
       expect(
-        createBranchSchema.safeParse({ tenantId: TENANT_ID, branchName: 'HQ' }).success,
+        createBranchSchema.safeParse({ tenantId: TENANT_ID, branchName: 'HQ' })
+          .success,
       ).toBe(false);
       expect(
-        createDepartmentSchema.safeParse({ tenantId: TENANT_ID, deptName: 'Ops' }).success,
+        createDepartmentSchema.safeParse({
+          tenantId: TENANT_ID,
+          deptName: 'Ops',
+        }).success,
       ).toBe(false);
       expect(
         listEmployeesQuerySchema.safeParse({ tenantId: TENANT_ID }).success,
@@ -616,6 +1324,7 @@ describe('CoreHrService', () => {
           contractType: 'FDC',
           baseSalary: '400',
           validFrom: '2026-01-01',
+          validTo: '2026-12-31',
         }).success,
       ).toBe(false);
     });

@@ -1,17 +1,24 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Get,
+  Param,
+  Patch,
   Post,
   Query,
+  Req,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
+  ApiConflictResponse,
   ApiCreatedResponse,
   ApiForbiddenResponse,
+  ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiParam,
   ApiQuery,
   ApiTags,
 } from '@nestjs/swagger';
@@ -21,12 +28,17 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { AttendanceLeaveService } from '../services/attendance-leave.service';
 import {
   enforceBranchScope,
   enforceEmployeeReadScope,
   enforceEmployeeWriteScope,
+  enforceExceptionResolutionScope,
+  parseAttendanceDto,
+  requireActor,
   requireTenant,
+  type AttendanceRequestLike,
 } from './attendance-scope.util';
 import {
   AttendanceExceptionResponseDto,
@@ -37,11 +49,18 @@ import {
   IngestPunchResponseDto,
   OfflinePunchSyncBatchDto,
   OfflinePunchSyncBatchResponseDto,
-  ProblemDetailsDto,
   QrTokenResponseDto,
+  ResolveAttendanceExceptionDto,
+  ResolveAttendanceExceptionResponseDto,
   SplitOtPreviewDto,
   SplitOtPreviewResponseDto,
+  ingestPunchSchema,
+  offlinePunchSyncBatchSchema,
+  resolveAttendanceExceptionSchema,
+  splitOtPreviewSchema,
 } from './dto/attendance-leave.dto';
+
+void ConflictException;
 
 /**
  * Layer 2 REST Controller for Attendance operations.
@@ -70,12 +89,13 @@ export class AttendanceController {
   @Get('punches')
   @RequirePermission('attendance:punches:read', 'SELF')
   @ApiOperation({
-    summary: 'List attendance punches for the active tenant (SELF/BRANCH/TENANT scoped)',
+    summary:
+      'List attendance punches for the active tenant (SELF/GROUP/BRANCH/TENANT scoped)',
   })
-  @ApiQuery({ name: 'employeeId', required: false })
-  @ApiQuery({ name: 'branchId', required: false })
-  @ApiQuery({ name: 'fromDate', required: false })
-  @ApiQuery({ name: 'toDate', required: false })
+  @ApiQuery({ name: 'employeeId', required: false, type: String })
+  @ApiQuery({ name: 'branchId', required: false, type: String })
+  @ApiQuery({ name: 'fromDate', required: false, type: String })
+  @ApiQuery({ name: 'toDate', required: false, type: String })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     description: 'List of attendance punches',
@@ -90,6 +110,7 @@ export class AttendanceController {
     @Query('fromDate') fromDate?: string,
     @Query('toDate') toDate?: string,
     @Query('limit') limit?: string,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const scoped = await enforceEmployeeReadScope(
@@ -98,11 +119,14 @@ export class AttendanceController {
       user,
       employeeId,
       branchId,
+      req,
     );
     return this.attendanceService.listPunches({
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
       branchId: scoped.branchId,
+      departmentId: scoped.departmentId,
+      managerEmployeeId: scoped.managerEmployeeId,
       fromDate: fromDate ? new Date(fromDate) : undefined,
       toDate: toDate ? new Date(toDate) : undefined,
       limit: limit ? Number(limit) : undefined,
@@ -113,7 +137,7 @@ export class AttendanceController {
   @RequirePermission('attendance:punches:write', 'SELF')
   @ApiOperation({
     summary:
-      'Ingest attendance punch via RulePipelineRunner (120s debounce, QR ±1 step, PostGIS geofence, riskScore)',
+      'Ingest attendance punch via RulePipelineRunner (120s debounce, server-time QR anti-replay, PostGIS geofence, quarantine)',
   })
   @ApiCreatedResponse({
     description: 'Punch ingested or deduplicated',
@@ -121,18 +145,22 @@ export class AttendanceController {
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  @ApiConflictResponse({ type: ProblemDetailsDto })
   async ingestPunch(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Body() dto: IngestPunchDto,
+    @Body() rawDto: IngestPunchDto,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const dto = parseAttendanceDto(ingestPunchSchema, rawDto);
     await enforceEmployeeWriteScope(
       this.attendanceService,
       resolvedTenantId,
       user,
       dto.employeeId,
       dto.branchId,
+      req,
     );
 
     return this.attendanceService.ingestPunch({
@@ -144,6 +172,7 @@ export class AttendanceController {
       deviceId: dto.deviceId ?? null,
       punchedAt: new Date(dto.punchedAt),
       source: dto.source,
+      direction: dto.direction ?? null,
       qrToken: dto.qrToken ?? null,
       latitude: dto.latitude ?? null,
       longitude: dto.longitude ?? null,
@@ -160,7 +189,7 @@ export class AttendanceController {
   @RequirePermission('attendance:punches:write', 'SELF')
   @ApiOperation({
     summary:
-      'Batch sync 72h offline Dexie punch queue with clientRequestId idempotency',
+      'Batch sync 72h offline Dexie punch queue (max 200 items, chronological IN/OUT, clientRequestId idempotency)',
   })
   @ApiCreatedResponse({
     description: 'Batch sync results per clientRequestId',
@@ -171,9 +200,11 @@ export class AttendanceController {
   async syncOfflinePunches(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Body() dto: OfflinePunchSyncBatchDto,
+    @Body() rawDto: OfflinePunchSyncBatchDto,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const dto = parseAttendanceDto(offlinePunchSyncBatchSchema, rawDto);
     const items = dto.punches ?? [];
     for (const item of items) {
       await enforceEmployeeWriteScope(
@@ -182,6 +213,7 @@ export class AttendanceController {
         user,
         item.employeeId,
         item.branchId,
+        req,
       );
     }
     return this.attendanceService.syncOfflinePunches(
@@ -191,6 +223,7 @@ export class AttendanceController {
         branchId: item.branchId,
         punchedAt: new Date(item.punchedAt),
         source: item.source,
+        direction: item.direction ?? null,
         clientRequestId: item.clientRequestId,
         shiftId: item.shiftId ?? null,
         dailySchedId: item.dailySchedId ?? null,
@@ -209,7 +242,7 @@ export class AttendanceController {
   @ApiOperation({
     summary: 'Generate 15-second rotating TOTP QR check-in token for a branch',
   })
-  @ApiQuery({ name: 'branchId', required: true })
+  @ApiQuery({ name: 'branchId', required: true, type: String })
   @ApiOkResponse({
     description: '15s rotating TOTP QR token',
     type: QrTokenResponseDto,
@@ -220,6 +253,7 @@ export class AttendanceController {
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Query('branchId') branchId: string,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     if (!branchId) {
@@ -230,6 +264,7 @@ export class AttendanceController {
       resolvedTenantId,
       user,
       branchId,
+      req,
     );
     return this.attendanceService.generateBranchQrToken(
       resolvedTenantId,
@@ -241,7 +276,7 @@ export class AttendanceController {
   @RequirePermission('attendance:ot:preview', 'SELF')
   @ApiOperation({
     summary:
-      'Preview cross-midnight split and Art. 144 (22:00-05:00) night OT minutes',
+      'Preview cross-midnight split and Art. 144 (22:00-05:00) night OT minutes (capped at 48h)',
   })
   @ApiOkResponse({
     description: 'Split shift and Art. 144 night OT breakdown',
@@ -249,7 +284,8 @@ export class AttendanceController {
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
-  previewSplitOt(@Body() dto: SplitOtPreviewDto) {
+  previewSplitOt(@Body() rawDto: SplitOtPreviewDto) {
+    const dto = parseAttendanceDto(splitOtPreviewSchema, rawDto);
     return this.attendanceService.calculateNightAndSplitOt({
       shiftStartAt: new Date(dto.shiftStartAt),
       shiftEndAt: new Date(dto.shiftEndAt),
@@ -263,12 +299,13 @@ export class AttendanceController {
   @Get('summaries')
   @RequirePermission('attendance:summaries:read', 'SELF')
   @ApiOperation({
-    summary: 'List canonical daily attendance summaries (zero-multiplier bridge)',
+    summary:
+      'List canonical daily attendance summaries enriched with employee names',
   })
-  @ApiQuery({ name: 'employeeId', required: false })
-  @ApiQuery({ name: 'fromDate', required: false })
-  @ApiQuery({ name: 'toDate', required: false })
-  @ApiQuery({ name: 'status', required: false })
+  @ApiQuery({ name: 'employeeId', required: false, type: String })
+  @ApiQuery({ name: 'fromDate', required: false, type: String })
+  @ApiQuery({ name: 'toDate', required: false, type: String })
+  @ApiQuery({ name: 'status', required: false, type: String })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     description: 'List of daily attendance summaries',
@@ -283,6 +320,7 @@ export class AttendanceController {
     @Query('toDate') toDate?: string,
     @Query('status') status?: string,
     @Query('limit') limit?: string,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const scoped = await enforceEmployeeReadScope(
@@ -290,10 +328,15 @@ export class AttendanceController {
       resolvedTenantId,
       user,
       employeeId,
+      undefined,
+      req,
     );
     return this.attendanceService.listSummaries({
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
+      branchId: scoped.branchId,
+      departmentId: scoped.departmentId,
+      managerEmployeeId: scoped.managerEmployeeId,
       fromDate: fromDate ? new Date(fromDate) : undefined,
       toDate: toDate ? new Date(toDate) : undefined,
       status,
@@ -304,11 +347,12 @@ export class AttendanceController {
   @Get('exceptions')
   @RequirePermission('attendance:exceptions:read', 'BRANCH')
   @ApiOperation({
-    summary: 'List unified attendance exception queue for the active tenant',
+    summary:
+      'List unified attendance exception queue enriched with employee names',
   })
-  @ApiQuery({ name: 'employeeId', required: false })
-  @ApiQuery({ name: 'status', required: false })
-  @ApiQuery({ name: 'exceptionType', required: false })
+  @ApiQuery({ name: 'employeeId', required: false, type: String })
+  @ApiQuery({ name: 'status', required: false, type: String })
+  @ApiQuery({ name: 'exceptionType', required: false, type: String })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     description: 'List of attendance exceptions',
@@ -322,6 +366,7 @@ export class AttendanceController {
     @Query('status') status?: string,
     @Query('exceptionType') exceptionType?: string,
     @Query('limit') limit?: string,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const scoped = await enforceEmployeeReadScope(
@@ -329,13 +374,66 @@ export class AttendanceController {
       resolvedTenantId,
       user,
       employeeId,
+      undefined,
+      req,
     );
     return this.attendanceService.listExceptions({
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
+      branchId: scoped.branchId,
+      departmentId: scoped.departmentId,
+      managerEmployeeId: scoped.managerEmployeeId,
       status,
       exceptionType,
       limit: limit ? Number(limit) : undefined,
+    });
+  }
+
+  @Patch('exceptions/:exceptionId/resolve')
+  @RequirePermission('attendance:exceptions:write', 'BRANCH')
+  @ApiOperation({
+    summary:
+      'Approve or reject a quarantined attendance exception, updating DailyAttendanceSummary and logging WORM audit',
+  })
+  @ApiParam({
+    name: 'exceptionId',
+    description: 'Attendance exception UUID',
+    type: String,
+    format: 'uuid',
+  })
+  @ApiOkResponse({
+    description: 'Attendance exception resolved and daily summary updated',
+    type: ResolveAttendanceExceptionResponseDto,
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  @ApiConflictResponse({ type: ProblemDetailsDto })
+  async resolveException(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('exceptionId') exceptionId: string,
+    @Body() rawDto: ResolveAttendanceExceptionDto,
+    @Req() req?: AttendanceRequestLike,
+  ) {
+    const resolvedTenantId = requireTenant(tenantId);
+    const actorUserId = requireActor(user);
+    const dto = parseAttendanceDto(resolveAttendanceExceptionSchema, rawDto);
+
+    await enforceExceptionResolutionScope(
+      this.attendanceService,
+      resolvedTenantId,
+      user,
+      exceptionId,
+      req,
+    );
+
+    return this.attendanceService.resolveAttendanceException({
+      tenantId: resolvedTenantId,
+      exceptionId,
+      actorUserId,
+      action: dto.action,
+      resolutionNote: dto.resolutionNote,
     });
   }
 }

@@ -4,9 +4,13 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  HttpCode,
+  HttpStatus,
   Optional,
   Param,
+  ParseUUIDPipe,
   Patch,
+  PayloadTooLargeException,
   Post,
   Query,
   UploadedFile,
@@ -16,6 +20,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import {
   ApiBearerAuth,
   ApiConsumes,
+  ApiCookieAuth,
   ApiCreatedResponse,
   ApiOkResponse,
   ApiOperation,
@@ -30,6 +35,7 @@ import {
   CurrentUser,
   RequirePermission,
 } from '../../../common/decorators';
+import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { DynamicRbacEngineService } from '../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import {
   JobWithRubricRecord,
@@ -37,6 +43,7 @@ import {
 } from '../data-access/interfaces/recruitment.repository.interface';
 import {
   CandidateShortlistItem,
+  ConvertCandidateToEmployeeResult,
   EvaluateCandidateOutcome,
   PersistedStageTransitionResult,
   RecruitmentService,
@@ -45,12 +52,15 @@ import {
   BlindScreenResult,
   ChannelAnalyticsSummary,
 } from '../services/sub-modules/job-pipeline-blind-screening.service';
+import { LOCAL_CV_PARSER_CONFIG } from '../services/sub-modules/zero-cost-parser-ocr.service';
 import {
   BlindScreenPreviewDto,
   BlindScreenResultResponseDto,
   CandidateShortlistItemResponseDto,
   ChannelAnalyticsQueryDto,
   ChannelAnalyticsSummaryResponseDto,
+  ConvertCandidateToEmployeeDto,
+  ConvertCandidateToEmployeeResponseDto,
   CreateJobDto,
   EvaluateCandidateDto,
   EvaluateCandidateOutcomeResponseDto,
@@ -58,9 +68,9 @@ import {
   ListCandidatesQueryDto,
   ListJobsQueryDto,
   PersistedStageTransitionResponseDto,
-  ProblemDetailsDto,
   SemanticCandidateMatchResponseDto,
   SemanticSearchDto,
+  SemanticTextQueryDto,
   StageTransitionDto,
   UpdateJobDto,
   UploadCandidateBase64Dto,
@@ -73,9 +83,13 @@ interface UploadedCvFile {
   size: number;
 }
 
+const MAX_BASE64_FIELD_BYTES = 15 * 1024 * 1024;
+
 function requireTenant(tenantId: string | null): string {
   if (!tenantId) {
-    throw new ForbiddenException('Active tenant context is required for recruitment operations.');
+    throw new ForbiddenException(
+      'Active tenant context is required for recruitment operations.',
+    );
   }
   return tenantId;
 }
@@ -100,8 +114,17 @@ function parseBlindMode(raw?: string | boolean): boolean {
 
 @ApiTags('recruitment')
 @ApiBearerAuth()
-@ApiResponse({ status: 401, type: ProblemDetailsDto, description: 'Authentication required.' })
-@ApiResponse({ status: 403, type: ProblemDetailsDto, description: 'Insufficient RBAC permission.' })
+@ApiCookieAuth('cookieAuth')
+@ApiResponse({
+  status: 401,
+  type: ProblemDetailsDto,
+  description: 'Authentication required.',
+})
+@ApiResponse({
+  status: 403,
+  type: ProblemDetailsDto,
+  description: 'Insufficient RBAC permission.',
+})
 @Controller('recruitment')
 export class RecruitmentController {
   constructor(
@@ -132,13 +155,21 @@ export class RecruitmentController {
     type: JobWithRubricResponseDto,
     description: 'Job requisition created and WORM-audited.',
   })
-  @ApiResponse({ status: 400, type: ProblemDetailsDto, description: 'Invalid job payload.' })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid job payload.',
+  })
   async createJob(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Body() dto: CreateJobDto,
   ): Promise<JobWithRubricRecord> {
-    return this.recruitmentService.createJob(requireTenant(tenantId), requireActor(user), dto);
+    return this.recruitmentService.createJob(
+      requireTenant(tenantId),
+      requireActor(user),
+      dto,
+    );
   }
 
   @Get('jobs/:jobId')
@@ -149,10 +180,14 @@ export class RecruitmentController {
     type: JobWithRubricResponseDto,
     description: 'Job requisition and scoring rubric.',
   })
-  @ApiResponse({ status: 404, type: ProblemDetailsDto, description: 'Job requisition not found.' })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
   async getJobWithRubric(
     @CurrentTenant() tenantId: string | null,
-    @Param('jobId') jobId: string,
+    @Param('jobId', new ParseUUIDPipe()) jobId: string,
   ): Promise<JobWithRubricRecord> {
     return this.recruitmentService.getJobWithRubric(jobId, requireTenant(tenantId));
   }
@@ -165,12 +200,20 @@ export class RecruitmentController {
     type: JobWithRubricResponseDto,
     description: 'Job requisition updated and WORM-audited.',
   })
-  @ApiResponse({ status: 400, type: ProblemDetailsDto, description: 'Invalid update payload.' })
-  @ApiResponse({ status: 404, type: ProblemDetailsDto, description: 'Job requisition not found.' })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid update payload.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
   async updateJob(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('jobId') jobId: string,
+    @Param('jobId', new ParseUUIDPipe()) jobId: string,
     @Body() dto: UpdateJobDto,
   ): Promise<JobWithRubricRecord> {
     return this.recruitmentService.updateJob(
@@ -194,11 +237,15 @@ export class RecruitmentController {
     isArray: true,
     description: 'Scored candidate shortlist.',
   })
-  @ApiResponse({ status: 404, type: ProblemDetailsDto, description: 'Job requisition not found.' })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
   async listCandidatesForJob(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('jobId') jobId: string,
+    @Param('jobId', new ParseUUIDPipe()) jobId: string,
     @Query() query: ListCandidatesQueryDto,
   ): Promise<CandidateShortlistItem[]> {
     const resolvedTenantId = requireTenant(tenantId);
@@ -225,16 +272,27 @@ export class RecruitmentController {
       }
     }
 
-    return this.recruitmentService.listCandidatesForJob(jobId, resolvedTenantId, blindMode);
+    return this.recruitmentService.listCandidatesForJob(
+      jobId,
+      resolvedTenantId,
+      blindMode,
+    );
   }
 
   @Post('jobs/:jobId/candidates/upload')
   @RequirePermission('recruitment:candidates:write', 'TENANT', 'Sensitive')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024 } }))
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: {
+        fileSize: LOCAL_CV_PARSER_CONFIG.maxFileSizeBytes,
+        fieldSize: MAX_BASE64_FIELD_BYTES,
+      },
+    }),
+  )
   @ApiConsumes('multipart/form-data', 'application/json')
   @ApiOperation({
     summary:
-      'Upload CV (multipart or base64 JSON), store in R2, extract text via unpdf/mammoth + conditional tesseract.js OCR, score locally ($0.00), encrypt PII, and persist vector + trace',
+      'Upload CV (PDF, DOCX, PNG, JPEG, WebP, TXT, MD), store in R2, extract text via unpdf/mammoth + offline pdftoppm/tesseract.js OCR, score locally ($0.00), encrypt PII, and persist vector + trace',
   })
   @ApiParam({ name: 'jobId', format: 'uuid' })
   @ApiCreatedResponse({
@@ -252,6 +310,11 @@ export class RecruitmentController {
     description: 'Job requisition not found.',
   })
   @ApiResponse({
+    status: 409,
+    type: ProblemDetailsDto,
+    description: 'Job requisition is not OPEN.',
+  })
+  @ApiResponse({
     status: 413,
     type: ProblemDetailsDto,
     description: 'File exceeds 10 MB size cap.',
@@ -264,7 +327,7 @@ export class RecruitmentController {
   async uploadCandidateCv(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('jobId') jobId: string,
+    @Param('jobId', new ParseUUIDPipe()) jobId: string,
     @UploadedFile() file: UploadedCvFile | undefined,
     @Body() dto: UploadCandidateBase64Dto,
   ): Promise<EvaluateCandidateOutcome> {
@@ -281,9 +344,17 @@ export class RecruitmentController {
       mimeType = file.mimetype || dto.mimeType;
     } else if (dto.fileBase64) {
       if (!dto.fileName) {
-        throw new BadRequestException('fileName is required when uploading fileBase64 JSON.');
+        throw new BadRequestException(
+          'fileName is required when uploading fileBase64 JSON.',
+        );
       }
       const cleanedBase64 = dto.fileBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      const estimatedBytes = Math.floor((cleanedBase64.length * 3) / 4);
+      if (estimatedBytes > LOCAL_CV_PARSER_CONFIG.maxFileSizeBytes + 16) {
+        throw new PayloadTooLargeException(
+          `Uploaded CV exceeds maximum allowed size of ${LOCAL_CV_PARSER_CONFIG.maxFileSizeBytes} bytes (10 MB).`,
+        );
+      }
       buffer = Buffer.from(cleanedBase64, 'base64');
       fileName = dto.fileName;
       mimeType = dto.mimeType;
@@ -313,14 +384,28 @@ export class RecruitmentController {
   @Post('candidates/evaluate')
   @RequirePermission('recruitment:candidates:write', 'TENANT', 'Sensitive')
   @ApiOperation({
-    summary: 'Run 100% local zero-cost CV pipeline (OCR + blind screen + hybrid scoring + pgvector)',
+    summary:
+      'Run 100% local zero-cost CV pipeline (blind screen + hybrid scoring + pgvector)',
   })
   @ApiCreatedResponse({
     type: EvaluateCandidateOutcomeResponseDto,
     description: 'Candidate evaluated and persisted.',
   })
-  @ApiResponse({ status: 400, type: ProblemDetailsDto, description: 'Invalid evaluation input.' })
-  @ApiResponse({ status: 404, type: ProblemDetailsDto, description: 'Job requisition not found.' })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid evaluation input or cross-tenant cvObjectKey.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
+  @ApiResponse({
+    status: 409,
+    type: ProblemDetailsDto,
+    description: 'Job requisition is not OPEN.',
+  })
   async evaluateCandidate(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
@@ -334,21 +419,30 @@ export class RecruitmentController {
   }
 
   @Post('candidates/blind-screen')
+  @HttpCode(HttpStatus.OK)
   @RequirePermission('recruitment:candidates:read', 'TENANT')
   @ApiOperation({ summary: 'Preview PII-scrubbed blind-screening output (BR-22)' })
   @ApiOkResponse({
     type: BlindScreenResultResponseDto,
     description: 'PII-scrubbed text and redaction counts.',
   })
-  @ApiResponse({ status: 400, type: ProblemDetailsDto, description: 'Invalid blind-screen input.' })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid blind-screen input.',
+  })
   previewBlindScreen(@Body() dto: BlindScreenPreviewDto): BlindScreenResult {
-    return this.recruitmentService.scrubCvForBlindReview(dto.rawText, dto.candidateName);
+    return this.recruitmentService.scrubCvForBlindReview(
+      dto.rawText,
+      dto.candidateName,
+    );
   }
 
   @Patch('candidates/:applicationId/stage')
   @RequirePermission('recruitment:candidates:write', 'TENANT')
   @ApiOperation({
-    summary: 'Validate and persist ATS candidate stage transition with WORM audit entry (RCT-02)',
+    summary:
+      'Atomically validate and persist ATS candidate stage transition with WORM audit entry (RCT-02)',
   })
   @ApiParam({ name: 'applicationId', format: 'uuid' })
   @ApiOkResponse({
@@ -373,7 +467,7 @@ export class RecruitmentController {
   async transitionStage(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('applicationId') applicationId: string,
+    @Param('applicationId', new ParseUUIDPipe()) applicationId: string,
     @Body() dto: StageTransitionDto,
   ): Promise<PersistedStageTransitionResult> {
     return this.recruitmentService.transitionCandidateStage(
@@ -386,19 +480,105 @@ export class RecruitmentController {
     );
   }
 
-  @Post('jobs/:jobId/semantic-search')
+  @Post('candidates/:applicationId/convert-to-employee')
+  @RequirePermission('recruitment:candidates:write', 'TENANT', 'Sensitive')
+  @ApiOperation({
+    summary:
+      'Atomically convert a HIRED candidate into a Core HR Employee + RUNNING EmploymentContract with auto-close headcount check and WORM audit (RCT-03)',
+  })
+  @ApiParam({ name: 'applicationId', format: 'uuid' })
+  @ApiCreatedResponse({
+    type: ConvertCandidateToEmployeeResponseDto,
+    description: 'Hired candidate converted to Core HR Employee and EmploymentContract.',
+  })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid conversion payload or candidate is not in HIRED stage.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Candidate application or job requisition not found.',
+  })
+  @ApiResponse({
+    status: 409,
+    type: ProblemDetailsDto,
+    description: 'Candidate already converted or duplicate employeeCode.',
+  })
+  async convertCandidateToEmployee(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('applicationId', new ParseUUIDPipe()) applicationId: string,
+    @Body() dto: ConvertCandidateToEmployeeDto,
+  ): Promise<ConvertCandidateToEmployeeResult> {
+    return this.recruitmentService.convertCandidateToEmployee({
+      ...dto,
+      tenantId: requireTenant(tenantId),
+      actorUserId: requireActor(user),
+      applicationId,
+    });
+  }
+
+  @Post('candidates/semantic-query')
+  @HttpCode(HttpStatus.OK)
   @RequirePermission('recruitment:candidates:read', 'TENANT')
-  @ApiOperation({ summary: 'Query semantic top-K candidates via pgvector(384) HNSW' })
+  @ApiOperation({
+    summary:
+      'Query semantic top-K candidates from bilingual EN/KM text using canonical server-side 384d embedding + pgvector HNSW iterative scan',
+  })
+  @ApiOkResponse({
+    type: SemanticCandidateMatchResponseDto,
+    isArray: true,
+    description: 'Top-K semantic candidate matches.',
+  })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid semantic query payload.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
+  async semanticQuery(
+    @CurrentTenant() tenantId: string | null,
+    @Body() dto: SemanticTextQueryDto,
+  ): Promise<SemanticCandidateMatch[]> {
+    return this.recruitmentService.semanticQueryByText(
+      requireTenant(tenantId),
+      dto.textQuery,
+      dto.jobId,
+      dto.limit ?? 10,
+    );
+  }
+
+  @Post('jobs/:jobId/semantic-search')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary: 'Query semantic top-K candidates for a job via pgvector(384) HNSW',
+  })
   @ApiParam({ name: 'jobId', format: 'uuid' })
   @ApiOkResponse({
     type: SemanticCandidateMatchResponseDto,
     isArray: true,
     description: 'Top-K semantic candidate matches.',
   })
-  @ApiResponse({ status: 400, type: ProblemDetailsDto, description: 'Invalid query embedding.' })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid 384-dim query embedding.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
   async semanticSearch(
     @CurrentTenant() tenantId: string | null,
-    @Param('jobId') jobId: string,
+    @Param('jobId', new ParseUUIDPipe()) jobId: string,
     @Body() dto: SemanticSearchDto,
   ): Promise<SemanticCandidateMatch[]> {
     return this.recruitmentService.findSemanticTopK(
@@ -411,7 +591,10 @@ export class RecruitmentController {
 
   @Get('analytics/channels')
   @RequirePermission('recruitment:analytics:read', 'TENANT')
-  @ApiOperation({ summary: 'Compute recruitment source channel analytics from tenant pipeline (RCT-04)' })
+  @ApiOperation({
+    summary:
+      'Compute recruitment source channel analytics from tenant pipeline (RCT-04)',
+  })
   @ApiQuery({ name: 'jobId', required: false, format: 'uuid' })
   @ApiOkResponse({
     type: ChannelAnalyticsSummaryResponseDto,
@@ -422,6 +605,9 @@ export class RecruitmentController {
     @CurrentTenant() tenantId: string | null,
     @Query() query: ChannelAnalyticsQueryDto,
   ): Promise<ChannelAnalyticsSummary[]> {
-    return this.recruitmentService.getChannelAnalytics(requireTenant(tenantId), query.jobId);
+    return this.recruitmentService.getChannelAnalytics(
+      requireTenant(tenantId),
+      query.jobId,
+    );
   }
 }

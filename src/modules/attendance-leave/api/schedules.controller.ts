@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Post, Query, Req } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
   ApiConflictResponse,
@@ -15,19 +15,23 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { AttendanceLeaveService } from '../services/attendance-leave.service';
 import {
   enforceBranchScope,
   enforceEmployeeReadScope,
   enforceEmployeeWriteScope,
+  parseAttendanceDto,
   requireTenant,
+  type AttendanceRequestLike,
 } from './attendance-scope.util';
 import {
   CreateShiftTemplateDto,
-  ProblemDetailsDto,
   SavedDailyScheduleResponseDto,
   ShiftScheduleTemplateResponseDto,
   UpsertDailyScheduleDto,
+  createShiftTemplateSchema,
+  upsertDailyScheduleSchema,
 } from './dto/attendance-leave.dto';
 
 /**
@@ -44,7 +48,7 @@ export class SchedulesController {
   @ApiOperation({
     summary: 'List shift schedule templates for the active tenant',
   })
-  @ApiQuery({ name: 'branchId', required: false })
+  @ApiQuery({ name: 'branchId', required: false, type: String })
   @ApiOkResponse({
     description: 'List of shift schedule templates',
     type: [ShiftScheduleTemplateResponseDto],
@@ -54,6 +58,7 @@ export class SchedulesController {
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Query('branchId') branchId?: string,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     if (branchId) {
@@ -62,9 +67,13 @@ export class SchedulesController {
         resolvedTenantId,
         user,
         branchId,
+        req,
       );
     }
-    return this.attendanceService.listShiftTemplates(resolvedTenantId, branchId);
+    return this.attendanceService.listShiftTemplates(
+      resolvedTenantId,
+      branchId,
+    );
   }
 
   @Post('templates')
@@ -81,15 +90,18 @@ export class SchedulesController {
   async createTemplate(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Body() dto: CreateShiftTemplateDto,
+    @Body() rawDto: CreateShiftTemplateDto,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const dto = parseAttendanceDto(createShiftTemplateSchema, rawDto);
     if (dto.branchId) {
       await enforceBranchScope(
         this.attendanceService,
         resolvedTenantId,
         user,
         dto.branchId,
+        req,
       );
     }
     return this.attendanceService.createShiftTemplate({
@@ -115,9 +127,9 @@ export class SchedulesController {
   @ApiOperation({
     summary: 'List materialized daily schedule snapshots',
   })
-  @ApiQuery({ name: 'employeeId', required: false })
-  @ApiQuery({ name: 'fromDate', required: false })
-  @ApiQuery({ name: 'toDate', required: false })
+  @ApiQuery({ name: 'employeeId', required: false, type: String })
+  @ApiQuery({ name: 'fromDate', required: false, type: String })
+  @ApiQuery({ name: 'toDate', required: false, type: String })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     description: 'List of daily schedule snapshots',
@@ -131,6 +143,7 @@ export class SchedulesController {
     @Query('fromDate') fromDate?: string,
     @Query('toDate') toDate?: string,
     @Query('limit') limit?: string,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const scoped = await enforceEmployeeReadScope(
@@ -138,6 +151,8 @@ export class SchedulesController {
       resolvedTenantId,
       user,
       employeeId,
+      undefined,
+      req,
     );
     return this.attendanceService.listDailySchedules({
       tenantId: resolvedTenantId,
@@ -164,14 +179,18 @@ export class SchedulesController {
   async upsertDailySchedule(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Body() dto: UpsertDailyScheduleDto,
+    @Body() rawDto: UpsertDailyScheduleDto,
+    @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const dto = parseAttendanceDto(upsertDailyScheduleSchema, rawDto);
     await enforceEmployeeWriteScope(
       this.attendanceService,
       resolvedTenantId,
       user,
       dto.employeeId,
+      undefined,
+      req,
     );
     return this.attendanceService.upsertDailySchedule({
       tenantId: resolvedTenantId,

@@ -1,4 +1,9 @@
-import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   CORE_HR_REPOSITORY,
   type BranchRecord,
@@ -76,6 +81,40 @@ export class TenantOrgHierarchyService {
     input: CreateDepartmentInput,
   ): Promise<DepartmentRecord> {
     await this.getTenantOrFail(input.tenantId);
+
+    if (input.branchId) {
+      const branch = await this.repository.findBranchById(
+        input.tenantId,
+        input.branchId,
+      );
+      if (!branch) {
+        throw new BadRequestException(
+          `Branch ${input.branchId} not found in active tenant.`,
+        );
+      }
+    }
+
+    if (input.parentDeptId) {
+      const parent = await this.repository.findDepartmentById(
+        input.tenantId,
+        input.parentDeptId,
+      );
+      if (!parent) {
+        throw new BadRequestException(
+          `Parent department ${input.parentDeptId} not found in active tenant.`,
+        );
+      }
+      if (
+        input.branchId &&
+        parent.branchId &&
+        parent.branchId !== input.branchId
+      ) {
+        throw new BadRequestException(
+          `Parent department ${input.parentDeptId} belongs to branch ${parent.branchId}, which does not match department branch ${input.branchId}.`,
+        );
+      }
+    }
+
     return this.repository.createDepartment(input);
   }
 
@@ -91,6 +130,67 @@ export class TenantOrgHierarchyService {
     if (!existing) {
       throw new NotFoundException(`Department ${departmentId} not found`);
     }
+
+    const nextBranchId =
+      input.branchId === undefined ? existing.branchId : input.branchId;
+    if (input.branchId !== undefined && input.branchId !== null) {
+      const branch = await this.repository.findBranchById(
+        tenantId,
+        input.branchId,
+      );
+      if (!branch) {
+        throw new BadRequestException(
+          `Branch ${input.branchId} not found in active tenant.`,
+        );
+      }
+    }
+
+    const nextParentDeptId =
+      input.parentDeptId === undefined
+        ? existing.parentDeptId
+        : input.parentDeptId;
+
+    if (nextParentDeptId) {
+      if (nextParentDeptId === departmentId) {
+        throw new BadRequestException(
+          'Department cannot be its own parent (self-parenting cycle detected).',
+        );
+      }
+
+      const allDepartments = await this.repository.listDepartments(tenantId);
+      const deptById = new Map(
+        allDepartments.map((d) => [d.departmentId, d]),
+      );
+      const parent = deptById.get(nextParentDeptId);
+      if (!parent) {
+        throw new BadRequestException(
+          `Parent department ${nextParentDeptId} not found in active tenant.`,
+        );
+      }
+      if (
+        nextBranchId &&
+        parent.branchId &&
+        parent.branchId !== nextBranchId
+      ) {
+        throw new BadRequestException(
+          `Parent department ${nextParentDeptId} belongs to branch ${parent.branchId}, which does not match department branch ${nextBranchId}.`,
+        );
+      }
+
+      // Walk ancestor chain to detect multi-hop cycles (e.g. A -> B -> A)
+      const visited = new Set<string>([departmentId]);
+      let cursor: string | null = nextParentDeptId;
+      while (cursor) {
+        if (visited.has(cursor)) {
+          throw new BadRequestException(
+            'Circular department hierarchy detected: parentDeptId creates an ancestor cycle.',
+          );
+        }
+        visited.add(cursor);
+        cursor = deptById.get(cursor)?.parentDeptId ?? null;
+      }
+    }
+
     return this.repository.updateDepartment(tenantId, departmentId, input);
   }
 }

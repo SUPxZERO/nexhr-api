@@ -40,6 +40,19 @@ export interface StatutorySnapshotRecord {
   status: string;
 }
 
+export interface DynamicContractComponentFact {
+  componentCode: string;
+  rateOrAmount: string;
+  currency: string;
+}
+
+export interface ApprovedPayrollAdjustmentFact {
+  adjustmentId: string;
+  componentCode: string;
+  deltaAmountKhr: string;
+  sourceType: string;
+}
+
 export interface PayrollEmployeeFact {
   employeeId: string;
   employeeCode: string;
@@ -47,13 +60,24 @@ export interface PayrollEmployeeFact {
   fullNameKh: string;
   departmentName?: string;
   positionTitle?: string;
+  contractId?: string | null;
   contractType: 'UDC' | 'FDC';
   residencyStatus: 'RESIDENT' | 'NON_RESIDENT';
   dependentsCount: number;
   enableSalaryTax: boolean;
   enableSeniority: boolean;
   baseSalaryAmount: string;
+  fullContractBaseSalaryAmount?: string;
   salaryCurrency: 'USD' | 'KHR';
+  prorationFactor?: string;
+  activeServiceDays?: number;
+  divisorDays?: number;
+  divisorMode?: string;
+  hireDate?: Date;
+  terminationDate?: Date | null;
+  departureReason?: string | null;
+  isFdcExpiryInPeriod?: boolean;
+  priorLockedNexhrFdcGrossKhr?: string;
   workedDaysInSemester: number;
   tenureMonths?: number;
   opening6mWageHistoryKhr: string[];
@@ -65,6 +89,20 @@ export interface PayrollEmployeeFact {
   allowancesKhr: string;
   overtimePayKhr: string;
   bonusKhr: string;
+  dayOtHours?: string;
+  dayOtPayKhr?: string;
+  nightOtHours?: string;
+  nightOtPayKhr?: string;
+  nightShiftDiffKhr?: string;
+  holidayOtPayKhr?: string;
+  unpaidLeaveDays?: string;
+  unpaidLeaveDeductionKhr?: string;
+  sickLeaveDeductionKhr?: string;
+  unusedAnnualLeaveDays?: string;
+  totalActiveAdvanceBalanceKhr?: string;
+  dynamicComponentAssignments?: DynamicContractComponentFact[];
+  metricValues?: Record<string, string>;
+  approvedAdjustments?: ApprovedPayrollAdjustmentFact[];
   bankCode: string | null;
   bankAccountMasked: string | null;
   nssfId?: string | null;
@@ -102,6 +140,7 @@ export interface PayslipLineItemPersistRecord {
   amountKhr: string;
   fxRate: string;
   explainText: string | null;
+  adjustmentId?: string | null;
 }
 
 export interface RuleTracePersistRecord {
@@ -151,7 +190,23 @@ export interface BankExportArtifactInput {
   recordCount: number;
   totalAmountKhr: string;
   sha256Checksum: string;
+  journalPayload?: Record<string, unknown>;
   createdByUserId: string;
+}
+
+export interface EmployeeDisbursementAccountRecord {
+  employeeId: string;
+  employeeCode: string;
+  bankCode: string | null;
+  bankAccountEnc: string | null;
+  bakongAccountId?: string | null;
+}
+
+export interface GlAccountMappingRecord {
+  componentCode: string;
+  debitAccount: string;
+  creditAccount: string;
+  costCenter: string | null;
 }
 
 export interface PayGroupRecord {
@@ -306,6 +361,7 @@ export interface PayslipDetailRecord {
   status: string;
   pdfObjectKey: string | null;
   isReversed: boolean;
+  lockedAt?: Date | null;
   createdAt: Date;
   lineItems: PayslipLineItemPersistRecord[];
 }
@@ -329,21 +385,60 @@ export interface ApproveCyclePersistInput {
   summaryEn: string;
 }
 
+export interface MarkCyclePaidPersistInput {
+  tenantId: string;
+  cycleId: string;
+  paidByUserId: string;
+  paymentReference?: string | null;
+  paidNote?: string | null;
+}
+
+export interface MarkCyclePaidPersistResult {
+  cycleId: string;
+  cycleStatus: 'PAID';
+  paidByUserId: string;
+  paidAt: Date;
+  totalDisbursementKhr: string;
+  auditId: string;
+}
+
+export interface SaveFinalSettlementInput {
+  tenantId: string;
+  cycleId: string;
+  snapshotId: string;
+  nbcUsdKhrRate: string;
+  employeeId: string;
+  payslip: Omit<PayslipPersistRecord, 'payslipSeq'>;
+  lineItems: Array<Omit<PayslipLineItemPersistRecord, 'payslipSeq'>>;
+  trace: Omit<RuleTracePersistRecord, 'traceSeq'>;
+  appliedAdvanceDeductionKhr: string;
+}
+
 export interface IPayrollRepository {
   findStatutorySnapshot(
     tenantId: string,
     asOfDate?: Date,
   ): Promise<StatutorySnapshotRecord | null>;
 
+  findSnapshotById(
+    tenantId: string,
+    snapshotId: string,
+  ): Promise<StatutorySnapshotRecord | null>;
+
   loadPayrollFacts(
     tenantId: string,
     cycleId: string,
     periodMonth: string,
+    fxRateKhr?: string,
   ): Promise<PayrollEmployeeFact[]>;
 
   savePayrollRunAndTraces(
     input: SavePayrollRunInput,
   ): Promise<{ cycleId: string; savedPayslipCount: number; savedTraceCount: number; savedLineItemCount: number }>;
+
+  upsertFinalSettlementPayslip(
+    input: SaveFinalSettlementInput,
+  ): Promise<{ cycleId: string; payslipSeq: number; totalDisbursementKhr: string }>;
 
   findPreviousCycleTotals(
     tenantId: string,
@@ -353,6 +448,13 @@ export interface IPayrollRepository {
   recordBankExportArtifact(
     input: BankExportArtifactInput,
   ): Promise<{ artifactId: string; batchId: string }>;
+
+  findEmployeeDisbursementAccounts(
+    tenantId: string,
+    employeeIds: string[],
+  ): Promise<Map<string, EmployeeDisbursementAccountRecord>>;
+
+  findGlAccountMappings(tenantId: string): Promise<GlAccountMappingRecord[]>;
 
   listPayGroups(tenantId: string): Promise<PayGroupRecord[]>;
 
@@ -372,13 +474,22 @@ export interface IPayrollRepository {
     input: ApproveCyclePersistInput,
   ): Promise<{ cycleId: string; cycleStatus: 'LOCKED'; approverId: string; lockedAt: Date; auditId: string }>;
 
+  markCyclePaidAndAudit(
+    input: MarkCyclePaidPersistInput,
+  ): Promise<MarkCyclePaidPersistResult>;
+
   listPayslipsForCycle(tenantId: string, cycleId: string): Promise<PayslipDetailRecord[]>;
 
   listPayslipsForUser(tenantId: string, userId: string): Promise<PayslipDetailRecord[]>;
 
   findPayslipDetail(tenantId: string, cycleId: string, payslipSeq: number): Promise<PayslipDetailRecord | null>;
 
-  findPayslipTrace(tenantId: string, snapshotId: string | null, employeeId: string): Promise<RuleTraceRecord | null>;
+  findPayslipTrace(
+    tenantId: string,
+    snapshotId: string | null,
+    employeeId: string,
+    cycleId?: string,
+  ): Promise<RuleTraceRecord | null>;
 
   updatePayslipPdfKey(tenantId: string, cycleId: string, payslipSeq: number, pdfObjectKey: string): Promise<void>;
 }

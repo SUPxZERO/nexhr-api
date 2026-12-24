@@ -11,6 +11,7 @@ import {
   ApiBadRequestResponse,
   ApiBearerAuth,
   ApiBody,
+  ApiCookieAuth,
   ApiCreatedResponse,
   ApiForbiddenResponse,
   ApiOkResponse,
@@ -26,12 +27,12 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { DynamicConfigAuditService } from '../services/dynamic-config-audit.service';
 import {
   AppendWormAuditDto,
   ChainVerificationResponseDto,
   PaginatedWormAuditLogsResponseDto,
-  ProblemDetailsDto,
   WormAuditEntryResponseDto,
   appendWormAuditSchema,
   listWormAuditLogsQuerySchema,
@@ -67,21 +68,33 @@ function requireUserId(user: AuthenticatedUser | undefined): string {
 
 @ApiTags('audit-logs')
 @ApiBearerAuth()
-@ApiBadRequestResponse({ type: ProblemDetailsDto, description: 'Invalid request parameters or body' })
-@ApiUnauthorizedResponse({ type: ProblemDetailsDto, description: 'Authentication required' })
-@ApiForbiddenResponse({ type: ProblemDetailsDto, description: 'Insufficient permissions' })
+@ApiCookieAuth('cookieAuth')
+@ApiBadRequestResponse({
+  type: ProblemDetailsDto,
+  description: 'Invalid request parameters or body',
+})
+@ApiUnauthorizedResponse({
+  type: ProblemDetailsDto,
+  description: 'Authentication required',
+})
+@ApiForbiddenResponse({
+  type: ProblemDetailsDto,
+  description: 'Insufficient permissions',
+})
 @Controller('audit-logs')
 export class AuditLogsController {
   constructor(private readonly service: DynamicConfigAuditService) {}
 
   @Get()
-  @RequirePermission('audit:read')
-  @ApiOperation({ summary: 'List paginated WORM audit logs for the current tenant' })
-  @ApiQuery({ name: 'entityType', required: false })
-  @ApiQuery({ name: 'action', required: false })
-  @ApiQuery({ name: 'actorUserId', required: false })
-  @ApiQuery({ name: 'page', required: false, example: 1 })
-  @ApiQuery({ name: 'limit', required: false, example: 50 })
+  @RequirePermission('audit:worm:read', 'TENANT', 'Sensitive')
+  @ApiOperation({
+    summary: 'List paginated WORM audit logs for the current tenant',
+  })
+  @ApiQuery({ name: 'entityType', required: false, type: String })
+  @ApiQuery({ name: 'action', required: false, type: String })
+  @ApiQuery({ name: 'actorUserId', required: false, type: String })
+  @ApiQuery({ name: 'page', required: false, type: Number, example: 1 })
+  @ApiQuery({ name: 'limit', required: false, type: Number, example: 50 })
   @ApiOkResponse({
     type: PaginatedWormAuditLogsResponseDto,
     description: 'Paginated WORM audit log entries',
@@ -100,8 +113,11 @@ export class AuditLogsController {
   }
 
   @Get('verify')
-  @RequirePermission('audit:read')
-  @ApiOperation({ summary: 'Verify tenant SHA-256 WORM audit hash chain from genesis to head via PostgreSQL' })
+  @RequirePermission('audit:worm:read')
+  @ApiOperation({
+    summary:
+      'Verify tenant SHA-256 WORM audit hash chain from genesis to head via PostgreSQL',
+  })
   @ApiOkResponse({
     type: ChainVerificationResponseDto,
     description: 'Database-recomputed WORM SHA-256 chain verification result',
@@ -111,8 +127,11 @@ export class AuditLogsController {
   }
 
   @Post()
-  @RequirePermission('audit:write')
-  @ApiOperation({ summary: 'Append an immutable SHA-256-chained WORM audit entry (actorKind forced to HUMAN)' })
+  @RequirePermission('audit:worm:write', 'TENANT', 'Sensitive')
+  @ApiOperation({
+    summary:
+      'Append an immutable SHA-256-chained WORM audit entry (actorKind forced to HUMAN)',
+  })
   @ApiBody({ type: AppendWormAuditDto })
   @ApiCreatedResponse({
     type: WormAuditEntryResponseDto,

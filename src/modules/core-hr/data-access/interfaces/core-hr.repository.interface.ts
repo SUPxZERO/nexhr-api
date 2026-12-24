@@ -1,23 +1,82 @@
 export const CORE_HR_REPOSITORY = Symbol('CORE_HR_REPOSITORY');
 
-export type ContractTypeValue = 'UDC' | 'FDC';
+export const CONTRACT_TYPES = ['UDC', 'FDC'] as const;
+export type ContractTypeValue = (typeof CONTRACT_TYPES)[number];
 
-export type PayBasisValue =
-  | 'MONTHLY_FIXED'
-  | 'DAILY_RATE'
-  | 'HOURLY_RATE'
-  | 'PIECE_UNIT_RATE'
-  | 'COMMISSION_KPI'
-  | 'HYBRID';
+export const CONTRACT_STATUSES = [
+  'RUNNING',
+  'SUPERSEDED',
+  'TERMINATED',
+  'EXPIRED',
+  'CANCELLED',
+] as const;
+export type ContractStatusValue = (typeof CONTRACT_STATUSES)[number];
 
-export type DepartureReasonValue =
-  | 'RESIGNATION'
-  | 'TERMINATION_CAUSE'
-  | 'TERMINATION_NO_CAUSE'
-  | 'FDC_EXPIRY'
-  | 'RETIREMENT'
-  | 'MUTUAL_AGREEMENT'
-  | 'PROBATION_FAIL';
+export const EMPLOYEE_STATUSES = [
+  'ACTIVE',
+  'PROBATION',
+  'ON_LEAVE',
+  'SUSPENDED',
+  'TERMINATED',
+] as const;
+export type EmployeeStatusValue = (typeof EMPLOYEE_STATUSES)[number];
+
+export const RESIDENCY_STATUSES = ['RESIDENT', 'NON_RESIDENT'] as const;
+export type ResidencyStatusValue = (typeof RESIDENCY_STATUSES)[number];
+
+export const PAY_BASES = [
+  'MONTHLY_FIXED',
+  'DAILY_RATE',
+  'HOURLY_RATE',
+  'PIECE_UNIT_RATE',
+  'COMMISSION_KPI',
+  'HYBRID',
+] as const;
+export type PayBasisValue = (typeof PAY_BASES)[number];
+
+export const DEPARTURE_REASONS = [
+  'RESIGNATION',
+  'TERMINATION_CAUSE',
+  'TERMINATION_NO_CAUSE',
+  'FDC_EXPIRY',
+  'RETIREMENT',
+  'MUTUAL_AGREEMENT',
+  'PROBATION_FAIL',
+] as const;
+export type DepartureReasonValue = (typeof DEPARTURE_REASONS)[number];
+
+export type CoreHrCustomFieldSensitivity = 'Basic' | 'Personal' | 'Sensitive';
+
+export type CoreHrCustomFieldDataType =
+  | 'STRING'
+  | 'NUMBER'
+  | 'BOOLEAN'
+  | 'DATE'
+  | 'ENUM'
+  | 'ARRAY';
+
+export interface CoreHrCustomFieldValidationRules {
+  required?: boolean;
+  min?: number;
+  max?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  enumValues?: string[];
+}
+
+export interface CoreHrCustomFieldDefinitionRecord {
+  fieldDefId: string;
+  tenantId: string;
+  entityType: string;
+  fieldKey: string;
+  labelEn: string;
+  labelKh: string;
+  dataType: CoreHrCustomFieldDataType | string;
+  validationJson: CoreHrCustomFieldValidationRules | null;
+  sensitivity: CoreHrCustomFieldSensitivity | string;
+  version: number;
+}
 
 export interface TenantRecord {
   tenantId: string;
@@ -266,7 +325,7 @@ export interface CreateContractInput {
   priorFdcGrossWagesTotal?: number;
   probationMonths?: number;
   tacitUdcConversionPending?: boolean;
-  status?: string;
+  status?: ContractStatusValue;
 }
 
 export interface UpdateContractInput {
@@ -282,7 +341,28 @@ export interface UpdateContractInput {
   priorFdcGrossWagesTotal?: number;
   probationMonths?: number;
   tacitUdcConversionPending?: boolean;
-  status?: string;
+  status?: ContractStatusValue;
+}
+
+export interface CreateEmployeeWithContractAtomicInput {
+  employee: UpsertEmployeeInput;
+  initialContract: Omit<CreateContractInput, 'employeeId'>;
+}
+
+export interface CreateEmployeeWithContractAtomicResult {
+  employee: EmployeeRecord;
+  contract: ContractWithPriorTenureRecord;
+}
+
+export interface CsvImportAtomicRowInput {
+  employee: UpsertEmployeeInput;
+  contract: Omit<CreateContractInput, 'employeeId'>;
+}
+
+export interface ImportEmployeesAtomicResult {
+  createdCount: number;
+  auditId: string;
+  employees: EmployeeRecord[];
 }
 
 export interface OpeningWageHistoryEntry {
@@ -301,6 +381,7 @@ export interface OpeningLeaveBalanceEntry {
 export interface SaveOpeningBalancesInput {
   tenantId: string;
   employeeId: string;
+  employeeCode?: string;
   opening6mWageHistory: OpeningWageHistoryEntry[];
   openingWorkedDaysInSemester: number;
   openingLeaveBalances: OpeningLeaveBalanceEntry[];
@@ -316,6 +397,7 @@ export interface ImportOpeningBalancesAtomicResult {
   auditId: string;
   results: Array<{
     employeeId: string;
+    employeeCode?: string;
     ok: boolean;
     error?: string;
   }>;
@@ -375,6 +457,11 @@ export interface ICoreHrRepository {
     input: UpdateDepartmentInput,
   ): Promise<DepartmentRecord>;
 
+  listCustomFieldDefinitions(
+    tenantId: string,
+    entityType?: string,
+  ): Promise<CoreHrCustomFieldDefinitionRecord[]>;
+
   listEmployees(
     tenantId: string,
     query: ListEmployeesQuery,
@@ -383,7 +470,19 @@ export interface ICoreHrRepository {
     tenantId: string,
     employeeId: string,
   ): Promise<EmployeeRecord | null>;
+  findEmployeeByCode(
+    tenantId: string,
+    employeeCode: string,
+  ): Promise<EmployeeRecord | null>;
   createEmployee(input: UpsertEmployeeInput): Promise<EmployeeRecord>;
+  createEmployeeWithContractAtomic(
+    input: CreateEmployeeWithContractAtomicInput,
+  ): Promise<CreateEmployeeWithContractAtomicResult>;
+  importEmployeesWithContractsAtomic(
+    tenantId: string,
+    rows: CsvImportAtomicRowInput[],
+    actorUserId: string,
+  ): Promise<ImportEmployeesAtomicResult>;
   updateEmployee(
     tenantId: string,
     employeeId: string,

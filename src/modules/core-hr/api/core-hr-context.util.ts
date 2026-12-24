@@ -2,23 +2,30 @@ import {
   BadRequestException,
   ForbiddenException,
 } from '@nestjs/common';
-import type { ZodSchema } from 'zod';
+import type { z } from 'zod';
 import type { AuthenticatedUser } from '../../../common/decorators';
 
-export type EffectiveScope = 'SELF' | 'BRANCH' | 'DEPARTMENT' | 'TENANT';
+export type EffectiveScope = 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT';
 
 export interface CoreHrRbacContext {
   effectiveScope: EffectiveScope;
   actorUserId: string;
-  actorEmployeeId?: string | null;
-  actorBranchId?: string | null;
-  actorDepartmentId?: string | null;
+  actorEmployeeId: string | null;
+  actorBranchId: string | null;
+  actorDepartmentId: string | null;
   hasSensitiveSalaryGrant?: boolean;
 }
 
 export interface CoreHrRequestLike {
   user?: AuthenticatedUser;
-  rbacContext?: Partial<CoreHrRbacContext>;
+  rbacContext?: {
+    effectiveScope?: EffectiveScope | 'DEPARTMENT';
+    actorUserId?: string;
+    actorEmployeeId?: string | null;
+    actorBranchId?: string | null;
+    actorDepartmentId?: string | null;
+    hasSensitiveSalaryGrant?: boolean;
+  };
 }
 
 const SENSITIVE_SALARY_ROLES = new Set([
@@ -49,6 +56,26 @@ export function requireActorUser(
   return user;
 }
 
+function normalizeScopeTier(
+  rawScope?: EffectiveScope | 'DEPARTMENT',
+): EffectiveScope {
+  if (!rawScope) return 'SELF';
+  if (rawScope === 'DEPARTMENT') return 'GROUP';
+  if (
+    rawScope === 'SELF' ||
+    rawScope === 'GROUP' ||
+    rawScope === 'BRANCH' ||
+    rawScope === 'TENANT'
+  ) {
+    return rawScope;
+  }
+  throw new ForbiddenException(`Invalid RBAC scope tier: ${String(rawScope)}`);
+}
+
+/**
+ * Resolves caller RBAC scope context and FAILS CLOSED (403) whenever a
+ * `BRANCH`- or `GROUP`-scoped actor lacks a bound `actorBranchId` / `actorDepartmentId`.
+ */
 export function resolveRbacContext(
   request: CoreHrRequestLike,
   user: AuthenticatedUser | undefined,
@@ -57,16 +84,76 @@ export function resolveRbacContext(
   if (!actorUserId) {
     throw new ForbiddenException('Authenticated RBAC context is required.');
   }
-  const effectiveScope: EffectiveScope =
-    request.rbacContext?.effectiveScope ?? 'SELF';
+  const effectiveScope = normalizeScopeTier(
+    request.rbacContext?.effectiveScope,
+  );
+  const actorEmployeeId = request.rbacContext?.actorEmployeeId ?? null;
+  const actorBranchId = request.rbacContext?.actorBranchId ?? null;
+  const actorDepartmentId = request.rbacContext?.actorDepartmentId ?? null;
+
+  if (effectiveScope === 'BRANCH' && !actorBranchId) {
+    throw new ForbiddenException(
+      'Access denied: BRANCH-scoped actor lacks an assigned branch binding.',
+    );
+  }
+  if (effectiveScope === 'GROUP' && !actorDepartmentId) {
+    throw new ForbiddenException(
+      'Access denied: GROUP-scoped actor lacks an assigned department binding.',
+    );
+  }
+
   return {
     effectiveScope,
     actorUserId,
-    actorEmployeeId: request.rbacContext?.actorEmployeeId ?? null,
-    actorBranchId: request.rbacContext?.actorBranchId ?? null,
-    actorDepartmentId: request.rbacContext?.actorDepartmentId ?? null,
+    actorEmployeeId,
+    actorBranchId,
+    actorDepartmentId,
     hasSensitiveSalaryGrant: request.rbacContext?.hasSensitiveSalaryGrant,
   };
+}
+
+export function assertEmployeeInRbacScope(
+  rbac: CoreHrRbacContext,
+  employee: {
+    employeeId: string;
+    userId: string | null;
+    branchId: string;
+    departmentId: string;
+  },
+): void {
+  if (rbac.effectiveScope === 'TENANT') {
+    return;
+  }
+
+  if (rbac.effectiveScope === 'SELF') {
+    const matchesEmployee =
+      Boolean(rbac.actorEmployeeId) &&
+      employee.employeeId === rbac.actorEmployeeId;
+    const matchesUser =
+      Boolean(rbac.actorUserId) &&
+      Boolean(employee.userId) &&
+      employee.userId === rbac.actorUserId;
+    if (!matchesEmployee && !matchesUser) {
+      throw new ForbiddenException('Access denied outside SELF scope.');
+    }
+    return;
+  }
+
+  if (rbac.effectiveScope === 'BRANCH') {
+    if (!rbac.actorBranchId || employee.branchId !== rbac.actorBranchId) {
+      throw new ForbiddenException('Access denied outside BRANCH scope.');
+    }
+    return;
+  }
+
+  if (rbac.effectiveScope === 'GROUP') {
+    if (
+      !rbac.actorDepartmentId ||
+      employee.departmentId !== rbac.actorDepartmentId
+    ) {
+      throw new ForbiddenException('Access denied outside GROUP scope.');
+    }
+  }
 }
 
 export function canViewSensitiveSalary(
@@ -84,12 +171,19 @@ export function canViewSensitiveSalary(
   );
 }
 
-export function parseBody<T>(schema: ZodSchema<T>, body: unknown): T {
+export function parseBody<S extends z.ZodTypeAny>(
+  schema: S,
+  body: unknown,
+): z.output<S> {
   const parsed = schema.safeParse(body);
   if (!parsed.success) {
     throw new BadRequestException({
       message: 'Validation failed',
-      errors: parsed.error.flatten(),
+      errors: parsed.error.issues.map((issue) => ({
+        field: issue.path.join('.'),
+        code: issue.code,
+        message: issue.message,
+      })),
     });
   }
   return parsed.data;

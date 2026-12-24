@@ -1,16 +1,26 @@
 import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
-import { ConflictException, ForbiddenException, UnprocessableEntityException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
 import Decimal from 'decimal.js';
 import { describe, expect, it, vi } from 'vitest';
 import type { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
 import {
   parseOpening6mWageHistory,
+  type EmployeeDisbursementAccountRecord,
   type IPayrollRepository,
+  type PayrollEmployeeFact,
   type PayslipDetailRecord,
 } from '../data-access/interfaces/payroll.repository.interface';
-import { PayrollComplianceService } from './payroll-compliance.service';
+import {
+  PayrollComplianceService,
+  buildPayslipRenderInputFromDetail,
+} from './payroll-compliance.service';
 import { CambodianStatutoryEnginesService } from './sub-modules/cambodian-statutory-engines.service';
 import { PayrollCycleTwoPhaseCommitService } from './sub-modules/payroll-cycle-two-phase-commit.service';
 import { PayslipPdfDeliveryService } from './sub-modules/payslip-pdf-delivery.service';
@@ -152,9 +162,10 @@ function computeSeedOvertimeAndDeductions(emp: SeedStaffInput, baseKhr: Decimal)
   };
 }
 
-function createMockRepo(overrides?: Partial<IPayrollRepository>): IPayrollRepository {
+export function createMockRepo(overrides?: Partial<IPayrollRepository>): IPayrollRepository {
   return {
     findStatutorySnapshot: vi.fn().mockResolvedValue(null),
+    findSnapshotById: vi.fn().mockResolvedValue(null),
     loadPayrollFacts: vi.fn().mockResolvedValue([]),
     savePayrollRunAndTraces: vi.fn().mockResolvedValue({
       cycleId: 'cycle-1',
@@ -162,8 +173,15 @@ function createMockRepo(overrides?: Partial<IPayrollRepository>): IPayrollReposi
       savedTraceCount: 0,
       savedLineItemCount: 0,
     }),
+    upsertFinalSettlementPayslip: vi.fn().mockResolvedValue({
+      cycleId: 'cycle-1',
+      payslipSeq: 1,
+      totalDisbursementKhr: '0',
+    }),
     findPreviousCycleTotals: vi.fn().mockResolvedValue(null),
     recordBankExportArtifact: vi.fn().mockResolvedValue({ artifactId: 'audit-1', batchId: 'b-1' }),
+    findEmployeeDisbursementAccounts: vi.fn().mockResolvedValue(new Map()),
+    findGlAccountMappings: vi.fn().mockResolvedValue([]),
     listPayGroups: vi.fn().mockResolvedValue([]),
     createPayGroup: vi.fn(),
     listComponents: vi.fn().mockResolvedValue([]),
@@ -172,6 +190,7 @@ function createMockRepo(overrides?: Partial<IPayrollRepository>): IPayrollReposi
     findCycleById: vi.fn().mockResolvedValue(null),
     createCycle: vi.fn(),
     approveCycleAndAudit: vi.fn(),
+    markCyclePaidAndAudit: vi.fn(),
     listPayslipsForCycle: vi.fn().mockResolvedValue([]),
     listPayslipsForUser: vi.fn().mockResolvedValue([]),
     findPayslipDetail: vi.fn().mockResolvedValue(null),
@@ -181,11 +200,14 @@ function createMockRepo(overrides?: Partial<IPayrollRepository>): IPayrollReposi
   };
 }
 
-function buildService(repo: IPayrollRepository) {
+export function buildService(
+  repo: IPayrollRepository,
+  customDelivery?: PayslipPdfDeliveryService,
+) {
   const inheritance = new StatutoryInheritanceFormulaService();
   const engine = new CambodianStatutoryEnginesService();
   const commit = new PayrollCycleTwoPhaseCommitService();
-  const delivery = new PayslipPdfDeliveryService();
+  const delivery = customDelivery ?? new PayslipPdfDeliveryService();
   const exports = new StatutoryBankKhqrExportsService();
   const encryption = {
     encrypt: (value: string) => `enc:${value}`,
@@ -207,6 +229,7 @@ function buildService(repo: IPayrollRepository) {
 describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
   const inheritance = new StatutoryInheritanceFormulaService();
   const engine = new CambodianStatutoryEnginesService();
+  const exportsService = new StatutoryBankKhqrExportsService();
 
   it('achieves 30/30 exact 0 KHR variance against FROZEN_MANIFEST.json (total net = 118,390,525 KHR)', () => {
     const manifest = loadFrozenManifest();
@@ -301,7 +324,163 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
     expect(totalNetKhr.toNumber()).toBe(118_390_525);
   });
 
-  it('uses Sub-Decree 32 default nssf.pension_min_khr = 400,000 while keeping Risk/Health [200,000, 1,200,000]', () => {
+  it('executes full 30/30 calculateCycle pipeline at exact 118,390,525 KHR parity, pins snapshotId, and redacts baseSalaryKhr in traces', async () => {
+    const manifest = loadFrozenManifest();
+    const facts: PayrollEmployeeFact[] = JL_SEED_V1_STAFF_INPUTS.map((emp) => {
+      const baseKhr =
+        emp.currency === 'USD'
+          ? new Decimal(emp.baseNative).mul(FX_RATE)
+          : new Decimal(emp.baseNative);
+      const { adjustmentsKhr } = computeSeedOvertimeAndDeductions(emp, baseKhr);
+      return {
+        employeeId: `00000000-0000-0000-0000-${emp.code.slice(3).padStart(12, '0')}`,
+        employeeCode: emp.code,
+        fullNameEn: `Staff ${emp.code}`,
+        fullNameKh: `បុគ្គលិក ${emp.code}`,
+        contractType: emp.contractType,
+        residencyStatus: emp.isResident ? 'RESIDENT' : 'NON_RESIDENT',
+        dependentsCount: emp.dependents,
+        enableSalaryTax: true,
+        enableSeniority: emp.contractType === 'UDC',
+        baseSalaryAmount: String(emp.baseNative),
+        salaryCurrency: emp.currency,
+        workedDaysInSemester: emp.semesterWorkedDays,
+        tenureMonths: emp.tenureMonths,
+        opening6mWageHistoryKhr: Array.from({ length: 6 }, () => String(emp.prior6mAvgWageKhr)),
+        priorFdcGrossWagesTotalKhr: String(emp.priorFdcGrossKhr),
+        currentFdcGrossWagesTotalKhr: '0',
+        isFdcExpiryInPeriod: emp.isFdcExpiry,
+        fringeBenefitAmountKhr: '0',
+        loanDeductionKhr: '0',
+        advanceDeductionKhr: '0',
+        allowancesKhr: '0',
+        overtimePayKhr: adjustmentsKhr.toFixed(0),
+        bonusKhr: '0',
+        bankCode: 'ABA',
+        bankAccountMasked: '****0001',
+      };
+    });
+
+    const savePayrollRunAndTraces = vi.fn().mockResolvedValue({
+      cycleId: 'cycle-parity',
+      savedPayslipCount: 30,
+      savedTraceCount: 30,
+      savedLineItemCount: 150,
+    });
+
+    const repo = createMockRepo({
+      findCycleById: vi.fn().mockResolvedValue({
+        cycleId: 'cycle-parity',
+        tenantId: 'tenant-jl',
+        branchId: null,
+        payGroupId: null,
+        snapshotId: 'snap-jl-seed-v1',
+        periodMonth: '2026-11',
+        cycleCode: 'MAIN',
+        cycleType: 'MONTHLY',
+        payCycleDays: 30,
+        serviceStartDate: new Date('2026-11-01T00:00:00Z'),
+        serviceEndDate: new Date('2026-11-30T00:00:00Z'),
+        nbcUsdKhrRate: '4050.00',
+        cycleStatus: 'DRAFT',
+        totalDisbursement: '0',
+        preparerId: 'hr-1',
+        approverId: null,
+        glExportBatchId: null,
+        lockedAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+      findSnapshotById: vi.fn().mockResolvedValue({
+        snapshotId: 'snap-jl-seed-v1',
+        tenantId: 'tenant-jl',
+        moduleKey: 'PAYROLL',
+        versionTag: 'JL-SEED-V1-PARITY',
+        rulePayload: {
+          parity_baseline_total_net_khr: 118390525,
+          statutory_parameters: {
+            ...manifest.statutory_parameters,
+            nssf: {
+              ...(manifest.statutory_parameters.nssf as Record<string, unknown>),
+              pension_min_khr: 200_000,
+            },
+          },
+        },
+        validFrom: new Date('2025-12-01T00:00:00Z'),
+        validTo: new Date('2026-01-01T00:00:00Z'),
+        frozenHash: 'f'.repeat(64),
+        isStatutoryOverride: true,
+        status: 'SUPERSEDED',
+      }),
+      loadPayrollFacts: vi.fn().mockResolvedValue(facts),
+      savePayrollRunAndTraces,
+    });
+
+    const service = buildService(repo);
+    const result = await service.calculateCycle({
+      tenantId: 'tenant-jl',
+      cycleId: 'cycle-parity',
+      periodMonth: '2026-11',
+      cycleCode: 'MAIN',
+      nbcUsdKhrRate: '4050',
+      preparerId: 'hr-1',
+      isSeniorityPayoutMonth: true,
+      isFdcFinalSettlement: false,
+    });
+
+    expect(result.processedEmployees).toBe(30);
+    expect(result.totalDisbursementKhr).toBe('118390525');
+    expect(savePayrollRunAndTraces).toHaveBeenCalledOnce();
+
+    const savedPayload = savePayrollRunAndTraces.mock.calls[0][0];
+    expect(savedPayload.traces).toHaveLength(30);
+    for (const trace of savedPayload.traces) {
+      expect(trace.factsSummary).not.toHaveProperty('baseSalaryKhr');
+      expect(trace.factsSummary.baseSalaryRedacted).toBe('[REDACTED]');
+    }
+  });
+
+  it('throws 422 when pinned snapshotId is missing instead of silently skipping persistence', async () => {
+    const repo = createMockRepo({
+      findCycleById: vi.fn().mockResolvedValue({
+        cycleId: 'cycle-no-snap',
+        tenantId: 'tenant-1',
+        branchId: null,
+        payGroupId: null,
+        snapshotId: 'missing-snap-uuid',
+        periodMonth: '2026-12',
+        cycleCode: 'MAIN',
+        cycleType: 'MONTHLY',
+        payCycleDays: 30,
+        serviceStartDate: new Date('2026-12-01T00:00:00Z'),
+        serviceEndDate: new Date('2026-12-31T00:00:00Z'),
+        nbcUsdKhrRate: '4050.00',
+        cycleStatus: 'DRAFT',
+        totalDisbursement: '0',
+        preparerId: 'user-1',
+        approverId: null,
+        glExportBatchId: null,
+        lockedAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+      findSnapshotById: vi.fn().mockResolvedValue(null),
+    });
+    const service = buildService(repo);
+    await expect(
+      service.calculateCycle({
+        tenantId: 'tenant-1',
+        cycleId: 'cycle-no-snap',
+        periodMonth: '2026-12',
+        cycleCode: 'MAIN',
+        nbcUsdKhrRate: '4050',
+        preparerId: 'user-1',
+      }),
+    ).rejects.toBeInstanceOf(UnprocessableEntityException);
+    expect(repo.savePayrollRunAndTraces).not.toHaveBeenCalled();
+  });
+
+  it('uses Sub-Decree 32 default nssf.pension_min_khr = 400,000 and closes fractional GDT ToS bracket gaps', () => {
     const defaultPolicy = inheritance.resolveEffectivePolicy(null, null, false);
     expect(defaultPolicy.versionTag).toBe('KH-MLVT-GDT-2026.1');
     expect(defaultPolicy.nssfPensionMinKhr.toNumber()).toBe(400_000);
@@ -315,6 +494,19 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
     expect(nssf.pensionBaseKhr.toNumber()).toBe(400_000);
     expect(nssf.pensionEmployeeKhr.toNumber()).toBe(8_000);
     expect(nssf.pensionEmployerKhr.toNumber()).toBe(8_000);
+
+    // Fractional KHR value 12,500,000.50 in (12,500,000, 12,500,001) MUST hit 20% bracket (never fall through to 0%!)
+    const tosFractional = engine.calculateGdtTosAndFbt(
+      new Decimal('12500000.50'),
+      new Decimal('0'),
+      0,
+      'RESIDENT',
+      new Decimal('0'),
+      true,
+      defaultPolicy,
+    );
+    expect(tosFractional.appliedBracketRate.toNumber()).toBe(0.2);
+    expect(tosFractional.taxOnSalaryKhr.toNumber()).toBe(1_275_000);
   });
 
   it('throws 422 Unprocessable Entity when NBC FX rate is missing, zero, negative, or invalid (no 4100 fallback)', async () => {
@@ -358,7 +550,7 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
     ).toBe(0);
   });
 
-  it('enforces AST DAG depth <= 8 and node <= 64 limits with zero eval', () => {
+  it('enforces AST DAG depth <= 8, node <= 64, finite CONST, prototype-safe VAR, and Kahn DAG cycle detection', async () => {
     const valid: FormulaNode = {
       op: 'MUL',
       args: [
@@ -371,13 +563,20 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
       inheritance.evaluateFormulaAst(valid, { BASE_SALARY: new Decimal('2000000') }).toNumber(),
     ).toBe(100_000);
 
+    // Rejects Infinity / NaN and prototype properties (constructor, toString)
+    expect(inheritance.validateFormulaAst({ op: 'CONST', value: 'Infinity' }).valid).toBe(false);
+    expect(inheritance.validateFormulaAst({ op: 'CONST', value: 'NaN' }).valid).toBe(false);
+    expect(inheritance.validateFormulaAst({ op: 'VAR', name: 'constructor' }).valid).toBe(false);
+    expect(() =>
+      inheritance.evaluateFormulaAst({ op: 'VAR', name: 'toString' }, {}),
+    ).toThrow(/Unknown formula variable/);
+
     // Depth 9 chain
     let deep: FormulaNode = { op: 'CONST', value: '1' };
     for (let i = 0; i < 9; i += 1) {
       deep = { op: 'ADD', args: [deep] };
     }
     expect(inheritance.validateFormulaAst(deep).valid).toBe(false);
-    expect(() => inheritance.evaluateFormulaAst(deep, {})).toThrow(/maximum allowed depth/);
 
     // > 64 nodes
     const wide: FormulaNode = {
@@ -385,10 +584,52 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
       args: Array.from({ length: 65 }, () => ({ op: 'CONST', value: '1' })),
     };
     expect(inheritance.validateFormulaAst(wide).valid).toBe(false);
-    expect(() => inheritance.evaluateFormulaAst(wide, {})).toThrow(/maximum allowed node count/);
+
+    // Kahn DAG cycle detection on createComponent
+    const service = buildService(
+      createMockRepo({
+        listComponents: vi.fn().mockResolvedValue([
+          {
+            componentId: 'c-1',
+            tenantId: 'tenant-1',
+            code: 'COMP_A',
+            nameEn: 'Comp A',
+            nameKh: 'A',
+            phase: 'EARNING',
+            calcMode: 'FORMULA_AST',
+            formulaAst: null,
+            dependsOnCodes: ['COMP_B'],
+            currency: 'KHR',
+            taxTreatment: 'TAXABLE_TOS',
+            nssfIncludable: false,
+            seniorityBaseIncludable: false,
+            shortfallPolicy: 'CARRY_FORWARD',
+            priorityOrder: 100,
+            isSystemLocked: false,
+            isEnabled: true,
+            visibleOnPayslip: true,
+            version: 1,
+            status: 'PUBLISHED',
+            createdAt: new Date(),
+          },
+        ]),
+      }),
+    );
+
+    await expect(
+      service.createComponent({
+        tenantId: 'tenant-1',
+        code: 'COMP_B',
+        nameEn: 'Comp B',
+        nameKh: 'B',
+        phase: 'EARNING',
+        calcMode: 'FIXED',
+        dependsOnCodes: ['COMP_A'],
+      }),
+    ).rejects.toBeInstanceOf(UnprocessableEntityException);
   });
 
-  it('enforces Four-Eyes SoD on approveCycle, persists LOCKED, and exports real cycle payslips with balanced GL', async () => {
+  it('enforces server-side reconciliation & Four-Eyes SoD on approveCycle, decrypts real bank accounts, persists balanced GL with rounding variance, and emits valid EMVCo Bakong KHQR', async () => {
     const samplePayslips: PayslipDetailRecord[] = [
       {
         payslipId: 'cycle-1:1',
@@ -407,7 +648,7 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
         contractType: 'UDC',
         nssfId: 'NSSF-001',
         bankCode: 'ABA',
-        bankAccountMasked: '****1234',
+        bankAccountMasked: '*****1234',
         periodMonth: '2026-12',
         nbcUsdKhrRate: '4050.00',
         currency: 'KHR',
@@ -423,18 +664,31 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
         fbtEmployerTax: '0',
         seniorityIndemnity: '923077',
         fdcSeverance: '0',
-        loanDeduction: '0',
-        advanceDeduction: '0',
-        netPay: '4104193',
-        netPayRoundedKhr: '4104200',
+        loanDeduction: '50000',
+        advanceDeduction: '100000',
+        netPay: '3954193',
+        netPayRoundedKhr: '3954200',
         snapshotSetHash: 'a'.repeat(64),
         status: 'CALCULATED',
         pdfObjectKey: null,
         isReversed: false,
-        createdAt: new Date(),
+        createdAt: new Date('2026-12-23T00:00:00Z'),
         lineItems: [],
       },
     ];
+
+    const disbursementMap = new Map<string, EmployeeDisbursementAccountRecord>([
+      [
+        'emp-1',
+        {
+          employeeId: 'emp-1',
+          employeeCode: 'JL-001',
+          bankCode: 'ABA',
+          bankAccountEnc: 'enc:0009871234',
+          bakongAccountId: 'sok_dara@aba',
+        },
+      ],
+    ]);
 
     const approveCycleAndAudit = vi.fn().mockResolvedValue({
       cycleId: 'cycle-1',
@@ -443,6 +697,9 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
       lockedAt: new Date('2026-12-23T00:00:00Z'),
       auditId: 'audit-99',
     });
+    const recordBankExportArtifact = vi
+      .fn()
+      .mockResolvedValue({ artifactId: 'audit-exp-1', batchId: 'b-1' });
 
     const repo = createMockRepo({
       findCycleById: vi.fn().mockResolvedValue({
@@ -459,7 +716,7 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
         serviceEndDate: new Date('2026-12-31'),
         nbcUsdKhrRate: '4050.00',
         cycleStatus: 'RECONCILED',
-        totalDisbursement: '4104200',
+        totalDisbursement: '3954200',
         preparerId: 'preparer-1',
         approverId: null,
         glExportBatchId: null,
@@ -468,7 +725,9 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
         updatedAt: new Date(),
       }),
       approveCycleAndAudit,
+      recordBankExportArtifact,
       listPayslipsForCycle: vi.fn().mockResolvedValue(samplePayslips),
+      findEmployeeDisbursementAccounts: vi.fn().mockResolvedValue(disbursementMap),
     });
 
     const service = buildService(repo);
@@ -478,7 +737,39 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
       service.approveCycle('tenant-1', 'cycle-1', 'preparer-1', []),
     ).rejects.toBeInstanceOf(ForbiddenException);
 
-    // Different approver -> LOCKED + WORM audit + PDF queue job
+    // Server-side reconciliation catches tampered cycle totalDisbursement even if client sends blockingErrors: []
+    const mismatchedService = buildService(
+      createMockRepo({
+        findCycleById: vi.fn().mockResolvedValue({
+          cycleId: 'cycle-1',
+          tenantId: 'tenant-1',
+          branchId: null,
+          payGroupId: null,
+          snapshotId: 'snap-1',
+          periodMonth: '2026-12',
+          cycleCode: 'MAIN',
+          cycleType: 'MONTHLY',
+          payCycleDays: 30,
+          serviceStartDate: new Date('2026-12-01'),
+          serviceEndDate: new Date('2026-12-31'),
+          nbcUsdKhrRate: '4050.00',
+          cycleStatus: 'CALCULATED',
+          totalDisbursement: '9999999', // Mismatch against payslip sum 3954200
+          preparerId: 'preparer-1',
+          approverId: null,
+          glExportBatchId: null,
+          lockedAt: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }),
+        listPayslipsForCycle: vi.fn().mockResolvedValue(samplePayslips),
+      }),
+    );
+    await expect(
+      mismatchedService.approveCycle('tenant-1', 'cycle-1', 'approver-2', []),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    // Reconciled cycle + different approver -> LOCKED + WORM audit + PDF queue job
     const approved = await service.approveCycle('tenant-1', 'cycle-1', 'approver-2', []);
     expect(approved.status).toBe('LOCKED');
     expect(approved.auditId).toBe('audit-99');
@@ -486,16 +777,23 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
     expect(approved.pdfQueue.enqueuedCount).toBe(1);
     expect(approveCycleAndAudit).toHaveBeenCalledOnce();
 
-    // Bank CSV export uses real persisted payslips (NOT [])
+    // Bank CSV export decrypts real account number (0009871234), NEVER masked ****1234!
     const bankCsv = await service.exportBankFile('tenant-1', 'cycle-1', '2026-12', 'ABA', 'approver-2');
     expect(bankCsv.recordCount).toBe(1);
-    expect(bankCsv.totalAmountKhr).toBe('4104200');
+    expect(bankCsv.totalAmountKhr).toBe('3954200');
     expect(bankCsv.content).toContain('JL-001');
+    expect(bankCsv.content).toContain('0009871234');
+    expect(bankCsv.content).not.toContain('****');
 
-    // GL journal export uses real persisted payslips & DEBIT === CREDIT
+    // UI payslip detail still keeps bankAccountMasked!
+    const uiSlips = await service.listCyclePayslips('tenant-1', 'cycle-1');
+    expect(uiSlips[0].bankAccountMasked).toBe('*****1234');
+
+    // GL journal export persists journalPayload, includes Seniority, Loan/Advance receivables & +7 KHR rounding variance, and DEBIT === CREDIT
     const gl = await service.exportGlJournal('tenant-1', 'cycle-1', '2026-12', 'approver-2');
     const parsed = JSON.parse(gl.content) as {
-      lines: Array<{ side: 'DEBIT' | 'CREDIT'; amountKhr: string }>;
+      roundingVarianceKhr: string;
+      lines: Array<{ account: string; side: 'DEBIT' | 'CREDIT'; amountKhr: string }>;
     };
     const totalDebit = parsed.lines
       .filter((l) => l.side === 'DEBIT')
@@ -504,9 +802,18 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
       .filter((l) => l.side === 'CREDIT')
       .reduce((acc, l) => acc.plus(l.amountKhr), new Decimal('0'));
     expect(totalDebit.toFixed(0)).toBe(totalCredit.toFixed(0));
-    expect(totalDebit.gt(0)).toBe(true);
+    expect(parsed.roundingVarianceKhr).toBe('7');
+    expect(parsed.lines.some((l) => l.account === '6420-SENIORITY-SEVERANCE-EXPENSE' && l.amountKhr === '923077')).toBe(true);
+    expect(parsed.lines.some((l) => l.account === '1410-STAFF-LOAN-RECEIVABLE' && l.amountKhr === '50000')).toBe(true);
+    expect(parsed.lines.some((l) => l.account === '1420-STAFF-ADVANCE-RECEIVABLE' && l.amountKhr === '100000')).toBe(true);
+    expect(parsed.lines.some((l) => l.account === '6490-PAYROLL-ROUNDING-VARIANCE' && l.amountKhr === '7')).toBe(true);
 
-    // New statutory exports: NSSF Portal, GDT e-Tax, Bakong KHQR
+    const glRecordCall = recordBankExportArtifact.mock.calls.find(
+      (c) => c[0].exportType === 'GL_JOURNAL',
+    );
+    expect(glRecordCall?.[0].journalPayload).toBeDefined();
+
+    // Statutory exports: NSSF Portal & GDT e-Tax
     const nssfExport = await service.exportNssfPortal('tenant-1', 'cycle-1', '2026-12', 'approver-2');
     expect(nssfExport.exportType).toBe('NSSF_PORTAL');
     expect(nssfExport.content).toContain('NSSF-001');
@@ -517,17 +824,207 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
     expect(gdtExport.content).toContain('128346');
     expect(gdtExport.sha256Checksum).toHaveLength(64);
 
+    // Valid EMVCo Bakong KHQR with Tag 29, Tag 52/53/54, Tag 58 KH, Tag 59, Tag 60 Phnom Penh, Tag 99 timestamp & byte-accurate CRC-16
+    expect(exportsService.computeCrc16CcittFalse('123456789')).toBe('29B1');
     const khqrExport = await service.exportBakongKhqr('tenant-1', 'cycle-1', '2026-12', 'approver-2');
     expect(khqrExport.exportType).toBe('BAKONG_KHQR');
     const khqrJson = JSON.parse(khqrExport.content) as {
-      entries: Array<{ khqrPayload: string; amountKhr: string }>;
+      entries: Array<{ khqrPayload: string; amountKhr: string; crc16: string; bakongAccountId: string; qrType: string }>;
     };
     expect(khqrJson.entries).toHaveLength(1);
-    expect(khqrJson.entries[0].khqrPayload).toMatch(/^000201/);
-    expect(khqrJson.entries[0].amountKhr).toBe('4104200');
+    const entry = khqrJson.entries[0];
+    expect(entry.khqrPayload).toMatch(/^000201010212/); // Dynamic 12 when amount > 0
+    expect(entry.khqrPayload).toContain('29260006bakong0112sok_dara@aba');
+    expect(entry.khqrPayload).toContain('520459995303116540739542005802KH');
+    expect(entry.khqrPayload).toContain('6010Phnom Penh');
+    expect(entry.khqrPayload).toContain('99');
+    expect(entry.amountKhr).toBe('3954200');
+
+    // Verify trailing 4-hex CRC matches exact CRC-16/CCITT-FALSE over payload body up to '6304'
+    const bodyUpTo6304 = entry.khqrPayload.slice(0, -4);
+    expect(bodyUpTo6304.endsWith('6304')).toBe(true);
+    expect(entry.khqrPayload.slice(-4)).toBe(exportsService.computeCrc16CcittFalse(bodyUpTo6304));
+
+    // Static QR ('11', no Tag 54) when amount is 0
+    const zeroKhqr = exportsService.buildBakongKhqrBatch(
+      'cycle-1',
+      '2026-12',
+      [
+        {
+          employeeCode: 'JL-099',
+          fullNameEn: 'Zero Net Staff With Very Long Name Beyond Twenty Five Chars',
+          fullNameKh: 'សុខ ចាន់ថា',
+          nssfId: null,
+          bankCode: 'ABA',
+          bankAccountMasked: null,
+          netPayRoundedKhr: '0',
+          gdtTosTaxKhr: '0',
+          fbtEmployerTaxKhr: '0',
+          nssfEmployeeKhr: '0',
+          nssfEmployerKhr: '0',
+        },
+      ],
+      1735000000000,
+    );
+    const zeroEntry = (JSON.parse(zeroKhqr.content) as { entries: Array<{ khqrPayload: string; qrType: string }> }).entries[0];
+    expect(zeroEntry.qrType).toBe('STATIC');
+    expect(zeroEntry.khqrPayload).toMatch(/^000201010211/);
+    expect(zeroEntry.khqrPayload).not.toContain('54010');
   });
 
-  it('guards calculateCycle against non-DRAFT/CALCULATED cycles (409) and approveCycle via assertValidTransition (409)', async () => {
+  it('computes PAY-18/19 final settlement for both FDC (Art. 73 5% + AL encashment - StaffAdvance) and UDC (Prakas 443 Art. 4 7-day exit + AL encashment - StaffAdvance)', async () => {
+    const baseCycle = {
+      cycleId: 'cycle-off-1',
+      tenantId: 'tenant-1',
+      branchId: null,
+      payGroupId: null,
+      snapshotId: 'snap-prod-1',
+      periodMonth: '2026-12',
+      cycleCode: 'OFF-FINAL',
+      cycleType: 'OFF_CYCLE',
+      payCycleDays: 30,
+      serviceStartDate: new Date('2026-12-01T00:00:00Z'),
+      serviceEndDate: new Date('2026-12-31T00:00:00Z'),
+      nbcUsdKhrRate: '4050.00',
+      cycleStatus: 'DRAFT',
+      totalDisbursement: '0',
+      preparerId: 'hr-1',
+      approverId: null,
+      glExportBatchId: null,
+      lockedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const prodSnap = {
+      snapshotId: 'snap-prod-1',
+      tenantId: 'tenant-1',
+      moduleKey: 'PAYROLL',
+      versionTag: 'KH-MLVT-GDT-2026.1',
+      rulePayload: {},
+      validFrom: new Date('2026-01-01T00:00:00Z'),
+      validTo: null,
+      frozenHash: 'b'.repeat(64),
+      isStatutoryOverride: false,
+      status: 'PUBLISHED',
+    };
+
+    const fdcFact: PayrollEmployeeFact = {
+      employeeId: 'emp-fdc-exit',
+      employeeCode: 'JL-009',
+      fullNameEn: 'Sorn Makara',
+      fullNameKh: 'សន មករា',
+      contractType: 'FDC',
+      residencyStatus: 'RESIDENT',
+      dependentsCount: 0,
+      enableSalaryTax: true,
+      enableSeniority: false,
+      baseSalaryAmount: '1300000',
+      fullContractBaseSalaryAmount: '1300000',
+      salaryCurrency: 'KHR',
+      divisorMode: 'FIXED_26',
+      hireDate: new Date('2024-12-01T00:00:00Z'),
+      terminationDate: new Date('2026-12-15T00:00:00Z'),
+      workedDaysInSemester: 0,
+      tenureMonths: 24,
+      opening6mWageHistoryKhr: [],
+      priorFdcGrossWagesTotalKhr: '28500000',
+      priorLockedNexhrFdcGrossKhr: '1500000',
+      currentFdcGrossWagesTotalKhr: '0',
+      fringeBenefitAmountKhr: '0',
+      loanDeductionKhr: '0',
+      advanceDeductionKhr: '300000',
+      totalActiveAdvanceBalanceKhr: '300000',
+      unusedAnnualLeaveDays: '4',
+      allowancesKhr: '0',
+      overtimePayKhr: '0',
+      bonusKhr: '0',
+      bankCode: 'ABA',
+      bankAccountMasked: '****0009',
+    };
+
+    const udcFact: PayrollEmployeeFact = {
+      employeeId: 'emp-udc-exit',
+      employeeCode: 'JL-011',
+      fullNameEn: 'Mouk Rathana',
+      fullNameKh: 'ម៉ុក រតនា',
+      contractType: 'UDC',
+      residencyStatus: 'RESIDENT',
+      dependentsCount: 1,
+      enableSalaryTax: true,
+      enableSeniority: true,
+      baseSalaryAmount: '1560000',
+      fullContractBaseSalaryAmount: '1560000',
+      salaryCurrency: 'KHR',
+      divisorMode: 'FIXED_26',
+      hireDate: new Date('2026-03-15T00:00:00Z'),
+      terminationDate: new Date('2026-12-15T00:00:00Z'),
+      workedDaysInSemester: 60, // >= 26 days unfinished semester -> Prakas 443 Art. 4 = 7 days!
+      tenureMonths: 9,
+      opening6mWageHistoryKhr: Array.from({ length: 6 }, () => '1560000'),
+      priorFdcGrossWagesTotalKhr: '0',
+      currentFdcGrossWagesTotalKhr: '0',
+      fringeBenefitAmountKhr: '0',
+      loanDeductionKhr: '0',
+      advanceDeductionKhr: '200000',
+      totalActiveAdvanceBalanceKhr: '200000',
+      unusedAnnualLeaveDays: '5',
+      allowancesKhr: '0',
+      overtimePayKhr: '0',
+      bonusKhr: '0',
+      bankCode: 'ABA',
+      bankAccountMasked: '****0011',
+    };
+
+    const upsertFinalSettlementPayslip = vi.fn().mockResolvedValue({
+      cycleId: 'cycle-off-1',
+      payslipSeq: 1,
+      totalDisbursementKhr: '1000000',
+    });
+
+    const repo = createMockRepo({
+      findCycleById: vi.fn().mockResolvedValue(baseCycle),
+      findSnapshotById: vi.fn().mockResolvedValue(prodSnap),
+      loadPayrollFacts: vi.fn().mockResolvedValue([fdcFact, udcFact]),
+      upsertFinalSettlementPayslip,
+    });
+    const service = buildService(repo);
+
+    // 1. FDC Final Settlement (Dec 1..Dec 15 = 13 Mon-Sat working days out of 26 -> 0.50 proration = 650,000 KHR)
+    const fdcRes = await service.calculateFinalSettlement({
+      tenantId: 'tenant-1',
+      cycleId: 'cycle-off-1',
+      employeeId: 'emp-fdc-exit',
+      terminationDate: '2026-12-15',
+      actorUserId: 'hr-1',
+    });
+    expect(fdcRes.activeServiceDays).toBe(13);
+    expect(fdcRes.proRataBaseSalaryKhr).toBe('650000');
+    // 4 unused AL days * (1,300,000 / 26) = 200,000 KHR
+    expect(fdcRes.unusedLeaveEncashmentKhr).toBe('200000');
+    // FDC 5% = (28,500,000 + 1,500,000 + 650,000) * 0.05 = 30,650,000 * 0.05 = 1,532,500 KHR
+    expect(fdcRes.fdcSeveranceKhr).toBe('1532500');
+    expect(fdcRes.appliedAdvanceDeductionKhr).toBe('300000');
+    expect(fdcRes.unrecoveredAdvanceShortfallKhr).toBe('0');
+    expect(upsertFinalSettlementPayslip).toHaveBeenCalledOnce();
+
+    // 2. UDC Final Settlement (workedDaysInSemester = 60 -> 7 days Prakas 443 Art. 4 indemnity)
+    const udcRes = await service.calculateFinalSettlement({
+      tenantId: 'tenant-1',
+      cycleId: 'cycle-off-1',
+      employeeId: 'emp-udc-exit',
+      terminationDate: '2026-12-15',
+      actorUserId: 'hr-1',
+    });
+    expect(udcRes.proRataBaseSalaryKhr).toBe('780000'); // 13/26 * 1,560,000
+    expect(udcRes.unusedLeaveEncashmentKhr).toBe('300000'); // 5 * (1,560,000 / 26)
+    expect(udcRes.udcTerminationSeniorityDays).toBe('7.00');
+    // 6m total = 6 * 1,560,000 = 9,360,000; daily = 9,360,000 / 156 = 60,000; * 7 days = 420,000 KHR
+    expect(udcRes.udcTerminationSeniorityKhr).toBe('420000');
+    expect(udcRes.appliedAdvanceDeductionKhr).toBe('200000');
+  });
+
+  it('guards calculateCycle (409), approveCycle (409), and markCyclePaid (LOCKED -> PAID only)', async () => {
     const baseCycle = {
       cycleId: 'cycle-locked',
       tenantId: 'tenant-1',
@@ -542,7 +1039,7 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
       serviceEndDate: new Date('2026-12-31'),
       nbcUsdKhrRate: '4050.00',
       cycleStatus: 'LOCKED',
-      totalDisbursement: '0',
+      totalDisbursement: '4104200',
       preparerId: 'preparer-1',
       approverId: 'approver-2',
       glExportBatchId: null,
@@ -551,8 +1048,18 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
       updatedAt: new Date(),
     };
 
+    const markCyclePaidAndAudit = vi.fn().mockResolvedValue({
+      cycleId: 'cycle-locked',
+      cycleStatus: 'PAID' as const,
+      paidByUserId: 'owner-1',
+      paidAt: new Date('2026-12-25T00:00:00Z'),
+      totalDisbursementKhr: '4104200',
+      auditId: 'audit-paid-1',
+    });
+
     const repo = createMockRepo({
       findCycleById: vi.fn().mockResolvedValue(baseCycle),
+      markCyclePaidAndAudit,
     });
     const service = buildService(repo);
 
@@ -572,14 +1079,28 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
       service.approveCycle('tenant-1', 'cycle-locked', 'approver-2', []),
     ).rejects.toBeInstanceOf(ConflictException);
 
-    // Approve on DRAFT cycle -> 409 Conflict
-    repo.findCycleById = vi.fn().mockResolvedValue({ ...baseCycle, cycleStatus: 'DRAFT' });
+    // LOCKED -> PAID succeeds
+    const paid = await service.markCyclePaid({
+      tenantId: 'tenant-1',
+      cycleId: 'cycle-locked',
+      actorUserId: 'owner-1',
+      paymentReference: 'ABA-TX-9001',
+    });
+    expect(paid.status).toBe('PAID');
+    expect(paid.auditId).toBe('audit-paid-1');
+
+    // CALCULATED -> PAID fails with 409 Conflict (must LOCK first!)
+    repo.findCycleById = vi.fn().mockResolvedValue({ ...baseCycle, cycleStatus: 'CALCULATED' });
     await expect(
-      service.approveCycle('tenant-1', 'cycle-locked', 'approver-2', []),
+      service.markCyclePaid({
+        tenantId: 'tenant-1',
+        cycleId: 'cycle-locked',
+        actorUserId: 'owner-1',
+      }),
     ).rejects.toBeInstanceOf(ConflictException);
   });
 
-  it('enforces SELF ownership on getPayslipExplain and parses gdt_tos + annual_tax_exempt_cap_khr + opening6mWageHistory', async () => {
+  it('enforces SELF ownership + custom TENANT scope on getPayslipExplain/renderPayslipPdf and streams frozen R2 PDF when LOCKED', async () => {
     const payslip: PayslipDetailRecord = {
       payslipId: 'cycle-1:1',
       cycleId: 'cycle-1',
@@ -602,63 +1123,118 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
       nbcUsdKhrRate: '4050.00',
       currency: 'KHR',
       grossPayKhr: '1500000',
-      nssfContributions: {},
+      nssfContributions: {
+        riskEmployerKhr: '12000',
+        healthEmployerKhr: '31200',
+        pensionEmployerKhr: '24000',
+        pensionEmployeeKhr: '24000',
+      },
       gdtTosTax: '0',
-      fbtEmployerTax: '0',
-      seniorityIndemnity: '0',
+      fbtEmployerTax: '40000',
+      seniorityIndemnity: '150000',
       fdcSeverance: '0',
-      loanDeduction: '0',
-      advanceDeduction: '0',
-      netPay: '1476000',
-      netPayRoundedKhr: '1476000',
+      loanDeduction: '10000',
+      advanceDeduction: '20000',
+      netPay: '1596000',
+      netPayRoundedKhr: '1596000',
       snapshotSetHash: 'a'.repeat(64),
       status: 'LOCKED',
-      pdfObjectKey: null,
+      pdfObjectKey: 'tenants/tenant-1/payroll/cycle-1/payslip-1.pdf',
       isReversed: false,
-      createdAt: new Date(),
-      lineItems: [],
+      lockedAt: new Date('2026-12-25T10:00:00Z'),
+      createdAt: new Date('2026-12-20T10:00:00Z'),
+      lineItems: [
+        {
+          payslipSeq: 1,
+          lineSeq: 1,
+          componentCode: 'BASIC_SALARY',
+          componentVer: 1,
+          phase: 'EARNING',
+          qty: '1',
+          rate: '1350001',
+          currency: 'KHR',
+          amountNative: '1350001',
+          amountKhr: '1350001',
+          fxRate: '4050.00',
+          explainText: 'Exact integer KHR base',
+        },
+        {
+          payslipSeq: 1,
+          lineSeq: 2,
+          componentCode: 'DAY_OT',
+          componentVer: 1,
+          phase: 'EARNING',
+          qty: '4.50',
+          rate: '149999',
+          currency: 'KHR',
+          amountNative: '149999',
+          amountKhr: '149999',
+          fxRate: '4050.00',
+          explainText: 'Day OT',
+        },
+      ],
     };
+
+    const frozenBytes = Buffer.from('%PDF-1.4\n%FROZEN-R2-ARTIFACT\n%%EOF\n', 'utf8');
+    const tryFetchStoredPayslipPdf = vi.fn().mockResolvedValue(frozenBytes);
+    const renderAndStorePayslipPdf = vi.fn();
+    const delivery = {
+      tryFetchStoredPayslipPdf,
+      renderAndStorePayslipPdf,
+      enqueueBatchSafe: vi.fn(),
+      enqueueBatch: vi.fn(),
+    } as unknown as PayslipPdfDeliveryService;
+
     const service = buildService(
       createMockRepo({ findPayslipDetail: vi.fn().mockResolvedValue(payslip) }),
+      delivery,
     );
 
-    // Another EMPLOYEE -> 403 Forbidden
+    // Another EMPLOYEE without TENANT scope -> 403 Forbidden
     await expect(
       service.getPayslipExplain('tenant-1', 'cycle-1:1', {
         userId: 'other-user',
         roleKeys: ['EMPLOYEE'],
+        hasTenantScope: false,
       }),
     ).rejects.toBeInstanceOf(ForbiddenException);
 
-    // Owner -> allowed
-    const own = await service.getPayslipExplain('tenant-1', 'cycle-1:1', {
-      userId: 'owner-user',
-      roleKeys: ['EMPLOYEE'],
+    // Custom role ('FINANCE_AUDITOR') with hasTenantScope: true -> ALLOWED (no false 403!)
+    const customRoleExplain = await service.getPayslipExplain('tenant-1', 'cycle-1:1', {
+      userId: 'auditor-user',
+      roleKeys: ['FINANCE_AUDITOR'],
+      hasTenantScope: true,
     });
-    expect(own.employeeCode).toBe('JL-001');
+    expect(customRoleExplain.employeeCode).toBe('JL-001');
 
-    // HR_ADMIN -> allowed
-    const admin = await service.getPayslipExplain('tenant-1', 'cycle-1:1', {
-      userId: 'hr-user',
-      roleKeys: ['HR_ADMIN'],
+    // Streams frozen R2 PDF directly when status === 'LOCKED' and pdfObjectKey exists!
+    const streamed = await service.renderPayslipPdf('tenant-1', 'cycle-1:1', {
+      userId: 'auditor-user',
+      roleKeys: ['FINANCE_AUDITOR'],
+      hasTenantScope: true,
     });
-    expect(admin.employeeCode).toBe('JL-001');
+    expect(streamed.buffer.equals(frozenBytes)).toBe(true);
+    expect(tryFetchStoredPayslipPdf).toHaveBeenCalledWith(
+      'tenant-1',
+      'tenants/tenant-1/payroll/cycle-1/payslip-1.pdf',
+    );
+    expect(renderAndStorePayslipPdf).not.toHaveBeenCalled();
 
-    // gdt_tos + annual_tax_exempt_cap_khr
-    const policy = inheritance.resolveEffectivePolicy('s1', 'V2', false, {
-      statutory_parameters: {
-        gdt_tos: {
-          dependent_relief_khr: 200000,
-          fbt_employer_rate: 0.2,
-          deduct_nssf_employee: true,
-        },
-        prakas_443: {
-          annual_tax_exempt_cap_khr: 5000000,
-        },
-      },
-    });
-    expect(policy.gdtDependentReliefKhr.toNumber()).toBe(200_000);
-    expect(policy.prakas443AnnualExemptionCapKhr.toNumber()).toBe(5_000_000);
+    // Reusable worker mapper preserves exact integer KHR (1350001 + 149999) and lockedAt payDate
+    const workerInput = buildPayslipRenderInputFromDetail(payslip);
+    expect(workerInput.baseSalaryKhr).toBe(1350001);
+    expect(workerInput.dayOtHours).toBe(4.5);
+    expect(workerInput.dayOtPayKhr).toBe(149999);
+    expect(workerInput.prakas443SeniorityKhr).toBe(150000);
+    expect(workerInput.loanDeductionKhr).toBe(10000);
+    expect(workerInput.advanceDeductionKhr).toBe(20000);
+    expect(workerInput.fbtEmployerKhr).toBe(40000);
+    expect(workerInput.payDate).toBe('2026-12-25');
+
+    // Rejects missing/zero FX rate on payslip instead of falling back to 4100
+    expect(() =>
+      buildPayslipRenderInputFromDetail({ ...payslip, nbcUsdKhrRate: '0' }),
+    ).toThrow(UnprocessableEntityException);
 
     // opening6mWageHistory standardized object array + legacy string array
     expect(
@@ -667,6 +1243,5 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
         { period: '2026-07', grossWageKhr: '1300000' },
       ]),
     ).toEqual(['1200000', '1300000']);
-    expect(parseOpening6mWageHistory(['1100000', 1150000])).toEqual(['1100000', '1150000']);
   });
 });

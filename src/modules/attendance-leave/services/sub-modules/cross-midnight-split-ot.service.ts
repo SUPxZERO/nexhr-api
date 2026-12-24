@@ -1,9 +1,12 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import {
   ATTENDANCE_INGEST_DEFAULTS,
   STATUTORY_NIGHT_WORK_WINDOW,
   STATUTORY_OT_MULTIPLIERS,
 } from '../constants/statutory-attendance.constants';
+
+/** Hard cap of 48 hours (2,880 minutes) to prevent synchronous event-loop DoS (S5-03). */
+export const MAX_SPLIT_OT_SHIFT_MINUTES = 2880;
 
 export interface SplitShiftOtInput {
   shiftStartAt: Date;
@@ -43,7 +46,37 @@ export class CrossMidnightSplitOtService {
 
     const startMs = input.shiftStartAt.getTime();
     const endMs = input.shiftEndAt.getTime();
-    const totalMinutes = Math.max(0, Math.round((endMs - startMs) / 60000));
+
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+      throw new BadRequestException(
+        'shiftStartAt and shiftEndAt must be valid ISO-8601 timestamps.',
+      );
+    }
+    if (endMs < startMs) {
+      throw new BadRequestException(
+        'shiftEndAt must be on or after shiftStartAt.',
+      );
+    }
+
+    const rawDurationMinutes = Math.round((endMs - startMs) / 60000);
+    if (rawDurationMinutes > MAX_SPLIT_OT_SHIFT_MINUTES) {
+      throw new BadRequestException(
+        `Shift duration (${rawDurationMinutes}m) exceeds maximum allowed ${MAX_SPLIT_OT_SHIFT_MINUTES} minutes (48h).`,
+      );
+    }
+    if (
+      !Number.isFinite(input.scheduledMinutes) ||
+      input.scheduledMinutes < 0 ||
+      input.scheduledMinutes > MAX_SPLIT_OT_SHIFT_MINUTES
+    ) {
+      throw new BadRequestException(
+        `scheduledMinutes must be between 0 and ${MAX_SPLIT_OT_SHIFT_MINUTES}.`,
+      );
+    }
+
+    const totalMinutes = Math.max(0, rawDurationMinutes);
+    const effectiveScheduledMinutes =
+      input.isRestDay || input.isPublicHoliday ? 0 : input.scheduledMinutes;
 
     let preMidnightMinutes = 0;
     let postMidnightMinutes = 0;
@@ -69,7 +102,7 @@ export class CrossMidnightSplitOtService {
       const minuteOfDay = d.getUTCHours() * 60 + d.getUTCMinutes();
       const isNight = this.isWithinStatutoryNightWindow(minuteOfDay);
 
-      if (offsetMin < input.scheduledMinutes) {
+      if (offsetMin < effectiveScheduledMinutes) {
         if (isNight) {
           normalNightMinutes += 1;
         } else {

@@ -20,22 +20,116 @@ export interface PayslipRenderInput {
   readonly payDate: string;
   readonly payslipSeq: number;
   readonly nbcFxRate: number;
+
+  // Section 1: Earnings & Statutory Additions (exact KHR authoritative)
   readonly baseSalaryUsd: number;
+  readonly baseSalaryKhr?: number;
   readonly dayOtHours: number;
   readonly dayOtPayUsd: number;
+  readonly dayOtPayKhr?: number;
   readonly nightOtHours: number;
   readonly nightOtPayUsd: number;
+  readonly nightOtPayKhr?: number;
   readonly allowancesUsd: number;
+  readonly allowancesKhr?: number;
+  readonly bonusUsd?: number;
+  readonly bonusKhr?: number;
+  readonly prakas443SeniorityUsd?: number;
+  readonly prakas443SeniorityKhr?: number;
+  readonly fdcSeveranceUsd?: number;
+  readonly fdcSeveranceKhr?: number;
+  readonly prakas443FdcUsd: number;
   readonly grossPayUsd: number;
   readonly grossPayKhr: number;
-  readonly nssfHealthCareUsd: number;
-  readonly nssfEmploymentInjuryUsd: number;
+  readonly totalEarningsUsd?: number;
+  readonly totalEarningsKhr?: number;
+
+  // Section 2: Employee Deductions (exact KHR authoritative)
   readonly nssfPensionEmployeeUsd: number;
+  readonly nssfPensionEmployeeKhr?: number;
   readonly gdtTosUsd: number;
   readonly gdtTosKhr: number;
-  readonly prakas443FdcUsd: number;
+  readonly loanDeductionUsd?: number;
+  readonly loanDeductionKhr?: number;
+  readonly advanceDeductionUsd?: number;
+  readonly advanceDeductionKhr?: number;
   readonly totalDeductionsUsd: number;
   readonly totalDeductionsKhr: number;
+
+  // Section 3: Employer Statutory Contributions (non-deducted from employee net pay)
+  readonly nssfEmploymentInjuryUsd: number;
+  readonly nssfEmploymentInjuryKhr?: number;
+  readonly nssfHealthCareUsd: number;
+  readonly nssfHealthCareKhr?: number;
+  readonly nssfPensionEmployerUsd?: number;
+  readonly nssfPensionEmployerKhr?: number;
+  readonly fbtEmployerUsd?: number;
+  readonly fbtEmployerKhr?: number;
+  readonly totalEmployerContribUsd?: number;
+  readonly totalEmployerContribKhr?: number;
+
+  // Net Pay
+  readonly netPayUsd: number;
+  readonly netPayKhr: number;
+}
+
+export interface NormalizedPayslipRenderInput {
+  readonly companyNameKh: string;
+  readonly companyNameEn: string;
+  readonly employeeNameKh: string;
+  readonly employeeNameEn: string;
+  readonly employeeCode: string;
+  readonly department: string;
+  readonly position: string;
+  readonly contractType: string;
+  readonly payPeriod: string;
+  readonly payDate: string;
+  readonly payslipSeq: number;
+  readonly nbcFxRate: number;
+
+  readonly baseSalaryUsd: number;
+  readonly baseSalaryKhr: number;
+  readonly dayOtHours: number;
+  readonly dayOtPayUsd: number;
+  readonly dayOtPayKhr: number;
+  readonly nightOtHours: number;
+  readonly nightOtPayUsd: number;
+  readonly nightOtPayKhr: number;
+  readonly allowancesUsd: number;
+  readonly allowancesKhr: number;
+  readonly bonusUsd: number;
+  readonly bonusKhr: number;
+  readonly prakas443SeniorityUsd: number;
+  readonly prakas443SeniorityKhr: number;
+  readonly fdcSeveranceUsd: number;
+  readonly fdcSeveranceKhr: number;
+  readonly grossPayUsd: number;
+  readonly grossPayKhr: number;
+  readonly totalEarningsUsd: number;
+  readonly totalEarningsKhr: number;
+
+  readonly nssfPensionEmployeeUsd: number;
+  readonly nssfPensionEmployeeKhr: number;
+  readonly gdtTosUsd: number;
+  readonly gdtTosKhr: number;
+  readonly loanDeductionUsd: number;
+  readonly loanDeductionKhr: number;
+  readonly advanceDeductionUsd: number;
+  readonly advanceDeductionKhr: number;
+  readonly totalDeductionsUsd: number;
+  readonly totalDeductionsKhr: number;
+
+  readonly nssfEmploymentInjuryUsd: number;
+  readonly nssfEmploymentInjuryKhr: number;
+  readonly nssfHealthCareUsd: number;
+  readonly nssfHealthCareKhr: number;
+  readonly nssfPensionEmployerUsd: number;
+  readonly nssfPensionEmployerKhr: number;
+  readonly fbtEmployerUsd: number;
+  readonly fbtEmployerKhr: number;
+  readonly totalEmployerContribUsd: number;
+  readonly totalEmployerContribKhr: number;
+
   readonly netPayUsd: number;
   readonly netPayKhr: number;
 }
@@ -47,6 +141,157 @@ export interface PayslipRenderResult {
   readonly byteLength: number;
 }
 
+/**
+ * Normalizes a `PayslipRenderInput` so exact integer KHR values are NEVER
+ * overwritten or back-multiplied from rounded USD values.
+ */
+export function normalizePayslipRenderInput(
+  input: PayslipRenderInput,
+): NormalizedPayslipRenderInput {
+  const fx = Number.isFinite(input.nbcFxRate) && input.nbcFxRate > 0 ? input.nbcFxRate : 1;
+  const exactKhr = (khr: number | undefined, usdFallback: number): number =>
+    typeof khr === 'number' && Number.isFinite(khr)
+      ? Math.round(khr)
+      : Math.round(usdFallback * fx);
+  const exactUsd = (usd: number | undefined, khrVal: number): number =>
+    typeof usd === 'number' && Number.isFinite(usd)
+      ? Number(usd.toFixed(2))
+      : Number((khrVal / fx).toFixed(2));
+
+  const baseSalaryKhr = exactKhr(input.baseSalaryKhr, input.baseSalaryUsd);
+  const dayOtPayKhr = exactKhr(input.dayOtPayKhr, input.dayOtPayUsd);
+  const nightOtPayKhr = exactKhr(input.nightOtPayKhr, input.nightOtPayUsd);
+  const allowancesKhr = exactKhr(input.allowancesKhr, input.allowancesUsd);
+  const bonusKhr = exactKhr(input.bonusKhr, input.bonusUsd ?? 0);
+  const bonusUsd = exactUsd(input.bonusUsd, bonusKhr);
+
+  const hasSplitSeniorityFdc =
+    input.prakas443SeniorityKhr !== undefined ||
+    input.fdcSeveranceKhr !== undefined ||
+    input.prakas443SeniorityUsd !== undefined ||
+    input.fdcSeveranceUsd !== undefined;
+
+  const prakas443SeniorityUsd = hasSplitSeniorityFdc
+    ? (input.prakas443SeniorityUsd ?? 0)
+    : input.prakas443FdcUsd;
+  const prakas443SeniorityKhr = exactKhr(input.prakas443SeniorityKhr, prakas443SeniorityUsd);
+  const fdcSeveranceUsd = input.fdcSeveranceUsd ?? 0;
+  const fdcSeveranceKhr = exactKhr(input.fdcSeveranceKhr, fdcSeveranceUsd);
+
+  const grossPayKhr = Math.round(input.grossPayKhr);
+  const totalEarningsKhr =
+    typeof input.totalEarningsKhr === 'number' && Number.isFinite(input.totalEarningsKhr)
+      ? Math.round(input.totalEarningsKhr)
+      : grossPayKhr + prakas443SeniorityKhr + fdcSeveranceKhr;
+  const totalEarningsUsd = exactUsd(
+    input.totalEarningsUsd,
+    totalEarningsKhr,
+  );
+
+  const nssfPensionEmployeeKhr = exactKhr(
+    input.nssfPensionEmployeeKhr,
+    input.nssfPensionEmployeeUsd,
+  );
+  const gdtTosKhr = Math.round(input.gdtTosKhr);
+  const loanDeductionKhr = exactKhr(input.loanDeductionKhr, input.loanDeductionUsd ?? 0);
+  const loanDeductionUsd = exactUsd(input.loanDeductionUsd, loanDeductionKhr);
+  const advanceDeductionKhr = exactKhr(
+    input.advanceDeductionKhr,
+    input.advanceDeductionUsd ?? 0,
+  );
+  const advanceDeductionUsd = exactUsd(input.advanceDeductionUsd, advanceDeductionKhr);
+  const totalDeductionsKhr = Math.round(input.totalDeductionsKhr);
+
+  const nssfEmploymentInjuryKhr = exactKhr(
+    input.nssfEmploymentInjuryKhr,
+    input.nssfEmploymentInjuryUsd,
+  );
+  const nssfHealthCareKhr = exactKhr(input.nssfHealthCareKhr, input.nssfHealthCareUsd);
+  const nssfPensionEmployerKhr =
+    typeof input.nssfPensionEmployerKhr === 'number' &&
+    Number.isFinite(input.nssfPensionEmployerKhr)
+      ? Math.round(input.nssfPensionEmployerKhr)
+      : input.nssfPensionEmployerUsd !== undefined
+        ? Math.round(input.nssfPensionEmployerUsd * fx)
+        : nssfPensionEmployeeKhr;
+  const nssfPensionEmployerUsd = exactUsd(
+    input.nssfPensionEmployerUsd,
+    nssfPensionEmployerKhr,
+  );
+  const fbtEmployerKhr = exactKhr(input.fbtEmployerKhr, input.fbtEmployerUsd ?? 0);
+  const fbtEmployerUsd = exactUsd(input.fbtEmployerUsd, fbtEmployerKhr);
+
+  const totalEmployerContribKhr =
+    typeof input.totalEmployerContribKhr === 'number' &&
+    Number.isFinite(input.totalEmployerContribKhr)
+      ? Math.round(input.totalEmployerContribKhr)
+      : nssfEmploymentInjuryKhr +
+        nssfHealthCareKhr +
+        nssfPensionEmployerKhr +
+        fbtEmployerKhr;
+  const totalEmployerContribUsd = exactUsd(
+    input.totalEmployerContribUsd,
+    totalEmployerContribKhr,
+  );
+
+  return {
+    companyNameKh: input.companyNameKh,
+    companyNameEn: input.companyNameEn,
+    employeeNameKh: input.employeeNameKh,
+    employeeNameEn: input.employeeNameEn,
+    employeeCode: input.employeeCode,
+    department: input.department,
+    position: input.position,
+    contractType: input.contractType,
+    payPeriod: input.payPeriod,
+    payDate: input.payDate,
+    payslipSeq: input.payslipSeq,
+    nbcFxRate: input.nbcFxRate,
+    baseSalaryUsd: input.baseSalaryUsd,
+    baseSalaryKhr,
+    dayOtHours: input.dayOtHours,
+    dayOtPayUsd: input.dayOtPayUsd,
+    dayOtPayKhr,
+    nightOtHours: input.nightOtHours,
+    nightOtPayUsd: input.nightOtPayUsd,
+    nightOtPayKhr,
+    allowancesUsd: input.allowancesUsd,
+    allowancesKhr,
+    bonusUsd,
+    bonusKhr,
+    prakas443SeniorityUsd: exactUsd(prakas443SeniorityUsd, prakas443SeniorityKhr),
+    prakas443SeniorityKhr,
+    fdcSeveranceUsd: exactUsd(fdcSeveranceUsd, fdcSeveranceKhr),
+    fdcSeveranceKhr,
+    grossPayUsd: input.grossPayUsd,
+    grossPayKhr,
+    totalEarningsUsd,
+    totalEarningsKhr,
+    nssfPensionEmployeeUsd: input.nssfPensionEmployeeUsd,
+    nssfPensionEmployeeKhr,
+    gdtTosUsd: input.gdtTosUsd,
+    gdtTosKhr,
+    loanDeductionUsd,
+    loanDeductionKhr,
+    advanceDeductionUsd,
+    advanceDeductionKhr,
+    totalDeductionsUsd: input.totalDeductionsUsd,
+    totalDeductionsKhr,
+    nssfEmploymentInjuryUsd: input.nssfEmploymentInjuryUsd,
+    nssfEmploymentInjuryKhr,
+    nssfHealthCareUsd: input.nssfHealthCareUsd,
+    nssfHealthCareKhr,
+    nssfPensionEmployerUsd,
+    nssfPensionEmployerKhr,
+    fbtEmployerUsd,
+    fbtEmployerKhr,
+    totalEmployerContribUsd,
+    totalEmployerContribKhr,
+    netPayUsd: input.netPayUsd,
+    netPayKhr: Math.round(input.netPayKhr),
+  };
+}
+
 function escapePdfText(input: string): string {
   // Keep PDF fallback strictly ASCII-safe for Type1 Helvetica encoding
   return input
@@ -56,28 +301,34 @@ function escapePdfText(input: string): string {
     .replace(/\)/g, '\\)');
 }
 
-function buildMinimalFallbackPdf(input: PayslipRenderInput): Buffer {
+function buildMinimalFallbackPdf(data: NormalizedPayslipRenderInput): Buffer {
   const lines = [
     `NEXHR PAYSLIP (fallback-dev-pdf - Typst binary absent)`,
-    `Company: ${input.companyNameEn}`,
-    `Period: ${input.payPeriod} | Seq: #${input.payslipSeq} | Pay Date: ${input.payDate}`,
-    `Employee: ${input.employeeNameEn} (${input.employeeCode})`,
-    `Dept/Pos: ${input.department} / ${input.position} [${input.contractType}]`,
-    `NBC FX Rate: 1 USD = ${input.nbcFxRate} KHR`,
-    `Base Salary: $${input.baseSalaryUsd.toFixed(2)}`,
-    `Day OT (05:00-22:00): ${input.dayOtHours}h = $${input.dayOtPayUsd.toFixed(2)}`,
-    `Night OT (22:00-05:00): ${input.nightOtHours}h = $${input.nightOtPayUsd.toFixed(2)}`,
-    `Allowances: $${input.allowancesUsd.toFixed(2)} | Gross: $${input.grossPayUsd.toFixed(2)} (${Math.round(input.grossPayKhr)} KHR)`,
-    `NSSF Health: $${input.nssfHealthCareUsd.toFixed(2)} | Injury: $${input.nssfEmploymentInjuryUsd.toFixed(2)} | Pension(EE): $${input.nssfPensionEmployeeUsd.toFixed(2)}`,
-    `GDT ToS: $${input.gdtTosUsd.toFixed(2)} (${Math.round(input.gdtTosKhr)} KHR) | Prakas 443/FDC: $${input.prakas443FdcUsd.toFixed(2)}`,
-    `Total Deductions: $${input.totalDeductionsUsd.toFixed(2)} (${Math.round(input.totalDeductionsKhr)} KHR)`,
-    `NET PAY: $${input.netPayUsd.toFixed(2)} | ${Math.round(input.netPayKhr)} KHR`,
+    `Company: ${data.companyNameEn}`,
+    `Period: ${data.payPeriod} | Seq: #${data.payslipSeq} | Pay Date: ${data.payDate}`,
+    `Employee: ${data.employeeNameEn} (${data.employeeCode})`,
+    `Dept/Pos: ${data.department} / ${data.position} [${data.contractType}]`,
+    `NBC FX Rate: 1 USD = ${data.nbcFxRate} KHR`,
+    `--- 1. Earnings & Statutory Additions ---`,
+    `Base Salary: $${data.baseSalaryUsd.toFixed(2)} (${data.baseSalaryKhr} KHR)`,
+    `Day OT (05:00-22:00): ${data.dayOtHours}h = $${data.dayOtPayUsd.toFixed(2)} (${data.dayOtPayKhr} KHR)`,
+    `Night OT (22:00-05:00): ${data.nightOtHours}h = $${data.nightOtPayUsd.toFixed(2)} (${data.nightOtPayKhr} KHR)`,
+    `Bonus & Allowances: $${(data.allowancesUsd + data.bonusUsd).toFixed(2)} (${data.allowancesKhr + data.bonusKhr} KHR)`,
+    `Prakas 443 Seniority: $${data.prakas443SeniorityUsd.toFixed(2)} (${data.prakas443SeniorityKhr} KHR) | FDC 5%: $${data.fdcSeveranceUsd.toFixed(2)} (${data.fdcSeveranceKhr} KHR)`,
+    `Gross Pay: $${data.grossPayUsd.toFixed(2)} (${data.grossPayKhr} KHR) | Total Additions: $${data.totalEarningsUsd.toFixed(2)} (${data.totalEarningsKhr} KHR)`,
+    `--- 2. Employee Deductions ---`,
+    `NSSF Pension (EE 2.0%): $${data.nssfPensionEmployeeUsd.toFixed(2)} (${data.nssfPensionEmployeeKhr} KHR) | GDT ToS: $${data.gdtTosUsd.toFixed(2)} (${data.gdtTosKhr} KHR)`,
+    `Loans: $${data.loanDeductionUsd.toFixed(2)} (${data.loanDeductionKhr} KHR) | Advances: $${data.advanceDeductionUsd.toFixed(2)} (${data.advanceDeductionKhr} KHR)`,
+    `Total Employee Deductions: $${data.totalDeductionsUsd.toFixed(2)} (${data.totalDeductionsKhr} KHR)`,
+    `--- 3. Employer Statutory Contributions ---`,
+    `NSSF Injury (ER 0.8%): ${data.nssfEmploymentInjuryKhr} KHR | Health (ER 2.6%): ${data.nssfHealthCareKhr} KHR | Pension (ER 2.0%): ${data.nssfPensionEmployerKhr} KHR | FBT (ER 20%): ${data.fbtEmployerKhr} KHR`,
+    `NET PAY: $${data.netPayUsd.toFixed(2)} | ${data.netPayKhr} KHR`,
   ];
 
   const textOps = lines
     .map((line, idx) => {
-      const y = 780 - idx * 18;
-      return `BT /F1 10 Tf 40 ${y} Td (${escapePdfText(line)}) Tj ET`;
+      const y = 790 - idx * 16;
+      return `BT /F1 9 Tf 36 ${y} Td (${escapePdfText(line)}) Tj ET`;
     })
     .join('\n');
 
@@ -173,6 +424,7 @@ export class TypstPayslipService implements OnModuleInit {
   }
 
   async renderPayslip(input: PayslipRenderInput): Promise<PayslipRenderResult> {
+    const normalized = normalizePayslipRenderInput(input);
     const hasTypst = await this.isTypstAvailable();
     if (!hasTypst) {
       if (process.env.NODE_ENV === 'production') {
@@ -180,7 +432,7 @@ export class TypstPayslipService implements OnModuleInit {
           `FATAL TYPST ERROR: Typst binary "${this.typstBin}" is unavailable in production; refusing to emit fallback-dev-pdf.`,
         );
       }
-      const buffer = buildMinimalFallbackPdf(input);
+      const buffer = buildMinimalFallbackPdf(normalized);
       return {
         buffer,
         renderer: 'fallback-dev-pdf',
@@ -197,7 +449,7 @@ export class TypstPayslipService implements OnModuleInit {
 
       const templateContent = await fs.readFile(this.templatePath, 'utf8');
       await fs.writeFile(localTemplate, templateContent, 'utf8');
-      await fs.writeFile(dataFile, JSON.stringify(input), 'utf8');
+      await fs.writeFile(dataFile, JSON.stringify(normalized), 'utf8');
 
       await execFileAsync(
         this.typstBin,

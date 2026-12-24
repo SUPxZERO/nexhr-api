@@ -1,11 +1,45 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsBoolean,
+  IsIn,
+  IsInt,
+  IsISO8601,
+  IsNotEmpty,
+  IsNumber,
+  IsObject,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Matches,
+  Max,
+  MaxLength,
+  Min,
+  Validate,
+  ValidateNested,
+  type ValidationArguments,
+  ValidatorConstraint,
+  type ValidatorConstraintInterface,
+} from 'class-validator';
+import { z } from 'zod';
+import {
+  ProblemDetailsDto,
+  ProblemDetailsErrorDto,
+} from '../../../../common/dto/problem-details.dto';
 import type {
+  ExceptionResolutionAction,
   FsmStateKey,
   LeaveStatusKey,
+  PunchDirectionKey,
   PunchSourceKey,
 } from '../../data-access/interfaces/attendance.repository.interface';
 import type { AttendanceModeKey } from '../../services/constants/statutory-attendance.constants';
+import { MAX_SPLIT_OT_SHIFT_MINUTES } from '../../services/sub-modules/cross-midnight-split-ot.service';
 import type { HolidayClashCase } from '../../services/sub-modules/holiday-calendar-clash.service';
+
+export { ProblemDetailsDto, ProblemDetailsErrorDto };
 
 /**
  * Legacy push-polling protocol is intentionally excluded from REST DTOs (L1).
@@ -21,6 +55,10 @@ export const PUNCH_SOURCES = [
 ] as const;
 
 export type RestPunchSourceKey = (typeof PUNCH_SOURCES)[number];
+
+export const PUNCH_DIRECTIONS = ['IN', 'OUT', 'AUTO'] as const;
+
+export const EXCEPTION_RESOLUTION_ACTIONS = ['APPROVE', 'REJECT'] as const;
 
 const ATTENDANCE_MODE_LIST = [
   'FIXED_SHIFT',
@@ -49,6 +87,8 @@ const LEAVE_STATUSES = [
   'CANCELLED',
 ] as const;
 
+const HOLIDAY_CALENDAR_MODES = ['FOLLOW', 'MIX', 'OWN'] as const;
+
 const HOLIDAY_CLASH_CASES = [
   'WEEKDAY_NORMAL',
   'SATURDAY_HALF_REST',
@@ -67,199 +107,611 @@ const HOLIDAY_COMPENSATION_ACTIONS = [
   'MANUAL_REVIEW',
 ] as const;
 
-/**
- * RFC 9457 Problem Details error DTOs for Swagger/OpenAPI.
- */
-export class ProblemDetailsErrorDto {
-  @ApiPropertyOptional({ nullable: true })
-  field?: string;
+const POSITIVE_LEAVE_DAYS_REGEX = /^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/;
 
-  @ApiPropertyOptional({ nullable: true })
-  code?: string;
+// ---------------------------------------------------------------------------
+// Custom class-validator constraints (S5-03 DoS & Leave Invariants)
+// ---------------------------------------------------------------------------
 
-  @ApiProperty()
-  message!: string;
+@ValidatorConstraint({ name: 'MaxShiftDurationConstraint', async: false })
+export class MaxShiftDurationConstraint implements ValidatorConstraintInterface {
+  validate(shiftEndAt: unknown, args: ValidationArguments): boolean {
+    if (typeof shiftEndAt !== 'string') return false;
+    const obj = args.object as { shiftStartAt?: unknown };
+    if (typeof obj.shiftStartAt !== 'string') return false;
+    const startMs = Date.parse(obj.shiftStartAt);
+    const endMs = Date.parse(shiftEndAt);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return false;
+    if (endMs < startMs) return false;
+    const durationMin = Math.round((endMs - startMs) / 60000);
+    return durationMin <= MAX_SPLIT_OT_SHIFT_MINUTES;
+  }
+
+  defaultMessage(): string {
+    return `shiftEndAt must be >= shiftStartAt and shift duration must not exceed ${MAX_SPLIT_OT_SHIFT_MINUTES} minutes (48h).`;
+  }
 }
 
-export class ProblemDetailsDto {
-  @ApiProperty({ example: 'https://docs.nexhr.io/problems/http-403' })
-  type!: string;
+@ValidatorConstraint({ name: 'EndDateAfterStartDateConstraint', async: false })
+export class EndDateAfterStartDateConstraint
+  implements ValidatorConstraintInterface
+{
+  validate(endDate: unknown, args: ValidationArguments): boolean {
+    if (typeof endDate !== 'string') return false;
+    const obj = args.object as { startDate?: unknown };
+    if (typeof obj.startDate !== 'string') return false;
+    const startMs = Date.parse(obj.startDate);
+    const endMs = Date.parse(endDate);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return false;
+    return endMs >= startMs;
+  }
 
-  @ApiProperty({ example: 'FORBIDDEN' })
-  title!: string;
-
-  @ApiProperty({ example: 403 })
-  status!: number;
-
-  @ApiProperty({ example: 'Access denied.' })
-  detail!: string;
-
-  @ApiProperty({ example: '/api/v1/attendance/punches' })
-  instance!: string;
-
-  @ApiPropertyOptional({ type: [ProblemDetailsErrorDto], nullable: true })
-  errors?: ProblemDetailsErrorDto[];
+  defaultMessage(): string {
+    return 'endDate must be on or after startDate.';
+  }
 }
 
-/**
- * Request DTOs strictly omit caller-supplied tenantId / actorUserId.
- * Always bound server-side via @CurrentTenant() / @CurrentUser().
- */
+@ValidatorConstraint({ name: 'PositiveLeaveDaysConstraint', async: false })
+export class PositiveLeaveDaysConstraint
+  implements ValidatorConstraintInterface
+{
+  validate(totalDays: unknown): boolean {
+    if (typeof totalDays !== 'string') return false;
+    const trimmed = totalDays.trim();
+    if (!POSITIVE_LEAVE_DAYS_REGEX.test(trimmed)) return false;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 && parsed <= 366;
+  }
+
+  defaultMessage(): string {
+    return 'totalDays must be a positive decimal string > 0 and <= 366.';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Strict Zod Schemas (Defense-in-Depth Runtime Bounds)
+// ---------------------------------------------------------------------------
+
+const isoTimestampSchema = z
+  .string()
+  .min(1)
+  .refine((val) => Number.isFinite(Date.parse(val)), {
+    message: 'Invalid ISO-8601 date/time string.',
+  });
+
+export const ingestPunchSchema = z
+  .object({
+    employeeId: z.string().uuid(),
+    branchId: z.string().uuid(),
+    punchedAt: isoTimestampSchema,
+    source: z.enum(PUNCH_SOURCES),
+    idempotencyKey: z.string().trim().min(1).max(128),
+    direction: z.enum(PUNCH_DIRECTIONS).optional(),
+    shiftId: z.string().uuid().optional(),
+    dailySchedId: z.string().uuid().optional(),
+    deviceId: z.string().uuid().optional(),
+    clientRequestId: z.string().trim().min(1).max(128).optional(),
+    qrToken: z.string().trim().max(64).optional(),
+    latitude: z.number().min(-90).max(90).optional(),
+    longitude: z.number().min(-180).max(180).optional(),
+    accuracyMeters: z.number().min(0).max(100_000).optional(),
+    clockSkewSeconds: z.number().min(-604_800).max(604_800).optional(),
+    mockLocationDetected: z.boolean().optional(),
+    hasSelfie: z.boolean().optional(),
+  })
+  .strict();
+
+export const offlinePunchSyncItemSchema = z
+  .object({
+    employeeId: z.string().uuid(),
+    branchId: z.string().uuid(),
+    punchedAt: isoTimestampSchema,
+    source: z.enum(PUNCH_SOURCES),
+    clientRequestId: z.string().trim().min(1).max(128),
+    direction: z.enum(PUNCH_DIRECTIONS).optional(),
+    shiftId: z.string().uuid().optional(),
+    dailySchedId: z.string().uuid().optional(),
+    deviceId: z.string().uuid().optional(),
+    qrToken: z.string().trim().max(64).optional(),
+    latitude: z.number().min(-90).max(90).optional(),
+    longitude: z.number().min(-180).max(180).optional(),
+    accuracyMeters: z.number().min(0).max(100_000).optional(),
+    clockSkewSeconds: z.number().min(-604_800).max(604_800).optional(),
+  })
+  .strict();
+
+export const offlinePunchSyncBatchSchema = z
+  .object({
+    punches: z.array(offlinePunchSyncItemSchema).max(200),
+  })
+  .strict();
+
+export const splitOtPreviewSchema = z
+  .object({
+    shiftStartAt: isoTimestampSchema,
+    shiftEndAt: isoTimestampSchema,
+    scheduledMinutes: z.number().int().min(0).max(MAX_SPLIT_OT_SHIFT_MINUTES),
+    isRestDay: z.boolean().optional(),
+    isPublicHoliday: z.boolean().optional(),
+    timezoneOffsetMinutes: z.number().int().min(-720).max(840).optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    const startMs = Date.parse(data.shiftStartAt);
+    const endMs = Date.parse(data.shiftEndAt);
+    if (endMs < startMs) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['shiftEndAt'],
+        message: 'shiftEndAt must be on or after shiftStartAt.',
+      });
+      return;
+    }
+    const durationMin = Math.round((endMs - startMs) / 60000);
+    if (durationMin > MAX_SPLIT_OT_SHIFT_MINUTES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['shiftEndAt'],
+        message: `Shift duration (${durationMin}m) cannot exceed ${MAX_SPLIT_OT_SHIFT_MINUTES} minutes (48h).`,
+      });
+    }
+  });
+
+export const createShiftTemplateSchema = z
+  .object({
+    branchId: z.string().uuid().optional(),
+    shiftName: z.string().trim().min(1).max(128),
+    startTime: z
+      .string()
+      .regex(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/)
+      .optional(),
+    endTime: z
+      .string()
+      .regex(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/)
+      .optional(),
+    endDayOffset: z.number().int().min(0).max(2).optional(),
+    durationMinutes: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_SPLIT_OT_SHIFT_MINUTES)
+      .optional(),
+    crossesMidnight: z.boolean().optional(),
+    breakMinutes: z.number().int().min(0).max(480).optional(),
+    breakPaid: z.boolean().optional(),
+    graceMinutes: z.number().int().min(0).max(120).optional(),
+    roundingMinutes: z.number().int().min(1).max(60).optional(),
+    priority: z.number().int().min(0).max(10_000).optional(),
+    weeklyPatternJson: z.record(z.unknown()),
+  })
+  .strict();
+
+export const upsertDailyScheduleSchema = z
+  .object({
+    employeeId: z.string().uuid(),
+    workDate: isoTimestampSchema,
+    shiftId: z.string().uuid().optional(),
+    holidayId: z.string().uuid().optional(),
+    dutyInstanceId: z.string().uuid().optional(),
+    attendanceMode: z.enum(ATTENDANCE_MODE_LIST),
+    resolvedShiftSnap: z.record(z.unknown()),
+    isNight2205: z.boolean(),
+  })
+  .strict();
+
+export const createHolidaySchema = z
+  .object({
+    officialKhDate: isoTimestampSchema,
+    holidayNameKh: z.string().trim().min(1).max(200),
+    holidayNameEn: z.string().trim().min(1).max(200),
+    calendarMode: z.enum(HOLIDAY_CALENDAR_MODES).optional(),
+    year: z.number().int().min(1970).max(2100).optional(),
+    isAnnualLeaveOverlap: z.boolean().optional(),
+    isConsecutiveHoliday: z.boolean().optional(),
+    hasRestDaySwap: z.boolean().optional(),
+    isCustomTenantOverride: z.boolean().optional(),
+    weekendRestDayIndexes: z
+      .array(z.number().int().min(0).max(6))
+      .max(7)
+      .optional(),
+  })
+  .strict();
+
+export const createLeaveRequestSchema = z
+  .object({
+    employeeId: z.string().uuid(),
+    leaveTypeId: z.string().uuid().optional(),
+    leaveType: z.string().trim().min(1).max(64),
+    startDate: isoTimestampSchema,
+    endDate: isoTimestampSchema,
+    totalDays: z
+      .string()
+      .trim()
+      .regex(POSITIVE_LEAVE_DAYS_REGEX, 'totalDays must be a valid decimal.')
+      .refine((v) => {
+        const n = Number(v);
+        return Number.isFinite(n) && n > 0 && n <= 366;
+      }, 'totalDays must be > 0 and <= 366.'),
+    sickMonthTier: z.number().int().min(1).max(3).optional(),
+    reason: z.string().max(2000).optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (Date.parse(data.endDate) < Date.parse(data.startDate)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['endDate'],
+        message: 'endDate must be on or after startDate.',
+      });
+    }
+  });
+
+export const leaveDecisionSchema = z
+  .object({
+    comment: z.string().max(1000).optional(),
+  })
+  .strict();
+
+export const cancelLeaveRequestSchema = z
+  .object({
+    reason: z.string().max(1000).optional(),
+    comment: z.string().max(1000).optional(),
+  })
+  .strict();
+
+export const leaveOverlapCheckSchema = z
+  .object({
+    employeeId: z.string().uuid(),
+    startDate: isoTimestampSchema,
+    endDate: isoTimestampSchema,
+    excludeLeaveId: z.string().uuid().optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (Date.parse(data.endDate) < Date.parse(data.startDate)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['endDate'],
+        message: 'endDate must be on or after startDate.',
+      });
+    }
+  });
+
+export const resolveAttendanceExceptionSchema = z
+  .object({
+    action: z.enum(EXCEPTION_RESOLUTION_ACTIONS),
+    resolutionNote: z.string().trim().min(1).max(1000),
+  })
+  .strict();
+
+// ---------------------------------------------------------------------------
+// Request DTOs (Strictly omit caller-supplied tenantId / actorUserId)
+// ---------------------------------------------------------------------------
 
 export class IngestPunchDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID()
   employeeId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID()
   branchId!: string;
 
-  @ApiProperty({ example: '2026-12-24T01:00:00.000Z' })
+  @ApiProperty({ type: String, example: '2026-12-24T01:00:00.000Z' })
+  @IsISO8601()
   punchedAt!: string;
 
-  @ApiProperty({ enum: PUNCH_SOURCES })
+  @ApiProperty({ type: String, enum: PUNCH_SOURCES })
+  @IsIn(PUNCH_SOURCES)
   source!: RestPunchSourceKey;
 
-  @ApiProperty({ example: '01941234-abcd-7000-8000-000000000001' })
+  @ApiProperty({
+    type: String,
+    example: '01941234-abcd-7000-8000-000000000001',
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
   idempotencyKey!: string;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ type: String, enum: PUNCH_DIRECTIONS })
+  @IsOptional()
+  @IsIn(PUNCH_DIRECTIONS)
+  direction?: PunchDirectionKey;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
   shiftId?: string;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
   dailySchedId?: string;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
   deviceId?: string;
 
-  @ApiPropertyOptional({ example: 'cli-req-001' })
+  @ApiPropertyOptional({ type: String, example: 'cli-req-001' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
   clientRequestId?: string;
 
-  @ApiPropertyOptional({ example: '482913', description: 'Required when source is QR (±1 step 15s TOTP)' })
+  @ApiPropertyOptional({
+    type: String,
+    example: '482913',
+    description: 'Required when source is QR (±1 step 15s TOTP)',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
   qrToken?: string;
 
-  @ApiPropertyOptional({ example: 11.5564 })
+  @ApiPropertyOptional({ type: Number, example: 11.5564 })
+  @IsOptional()
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
   latitude?: number;
 
-  @ApiPropertyOptional({ example: 104.9282 })
+  @ApiPropertyOptional({ type: Number, example: 104.9282 })
+  @IsOptional()
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
   longitude?: number;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: Number })
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(100_000)
   accuracyMeters?: number;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: Number })
+  @IsOptional()
+  @IsNumber()
+  @Min(-604_800)
+  @Max(604_800)
   clockSkewSeconds?: number;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: Boolean })
+  @IsOptional()
+  @IsBoolean()
   mockLocationDetected?: boolean;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: Boolean })
+  @IsOptional()
+  @IsBoolean()
   hasSelfie?: boolean;
 }
 
 export class OfflinePunchSyncItemDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID()
   employeeId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID()
   branchId!: string;
 
-  @ApiProperty({ example: '2026-12-24T01:00:00.000Z' })
+  @ApiProperty({ type: String, example: '2026-12-24T01:00:00.000Z' })
+  @IsISO8601()
   punchedAt!: string;
 
-  @ApiProperty({ enum: PUNCH_SOURCES })
+  @ApiProperty({ type: String, enum: PUNCH_SOURCES })
+  @IsIn(PUNCH_SOURCES)
   source!: RestPunchSourceKey;
 
-  @ApiProperty({ example: 'dexie-01941234-abcd-7000-8000-000000000001' })
+  @ApiProperty({
+    type: String,
+    example: 'dexie-01941234-abcd-7000-8000-000000000001',
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
   clientRequestId!: string;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ type: String, enum: PUNCH_DIRECTIONS })
+  @IsOptional()
+  @IsIn(PUNCH_DIRECTIONS)
+  direction?: PunchDirectionKey;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
   shiftId?: string;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
   dailySchedId?: string;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
   deviceId?: string;
 
-  @ApiPropertyOptional({ example: '482913' })
+  @ApiPropertyOptional({ type: String, example: '482913' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
   qrToken?: string;
 
-  @ApiPropertyOptional({ example: 11.5564 })
+  @ApiPropertyOptional({ type: Number, example: 11.5564 })
+  @IsOptional()
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
   latitude?: number;
 
-  @ApiPropertyOptional({ example: 104.9282 })
+  @ApiPropertyOptional({ type: Number, example: 104.9282 })
+  @IsOptional()
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
   longitude?: number;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: Number })
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(100_000)
   accuracyMeters?: number;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: Number })
+  @IsOptional()
+  @IsNumber()
+  @Min(-604_800)
+  @Max(604_800)
   clockSkewSeconds?: number;
 }
 
 export class OfflinePunchSyncBatchDto {
-  @ApiProperty({ type: [OfflinePunchSyncItemDto] })
+  @ApiProperty({ type: [OfflinePunchSyncItemDto], maxItems: 200 })
+  @IsArray()
+  @ArrayMaxSize(200)
+  @ValidateNested({ each: true })
+  @Type(() => OfflinePunchSyncItemDto)
   punches!: OfflinePunchSyncItemDto[];
 }
 
 export class SplitOtPreviewDto {
-  @ApiProperty({ example: '2026-12-23T15:00:00.000Z' })
+  @ApiProperty({ type: String, example: '2026-12-23T15:00:00.000Z' })
+  @IsISO8601()
   shiftStartAt!: string;
 
-  @ApiProperty({ example: '2026-12-23T23:00:00.000Z' })
+  @ApiProperty({
+    type: String,
+    example: '2026-12-23T23:00:00.000Z',
+    description:
+      'Must be >= shiftStartAt and within 2,880 minutes (48h) of shiftStartAt.',
+  })
+  @IsISO8601()
+  @Validate(MaxShiftDurationConstraint)
   shiftEndAt!: string;
 
-  @ApiProperty({ example: 480 })
+  @ApiProperty({ type: Number, example: 480, minimum: 0, maximum: 2880 })
+  @IsInt()
+  @Min(0)
+  @Max(MAX_SPLIT_OT_SHIFT_MINUTES)
   scheduledMinutes!: number;
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
   isRestDay?: boolean;
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
   isPublicHoliday?: boolean;
 
-  @ApiPropertyOptional({ example: 420 })
+  @ApiPropertyOptional({
+    type: Number,
+    example: 420,
+    minimum: -720,
+    maximum: 840,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(-720)
+  @Max(840)
   timezoneOffsetMinutes?: number;
 }
 
 export class CreateShiftTemplateDto {
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
   branchId?: string;
 
-  @ApiProperty({ example: 'Morning Shift' })
+  @ApiProperty({ type: String, example: 'Morning Shift' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
   shiftName!: string;
 
-  @ApiPropertyOptional({ example: '08:00' })
+  @ApiPropertyOptional({ type: String, example: '08:00' })
+  @IsOptional()
+  @IsString()
+  @Matches(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/)
   startTime?: string;
 
-  @ApiPropertyOptional({ example: '17:00' })
+  @ApiPropertyOptional({ type: String, example: '17:00' })
+  @IsOptional()
+  @IsString()
+  @Matches(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/)
   endTime?: string;
 
-  @ApiPropertyOptional({ default: 0 })
+  @ApiPropertyOptional({ type: Number, default: 0, minimum: 0, maximum: 2 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(2)
   endDayOffset?: number;
 
-  @ApiPropertyOptional({ example: 480 })
+  @ApiPropertyOptional({
+    type: Number,
+    example: 480,
+    minimum: 1,
+    maximum: 2880,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(MAX_SPLIT_OT_SHIFT_MINUTES)
   durationMinutes?: number;
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
   crossesMidnight?: boolean;
 
-  @ApiPropertyOptional({ default: 60 })
+  @ApiPropertyOptional({ type: Number, default: 60, minimum: 0, maximum: 480 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(480)
   breakMinutes?: number;
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
   breakPaid?: boolean;
 
-  @ApiPropertyOptional({ default: 15 })
+  @ApiPropertyOptional({ type: Number, default: 15, minimum: 0, maximum: 120 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(120)
   graceMinutes?: number;
 
-  @ApiPropertyOptional({ default: 5 })
+  @ApiPropertyOptional({ type: Number, default: 5, minimum: 1, maximum: 60 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(60)
   roundingMinutes?: number;
 
-  @ApiPropertyOptional({ default: 100 })
+  @ApiPropertyOptional({
+    type: Number,
+    default: 100,
+    minimum: 0,
+    maximum: 10000,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(10_000)
   priority?: number;
 
   @ApiProperty({
+    type: 'object',
+    additionalProperties: true,
     example: {
       mon: true,
       tue: true,
@@ -270,172 +722,295 @@ export class CreateShiftTemplateDto {
       sun: false,
     },
   })
+  @IsObject()
   weeklyPatternJson!: Record<string, unknown>;
 }
 
 export class UpsertDailyScheduleDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID()
   employeeId!: string;
 
-  @ApiProperty({ example: '2026-12-24' })
+  @ApiProperty({ type: String, example: '2026-12-24' })
+  @IsISO8601()
   workDate!: string;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
   shiftId?: string;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
   holidayId?: string;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
   dutyInstanceId?: string;
 
-  @ApiProperty({ enum: ATTENDANCE_MODE_LIST })
+  @ApiProperty({ type: String, enum: ATTENDANCE_MODE_LIST })
+  @IsIn(ATTENDANCE_MODE_LIST)
   attendanceMode!: AttendanceModeKey;
 
-  @ApiProperty({ example: { startTime: '08:00', endTime: '17:00' } })
+  @ApiProperty({
+    type: 'object',
+    additionalProperties: true,
+    example: { startTime: '08:00', endTime: '17:00' },
+  })
+  @IsObject()
   resolvedShiftSnap!: Record<string, unknown>;
 
-  @ApiProperty({ default: false })
+  @ApiProperty({ type: Boolean, default: false })
+  @IsBoolean()
   isNight2205!: boolean;
 }
 
 export class CreateHolidayDto {
-  @ApiProperty({ example: '2026-04-14' })
+  @ApiProperty({ type: String, example: '2026-04-14' })
+  @IsISO8601()
   officialKhDate!: string;
 
-  @ApiProperty({ example: 'ពិធីបុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ' })
+  @ApiProperty({
+    type: String,
+    example: 'ពិធីបុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ',
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
   holidayNameKh!: string;
 
-  @ApiProperty({ example: 'Khmer New Year' })
+  @ApiProperty({ type: String, example: 'Khmer New Year' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
   holidayNameEn!: string;
 
-  @ApiPropertyOptional({ example: 'FOLLOW', default: 'FOLLOW' })
+  @ApiPropertyOptional({
+    type: String,
+    enum: HOLIDAY_CALENDAR_MODES,
+    example: 'FOLLOW',
+    default: 'FOLLOW',
+  })
+  @IsOptional()
+  @IsIn(HOLIDAY_CALENDAR_MODES)
   calendarMode?: string;
 
-  @ApiPropertyOptional({ example: 2026 })
+  @ApiPropertyOptional({ type: Number, example: 2026 })
+  @IsOptional()
+  @IsInt()
+  @Min(1970)
+  @Max(2100)
   year?: number;
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
   isAnnualLeaveOverlap?: boolean;
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
   isConsecutiveHoliday?: boolean;
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
   hasRestDaySwap?: boolean;
 
-  @ApiPropertyOptional({ default: false })
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
   isCustomTenantOverride?: boolean;
 
   @ApiPropertyOptional({ type: [Number], example: [0] })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(7)
+  @IsInt({ each: true })
+  @Min(0, { each: true })
+  @Max(6, { each: true })
   weekendRestDayIndexes?: number[];
 }
 
 export class CreateLeaveRequestDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID()
   employeeId!: string;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
   leaveTypeId?: string;
 
-  @ApiProperty({ example: 'AL' })
+  @ApiProperty({ type: String, example: 'AL' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
   leaveType!: string;
 
-  @ApiProperty({ example: '2026-12-25T00:00:00.000Z' })
+  @ApiProperty({ type: String, example: '2026-12-25T00:00:00.000Z' })
+  @IsISO8601()
   startDate!: string;
 
-  @ApiProperty({ example: '2026-12-26T23:59:59.000Z' })
+  @ApiProperty({ type: String, example: '2026-12-26T23:59:59.000Z' })
+  @IsISO8601()
+  @Validate(EndDateAfterStartDateConstraint)
   endDate!: string;
 
-  @ApiProperty({ example: '2.00' })
+  @ApiProperty({ type: String, example: '2.00' })
+  @IsString()
+  @Validate(PositiveLeaveDaysConstraint)
   totalDays!: string;
 
   @ApiPropertyOptional({
+    type: Number,
     example: 1,
+    minimum: 1,
+    maximum: 3,
     description:
       '3-tier sick leave month tier (1=100%, 2-3=60%, 4+=0%); auto-computed server-side for sick leave.',
   })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(3)
   sickMonthTier?: number;
 
-  @ApiPropertyOptional({ example: 'Family visit' })
+  @ApiPropertyOptional({ type: String, example: 'Family visit' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
   reason?: string;
 }
 
 export class LeaveDecisionDto {
-  @ApiPropertyOptional({ example: 'Approved per team coverage plan' })
+  @ApiPropertyOptional({
+    type: String,
+    example: 'Approved per team coverage plan',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  comment?: string;
+}
+
+export class CancelLeaveRequestDto {
+  @ApiPropertyOptional({
+    type: String,
+    example: 'Trip postponed',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  reason?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    example: 'Cancelled by HR per employee request',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
   comment?: string;
 }
 
 export class LeaveOverlapCheckDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID()
   employeeId!: string;
 
-  @ApiProperty({ example: '2026-12-25T00:00:00.000Z' })
+  @ApiProperty({ type: String, example: '2026-12-25T00:00:00.000Z' })
+  @IsISO8601()
   startDate!: string;
 
-  @ApiProperty({ example: '2026-12-27T00:00:00.000Z' })
+  @ApiProperty({ type: String, example: '2026-12-27T00:00:00.000Z' })
+  @IsISO8601()
+  @Validate(EndDateAfterStartDateConstraint)
   endDate!: string;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ type: String, format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
   excludeLeaveId?: string;
 }
 
+export class ResolveAttendanceExceptionDto {
+  @ApiProperty({
+    type: String,
+    enum: EXCEPTION_RESOLUTION_ACTIONS,
+    example: 'APPROVE',
+  })
+  @IsIn(EXCEPTION_RESOLUTION_ACTIONS)
+  action!: ExceptionResolutionAction;
+
+  @ApiProperty({
+    type: String,
+    example: 'Verified on-site presence with branch supervisor.',
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(1000)
+  resolutionNote!: string;
+}
+
 // ---------------------------------------------------------------------------
-// Typed Response DTOs (Zero untyped 2xx, explicit nullable @ApiProperty)
+// Typed Response DTOs (Zero untyped 2xx, zero bare `type: object` properties)
 // ---------------------------------------------------------------------------
 
 export class AttendanceModeResponseDto {
-  @ApiProperty({ enum: ATTENDANCE_MODE_LIST })
+  @ApiProperty({ type: String, enum: ATTENDANCE_MODE_LIST })
   mode!: AttendanceModeKey;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   enabledInR1!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   description!: string;
 }
 
 export class AttendancePunchResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   punchId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   employeeId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   branchId!: string;
 
   @ApiProperty({ type: String, format: 'date-time' })
   punchedAt!: Date;
 
-  @ApiProperty({ enum: PUNCH_SOURCES })
+  @ApiProperty({ type: String, enum: PUNCH_SOURCES })
   source!: PunchSourceKey;
 
-  @ApiProperty({ enum: FSM_STATES, nullable: true })
+  @ApiProperty({ type: String, enum: FSM_STATES, nullable: true })
   fsmState!: FsmStateKey | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   geofenceValid!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   debounced!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   overtimeMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   nightMinutes2205!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   riskScore!: number;
 
   @ApiProperty({ type: String, nullable: true })
   clientRequestId!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   idempotencyKey!: string;
 }
 
@@ -443,18 +1018,18 @@ export class IngestPunchResponseDto {
   @ApiProperty({ type: AttendancePunchResponseDto })
   punch!: AttendancePunchResponseDto;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   deduplicated!: boolean;
 }
 
 export class OfflinePunchSyncItemResultDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   clientRequestId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   accepted!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   deduplicated!: boolean;
 
   @ApiPropertyOptional({ type: AttendancePunchResponseDto, nullable: true })
@@ -465,16 +1040,16 @@ export class OfflinePunchSyncItemResultDto {
 }
 
 export class OfflinePunchSyncBatchResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   total!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   acceptedCount!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   deduplicatedCount!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   rejectedCount!: number;
 
   @ApiProperty({ type: [OfflinePunchSyncItemResultDto] })
@@ -482,128 +1057,149 @@ export class OfflinePunchSyncBatchResponseDto {
 }
 
 export class QrTokenResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   branchId!: string;
 
-  @ApiProperty({ example: '482913' })
+  @ApiProperty({ type: String, example: '482913' })
   token!: string;
 
-  @ApiProperty({ example: 15 })
+  @ApiProperty({ type: Number, example: 15 })
   rotationSeconds!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   periodStart!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   expiresAt!: string;
 
-  @ApiProperty({ example: 11 })
+  @ApiProperty({ type: Number, example: 11 })
   remainingSeconds!: number;
 }
 
 export class SplitOtPreviewResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   totalMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   preMidnightMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   postMidnightMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   nightMinutes2205!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   daytimeMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   overtimeMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   nightOvertimeMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   dayOvertimeMinutes!: number;
 
-  @ApiProperty({ example: 1.3 })
+  @ApiProperty({ type: Number, example: 1.3 })
   applicableNormalNightMultiplier!: number;
 
-  @ApiProperty({ example: 1.5 })
+  @ApiProperty({ type: Number, example: 1.5 })
   applicableOtMultiplier!: number;
 
-  @ApiProperty({ example: 'Cambodia Labor Law Art. 144 (22:00-05:00)' })
+  @ApiProperty({
+    type: String,
+    example: 'Cambodia Labor Law Art. 144 (22:00-05:00)',
+  })
   legalWindowRef!: string;
 }
 
 export class DailyAttendanceSummaryResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   summaryId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   employeeId!: string;
+
+  @ApiProperty({ type: String, nullable: true, example: 'JL-001' })
+  employeeCode!: string | null;
+
+  @ApiProperty({ type: String, nullable: true, example: 'Sokha Chan' })
+  fullNameEn!: string | null;
+
+  @ApiProperty({ type: String, nullable: true, example: 'ចាន់ សុខា' })
+  fullNameKh!: string | null;
 
   @ApiProperty({ type: String, format: 'date-time' })
   workDate!: Date;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   version!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   status!: string;
 
-  @ApiProperty({ enum: ATTENDANCE_MODE_LIST })
+  @ApiProperty({ type: String, enum: ATTENDANCE_MODE_LIST })
   attendanceMode!: AttendanceModeKey;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   scanCount!: number;
 
-  @ApiProperty({ example: '1.00' })
+  @ApiProperty({ type: String, example: '1.00' })
   presentDayFraction!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   halfDayFlag!: boolean;
 
-  @ApiProperty({ example: '0.00' })
+  @ApiProperty({ type: String, example: '0.00' })
   absentDayFraction!: string;
 
-  @ApiProperty({ example: '0.00' })
+  @ApiProperty({ type: String, example: '0.00' })
   leaveDayFraction!: string;
 
   @ApiProperty({ type: Number, nullable: true })
   workedMinutes!: number | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   dayNormalMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   night2205NormalMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   dayOtMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   nightOt2205Minutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   lateMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   earlyLeaveMinutes!: number;
 }
 
 export class AttendanceExceptionResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   exceptionId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
   @ApiProperty({ type: String, format: 'uuid', nullable: true })
   employeeId!: string | null;
+
+  @ApiProperty({ type: String, nullable: true, example: 'JL-001' })
+  employeeCode!: string | null;
+
+  @ApiProperty({ type: String, nullable: true, example: 'Sokha Chan' })
+  fullNameEn!: string | null;
+
+  @ApiProperty({ type: String, nullable: true, example: 'ចាន់ សុខា' })
+  fullNameKh!: string | null;
 
   @ApiProperty({ type: String, format: 'uuid', nullable: true })
   rawLogId!: string | null;
@@ -611,30 +1207,44 @@ export class AttendanceExceptionResponseDto {
   @ApiProperty({ type: String, format: 'date-time' })
   workDate!: Date;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   exceptionType!: string;
 
-  @ApiProperty({ type: Object })
+  @ApiProperty({ type: 'object', additionalProperties: true })
   detailsJson!: Record<string, unknown>;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   status!: string;
 
   @ApiProperty({ type: String, format: 'date-time' })
   createdAt!: Date;
 }
 
+export class ResolveAttendanceExceptionResponseDto {
+  @ApiProperty({ type: AttendanceExceptionResponseDto })
+  exception!: AttendanceExceptionResponseDto;
+
+  @ApiProperty({
+    type: DailyAttendanceSummaryResponseDto,
+    nullable: true,
+  })
+  summary!: DailyAttendanceSummaryResponseDto | null;
+
+  @ApiProperty({ type: String, example: 'ATTENDANCE_EXCEPTION_APPROVED' })
+  auditAction!: string;
+}
+
 export class ShiftScheduleTemplateResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   shiftId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
   @ApiProperty({ type: String, format: 'uuid', nullable: true })
   branchId!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   shiftName!: string;
 
   @ApiProperty({ type: String, nullable: true })
@@ -643,42 +1253,42 @@ export class ShiftScheduleTemplateResponseDto {
   @ApiProperty({ type: String, nullable: true })
   endTime!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   endDayOffset!: number;
 
   @ApiProperty({ type: Number, nullable: true })
   durationMinutes!: number | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   crossesMidnight!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   breakMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   breakPaid!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   graceMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   roundingMinutes!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   priority!: number;
 
-  @ApiProperty({ type: Object })
+  @ApiProperty({ type: 'object', additionalProperties: true })
   weeklyPatternJson!: Record<string, unknown>;
 }
 
 export class SavedDailyScheduleResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   dailySchedId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   employeeId!: string;
 
   @ApiProperty({ type: String, format: 'uuid', nullable: true })
@@ -687,21 +1297,21 @@ export class SavedDailyScheduleResponseDto {
   @ApiProperty({ type: String, format: 'date-time' })
   workDate!: Date;
 
-  @ApiProperty({ enum: ATTENDANCE_MODE_LIST })
+  @ApiProperty({ type: String, enum: ATTENDANCE_MODE_LIST })
   attendanceMode!: AttendanceModeKey;
 
-  @ApiProperty({ type: Object })
+  @ApiProperty({ type: 'object', additionalProperties: true })
   resolvedShiftSnap!: Record<string, unknown>;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   isNight2205!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   isLocked!: boolean;
 }
 
 export class HolidayClashResolutionDto {
-  @ApiProperty({ enum: HOLIDAY_CLASH_CASES })
+  @ApiProperty({ type: String, enum: HOLIDAY_CLASH_CASES })
   clashCase!: HolidayClashCase;
 
   @ApiProperty({ type: String, format: 'date-time' })
@@ -710,15 +1320,15 @@ export class HolidayClashResolutionDto {
   @ApiProperty({ type: String, format: 'date-time' })
   observedDate!: Date;
 
-  @ApiProperty({ enum: HOLIDAY_COMPENSATION_ACTIONS })
+  @ApiProperty({ type: String, enum: HOLIDAY_COMPENSATION_ACTIONS })
   compensationAction!: string;
 }
 
 export class HolidayCalendarResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   holidayId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
   @ApiProperty({ type: String, format: 'date-time' })
@@ -727,19 +1337,19 @@ export class HolidayCalendarResponseDto {
   @ApiProperty({ type: String, format: 'date-time' })
   observedDate!: Date;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   holidayNameKh!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   holidayNameEn!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   calendarMode!: string;
 
-  @ApiProperty({ type: Object })
+  @ApiProperty({ type: 'object', additionalProperties: true })
   clashRules!: Record<string, unknown>;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   year!: number;
 }
 
@@ -749,42 +1359,42 @@ export class CreateHolidayResponseDto extends HolidayCalendarResponseDto {
 }
 
 export class LeaveTypeResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   leaveTypeId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   code!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   nameEn!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   nameKh!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   isPaid!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   annualQuotaDays!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   requiresDoc!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   isStatutory!: boolean;
 }
 
 export class LeaveBalanceResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   balanceId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   employeeId!: string;
 
   @ApiProperty({ type: String, nullable: true })
@@ -796,7 +1406,7 @@ export class LeaveBalanceResponseDto {
   @ApiProperty({ type: String, nullable: true })
   employeeNameKh!: string | null;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   leaveTypeId!: string;
 
   @ApiProperty({ type: String, nullable: true })
@@ -808,39 +1418,39 @@ export class LeaveBalanceResponseDto {
   @ApiProperty({ type: String, nullable: true })
   leaveTypeNameKh!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   year!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   openingDays!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   accruedDays!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   usedDays!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   carriedDays!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   remainingDays!: string;
 }
 
 export class LeaveRequestResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   leaveId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   employeeId!: string;
 
   @ApiProperty({ type: String, format: 'uuid', nullable: true })
   leaveTypeId!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   leaveType!: string;
 
   @ApiProperty({ type: String, format: 'date-time' })
@@ -849,13 +1459,13 @@ export class LeaveRequestResponseDto {
   @ApiProperty({ type: String, format: 'date-time' })
   endDate!: Date;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   totalDays!: string;
 
   @ApiProperty({ type: Number, nullable: true })
   sickMonthTier!: number | null;
 
-  @ApiProperty({ enum: LEAVE_STATUSES })
+  @ApiProperty({ type: String, enum: LEAVE_STATUSES })
   status!: LeaveStatusKey;
 
   @ApiProperty({ type: String, nullable: true })
@@ -872,15 +1482,26 @@ export class ApproveLeaveRequestResponseDto {
   @ApiProperty({ type: String, nullable: true })
   deductedRemainingDays!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
+  auditAction!: string;
+}
+
+export class CancelLeaveRequestResponseDto {
+  @ApiProperty({ type: LeaveRequestResponseDto })
+  leave!: LeaveRequestResponseDto;
+
+  @ApiProperty({ type: String, nullable: true })
+  refundedRemainingDays!: string | null;
+
+  @ApiProperty({ type: String })
   auditAction!: string;
 }
 
 export class OverlappingLeaveResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   leaveId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   leaveType!: string;
 
   @ApiProperty({ type: String, format: 'date-time' })
@@ -889,23 +1510,23 @@ export class OverlappingLeaveResponseDto {
   @ApiProperty({ type: String, format: 'date-time' })
   endDate!: Date;
 
-  @ApiProperty({ enum: LEAVE_STATUSES })
+  @ApiProperty({ type: String, enum: LEAVE_STATUSES })
   status!: LeaveStatusKey;
 }
 
 export class LeaveEntitlementResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   annualEntitlementDays!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   seniorityBonusDays!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   monthlyAccrualDays!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   maternityDays!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   nursingBreakMinutesPerDay!: number;
 }

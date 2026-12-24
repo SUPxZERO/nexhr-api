@@ -1,7 +1,7 @@
 # NEXHR API — Railway Service Configuration (1 of 3)
 # 1-Image / 3-Process topology:
 #   - nexhr-api            -> railway.toml         (node dist/main.js, healthcheck /api/v1/health)
-#   - nexhr-worker         -> railway.worker.toml  (node dist/worker.main.js, no HTTP healthcheck)
+#   - nexhr-worker         -> railway.worker.toml  (node dist/worker.main.js, 768 MB heap cap, no HTTP healthcheck)
 #   - nexhr-device-gateway -> railway.gateway.toml (node dist/device-gateway.main.js, healthcheck /health)
 
 [build]
@@ -9,6 +9,7 @@ builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
 
 [deploy]
+preDeployCommand = "node node_modules/prisma/build/index.js migrate deploy"
 startCommand = "node dist/main.js"
 healthcheckPath = "/api/v1/health"
 healthcheckTimeout = 60

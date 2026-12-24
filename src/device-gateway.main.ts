@@ -1,11 +1,16 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { Queue } from 'bullmq';
-import { DeviceGatewayModule } from './device-gateway/device-gateway.module';
 import { TenantPrismaService } from './core/prisma/tenant-prisma.service';
-import { parseRedisConnectionOptions } from './worker/worker-queues';
+import {
+  CORE_QUEUE_NAMES,
+  getQueueDefaultJobOptions,
+} from './core/queues/queues.tokens';
+import { DeviceGatewayModule } from './device-gateway/device-gateway.module';
 import {
   createDeviceGatewayServer,
+  extractClientIp,
+  ipMatchesCidr,
   isAllowedClientIp,
   isPinnedDevice,
   loadGatewayConfig,
@@ -13,8 +18,11 @@ import {
 } from './device-gateway/device-gateway.server';
 import { PrismaDeviceGatewayStore } from './device-gateway/device-gateway.store';
 import type { DeviceGatewayConfig } from './device-gateway/device-gateway.types';
+import { parseRedisConnectionOptions } from './worker/worker-queues';
 
 export {
+  extractClientIp,
+  ipMatchesCidr,
   isAllowedClientIp,
   isPinnedDevice,
   loadGatewayConfig,
@@ -34,16 +42,31 @@ export async function bootstrapDeviceGateway(): Promise<DeviceGatewayHandle> {
   const connection = parseRedisConnectionOptions(
     process.env.REDIS_URL ?? 'redis://localhost:6379',
   );
-  const ingestQueue = new Queue('attendance-ingest', { connection });
+  const ingestOpts = getQueueDefaultJobOptions(
+    CORE_QUEUE_NAMES.ATTENDANCE_INGEST,
+  );
+  const ingestQueue = new Queue(CORE_QUEUE_NAMES.ATTENDANCE_INGEST, {
+    connection,
+    defaultJobOptions: { ...ingestOpts },
+  });
 
   const handle = await createDeviceGatewayServer({
     config: cfg,
     store,
+    healthChecks: {
+      checkDatabase: () => store.pingDatabase(),
+      checkRedis: async () => {
+        const client = (await ingestQueue.client) as unknown as {
+          ping(): Promise<string>;
+        };
+        const pong = await client.ping();
+        return pong === 'PONG';
+      },
+    },
     enqueueAttendanceIngest: async (payload) => {
       await ingestQueue.add('device-raw-log', payload, {
+        ...ingestOpts,
         jobId: `rawlog-${payload.rawLogId}`,
-        removeOnComplete: 500,
-        removeOnFail: 1000,
       });
     },
   });

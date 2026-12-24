@@ -1,7 +1,7 @@
 import { ForbiddenException, Injectable } from '@nestjs/common';
 import type { DeviceCommandTypeValue } from '../../data-access/interfaces/integrations.repository.interface';
 
-export type TimmyFieldMapProfileName = 'TIMMY_V1' | 'TIMMY_ALT';
+export type TimmyFieldMapProfileName = 'TIMMY_V1' | 'TIMMY_ALT' | 'TM20';
 export type SupportedBiometricModel = 'TM-AI06F' | 'TM20';
 export type BiometricTransportScheme = 'WSS_443' | 'WS_TCP_PROXY';
 
@@ -94,6 +94,21 @@ export const TIMMY_FIELD_MAP_PROFILES: Readonly<
     backupNumDeleteAll: 12,
     serialField: 'sn',
   }),
+  TM20: Object.freeze({
+    profile: 'TM20',
+    supportedModels: Object.freeze(['TM-AI06F', 'TM20'] as const),
+    transport: 'WEBSOCKET_JSON',
+    transports: RULE_8_BIOMETRIC_TRANSPORTS,
+    defaultPort: 443,
+    tcpProxyPort: 7788,
+    enrollIdField: 'enrollid',
+    recordField: 'record',
+    timestampField: 'time',
+    modeField: 'mode',
+    backupNumFace: 50,
+    backupNumDeleteAll: 12,
+    serialField: 'sn',
+  }),
 });
 
 const SAFE_COMMAND_TO_ENUM: Readonly<Record<string, DeviceCommandTypeValue>> =
@@ -134,8 +149,12 @@ export class BiometricProtocolAdapterService {
   private readonly blockedSet = new Set<string>(BLOCKED_FACTORY_WIPE_COMMANDS);
 
   getProfile(profileName: string | null | undefined): TimmyFieldMapProfile {
-    if (profileName === 'TIMMY_ALT') {
+    const normalized = (profileName ?? 'TIMMY_V1').trim().toUpperCase();
+    if (normalized === 'TIMMY_ALT') {
       return TIMMY_FIELD_MAP_PROFILES.TIMMY_ALT;
+    }
+    if (normalized === 'TM20') {
+      return TIMMY_FIELD_MAP_PROFILES.TM20;
     }
     return TIMMY_FIELD_MAP_PROFILES.TIMMY_V1;
   }

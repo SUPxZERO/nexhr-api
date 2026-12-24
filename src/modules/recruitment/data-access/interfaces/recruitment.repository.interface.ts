@@ -4,6 +4,16 @@ export type RecruitmentRankTier = 'A' | 'B' | 'C' | 'D';
 
 export type RecruitmentJobStatus = 'DRAFT' | 'OPEN' | 'CLOSED';
 
+export type RecruitmentContractType = 'UDC' | 'FDC';
+
+export type RecruitmentPayBasis =
+  | 'MONTHLY_FIXED'
+  | 'DAILY_RATE'
+  | 'HOURLY_RATE'
+  | 'PIECE_UNIT_RATE'
+  | 'COMMISSION_KPI'
+  | 'HYBRID';
+
 export interface RubricWeightsRecord {
   detWeight: number;
   bm25Weight: number;
@@ -60,6 +70,7 @@ export interface CandidateParsedCvInput {
   semanticScore: number;
   compositeScore: number;
   rankTier: RecruitmentRankTier;
+  knockoutPassed: boolean;
   stage?: string;
 }
 
@@ -74,7 +85,9 @@ export interface SavedCandidateRecord {
   semanticScore: number | null;
   compositeScore: number | null;
   rankTier: RecruitmentRankTier | null;
+  knockoutPassed: boolean;
   stage: string;
+  convertedEmployeeId: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -130,6 +143,61 @@ export interface ChannelEntryRecord {
   stage: string;
 }
 
+export interface TransitionStageAtomicInput {
+  tenantId: string;
+  applicationId: string;
+  expectedFromStage: string;
+  toStage: string;
+  actorUserId: string;
+  reason?: string | null;
+  snapshotId?: string | null;
+}
+
+export type TransitionStageAtomicOutcome =
+  | { outcome: 'UPDATED'; candidate: SavedCandidateRecord }
+  | { outcome: 'NOT_FOUND' }
+  | { outcome: 'STAGE_CONFLICT'; currentStage: string };
+
+export interface ConvertCandidateToEmployeeRepoInput {
+  tenantId: string;
+  applicationId: string;
+  actorUserId: string;
+  employeeCode: string;
+  fullNameEn: string;
+  fullNameKh: string;
+  branchId: string;
+  departmentId?: string;
+  hireDate: Date;
+  nationalIdEnc?: string | null;
+  customFields: Record<string, unknown>;
+  contractType: RecruitmentContractType;
+  payBasis: RecruitmentPayBasis;
+  baseSalaryEnc: string;
+  salaryCurrency: string;
+  validTo: Date | null;
+  cumulativeFdcMonths: number;
+  probationMonths: number;
+  handoffMetadata: Record<string, unknown>;
+}
+
+export interface ConvertCandidateToEmployeeRepoResult {
+  applicationId: string;
+  jobId: string;
+  employeeId: string;
+  employeeCode: string;
+  contractId: string;
+  contractType: RecruitmentContractType;
+  contractStatus: 'RUNNING';
+  branchId: string;
+  departmentId: string;
+  hireDate: Date;
+  validTo: Date | null;
+  hiredCount: number;
+  headcount: number;
+  jobStatus: RecruitmentJobStatus;
+  jobAutoClosed: boolean;
+}
+
 export interface IRecruitmentRepository {
   listJobs(tenantId: string, status?: RecruitmentJobStatus): Promise<JobWithRubricRecord[]>;
 
@@ -156,6 +224,14 @@ export interface IRecruitmentRepository {
     tenantId: string,
   ): Promise<SavedCandidateRecord | null>;
 
+  transitionCandidateStageAtomic(
+    input: TransitionStageAtomicInput,
+  ): Promise<TransitionStageAtomicOutcome>;
+
+  convertHiredCandidateToEmployeeAtomic(
+    input: ConvertCandidateToEmployeeRepoInput,
+  ): Promise<ConvertCandidateToEmployeeRepoResult>;
+
   saveCandidateAndParsedCv(
     input: CandidateParsedCvInput,
     tenantId?: string,
@@ -164,14 +240,14 @@ export interface IRecruitmentRepository {
   upsertCvVectorPgvector(
     applicationId: string,
     embedding: number[],
-    tenantId?: string,
+    tenantId: string,
   ): Promise<void>;
 
   querySemanticTopK(
-    jobId: string,
+    jobId: string | null | undefined,
     queryEmbedding: number[],
     topK: number,
-    tenantId?: string,
+    tenantId: string,
   ): Promise<SemanticCandidateMatch[]>;
 
   saveEvaluationTrace(

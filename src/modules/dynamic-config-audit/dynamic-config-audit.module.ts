@@ -22,6 +22,11 @@ import { WormAuditReportBuilderService } from './services/sub-modules/worm-audit
     WormAuditReportBuilderService,
     DynamicConfigAuditService,
   ],
-  exports: [DynamicConfigAuditService, DYNAMIC_CONFIG_REPOSITORY],
+  exports: [
+    DynamicConfigAuditService,
+    DYNAMIC_CONFIG_REPOSITORY,
+    JsonbZodCustomFieldsService,
+    ApprovalWorkflowDagService,
+  ],
 })
 export class DynamicConfigAuditModule {}

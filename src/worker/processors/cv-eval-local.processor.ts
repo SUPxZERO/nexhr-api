@@ -1,26 +1,62 @@
+import {
+  HybridScoringTaxonomyService,
+  normalizeRubricConfig,
+  type CandidateRankTier,
+  type EducationTier,
+} from '../../modules/recruitment/services/sub-modules/hybrid-scoring-taxonomy.service';
+
+export type CanonicalRankTier = CandidateRankTier;
+
 export interface CvEvalLocalJobData {
   tenantId: string;
   applicationId: string;
   jobId: string;
   requiredSkills: string[];
   cvText: string;
+  jobDescriptionText?: string;
+  yearsSinceRelevantExperience?: number;
+  educationTier?: EducationTier;
   rubricWeights?: {
+    detWeight?: number;
+    bm25Weight?: number;
+    semanticWeight?: number;
+    knockoutSkills?: string[];
     skills?: number;
     experience?: number;
     education?: number;
   };
 }
 
+export interface JobRubricHydration {
+  jobTitle: string;
+  requiredSkills: string[];
+  rubricWeights: unknown;
+}
+
+export interface CvEvalSaveInput {
+  tenantId: string;
+  applicationId: string;
+  jobId: string;
+  score: number;
+  detScore: number;
+  bm25Score: number;
+  semanticScore: number;
+  compositeScore: number;
+  rankTier: CanonicalRankTier;
+  knockoutPassed: boolean;
+  cvEmbedding: number[];
+  matchedSkills: string[];
+  missingSkills: string[];
+  status: 'SCORED';
+  engine: 'LOCAL_ZERO_COST';
+}
+
 export interface CvEvalPersistencePort {
-  saveScore(input: {
-    tenantId: string;
-    applicationId: string;
-    score: number;
-    matchedSkills: string[];
-    missingSkills: string[];
-    status: 'SCORED';
-    engine: 'LOCAL_ZERO_COST';
-  }): Promise<void>;
+  loadJobContext?(
+    tenantId: string,
+    jobId: string,
+  ): Promise<JobRubricHydration | null>;
+  saveScore(input: CvEvalSaveInput): Promise<void>;
 }
 
 export interface CvEvalLocalResult {
@@ -29,13 +65,38 @@ export interface CvEvalLocalResult {
   jobId: string | undefined;
   applicationId: string;
   score: number;
+  detScore: number;
+  bm25Score: number;
+  semanticScore: number;
+  compositeScore: number;
+  rankTier: CanonicalRankTier;
+  knockoutPassed: boolean;
   matchedSkills: string[];
   missingSkills: string[];
   status: 'SCORED';
 }
 
+const sharedHybridScorer = new HybridScoringTaxonomyService();
+
 /**
- * Deterministic zero-cost local CV scoring (no paid external LLM API calls).
+ * Maps a 0–100 composite score (plus knockout verdict) to canonical Prisma `RankTier` (`A | B | C | D`).
+ * NEVER emits non-schema strings like `TIER_1..3`.
+ */
+export function scoreToRankTier(
+  compositeScore: number,
+  knockoutPassed = true,
+): CanonicalRankTier {
+  if (!knockoutPassed || !Number.isFinite(compositeScore)) {
+    return 'D';
+  }
+  if (compositeScore >= 80) return 'A';
+  if (compositeScore >= 65) return 'B';
+  if (compositeScore >= 50) return 'C';
+  return 'D';
+}
+
+/**
+ * Deterministic zero-cost local CV skill coverage check (no paid external LLM API calls).
  */
 export function scoreCvLocally(
   requiredSkills: string[],
@@ -54,7 +115,11 @@ export function scoreCvLocally(
   const missingSkills: string[] = [];
 
   for (const skill of uniqueSkills) {
-    if (normalizedText.includes(skill.toLowerCase())) {
+    const trieMatch = sharedHybridScorer.matchSkillsWithTrie(cvText, [skill]);
+    if (
+      trieMatch.matchCount > 0 ||
+      normalizedText.includes(skill.toLowerCase())
+    ) {
       matchedSkills.push(skill);
     } else {
       missingSkills.push(skill);
@@ -69,16 +134,58 @@ export async function processCvEvalLocalJob(
   job: { id?: string; data: CvEvalLocalJobData },
   port: CvEvalPersistencePort,
 ): Promise<CvEvalLocalResult> {
-  const { tenantId, applicationId, requiredSkills, cvText } = job.data;
+  const { tenantId, applicationId, jobId, cvText } = job.data;
+
+  const jobContext = port.loadJobContext
+    ? await port.loadJobContext(tenantId, jobId)
+    : null;
+
+  const effectiveSkills =
+    job.data.requiredSkills && job.data.requiredSkills.length > 0
+      ? job.data.requiredSkills
+      : (jobContext?.requiredSkills ?? []);
+
+  const rawRubric = job.data.rubricWeights ?? jobContext?.rubricWeights;
+  const rubric = normalizeRubricConfig(rawRubric);
+
+  const jobDescriptionText =
+    job.data.jobDescriptionText ??
+    jobContext?.jobTitle ??
+    effectiveSkills.join(' ');
+
   const { score, matchedSkills, missingSkills } = scoreCvLocally(
-    requiredSkills,
+    effectiveSkills,
     cvText,
   );
+
+  const hybrid = sharedHybridScorer.evaluateCandidate({
+    cvText,
+    requiredSkills: effectiveSkills,
+    jobDescriptionText,
+    rubric,
+    yearsSinceRelevantExperience: job.data.yearsSinceRelevantExperience,
+    educationTier: job.data.educationTier,
+  });
+
+  const detScore = hybrid.scores.detScore;
+  const bm25Score = hybrid.scores.bm25Score;
+  const semanticScore = hybrid.scores.semanticScore;
+  const compositeScore = hybrid.scores.compositeScore;
+  const knockoutPassed = hybrid.knockoutPassed;
+  const rankTier = scoreToRankTier(compositeScore, knockoutPassed);
 
   await port.saveScore({
     tenantId,
     applicationId,
+    jobId,
     score,
+    detScore,
+    bm25Score,
+    semanticScore,
+    compositeScore,
+    rankTier,
+    knockoutPassed,
+    cvEmbedding: hybrid.cvEmbedding,
     matchedSkills,
     missingSkills,
     status: 'SCORED',
@@ -91,6 +198,12 @@ export async function processCvEvalLocalJob(
     jobId: job.id,
     applicationId,
     score,
+    detScore,
+    bm25Score,
+    semanticScore,
+    compositeScore,
+    rankTier,
+    knockoutPassed,
     matchedSkills,
     missingSkills,
     status: 'SCORED',

@@ -76,12 +76,37 @@ jobs:
           --health-retries=10
     env:
       NODE_ENV: test
-      DATABASE_URL: postgresql://postgres:ci_postgres_password@localhost:5432/nexhr_test
+      DATABASE_URL: postgresql://nexhr_app:ci_nexhr_app_password@localhost:5432/nexhr_test
       DIRECT_URL: postgresql://postgres:ci_postgres_password@localhost:5432/nexhr_test
       REDIS_URL: redis://localhost:6379
+      PII_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      TELEGRAM_BOT_SECRET_KEY: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+      APPROVAL_HMAC_SECRET: 1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff
+      QR_TOTP_SECRET: aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install PostGIS & provision least-privilege nexhr_app role
+        run: |
+          PG_CONTAINER="$(docker ps -qf 'ancestor=pgvector/pgvector:pg16' | head -n 1)"
+          if [ -z "$PG_CONTAINER" ]; then
+            echo "ERROR: pgvector/pgvector:pg16 service container not found" >&2
+            exit 1
+          fi
+          docker exec -u root "$PG_CONTAINER" sh -euxc "
+            apt-get update &&
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-16-postgis-3 &&
+            rm -rf /var/lib/apt/lists/*
+          "
+          docker cp docker/initdb/01_create_roles.sh "$PG_CONTAINER":/tmp/01_create_roles.sh
+          docker exec \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_DB=nexhr_test \
+            -e POSTGRES_APP_PASSWORD=ci_nexhr_app_password \
+            -e POSTGRES_MIGRATOR_PASSWORD=ci_nexhr_migrator_password \
+            "$PG_CONTAINER" \
+            bash /tmp/01_create_roles.sh
 
       - name: Setup pnpm (reads packageManager from package.json)
         uses: pnpm/action-setup@v4
@@ -98,7 +123,17 @@ jobs:
       - name: Generate Prisma Client
         run: pnpm prisma generate
 
-      - name: Run integration tests
+      - name: Deploy Prisma migrations (via DIRECT_URL)
+        env:
+          DATABASE_URL: ${{ env.DIRECT_URL }}
+        run: pnpm prisma migrate deploy
+
+      - name: Seed database (via DIRECT_URL)
+        env:
+          DATABASE_URL: ${{ env.DIRECT_URL }}
+        run: pnpm prisma db seed
+
+      - name: Run FORCE RLS integration tests (as least-privilege nexhr_app)
         run: pnpm run test:integration
 
   docker-smoke:
@@ -111,7 +146,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Docker build smoke check (includes PrismaClient runtime assertion)
+      - name: Docker build smoke check (PrismaClient, prisma CLI, Typst, pdftoppm & tessdata)
         uses: docker/build-push-action@v6
         with:
           context: .

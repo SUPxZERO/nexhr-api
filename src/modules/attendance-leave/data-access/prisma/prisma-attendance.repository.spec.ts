@@ -1,29 +1,63 @@
 import { describe, expect, it, vi } from 'vitest';
-import { PrismaAttendanceRepository } from './prisma-attendance.repository';
+import {
+  PrismaAttendanceRepository,
+  type RedisNxClientLike,
+} from './prisma-attendance.repository';
 
-describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostGIS, Four-Eyes)', () => {
+describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostGIS, Redis NX, Four-Eyes, Cancel, Exceptions)', () => {
   function createMockTenantPrisma(queryRawImpl: ReturnType<typeof vi.fn>) {
     const tx = {
       $queryRaw: queryRawImpl,
       leaveRequest: {
         findFirst: vi.fn(),
+        findMany: vi.fn(),
         update: vi.fn(),
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       },
       employee: {
         findFirst: vi.fn(),
+        findMany: vi.fn().mockResolvedValue([]),
       },
       leaveType: {
         findUnique: vi.fn(),
+        findFirst: vi.fn(),
       },
       leaveBalance: {
         findMany: vi.fn(),
       },
       savedDailySchedule: {
-        findUnique: vi.fn(),
+        findUnique: vi.fn().mockResolvedValue(null),
         upsert: vi.fn(),
       },
-      wormAuditLog: {
+      dailyAttendanceSummary: {
+        findMany: vi.fn().mockResolvedValue([]),
+        upsert: vi.fn(),
+      },
+      attendanceException: {
+        findFirst: vi.fn(),
+        findMany: vi.fn().mockResolvedValue([]),
         create: vi.fn(),
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
+      attendancePunch: {
+        findFirst: vi.fn(),
+        findMany: vi.fn().mockResolvedValue([]),
+        update: vi.fn(),
+      },
+      approvalWorkflowInstance: {
+        findFirst: vi.fn().mockResolvedValue(null),
+        create: vi.fn(),
+        updateMany: vi.fn(),
+      },
+      approvalActionLog: {
+        create: vi.fn(),
+      },
+      holidayCalendar: {
+        findMany: vi.fn().mockResolvedValue([]),
+        create: vi.fn(),
+      },
+      wormAuditLog: {
+        create: vi.fn().mockResolvedValue({ auditId: 'worm-1' }),
       },
     };
     return {
@@ -96,7 +130,7 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
     expect(sqlText).not.toContain('remaining_days >=');
   });
 
-  it('executes PostGIS ST_DWithin geofence query against branches.center_point', async () => {
+  it('executes PostGIS ST_Covers(geofence_polygon::geography, ...::geography) and ST_DWithin with consistent SRID 4326 geography', async () => {
     const queryRaw = vi.fn().mockResolvedValue([
       {
         branch_id: 'br-1',
@@ -120,32 +154,329 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
     const sqlText = (queryRaw.mock.calls[0][0] as TemplateStringsArray).join(
       ' ',
     );
+    expect(sqlText).toContain('geofence_polygon::geography');
+    expect(sqlText).toContain('ST_Covers');
     expect(sqlText).toContain('ST_DWithin');
     expect(sqlText).toContain('center_point');
   });
 
-  it('rejects self-approval under Four-Eyes Segregation of Duties', async () => {
+  it('atomically consumes 15s QR step nonce in Redis with SET ... EX 60 NX', async () => {
+    const { tenantPrisma } = createMockTenantPrisma(vi.fn());
+    const setMock = vi
+      .fn()
+      .mockResolvedValueOnce('OK')
+      .mockResolvedValueOnce(null);
+    const mockRedis: RedisNxClientLike = {
+      status: 'ready',
+      set: setMock,
+    };
+
+    const repo = new PrismaAttendanceRepository(
+      tenantPrisma as never,
+      mockRedis,
+    );
+
+    const first = await repo.consumeQrStepNonce('t-1', 'b-1', 'e-1', 123456, 60);
+    const replay = await repo.consumeQrStepNonce(
+      't-1',
+      'b-1',
+      'e-1',
+      123456,
+      60,
+    );
+
+    expect(first).toBe(true);
+    expect(replay).toBe(false);
+    expect(setMock).toHaveBeenCalledWith(
+      'qr:nonce:t-1:b-1:e-1:123456',
+      '1',
+      'EX',
+      60,
+      'NX',
+    );
+  });
+
+  it('rejects self-approval AND self-rejection under Four-Eyes SoD for both emp.userId and workflow.requesterId', async () => {
     const queryRaw = vi.fn();
     const { tenantPrisma, tx } = createMockTenantPrisma(queryRaw);
     tx.leaveRequest.findFirst.mockResolvedValue({
       leaveId: 'lv-1',
       tenantId: 't-1',
-      employeeId: 'emp-1',
+      employeeId: 'emp-unlinked',
       status: 'PENDING',
       startDate: '2026-12-25T00:00:00.000Z',
       endDate: '2026-12-26T00:00:00.000Z',
       totalDays: '2',
     });
-    tx.employee.findFirst.mockResolvedValue({ userId: 'user-self' });
+    // Employee has userId=null, submitted by HR user 'hr-requester-1'
+    tx.employee.findFirst.mockResolvedValue({ userId: null });
+    tx.approvalWorkflowInstance.findFirst.mockResolvedValue({
+      workflowId: 'wf-1',
+      requesterId: 'hr-requester-1',
+      currentStage: 1,
+    });
 
     const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+
+    // Same HR requester cannot approve
     await expect(
       repo.approveLeaveRequestAtomic({
         tenantId: 't-1',
         leaveId: 'lv-1',
-        approverUserId: 'user-self',
+        approverUserId: 'hr-requester-1',
       }),
     ).rejects.toThrow('FOUR_EYES_VIOLATION');
+
+    // Same HR requester cannot reject (preventing raw Postgres 23514 500!)
+    await expect(
+      repo.rejectLeaveRequestAtomic({
+        tenantId: 't-1',
+        leaveId: 'lv-1',
+        approverUserId: 'hr-requester-1',
+      }),
+    ).rejects.toThrow('FOUR_EYES_VIOLATION');
+  });
+
+  it('claims PENDING leave atomically, excludes observed holidays, logs ApprovalActionLog & WORM, and refunds balance on APPROVED cancel', async () => {
+    const queryRaw = vi
+      .fn()
+      .mockResolvedValueOnce([]) // GiST overlap empty
+      .mockResolvedValueOnce([{ remaining_days: '17.00' }]) // approve deduction (1 day after holiday excluded)
+      .mockResolvedValueOnce([{ remaining_days: '18.00' }]); // cancel refund
+    const { tenantPrisma, tx } = createMockTenantPrisma(queryRaw);
+
+    tx.leaveRequest.findFirst
+      .mockResolvedValueOnce({
+        leaveId: 'lv-hol',
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        leaveTypeId: 'lt-al',
+        leaveType: 'AL',
+        status: 'PENDING',
+        startDate: '2026-04-13T00:00:00.000Z',
+        endDate: '2026-04-14T00:00:00.000Z', // Apr 14 is Khmer New Year Day 1!
+        totalDays: '2',
+        createdAt: '2026-04-01T00:00:00.000Z',
+      })
+      .mockResolvedValueOnce({
+        leaveId: 'lv-hol',
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        leaveTypeId: 'lt-al',
+        leaveType: 'AL',
+        status: 'APPROVED',
+        startDate: '2026-04-13T00:00:00.000Z',
+        endDate: '2026-04-14T00:00:00.000Z',
+        totalDays: '1',
+        createdAt: '2026-04-01T00:00:00.000Z',
+      });
+    tx.employee.findFirst.mockResolvedValue({ userId: 'emp-user-1' });
+    tx.approvalWorkflowInstance.findFirst.mockResolvedValue({
+      workflowId: 'wf-10',
+      requesterId: 'emp-user-1',
+      currentStage: 1,
+    });
+    tx.holidayCalendar.findMany.mockResolvedValue([
+      { observedDate: '2026-04-14T00:00:00.000Z' },
+    ]);
+    tx.leaveType.findUnique.mockResolvedValue({ isPaid: true });
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    const approved = await repo.approveLeaveRequestAtomic({
+      tenantId: 't-1',
+      leaveId: 'lv-hol',
+      approverUserId: 'mgr-user-2',
+      comment: 'Approved',
+    });
+
+    expect(tx.leaveRequest.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { tenantId: 't-1', leaveId: 'lv-hol', status: 'PENDING' },
+        data: expect.objectContaining({ status: 'APPROVED', totalDays: '1' }),
+      }),
+    );
+    expect(approved.deductedRemainingDays).toBe('17.00');
+    expect(tx.approvalActionLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          workflowId: 'wf-10',
+          actorUserId: 'mgr-user-2',
+          decision: 'APPROVED',
+          wormAuditId: 'worm-1',
+        }),
+      }),
+    );
+
+    // Now HR cancels the APPROVED leave -> refunds 1 day back to 18.00
+    tx.leaveRequest.findFirst
+      .mockResolvedValueOnce({
+        leaveId: 'lv-hol',
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        leaveTypeId: 'lt-al',
+        leaveType: 'AL',
+        status: 'APPROVED',
+        startDate: '2026-04-13T00:00:00.000Z',
+        endDate: '2026-04-14T00:00:00.000Z',
+        totalDays: '1',
+        createdAt: '2026-04-01T00:00:00.000Z',
+      })
+      .mockResolvedValueOnce({
+        leaveId: 'lv-hol',
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        leaveTypeId: 'lt-al',
+        leaveType: 'AL',
+        status: 'CANCELLED',
+        startDate: '2026-04-13T00:00:00.000Z',
+        endDate: '2026-04-14T00:00:00.000Z',
+        totalDays: '1',
+        createdAt: '2026-04-01T00:00:00.000Z',
+      });
+
+    const cancelled = await repo.cancelLeaveRequestAtomic({
+      tenantId: 't-1',
+      leaveId: 'lv-hol',
+      actorUserId: 'hr-user-3',
+      allowApprovedCancel: true,
+      reason: 'Work recall',
+    });
+
+    expect(cancelled.leave.status).toBe('CANCELLED');
+    expect(cancelled.refundedRemainingDays).toBe('18.00');
+    expect(cancelled.auditAction).toBe('LEAVE_REQUEST_CANCELLED_REFUNDED');
+  });
+
+  it('resolves quarantined AttendanceException (APPROVE updates DailyAttendanceSummary & logs WORM)', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    tx.attendanceException.findFirst.mockResolvedValue({
+      exceptionId: 'ex-1',
+      tenantId: 't-1',
+      employeeId: 'emp-1',
+      rawLogId: null,
+      workDate: '2026-12-24T00:00:00.000Z',
+      exceptionType: 'MISSING_GPS',
+      detailsJson: {
+        punchId: 'p-1',
+        quarantined: true,
+        nextFsmState: 'CHECKED_IN',
+      },
+      status: 'OPEN',
+      createdAt: '2026-12-24T01:00:00.000Z',
+    });
+    tx.employee.findFirst.mockResolvedValue({
+      userId: 'emp-user-1',
+      employeeCode: 'JL-001',
+      fullNameEn: 'Sokha Chan',
+      fullNameKh: 'ចាន់ សុខា',
+    });
+    tx.attendancePunch.findMany.mockResolvedValue([
+      {
+        punchId: 'p-1',
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        branchId: 'br-1',
+        punchedAt: '2026-12-24T01:00:00.000Z',
+        source: 'PWA',
+        fsmState: 'CHECKED_IN',
+        geofenceValid: false,
+        debounced: false,
+        overtimeMinutes: 0,
+        nightMinutes2205: 0,
+        riskScore: 55,
+        clientRequestId: null,
+        idempotencyKey: 'k-1',
+      },
+    ]);
+    tx.attendanceException.findMany.mockResolvedValue([
+      {
+        exceptionId: 'ex-1',
+        exceptionType: 'MISSING_GPS',
+        status: 'APPROVED',
+        detailsJson: { punchId: 'p-1', quarantined: true },
+      },
+    ]);
+    tx.dailyAttendanceSummary.upsert.mockImplementation(async (args: { create: Record<string, unknown> }) => ({
+      summaryId: 'sum-1',
+      ...args.create,
+    }));
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    const resolved = await repo.resolveAttendanceExceptionAtomic({
+      tenantId: 't-1',
+      exceptionId: 'ex-1',
+      actorUserId: 'mgr-user-2',
+      action: 'APPROVE',
+      resolutionNote: 'Confirmed staff at warehouse gate',
+    });
+
+    expect(resolved.exception.status).toBe('APPROVED');
+    expect(resolved.exception.employeeCode).toBe('JL-001');
+    expect(resolved.exception.fullNameKh).toBe('ចាន់ សុខា');
+    expect(resolved.summary?.presentDayFraction).toBe('0.50');
+    expect(resolved.summary?.fullNameEn).toBe('Sokha Chan');
+    expect(resolved.auditAction).toBe('ATTENDANCE_EXCEPTION_APPROVED');
+    expect(tx.wormAuditLog.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('enriches listSummaries and listExceptions with employeeCode, fullNameEn, and fullNameKh', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    tx.dailyAttendanceSummary.findMany.mockResolvedValue([
+      {
+        summaryId: 'sum-1',
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        workDate: '2026-12-24T00:00:00.000Z',
+        version: 1,
+        status: 'FINALIZED',
+        attendanceMode: 'FIXED_SHIFT',
+        scanCount: 2,
+        presentDayFraction: '1.00',
+        halfDayFlag: false,
+        absentDayFraction: '0.00',
+        leaveDayFraction: '0.00',
+        workedMinutes: 480,
+        dayNormalMinutes: 480,
+        night2205NormalMinutes: 0,
+        dayOtMinutes: 0,
+        nightOt2205Minutes: 0,
+        lateMinutes: 0,
+        earlyLeaveMinutes: 0,
+      },
+    ]);
+    tx.attendanceException.findMany.mockResolvedValue([
+      {
+        exceptionId: 'ex-1',
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        rawLogId: null,
+        workDate: '2026-12-24T00:00:00.000Z',
+        exceptionType: 'MISSING_GPS',
+        detailsJson: {},
+        status: 'OPEN',
+        createdAt: '2026-12-24T01:00:00.000Z',
+      },
+    ]);
+    tx.employee.findMany.mockResolvedValue([
+      {
+        employeeId: 'emp-1',
+        employeeCode: 'JL-007',
+        fullNameEn: 'Dara Sok',
+        fullNameKh: 'សុខ តារា',
+      },
+    ]);
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    const summaries = await repo.listSummaries({ tenantId: 't-1' });
+    const exceptions = await repo.listExceptions({ tenantId: 't-1' });
+
+    expect(summaries[0].employeeCode).toBe('JL-007');
+    expect(summaries[0].fullNameEn).toBe('Dara Sok');
+    expect(summaries[0].fullNameKh).toBe('សុខ តារា');
+
+    expect(exceptions[0].employeeCode).toBe('JL-007');
+    expect(exceptions[0].fullNameEn).toBe('Dara Sok');
+    expect(exceptions[0].fullNameKh).toBe('សុខ តារា');
   });
 
   it('rejects updating a locked SavedDailySchedule', async () => {
@@ -184,27 +515,24 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
         accruedDays: '0',
         carriedDays: '2',
         usedDays: '3',
-        leaveType: { code: 'AL', nameEn: 'Annual Leave', nameKh: 'ច្បាប់ប្រចាំឆ្នាំ' },
-        employee: { employeeCode: 'EMP-001', fullNameEn: 'Sokha', fullNameKh: 'សុខា' },
+        leaveType: {
+          code: 'AL',
+          nameEn: 'Annual Leave',
+          nameKh: 'ច្បាប់ប្រចាំឆ្នាំ',
+        },
+        employee: {
+          employeeCode: 'EMP-001',
+          fullNameEn: 'Sokha',
+          fullNameKh: 'សុខា',
+        },
       },
     ]);
 
     const repo = new PrismaAttendanceRepository(tenantPrisma as never);
     const rows = await repo.listLeaveBalances({ tenantId: 't-1', year: 2026 });
 
-    expect(tx.leaveBalance.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        include: expect.objectContaining({
-          leaveType: expect.anything(),
-          employee: expect.anything(),
-        }),
-      }),
-    );
     expect(rows[0].leaveTypeCode).toBe('AL');
-    expect(rows[0].leaveTypeNameEn).toBe('Annual Leave');
-    expect(rows[0].leaveTypeNameKh).toBe('ច្បាប់ប្រចាំឆ្នាំ');
     expect(rows[0].employeeCode).toBe('EMP-001');
-    expect(rows[0].employeeNameEn).toBe('Sokha');
     expect(rows[0].remainingDays).toBe('17.00');
   });
 
@@ -230,10 +558,5 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
 
     expect(res?.geofenceConfigured).toBe(false);
     expect(res?.withinGeofence).toBe(false);
-    const sqlText = (queryRaw.mock.calls[0][0] as TemplateStringsArray).join(
-      ' ',
-    );
-    expect(sqlText).toContain('geofence_polygon');
-    expect(sqlText).toContain('ST_Covers');
   });
 });

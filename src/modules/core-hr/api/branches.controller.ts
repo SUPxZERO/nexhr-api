@@ -50,8 +50,10 @@ export class BranchesController {
   constructor(private readonly coreHrService: CoreHrService) {}
 
   @Get()
-  @RequirePermission('core-hr:branches:read', 'TENANT')
-  @ApiOperation({ summary: 'List branches visible to caller scope in the active tenant' })
+  @RequirePermission('core-hr:branches:read', 'SELF')
+  @ApiOperation({
+    summary: 'List branches visible to caller scope in the active tenant',
+  })
   @ApiOkResponse({ type: [BranchResponseDto] })
   async listBranches(
     @CurrentTenant() tenantId: string | null,
@@ -61,11 +63,13 @@ export class BranchesController {
     const resolvedTenantId = requireTenant(tenantId);
     const rbac = resolveRbacContext(req, user);
     const branches = await this.coreHrService.listBranches(resolvedTenantId);
-    if (
-      (rbac.effectiveScope === 'BRANCH' || rbac.effectiveScope === 'SELF') &&
-      rbac.actorBranchId
-    ) {
+    if (rbac.effectiveScope === 'BRANCH') {
       return branches.filter((b) => b.branchId === rbac.actorBranchId);
+    }
+    if (rbac.effectiveScope === 'GROUP' || rbac.effectiveScope === 'SELF') {
+      return rbac.actorBranchId
+        ? branches.filter((b) => b.branchId === rbac.actorBranchId)
+        : [];
     }
     return branches;
   }

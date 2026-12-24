@@ -35,17 +35,44 @@ export const allowedReportEntitySchema = z.enum([
   'custom_field_definitions',
 ]);
 
-const validationRulesSchema = z
+/**
+ * Strict validation schema for custom-field `validationJson`.
+ * Rejects unrecognized keys while cleanly aliasing UI `minLength -> min` and `maxLength -> max`.
+ */
+export const customFieldValidationJsonSchema = z
   .object({
     required: z.boolean().optional(),
-    min: z.number().optional(),
-    max: z.number().optional(),
+    min: z.number().finite().optional(),
+    max: z.number().finite().optional(),
+    minLength: z.number().int().min(0).optional(),
+    maxLength: z.number().int().min(0).optional(),
     pattern: z.string().max(200).optional(),
     enumValues: z.array(z.string()).optional(),
     defaultValue: z.unknown().optional(),
   })
-  .nullable()
-  .optional();
+  .strict()
+  .refine(
+    (v) =>
+      (v.min === undefined || v.minLength === undefined || v.min === v.minLength) &&
+      (v.max === undefined || v.maxLength === undefined || v.max === v.maxLength),
+    {
+      message:
+        'Conflicting min/minLength or max/maxLength values in validationJson.',
+    },
+  )
+  .transform(({ minLength, maxLength, min, max, ...rest }) => ({
+    ...rest,
+    ...(min !== undefined
+      ? { min }
+      : minLength !== undefined
+        ? { min: minLength }
+        : {}),
+    ...(max !== undefined
+      ? { max }
+      : maxLength !== undefined
+        ? { max: maxLength }
+        : {}),
+  }));
 
 export const registerCustomFieldSchema = z.object({
   entityType: z.string().min(1).max(64),
@@ -53,7 +80,7 @@ export const registerCustomFieldSchema = z.object({
   labelEn: z.string().min(1).max(128),
   labelKh: z.string().min(1).max(128),
   dataType: customFieldDataTypeSchema,
-  validationJson: validationRulesSchema,
+  validationJson: customFieldValidationJsonSchema.nullable().optional(),
   sensitivity: sensitivityTierSchema,
   version: z.number().int().min(1).optional(),
 });
@@ -62,7 +89,7 @@ export const updateCustomFieldSchema = z.object({
   labelEn: z.string().min(1).max(128).optional(),
   labelKh: z.string().min(1).max(128).optional(),
   dataType: customFieldDataTypeSchema.optional(),
-  validationJson: validationRulesSchema,
+  validationJson: customFieldValidationJsonSchema.nullable().optional(),
   sensitivity: sensitivityTierSchema.optional(),
 });
 
@@ -75,16 +102,7 @@ export const validateCustomFieldPayloadSchema = z.object({
       labelEn: z.string(),
       labelKh: z.string(),
       dataType: customFieldDataTypeSchema,
-      validationJson: z
-        .object({
-          required: z.boolean().optional(),
-          min: z.number().optional(),
-          max: z.number().optional(),
-          pattern: z.string().max(200).optional(),
-          enumValues: z.array(z.string()).optional(),
-          defaultValue: z.unknown().optional(),
-        })
-        .nullable(),
+      validationJson: customFieldValidationJsonSchema.nullable(),
       sensitivity: sensitivityTierSchema,
       version: z.number().int(),
       createdAt: z.coerce.date(),
@@ -217,80 +235,192 @@ export const readOnlyReportQuerySchema = z.object({
   offset: z.number().int().min(0).default(0),
 });
 
+// ============================================================================
+// Typed Sub-DTOs & Request DTOs (Zero bare `type: object` properties)
+// ============================================================================
+
+export class CustomFieldValidationRulesDto {
+  @ApiPropertyOptional({ type: Boolean }) required?: boolean;
+  @ApiPropertyOptional({ type: Number }) min?: number;
+  @ApiPropertyOptional({ type: Number }) max?: number;
+  @ApiPropertyOptional({
+    type: Number,
+    description: 'Alias for min on string/array fields',
+  })
+  minLength?: number;
+  @ApiPropertyOptional({
+    type: Number,
+    description: 'Alias for max on string/array fields',
+  })
+  maxLength?: number;
+  @ApiPropertyOptional({ type: String }) pattern?: string;
+  @ApiPropertyOptional({ type: [String] }) enumValues?: string[];
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description: 'Optional default scalar value',
+  })
+  defaultValue?: string | null;
+}
+
 export class RegisterCustomFieldDto {
-  @ApiProperty({ example: 'employee' }) entityType!: string;
-  @ApiProperty({ example: 'shirt_size' }) fieldKey!: string;
-  @ApiProperty({ example: 'Shirt Size' }) labelEn!: string;
-  @ApiProperty({ example: 'ទំហំអាវ' }) labelKh!: string;
-  @ApiProperty({ enum: ['STRING', 'NUMBER', 'BOOLEAN', 'DATE', 'ENUM', 'ARRAY'] })
+  @ApiProperty({ type: String, example: 'employees' }) entityType!: string;
+  @ApiProperty({ type: String, example: 'shirt_size' }) fieldKey!: string;
+  @ApiProperty({ type: String, example: 'Shirt Size' }) labelEn!: string;
+  @ApiProperty({ type: String, example: 'ទំហំអាវ' }) labelKh!: string;
+  @ApiProperty({
+    type: String,
+    enum: ['STRING', 'NUMBER', 'BOOLEAN', 'DATE', 'ENUM', 'ARRAY'],
+  })
   dataType!: string;
-  @ApiPropertyOptional({ type: 'object', additionalProperties: true })
-  validationJson?: Record<string, unknown> | null;
-  @ApiProperty({ enum: ['Basic', 'Personal', 'Sensitive'] })
+  @ApiPropertyOptional({
+    type: () => CustomFieldValidationRulesDto,
+    nullable: true,
+  })
+  validationJson?: CustomFieldValidationRulesDto | null;
+  @ApiProperty({
+    type: String,
+    enum: ['Basic', 'Personal', 'Sensitive'],
+  })
   sensitivity!: string;
-  @ApiPropertyOptional({ example: 1 }) version?: number;
+  @ApiPropertyOptional({ type: Number, example: 1 }) version?: number;
 }
 
 export class UpdateCustomFieldDto {
-  @ApiPropertyOptional() labelEn?: string;
-  @ApiPropertyOptional() labelKh?: string;
-  @ApiPropertyOptional({ enum: ['STRING', 'NUMBER', 'BOOLEAN', 'DATE', 'ENUM', 'ARRAY'] })
+  @ApiPropertyOptional({ type: String }) labelEn?: string;
+  @ApiPropertyOptional({ type: String }) labelKh?: string;
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['STRING', 'NUMBER', 'BOOLEAN', 'DATE', 'ENUM', 'ARRAY'],
+  })
   dataType?: string;
-  @ApiPropertyOptional({ type: 'object', additionalProperties: true })
-  validationJson?: Record<string, unknown> | null;
-  @ApiPropertyOptional({ enum: ['Basic', 'Personal', 'Sensitive'] })
+  @ApiPropertyOptional({
+    type: () => CustomFieldValidationRulesDto,
+    nullable: true,
+  })
+  validationJson?: CustomFieldValidationRulesDto | null;
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['Basic', 'Personal', 'Sensitive'],
+  })
   sensitivity?: string;
 }
 
+export class ValidateCustomFieldDefinitionInputDto {
+  @ApiProperty({ type: String }) fieldDefId!: string;
+  @ApiProperty({ type: String, example: 'employees' }) entityType!: string;
+  @ApiProperty({ type: String, example: 'shirt_size' }) fieldKey!: string;
+  @ApiProperty({ type: String }) labelEn!: string;
+  @ApiProperty({ type: String }) labelKh!: string;
+  @ApiProperty({
+    type: String,
+    enum: ['STRING', 'NUMBER', 'BOOLEAN', 'DATE', 'ENUM', 'ARRAY'],
+  })
+  dataType!: string;
+  @ApiProperty({
+    type: () => CustomFieldValidationRulesDto,
+    nullable: true,
+  })
+  validationJson!: CustomFieldValidationRulesDto | null;
+  @ApiProperty({
+    type: String,
+    enum: ['Basic', 'Personal', 'Sensitive'],
+  })
+  sensitivity!: string;
+  @ApiProperty({ type: Number, example: 1 }) version!: number;
+  @ApiProperty({ type: String, format: 'date-time' }) createdAt!: string;
+}
+
 export class ValidateCustomFieldPayloadDto {
-  @ApiProperty({ type: 'array', items: { type: 'object' } })
-  definitions!: Record<string, unknown>[];
+  @ApiProperty({ type: () => [ValidateCustomFieldDefinitionInputDto] })
+  definitions!: ValidateCustomFieldDefinitionInputDto[];
   @ApiProperty({ type: 'object', additionalProperties: true })
   payload!: Record<string, unknown>;
 }
 
+export class ApprovalStageInputDto {
+  @ApiProperty({ type: Number, example: 1 }) stageOrder!: number;
+  @ApiProperty({ type: String, enum: ['SEQ', 'PAR_ALL', 'PAR_ANY'] })
+  mode!: string;
+  @ApiProperty({ type: Number, example: 1 }) quorum!: number;
+  @ApiProperty({ type: String, example: 'ROLE' }) approverType!: string;
+  @ApiProperty({ type: String, example: 'OWNER' }) approverRef!: string;
+  @ApiPropertyOptional({ type: Number, example: 24 }) slaHours?: number;
+  @ApiPropertyOptional({ type: String, nullable: true })
+  escalateToRef?: string | null;
+  @ApiPropertyOptional({ type: Boolean }) allowInlineEdit?: boolean;
+}
+
 export class UpsertWorkflowPolicyDto {
-  @ApiProperty() requireApproval!: boolean;
-  @ApiPropertyOptional() allowTelegramTap?: boolean;
-  @ApiPropertyOptional() requireStepUpMfa?: boolean;
-  @ApiPropertyOptional({ type: 'object', additionalProperties: true })
+  @ApiProperty({ type: Boolean }) requireApproval!: boolean;
+  @ApiPropertyOptional({ type: Boolean }) allowTelegramTap?: boolean;
+  @ApiPropertyOptional({ type: Boolean }) requireStepUpMfa?: boolean;
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
   conditionsJson?: Record<string, unknown> | null;
-  @ApiPropertyOptional({ default: 100 }) priority?: number;
-  @ApiPropertyOptional() validFrom?: string;
-  @ApiPropertyOptional() validTo?: string | null;
-  @ApiProperty({ type: 'array', items: { type: 'object' } })
-  stages!: Record<string, unknown>[];
+  @ApiPropertyOptional({ type: Number, default: 100 }) priority?: number;
+  @ApiPropertyOptional({ type: String, format: 'date-time' })
+  validFrom?: string;
+  @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true })
+  validTo?: string | null;
+  @ApiProperty({ type: () => [ApprovalStageInputDto] })
+  stages!: ApprovalStageInputDto[];
 }
 
 export class EvaluateWorkflowDto {
-  @ApiProperty() actionKey!: string;
-  @ApiProperty() requesterId!: string;
-  @ApiProperty() currentStageOrder!: number;
+  @ApiProperty({ type: String }) actionKey!: string;
+  @ApiProperty({ type: String, format: 'uuid' }) requesterId!: string;
+  @ApiProperty({ type: Number }) currentStageOrder!: number;
   @ApiProperty({
-    enum: ['DRAFT', 'PENDING', 'APPROVED', 'REJECTED', 'ESCALATED', 'CANCELLED', 'INVALIDATED'],
+    type: String,
+    enum: [
+      'DRAFT',
+      'PENDING',
+      'APPROVED',
+      'REJECTED',
+      'ESCALATED',
+      'CANCELLED',
+      'INVALIDATED',
+    ],
   })
   currentState!: string;
-  @ApiProperty({ enum: ['APPROVE', 'REJECT', 'CANCEL', 'ESCALATE'] })
+  @ApiProperty({
+    type: String,
+    enum: ['APPROVE', 'REJECT', 'CANCEL', 'ESCALATE'],
+  })
   decision!: string;
-  @ApiProperty() expectedTargetVersion!: number;
-  @ApiProperty() actualTargetVersion!: number;
-  @ApiPropertyOptional() approvalsInStage?: number;
-  @ApiPropertyOptional() workflowId?: string;
-  @ApiPropertyOptional() comment?: string | null;
+  @ApiProperty({ type: Number }) expectedTargetVersion!: number;
+  @ApiProperty({ type: Number }) actualTargetVersion!: number;
+  @ApiPropertyOptional({ type: Number }) approvalsInStage?: number;
+  @ApiPropertyOptional({ type: String, format: 'uuid' }) workflowId?: string;
+  @ApiPropertyOptional({ type: String, nullable: true })
+  comment?: string | null;
 }
 
 export class DecideApprovalDto {
-  @ApiProperty({ enum: ['APPROVE', 'REJECT', 'CANCEL', 'ESCALATE'] })
+  @ApiProperty({
+    type: String,
+    enum: ['APPROVE', 'REJECT', 'CANCEL', 'ESCALATE'],
+  })
   decision!: string;
-  @ApiProperty({ example: 1 })
+  @ApiProperty({ type: Number, example: 1 })
   actualTargetVersion!: number;
-  @ApiPropertyOptional() comment?: string | null;
-  @ApiPropertyOptional({ enum: ['WEB', 'TELEGRAM', 'MOBILE', 'API'], default: 'WEB' })
+  @ApiPropertyOptional({ type: String, nullable: true })
+  comment?: string | null;
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['WEB', 'TELEGRAM', 'MOBILE', 'API'],
+    default: 'WEB',
+  })
   channel?: string;
 }
 
 export class RunSandboxDraftDto {
   @ApiProperty({
+    type: String,
     enum: [
       'AUTH_RBAC',
       'ATTENDANCE_LEAVE',
@@ -304,27 +434,36 @@ export class RunSandboxDraftDto {
     ],
   })
   moduleKey!: string;
-  @ApiProperty() entityType!: string;
-  @ApiPropertyOptional() entityId?: string | null;
-  @ApiProperty() versionTag!: string;
-  @ApiProperty() baseVersion!: number;
+  @ApiProperty({ type: String }) entityType!: string;
+  @ApiPropertyOptional({ type: String, nullable: true })
+  entityId?: string | null;
+  @ApiProperty({ type: String }) versionTag!: string;
+  @ApiProperty({ type: Number }) baseVersion!: number;
   @ApiProperty({ type: 'object', additionalProperties: true })
   currentPayload!: Record<string, unknown>;
   @ApiProperty({ type: 'object', additionalProperties: true })
   proposedPayload!: Record<string, unknown>;
-  @ApiPropertyOptional({ type: 'object', additionalProperties: true })
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
   impactJson?: Record<string, unknown> | null;
-  @ApiProperty() summaryEn!: string;
-  @ApiProperty() summaryKh!: string;
-  @ApiProperty() validFrom!: string;
-  @ApiPropertyOptional() validTo?: string | null;
-  @ApiProperty() isStatutoryOverride!: boolean;
-  @ApiPropertyOptional() overrideJustification?: string | null;
-  @ApiPropertyOptional() supersedesId?: string | null;
+  @ApiProperty({ type: String }) summaryEn!: string;
+  @ApiProperty({ type: String }) summaryKh!: string;
+  @ApiProperty({ type: String, format: 'date-time' }) validFrom!: string;
+  @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true })
+  validTo?: string | null;
+  @ApiProperty({ type: Boolean }) isStatutoryOverride!: boolean;
+  @ApiPropertyOptional({ type: String, nullable: true })
+  overrideJustification?: string | null;
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  supersedesId?: string | null;
 }
 
 export class PrepareRollbackDto {
   @ApiProperty({
+    type: String,
     enum: [
       'AUTH_RBAC',
       'ATTENDANCE_LEAVE',
@@ -338,32 +477,33 @@ export class PrepareRollbackDto {
     ],
   })
   moduleKey!: string;
-  @ApiProperty() entityType!: string;
-  @ApiPropertyOptional() entityId?: string | null;
-  @ApiProperty() targetSnapshotId!: string;
-  @ApiProperty() newVersionTag!: string;
-  @ApiProperty() baseVersion!: number;
+  @ApiProperty({ type: String }) entityType!: string;
+  @ApiPropertyOptional({ type: String, nullable: true })
+  entityId?: string | null;
+  @ApiProperty({ type: String, format: 'uuid' }) targetSnapshotId!: string;
+  @ApiProperty({ type: String }) newVersionTag!: string;
+  @ApiProperty({ type: Number }) baseVersion!: number;
   @ApiProperty({ type: 'object', additionalProperties: true })
   currentPayload!: Record<string, unknown>;
   @ApiProperty({ type: 'object', additionalProperties: true })
   rollbackTargetPayload!: Record<string, unknown>;
-  @ApiProperty() summaryEn!: string;
-  @ApiProperty() summaryKh!: string;
-  @ApiProperty() validFrom!: string;
+  @ApiProperty({ type: String }) summaryEn!: string;
+  @ApiProperty({ type: String }) summaryKh!: string;
+  @ApiProperty({ type: String, format: 'date-time' }) validFrom!: string;
 }
 
 export class AppendWormAuditDto {
-  @ApiPropertyOptional({ type: String, nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   snapshotId?: string | null;
-  @ApiPropertyOptional({ type: String, nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   changeRequestId?: string | null;
-  @ApiPropertyOptional({ type: String, nullable: true })
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   workflowId?: string | null;
-  @ApiProperty() action!: string;
-  @ApiProperty() entityType!: string;
-  @ApiPropertyOptional({ type: String, nullable: true })
+  @ApiProperty({ type: String }) action!: string;
+  @ApiProperty({ type: String }) entityType!: string;
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   entityId?: string | null;
-  @ApiPropertyOptional() isStatutoryOverride?: boolean;
+  @ApiPropertyOptional({ type: Boolean }) isStatutoryOverride?: boolean;
   @ApiPropertyOptional({ type: String, nullable: true })
   summaryEn?: string | null;
   @ApiPropertyOptional({ type: String, nullable: true })
@@ -372,8 +512,16 @@ export class AppendWormAuditDto {
   beforeAfterJson!: Record<string, unknown>;
 }
 
+export class ReportOrderByDto {
+  @ApiProperty({ type: String, example: 'createdAt' })
+  field!: string;
+  @ApiProperty({ type: String, enum: ['asc', 'desc'], example: 'desc' })
+  direction!: 'asc' | 'desc';
+}
+
 export class ReadOnlyReportQueryDto {
   @ApiProperty({
+    type: String,
     enum: [
       'employees',
       'attendance_punches',
@@ -389,36 +537,17 @@ export class ReadOnlyReportQueryDto {
   @ApiProperty({ type: [String] }) selectFields!: string[];
   @ApiPropertyOptional({ type: 'object', additionalProperties: true })
   filters?: Record<string, string | number | boolean | null>;
-  @ApiPropertyOptional({ type: 'object', additionalProperties: true })
-  orderBy?: { field: string; direction: 'asc' | 'desc' };
-  @ApiPropertyOptional({ default: 50, maximum: 500 }) limit?: number;
-  @ApiPropertyOptional({ default: 0, minimum: 0 }) offset?: number;
+  @ApiPropertyOptional({ type: () => ReportOrderByDto })
+  orderBy?: ReportOrderByDto;
+  @ApiPropertyOptional({ type: Number, default: 50, maximum: 500 })
+  limit?: number;
+  @ApiPropertyOptional({ type: Number, default: 0, minimum: 0 })
+  offset?: number;
 }
 
 // ============================================================================
-// RFC 9457 Problem Details & Typed OpenAPI Response DTOs
+// Typed OpenAPI Response DTOs (Zero bare `type: object` properties)
 // ============================================================================
-
-export class ProblemDetailsErrorDto {
-  @ApiPropertyOptional({ type: String }) field?: string;
-  @ApiPropertyOptional({ type: String }) code?: string;
-  @ApiProperty({ type: String }) message!: string;
-}
-
-export class ProblemDetailsDto {
-  @ApiProperty({ type: String, example: 'https://docs.nexhr.io/problems/http-400' })
-  type!: string;
-  @ApiProperty({ type: String, example: 'BAD REQUEST' })
-  title!: string;
-  @ApiProperty({ type: Number, example: 400 })
-  status!: number;
-  @ApiProperty({ type: String, example: 'Validation failed' })
-  detail!: string;
-  @ApiProperty({ type: String, example: '/api/v1/config/custom-fields' })
-  instance!: string;
-  @ApiPropertyOptional({ type: [ProblemDetailsErrorDto] })
-  errors?: ProblemDetailsErrorDto[];
-}
 
 export class ValidationIssueDto {
   @ApiProperty({ type: String, example: 'badge_code' })
@@ -427,27 +556,24 @@ export class ValidationIssueDto {
   message!: string;
 }
 
-export class CustomFieldValidationRulesDto {
-  @ApiPropertyOptional({ type: Boolean }) required?: boolean;
-  @ApiPropertyOptional({ type: Number }) min?: number;
-  @ApiPropertyOptional({ type: Number }) max?: number;
-  @ApiPropertyOptional({ type: String }) pattern?: string;
-  @ApiPropertyOptional({ type: [String] }) enumValues?: string[];
-  @ApiPropertyOptional({ type: Object, nullable: true }) defaultValue?: unknown;
-}
-
 export class CustomFieldDefinitionResponseDto {
   @ApiProperty({ type: String, format: 'uuid' }) fieldDefId!: string;
   @ApiProperty({ type: String, format: 'uuid' }) tenantId!: string;
-  @ApiProperty({ type: String, example: 'employee' }) entityType!: string;
+  @ApiProperty({ type: String, example: 'employees' }) entityType!: string;
   @ApiProperty({ type: String, example: 'shirt_size' }) fieldKey!: string;
   @ApiProperty({ type: String, example: 'Shirt Size' }) labelEn!: string;
   @ApiProperty({ type: String, example: 'ទំហំអាវ' }) labelKh!: string;
-  @ApiProperty({ enum: ['STRING', 'NUMBER', 'BOOLEAN', 'DATE', 'ENUM', 'ARRAY'] })
+  @ApiProperty({
+    type: String,
+    enum: ['STRING', 'NUMBER', 'BOOLEAN', 'DATE', 'ENUM', 'ARRAY'],
+  })
   dataType!: string;
   @ApiProperty({ type: () => CustomFieldValidationRulesDto, nullable: true })
   validationJson!: CustomFieldValidationRulesDto | null;
-  @ApiProperty({ enum: ['Basic', 'Personal', 'Sensitive'] })
+  @ApiProperty({
+    type: String,
+    enum: ['Basic', 'Personal', 'Sensitive'],
+  })
   sensitivity!: string;
   @ApiProperty({ type: Number, example: 1 }) version!: number;
   @ApiProperty({ type: String, format: 'date-time' }) createdAt!: Date;
@@ -482,7 +608,8 @@ export class ApprovalStageResponseDto {
   @ApiProperty({ type: String, format: 'uuid' }) tenantId!: string;
   @ApiProperty({ type: String, format: 'uuid' }) policyId!: string;
   @ApiProperty({ type: Number, example: 1 }) stageOrder!: number;
-  @ApiProperty({ enum: ['SEQ', 'PAR_ALL', 'PAR_ANY'] }) mode!: string;
+  @ApiProperty({ type: String, enum: ['SEQ', 'PAR_ALL', 'PAR_ANY'] })
+  mode!: string;
   @ApiProperty({ type: Number, example: 1 }) quorum!: number;
   @ApiProperty({ type: String }) approverType!: string;
   @ApiProperty({ type: String }) approverRef!: string;
@@ -514,7 +641,16 @@ export class WorkflowDagResponseDto {
 export class StageTransitionResponseDto {
   @ApiProperty({ type: Boolean }) allowed!: boolean;
   @ApiProperty({
-    enum: ['DRAFT', 'PENDING', 'APPROVED', 'REJECTED', 'ESCALATED', 'CANCELLED', 'INVALIDATED'],
+    type: String,
+    enum: [
+      'DRAFT',
+      'PENDING',
+      'APPROVED',
+      'REJECTED',
+      'ESCALATED',
+      'CANCELLED',
+      'INVALIDATED',
+    ],
   })
   nextState!: string;
   @ApiProperty({ type: Number, nullable: true }) nextStageOrder!: number | null;
@@ -545,6 +681,7 @@ export class ApprovalWorkflowInstanceResponseDto {
   @ApiProperty({ type: 'object', additionalProperties: true, nullable: true })
   stepsSnapshot!: Record<string, unknown> | null;
   @ApiProperty({
+    type: String,
     enum: [
       'PENDING',
       'APPROVED',
@@ -602,11 +739,22 @@ export class DecideApprovalResponseDto {
 export class EvaluateWorkflowResponseDto {
   @ApiPropertyOptional({ type: Boolean }) allowed?: boolean;
   @ApiPropertyOptional({
-    enum: ['DRAFT', 'PENDING', 'APPROVED', 'REJECTED', 'ESCALATED', 'CANCELLED', 'INVALIDATED'],
+    type: String,
+    enum: [
+      'DRAFT',
+      'PENDING',
+      'APPROVED',
+      'REJECTED',
+      'ESCALATED',
+      'CANCELLED',
+      'INVALIDATED',
+    ],
   })
   nextState?: string;
-  @ApiPropertyOptional({ type: Number, nullable: true }) nextStageOrder?: number | null;
-  @ApiPropertyOptional({ type: String, nullable: true }) escalateToRef?: string | null;
+  @ApiPropertyOptional({ type: Number, nullable: true })
+  nextStageOrder?: number | null;
+  @ApiPropertyOptional({ type: String, nullable: true })
+  escalateToRef?: string | null;
   @ApiPropertyOptional({ type: String }) reason?: string;
   @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   actedOnBehalfOfId?: string | null;
@@ -624,8 +772,11 @@ export class ChangeRequestResponseDto {
   @ApiProperty({ type: Number }) baseVersion!: number;
   @ApiProperty({ type: 'object', additionalProperties: true })
   proposedJson!: Record<string, unknown>;
-  @ApiProperty({ type: 'array', items: { type: 'object' } })
-  diffJson!: unknown[];
+  @ApiProperty({
+    type: 'array',
+    items: { type: 'object', additionalProperties: true },
+  })
+  diffJson!: Record<string, unknown>[];
   @ApiProperty({ type: 'object', additionalProperties: true, nullable: true })
   impactJson!: Record<string, unknown> | null;
   @ApiProperty({ type: String }) summaryEn!: string;
@@ -634,6 +785,7 @@ export class ChangeRequestResponseDto {
   @ApiProperty({ type: String, format: 'uuid', nullable: true })
   revertOfId!: string | null;
   @ApiProperty({
+    type: String,
     enum: [
       'DRAFT',
       'SANDBOXED',
@@ -657,6 +809,7 @@ export class RuleSnapshotResponseDto {
   @ApiProperty({ type: String, format: 'uuid' }) snapshotId!: string;
   @ApiProperty({ type: String, format: 'uuid' }) tenantId!: string;
   @ApiProperty({
+    type: String,
     enum: [
       'AUTH_RBAC',
       'ATTENDANCE_LEAVE',
@@ -670,6 +823,8 @@ export class RuleSnapshotResponseDto {
     ],
   })
   moduleKey!: string;
+  @ApiProperty({ type: String, example: 'statutory_policy' })
+  entityType!: string;
   @ApiProperty({ type: String }) versionTag!: string;
   @ApiProperty({ type: 'object', additionalProperties: true })
   rulePayload!: Record<string, unknown>;
@@ -683,8 +838,12 @@ export class RuleSnapshotResponseDto {
   supersedesId!: string | null;
   @ApiProperty({ type: String, format: 'uuid', nullable: true })
   revertOfId!: string | null;
-  @ApiProperty({ type: 'array', items: { type: 'object' }, nullable: true })
-  sandboxDiffJson!: unknown[] | null;
+  @ApiProperty({
+    type: 'array',
+    items: { type: 'object', additionalProperties: true },
+    nullable: true,
+  })
+  sandboxDiffJson!: Record<string, unknown>[] | null;
   @ApiProperty({ type: Number }) version!: number;
   @ApiProperty({ type: String, format: 'date-time' }) createdAt!: Date;
 }
@@ -697,8 +856,11 @@ export class SaveSnapshotAndDiffResponseDto {
 }
 
 export class SandboxPreviewResponseDto {
-  @ApiProperty({ type: 'array', items: { type: 'object' } })
-  diff!: unknown[];
+  @ApiProperty({
+    type: 'array',
+    items: { type: 'object', additionalProperties: true },
+  })
+  diff!: Record<string, unknown>[];
   @ApiProperty({ type: Boolean }) hasChanges!: boolean;
   @ApiProperty({ type: String }) frozenHash!: string;
   @ApiProperty({ type: () => SaveSnapshotAndDiffResponseDto })
@@ -758,14 +920,23 @@ export class PaginatedWormAuditLogsResponseDto {
 export class ChainVerificationResponseDto {
   @ApiProperty({ type: Boolean }) valid!: boolean;
   @ApiProperty({ type: Number }) entryCount!: number;
-  @ApiProperty({ type: String, nullable: true }) headHash!: string | null;
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description:
+      'Latest SHA-256 rowHash in the tenant WORM chain (or 64-zero genesis hash when empty)',
+  })
+  headHash!: string | null;
   @ApiProperty({ type: String, format: 'uuid', nullable: true })
   brokenAtId!: string | null;
   @ApiProperty({ type: String }) reason!: string;
 }
 
+export { ChainVerificationResponseDto as WormVerifyResponseDto };
+
 export class ReadOnlyReportQueryResponseDto {
   @ApiProperty({
+    type: String,
     enum: [
       'employees',
       'attendance_punches',
@@ -778,7 +949,10 @@ export class ReadOnlyReportQueryResponseDto {
     ],
   })
   entity!: string;
-  @ApiProperty({ type: 'array', items: { type: 'object', additionalProperties: true } })
+  @ApiProperty({
+    type: 'array',
+    items: { type: 'object', additionalProperties: true },
+  })
   rows!: Record<string, unknown>[];
   @ApiProperty({ type: Number }) limit!: number;
   @ApiProperty({ type: Number }) offset!: number;

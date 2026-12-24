@@ -1,3 +1,9 @@
+import type {
+  IDryRunSandboxHook,
+  ISnapshotFreezeHook,
+  IWormChainRecorderHook,
+} from '../knowledge-prep/knowledge-prep.interfaces';
+
 /**
  * Shared RuleEngineCore contracts for the 5-stage deterministic pipeline:
  *   Facts -> Rule -> Filter -> Rank -> Explain
@@ -88,14 +94,27 @@ export interface RulePipelineStrategies<
   readonly explainBuilder: ExplainBuilder<TFacts, TRanked, TExplain>;
 }
 
-export const KNOWLEDGE_REPOSITORY_TOKEN = Symbol('KNOWLEDGE_REPOSITORY_TOKEN');
+/**
+ * Single unified DI token shared across `core/rule-engine` and `core/knowledge-prep`.
+ */
+export const KNOWLEDGE_REPOSITORY_TOKEN = Symbol.for(
+  'NEXHR_KNOWLEDGE_REPOSITORY_TOKEN',
+);
 
-export interface IKnowledgeRepository {
+/**
+ * Unified `IKnowledgeRepository` contract combining runtime active-snapshot loading
+ * and execution trace persistence with 6-stage KnowledgePrepCore sandbox/freeze/WORM hooks.
+ */
+export interface IKnowledgeRepository
+  extends IDryRunSandboxHook,
+    ISnapshotFreezeHook,
+    IWormChainRecorderHook {
   findActiveSnapshot(
     tenantId: string,
     moduleKey: string,
     at?: Date,
-  ): Promise<FrozenRuleContext | null>;
+    fallbackPayload?: Readonly<Record<string, unknown>>,
+  ): Promise<FrozenRuleContext>;
 
   saveExecutionTraces(traces: readonly RuleExecutionTraceRecord[]): Promise<void>;
 }

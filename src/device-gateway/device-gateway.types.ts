@@ -8,6 +8,8 @@ export interface DeviceGatewayConfig {
   port: number;
   pinnedDevices: ReadonlySet<string>;
   allowedIps: ReadonlySet<string>;
+  trustedProxyCidrs?: ReadonlySet<string>;
+  trustProxy?: boolean;
 }
 
 export interface ResolvedDeviceContext {
@@ -37,6 +39,7 @@ export interface SaveRawLogInput {
 export interface SavedRawLogResult {
   rawLogId: string;
   duplicate: boolean;
+  mapStatus?: string;
 }
 
 export interface PendingDeviceCommand {
@@ -56,6 +59,11 @@ export interface AttendanceIngestEnqueuePayload {
   verifyMode?: number | null;
   inoutFlag?: number | null;
   source: 'DEVICE_WS';
+}
+
+export interface DeviceGatewayHealthChecks {
+  checkDatabase?: () => Promise<boolean>;
+  checkRedis?: () => Promise<boolean>;
 }
 
 export interface IDeviceGatewayStore {
@@ -79,6 +87,15 @@ export interface IDeviceGatewayStore {
    * Durably stores a raw log BEFORE sending `ret: 'sendlog', result: true` ACK.
    */
   saveRawLog(input: SaveRawLogInput): Promise<SavedRawLogResult>;
+
+  /**
+   * Requeues commands stuck in `IN_FLIGHT` past the 60s ACK deadline.
+   */
+  requeueStaleInFlightCommands?(
+    tenantId: string,
+    deviceId: string,
+    asOf?: Date,
+  ): Promise<number>;
 
   /**
    * Fetches pending outbound commands (e.g., `setuserinfo`, `deleteuser`) for the device.
@@ -109,6 +126,11 @@ export interface IDeviceGatewayStore {
     modelName?: string;
     firmwareVersion?: string;
   }): Promise<void>;
+
+  /**
+   * Lightweight PostgreSQL readiness probe (`SELECT 1`).
+   */
+  pingDatabase?(): Promise<boolean>;
 }
 
 export type AttendanceIngestEnqueuer = (

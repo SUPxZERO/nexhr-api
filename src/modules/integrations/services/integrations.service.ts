@@ -8,7 +8,9 @@ import {
 } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { createHash, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
+import { NOTIFICATIONS_QUEUE } from '../../../core/queues/queues.tokens';
 import {
   INTEGRATIONS_REPOSITORY,
   type BiometricDeviceRecord,
@@ -43,14 +45,13 @@ import {
 } from './sub-modules/sms-email-webhook-adapter.service';
 import { TelegramBotReportingService } from './sub-modules/telegram-bot-reporting.service';
 
-export const NOTIFICATIONS_DISPATCH_QUEUE = Symbol(
-  'NOTIFICATIONS_DISPATCH_QUEUE',
-);
+export const NOTIFICATIONS_DISPATCH_QUEUE = NOTIFICATIONS_QUEUE;
 
 export interface NotificationsDispatchQueue {
   add(
     name: string,
     data: { tenantId: string; outboxId?: string; batchSize?: number },
+    opts?: Record<string, unknown>,
   ): Promise<unknown>;
 }
 
@@ -79,6 +80,38 @@ export interface TelegramTestDispatchResult extends DeliveryAttemptRecord {
   dispatched: boolean;
 }
 
+function validateAllowedCidrsList(cidrs?: string[]): string[] | undefined {
+  if (cidrs === undefined) return undefined;
+  const cleaned: string[] = [];
+  for (const rawEntry of cidrs) {
+    const trimmed = String(rawEntry ?? '').trim();
+    if (!trimmed) {
+      throw new BadRequestException('allowedCidrs entries must not be empty');
+    }
+    if (trimmed.includes('/')) {
+      const parts = trimmed.split('/');
+      if (parts.length !== 2 || !/^\d+$/.test(parts[1])) {
+        throw new BadRequestException(`Invalid CIDR notation "${trimmed}"`);
+      }
+      const version = isIP(parts[0]);
+      const prefix = Number.parseInt(parts[1], 10);
+      if (
+        version === 0 ||
+        (version === 4 && prefix > 32) ||
+        (version === 6 && prefix > 128)
+      ) {
+        throw new BadRequestException(`Invalid CIDR notation "${trimmed}"`);
+      }
+    } else if (isIP(trimmed) === 0) {
+      throw new BadRequestException(
+        `Invalid IP or CIDR entry "${trimmed}" in allowedCidrs`,
+      );
+    }
+    cleaned.push(trimmed);
+  }
+  return cleaned;
+}
+
 @Injectable()
 export class IntegrationsService {
   private readonly logger = new Logger(IntegrationsService.name);
@@ -92,7 +125,7 @@ export class IntegrationsService {
     private readonly egressFirewall: ResilienceEgressFirewallService,
     private readonly fieldEncryption: FieldEncryptionService,
     @Optional()
-    @Inject(NOTIFICATIONS_DISPATCH_QUEUE)
+    @Inject(NOTIFICATIONS_QUEUE)
     private readonly notificationsQueue?: NotificationsDispatchQueue,
   ) {}
 
@@ -123,7 +156,11 @@ export class IntegrationsService {
     tenantId: string,
     input: CreateBiometricDeviceInput,
   ): Promise<BiometricDeviceRecord> {
-    return this.integrationsRepository.createDevice(tenantId, input);
+    const allowedCidrs = validateAllowedCidrsList(input.allowedCidrs);
+    return this.integrationsRepository.createDevice(tenantId, {
+      ...input,
+      ...(allowedCidrs !== undefined ? { allowedCidrs } : {}),
+    });
   }
 
   async updateDevice(
@@ -131,13 +168,67 @@ export class IntegrationsService {
     deviceId: string,
     input: UpdateBiometricDeviceInput,
   ): Promise<BiometricDeviceRecord> {
+    const allowedCidrs = validateAllowedCidrsList(input.allowedCidrs);
     const updated = await this.integrationsRepository.updateDevice(
       tenantId,
       deviceId,
-      input,
+      {
+        ...input,
+        ...(allowedCidrs !== undefined ? { allowedCidrs } : {}),
+      },
     );
     if (!updated) {
       throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+    return updated;
+  }
+
+  async approveDevice(
+    tenantId: string,
+    deviceId: string,
+    input?: { hwFingerprint?: string | null; allowedCidrs?: string[] },
+  ): Promise<BiometricDeviceRecord> {
+    const allowedCidrs = validateAllowedCidrsList(input?.allowedCidrs);
+    const patch: UpdateBiometricDeviceInput = {
+      deviceStatus: 'ACTIVE',
+      isActive: true,
+      ...(input?.hwFingerprint !== undefined
+        ? { hwFingerprint: input.hwFingerprint?.trim() || null }
+        : {}),
+      ...(allowedCidrs !== undefined ? { allowedCidrs } : {}),
+    };
+
+    const updated = await this.integrationsRepository.updateDevice(
+      tenantId,
+      deviceId,
+      patch,
+    );
+    if (!updated) {
+      throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+    return updated;
+  }
+
+  async quarantineDevice(
+    tenantId: string,
+    deviceId: string,
+    reason?: string | null,
+  ): Promise<BiometricDeviceRecord> {
+    const updated = await this.integrationsRepository.updateDevice(
+      tenantId,
+      deviceId,
+      {
+        deviceStatus: 'QUARANTINED',
+        isActive: false,
+      },
+    );
+    if (!updated) {
+      throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+    if (reason?.trim()) {
+      this.logger.warn(
+        `Biometric device ${deviceId} quarantined (tenant=${tenantId}): ${reason.trim()}`,
+      );
     }
     return updated;
   }
@@ -189,9 +280,7 @@ export class IntegrationsService {
     input: Omit<CreateEmployeeDeviceEnrollmentInput, 'deviceId'>,
   ): Promise<EmployeeDeviceEnrollmentRecord> {
     if (!Number.isInteger(input.enrollId) || input.enrollId <= 0) {
-      throw new BadRequestException(
-        'enrollId must be a positive integer',
-      );
+      throw new BadRequestException('enrollId must be a positive integer');
     }
     const device = await this.integrationsRepository.findDeviceById(
       tenantId,
@@ -307,17 +396,36 @@ export class IntegrationsService {
   async upsertTelegramGroupConfig(
     input: UpsertTelegramGroupConfigInput,
   ): Promise<MaskedTelegramGroupConfigRecord> {
-    const rawToken = input.botTokenEnc.trim();
-    if (!rawToken) {
-      throw new BadRequestException('botToken is required');
+    const rawToken = (input.botTokenEnc ?? '').trim();
+    const aad = FieldEncryptionService.formatAad(
+      input.tenantId,
+      'telegram_bot_configs',
+      'bot_token_enc',
+    );
+
+    let encryptedToken: string;
+    if (rawToken.length > 0) {
+      encryptedToken = this.fieldEncryption.isEncrypted(rawToken)
+        ? rawToken
+        : this.fieldEncryption.encryptTelegramToken(rawToken, aad);
+    } else {
+      const existing = await this.integrationsRepository.getTelegramGroupConfig(
+        input.tenantId,
+      );
+      if (!existing || !existing.botTokenEnc?.trim()) {
+        throw new BadRequestException(
+          'botToken is required when creating initial Telegram bot configuration',
+        );
+      }
+      encryptedToken = existing.botTokenEnc;
     }
-    const encryptedToken = this.fieldEncryption.isEncrypted(rawToken)
-      ? rawToken
-      : this.fieldEncryption.encryptTelegramToken(rawToken);
 
     const saved = await this.integrationsRepository.upsertTelegramGroupConfig({
-      ...input,
+      tenantId: input.tenantId,
       botTokenEnc: encryptedToken,
+      botUsername: input.botUsername,
+      hrGroupChatId: input.hrGroupChatId,
+      isEnabled: input.isEnabled,
     });
     return this.toMaskedTelegramConfig(saved);
   }
@@ -390,12 +498,14 @@ export class IntegrationsService {
     tenantId: string,
     effectiveDate: string,
   ): Promise<NbcRateResult> {
+    const validDate =
+      this.smsEmailWebhookAdapter.validateEffectiveDate(effectiveDate);
     const cached = await this.integrationsRepository.getCachedNbcRate(
       tenantId,
-      effectiveDate,
+      validDate,
     );
     return this.smsEmailWebhookAdapter.resolveEffectiveNbcRate(
-      effectiveDate,
+      validDate,
       cached,
     );
   }
@@ -406,11 +516,13 @@ export class IntegrationsService {
     usdToKhr: string | number,
     source = 'MANUAL_PUBLISH',
   ): Promise<CachedNbcRateRecord> {
+    const validDate =
+      this.smsEmailWebhookAdapter.validateEffectiveDate(effectiveDate);
     const validatedRate =
-      this.smsEmailWebhookAdapter.validatePositiveRate(usdToKhr);
+      this.smsEmailWebhookAdapter.validatePlausibleNbcRate(usdToKhr);
     return this.integrationsRepository.upsertNbcRate(
       tenantId,
-      effectiveDate,
+      validDate,
       validatedRate,
       source,
     );
@@ -446,7 +558,15 @@ export class IntegrationsService {
   }): MaskedTelegramGroupConfigRecord {
     let plaintext = '';
     try {
-      plaintext = this.fieldEncryption.decryptTelegramToken(config.botTokenEnc);
+      const aad = FieldEncryptionService.formatAad(
+        config.tenantId,
+        'telegram_bot_configs',
+        'bot_token_enc',
+      );
+      plaintext = this.fieldEncryption.decryptTelegramToken(
+        config.botTokenEnc,
+        aad,
+      );
     } catch {
       plaintext = '';
     }

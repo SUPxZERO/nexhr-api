@@ -33,6 +33,10 @@ const prisma = new PrismaClient({
       url: process.env.DIRECT_URL || process.env.DATABASE_URL,
     },
   },
+  transactionOptions: {
+    maxWait: 15_000,
+    timeout: 60_000,
+  },
 });
 
 async function main(): Promise<void> {

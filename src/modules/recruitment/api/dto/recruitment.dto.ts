@@ -1,250 +1,460 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
+  IsIn,
+  IsInt,
+  IsNotEmpty,
+  IsNumber,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Max,
+  Min,
+  ValidateNested,
+} from 'class-validator';
 
-export type AtsStageDto =
-  | 'APPLIED'
-  | 'SCREENING'
-  | 'SCREENED'
-  | 'SHORTLISTED'
-  | 'INTERVIEW'
-  | 'OFFER'
-  | 'HIRED'
-  | 'REJECTED'
-  | 'WITHDRAWN';
+export const ATS_STAGES = [
+  'APPLIED',
+  'SCREENING',
+  'SCREENED',
+  'SHORTLISTED',
+  'INTERVIEW',
+  'OFFER',
+  'HIRED',
+  'REJECTED',
+  'WITHDRAWN',
+] as const;
 
-export type EducationTierDto = 'HIGH_SCHOOL' | 'ASSOCIATE' | 'BACHELOR' | 'MASTER' | 'PHD';
+export type AtsStageDto = (typeof ATS_STAGES)[number];
 
-export type JobStatusDto = 'DRAFT' | 'OPEN' | 'CLOSED';
+export const EDUCATION_TIERS = [
+  'HIGH_SCHOOL',
+  'ASSOCIATE',
+  'BACHELOR',
+  'MASTER',
+  'PHD',
+] as const;
+
+export type EducationTierDto = (typeof EDUCATION_TIERS)[number];
+
+export const JOB_STATUSES = ['DRAFT', 'OPEN', 'CLOSED'] as const;
+
+export type JobStatusDto = (typeof JOB_STATUSES)[number];
+
+export const RANK_TIERS = ['A', 'B', 'C', 'D'] as const;
+
+export type RankTierDto = (typeof RANK_TIERS)[number];
+
+export const CONTRACT_TYPES = ['UDC', 'FDC'] as const;
+
+export type ContractTypeDto = (typeof CONTRACT_TYPES)[number];
+
+export const PAY_BASIS_VALUES = [
+  'MONTHLY_FIXED',
+  'DAILY_RATE',
+  'HOURLY_RATE',
+  'PIECE_UNIT_RATE',
+  'COMMISSION_KPI',
+  'HYBRID',
+] as const;
+
+export type PayBasisDto = (typeof PAY_BASIS_VALUES)[number];
 
 export class RecencyMultipliersDto {
-  @ApiProperty({ example: 1.2 })
+  @ApiProperty({ type: Number, example: 1.2 })
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
   current!: number;
 
-  @ApiProperty({ example: 1.0 })
+  @ApiProperty({ type: Number, example: 1.0 })
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
   recent!: number;
 
-  @ApiProperty({ example: 0.8 })
+  @ApiProperty({ type: Number, example: 0.8 })
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
   older!: number;
 }
 
 export class NestedRubricWeightsDto {
-  @ApiPropertyOptional({ example: 0.45 })
+  @ApiPropertyOptional({ type: Number, example: 0.45 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
   det?: number;
 
-  @ApiPropertyOptional({ example: 0.3 })
+  @ApiPropertyOptional({ type: Number, example: 0.3 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
   bm25?: number;
 
-  @ApiPropertyOptional({ example: 0.25 })
+  @ApiPropertyOptional({ type: Number, example: 0.25 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
   sem?: number;
 }
 
 export class RubricWeightsDto {
-  @ApiProperty({ example: 0.45 })
+  @ApiProperty({ type: Number, example: 0.45 })
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
   detWeight!: number;
 
-  @ApiProperty({ example: 0.3 })
+  @ApiProperty({ type: Number, example: 0.3 })
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
   bm25Weight!: number;
 
-  @ApiProperty({ example: 0.25 })
+  @ApiProperty({ type: Number, example: 0.25 })
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
   semanticWeight!: number;
 
   @ApiPropertyOptional({
-    type: NestedRubricWeightsDto,
+    type: () => NestedRubricWeightsDto,
     description: 'Alternative nested weight format supported by normalizeRubricConfig',
   })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => NestedRubricWeightsDto)
   weights?: NestedRubricWeightsDto;
 
   @ApiPropertyOptional({ type: [String], example: ['NSSF', 'Cambodia Labor Law'] })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
   knockoutSkills?: string[];
 
   @ApiPropertyOptional({
-    enum: ['HIGH_SCHOOL', 'ASSOCIATE', 'BACHELOR', 'MASTER', 'PHD'],
+    type: String,
+    enum: EDUCATION_TIERS,
     example: 'BACHELOR',
   })
+  @IsOptional()
+  @IsIn(EDUCATION_TIERS)
   preferredEducationTier?: EducationTierDto;
 
-  @ApiPropertyOptional({ type: RecencyMultipliersDto })
+  @ApiPropertyOptional({ type: () => RecencyMultipliersDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => RecencyMultipliersDto)
   recencyMultipliers?: RecencyMultipliersDto;
 }
 
 export class CreateJobDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID()
   departmentId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID()
   snapshotId!: string;
 
-  @ApiProperty({ example: 'HR & Payroll Officer' })
+  @ApiProperty({ type: String, example: 'HR & Payroll Officer' })
+  @IsString()
+  @IsNotEmpty()
   jobTitle!: string;
 
-  @ApiProperty({ type: [String], example: ['Cambodia Labor Law', 'NSSF', 'GDT Tax on Salary'] })
+  @ApiProperty({
+    type: [String],
+    example: ['Cambodia Labor Law', 'NSSF', 'GDT Tax on Salary'],
+  })
+  @IsArray()
+  @IsString({ each: true })
   requiredSkills!: string[];
 
-  @ApiProperty({ type: RubricWeightsDto })
+  @ApiProperty({ type: () => RubricWeightsDto })
+  @ValidateNested()
+  @Type(() => RubricWeightsDto)
   rubricWeights!: RubricWeightsDto;
 
-  @ApiProperty({ example: 1, minimum: 1 })
+  @ApiProperty({ type: Number, example: 1, minimum: 1 })
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
   headcount!: number;
 
-  @ApiPropertyOptional({ enum: ['DRAFT', 'OPEN', 'CLOSED'], example: 'OPEN' })
+  @ApiPropertyOptional({ type: String, enum: JOB_STATUSES, example: 'OPEN' })
+  @IsOptional()
+  @IsIn(JOB_STATUSES)
   status?: JobStatusDto;
 }
 
 export class UpdateJobDto {
-  @ApiPropertyOptional({ example: 'Senior HR & Payroll Officer' })
+  @ApiPropertyOptional({ type: String, example: 'Senior HR & Payroll Officer' })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
   jobTitle?: string;
 
-  @ApiPropertyOptional({ type: [String], example: ['Cambodia Labor Law', 'NSSF', 'Prakas 443'] })
+  @ApiPropertyOptional({
+    type: [String],
+    example: ['Cambodia Labor Law', 'NSSF', 'Prakas 443'],
+  })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
   requiredSkills?: string[];
 
-  @ApiPropertyOptional({ type: RubricWeightsDto })
+  @ApiPropertyOptional({ type: () => RubricWeightsDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => RubricWeightsDto)
   rubricWeights?: RubricWeightsDto;
 
-  @ApiPropertyOptional({ example: 2, minimum: 1 })
+  @ApiPropertyOptional({ type: Number, example: 2, minimum: 1 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
   headcount?: number;
 
-  @ApiPropertyOptional({ enum: ['DRAFT', 'OPEN', 'CLOSED'], example: 'OPEN' })
+  @ApiPropertyOptional({ type: String, enum: JOB_STATUSES, example: 'OPEN' })
+  @IsOptional()
+  @IsIn(JOB_STATUSES)
   status?: JobStatusDto;
 }
 
 export class ListJobsQueryDto {
-  @ApiPropertyOptional({ enum: ['DRAFT', 'OPEN', 'CLOSED'] })
+  @ApiPropertyOptional({ type: String, enum: JOB_STATUSES })
+  @IsOptional()
+  @IsIn(JOB_STATUSES)
   status?: JobStatusDto;
 }
 
 export class ListCandidatesQueryDto {
   @ApiPropertyOptional({
+    type: Boolean,
     description: 'When true (default), scrubs candidate PII from response (BR-22)',
     default: true,
-    type: Boolean,
   })
+  @IsOptional()
   blindMode?: string | boolean;
 }
 
 export class UploadCandidateBase64Dto {
-  @ApiPropertyOptional({ example: 'candidate-cv.pdf', description: 'Required for base64 JSON uploads' })
+  @ApiPropertyOptional({
+    type: String,
+    example: 'candidate-cv.pdf',
+    description: 'Required for base64 JSON uploads',
+  })
+  @IsOptional()
+  @IsString()
   fileName?: string;
 
   @ApiPropertyOptional({
+    type: String,
     example: 'application/pdf',
-    description: 'Allowed: application/pdf, application/vnd.openxmlformats-officedocument.wordprocessingml.document, text/plain, text/markdown',
+    description:
+      'Allowed: application/pdf, application/vnd.openxmlformats-officedocument.wordprocessingml.document, image/png, image/jpeg, image/webp, text/plain, text/markdown',
   })
+  @IsOptional()
+  @IsString()
   mimeType?: string;
 
   @ApiPropertyOptional({
-    description: 'Base64-encoded CV file content (max 10 MB decoded). Omit when using multipart/form-data.',
+    type: String,
+    description:
+      'Base64-encoded CV file content (max 10 MB decoded). Omit when using multipart/form-data.',
   })
+  @IsOptional()
+  @IsString()
   fileBase64?: string;
 
-  @ApiPropertyOptional({ description: 'Candidate full name (encrypted at rest; scrubbed in blind mode)' })
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Candidate full name (encrypted at rest; scrubbed in blind mode)',
+  })
+  @IsOptional()
+  @IsString()
   candidateName?: string;
 
-  @ApiPropertyOptional({ description: 'Candidate email address (encrypted at rest; scrubbed in blind mode)' })
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Candidate email address (encrypted at rest; scrubbed in blind mode)',
+  })
+  @IsOptional()
+  @IsString()
   candidateEmail?: string;
 
-  @ApiPropertyOptional({ description: 'Candidate phone number (encrypted at rest; scrubbed in blind mode)' })
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Candidate phone number (encrypted at rest; scrubbed in blind mode)',
+  })
+  @IsOptional()
+  @IsString()
   candidatePhone?: string;
 
-  @ApiPropertyOptional({ example: 'TELEGRAM' })
+  @ApiPropertyOptional({ type: String, example: 'TELEGRAM' })
+  @IsOptional()
+  @IsString()
   sourceChannel?: string;
 
-  @ApiPropertyOptional({ description: 'Optional job description text for BM25+ / semantic scoring' })
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional job description text for BM25+ / semantic scoring',
+  })
+  @IsOptional()
+  @IsString()
   jobDescriptionText?: string;
 
-  @ApiPropertyOptional({ example: 1 })
+  @ApiPropertyOptional({ type: Number, example: 1 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
   yearsSinceRelevantExperience?: number;
 
   @ApiPropertyOptional({
-    enum: ['HIGH_SCHOOL', 'ASSOCIATE', 'BACHELOR', 'MASTER', 'PHD'],
+    type: String,
+    enum: EDUCATION_TIERS,
     example: 'BACHELOR',
   })
+  @IsOptional()
+  @IsIn(EDUCATION_TIERS)
   educationTier?: EducationTierDto;
 }
 
 export class EvaluateCandidateDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID()
   jobId!: string;
 
-  @ApiPropertyOptional({ description: 'Optional candidate name to scrub for BR-22 blind review' })
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional candidate name to scrub for BR-22 blind review',
+  })
+  @IsOptional()
+  @IsString()
   candidateName?: string;
 
-  @ApiPropertyOptional({ description: 'Optional candidate email (encrypted at rest)' })
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional candidate email (encrypted at rest)',
+  })
+  @IsOptional()
+  @IsString()
   candidateEmail?: string;
 
-  @ApiPropertyOptional({ description: 'Optional candidate phone (encrypted at rest)' })
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional candidate phone (encrypted at rest)',
+  })
+  @IsOptional()
+  @IsString()
   candidatePhone?: string;
 
-  @ApiPropertyOptional({ description: 'Optional envelope-encrypted candidate PII payload' })
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional envelope-encrypted candidate PII payload',
+  })
+  @IsOptional()
+  @IsString()
   candidatePiiEnc?: string;
 
-  @ApiPropertyOptional({ example: 'DIRECT' })
+  @ApiPropertyOptional({ type: String, example: 'DIRECT' })
+  @IsOptional()
+  @IsString()
   sourceChannel?: string;
 
-  @ApiProperty({ example: 'tenants/jl/cvs/app-001.pdf' })
+  @ApiProperty({
+    type: String,
+    example: 'tenants/11111111-1111-1111-1111-111111111111/cvs/app-001.pdf',
+  })
+  @IsString()
+  @IsNotEmpty()
   cvObjectKey!: string;
 
-  @ApiProperty({ example: 'candidate-cv.pdf' })
+  @ApiProperty({ type: String, example: 'candidate-cv.pdf' })
+  @IsString()
+  @IsNotEmpty()
   fileName!: string;
 
-  @ApiProperty({ description: 'Locally extracted CV text content' })
+  @ApiProperty({ type: String, description: 'Locally extracted CV text content' })
+  @IsString()
   extractedText!: string;
 
-  @ApiPropertyOptional({ example: 2 })
+  @ApiPropertyOptional({ type: Number, example: 2 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
   pageCount?: number;
 
-  @ApiPropertyOptional({ description: 'Optional job description text for BM25+ / semantic scoring' })
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional job description text for BM25+ / semantic scoring',
+  })
+  @IsOptional()
+  @IsString()
   jobDescriptionText?: string;
 
-  @ApiPropertyOptional({ example: 1 })
+  @ApiPropertyOptional({ type: Number, example: 1 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
   yearsSinceRelevantExperience?: number;
 
   @ApiPropertyOptional({
-    enum: ['HIGH_SCHOOL', 'ASSOCIATE', 'BACHELOR', 'MASTER', 'PHD'],
+    type: String,
+    enum: EDUCATION_TIERS,
     example: 'BACHELOR',
   })
+  @IsOptional()
+  @IsIn(EDUCATION_TIERS)
   educationTier?: EducationTierDto;
 }
 
 export class BlindScreenPreviewDto {
-  @ApiProperty({ description: 'Raw CV text to scrub for PII (BR-22)' })
+  @ApiProperty({ type: String, description: 'Raw CV text to scrub for PII (BR-22)' })
+  @IsString()
   rawText!: string;
 
-  @ApiPropertyOptional({ description: 'Optional candidate name to redact' })
+  @ApiPropertyOptional({ type: String, description: 'Optional candidate name to redact' })
+  @IsOptional()
+  @IsString()
   candidateName?: string;
 }
 
 export class StageTransitionDto {
   @ApiPropertyOptional({
-    enum: [
-      'APPLIED',
-      'SCREENING',
-      'SCREENED',
-      'SHORTLISTED',
-      'INTERVIEW',
-      'OFFER',
-      'HIRED',
-      'REJECTED',
-      'WITHDRAWN',
-    ],
+    type: String,
+    enum: ATS_STAGES,
     description: 'Optional optimistic-concurrency check against persisted current stage',
   })
+  @IsOptional()
+  @IsIn(ATS_STAGES)
   fromStage?: AtsStageDto;
 
   @ApiProperty({
-    enum: [
-      'APPLIED',
-      'SCREENING',
-      'SCREENED',
-      'SHORTLISTED',
-      'INTERVIEW',
-      'OFFER',
-      'HIRED',
-      'REJECTED',
-      'WITHDRAWN',
-    ],
+    type: String,
+    enum: ATS_STAGES,
   })
+  @IsIn(ATS_STAGES)
   toStage!: AtsStageDto;
 
-  @ApiPropertyOptional({ description: 'Optional reason recorded in WORM audit log' })
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional reason recorded in WORM audit log',
+  })
+  @IsOptional()
+  @IsString()
   reason?: string;
 }
 
@@ -253,74 +463,249 @@ export class SemanticSearchDto {
     type: [Number],
     description: '384-dim bilingual query embedding (deterministic hash or pluggable ONNX model)',
   })
+  @IsArray()
+  @ArrayMinSize(384)
+  @ArrayMaxSize(384)
+  @IsNumber({}, { each: true })
   queryEmbedding!: number[];
 
-  @ApiPropertyOptional({ example: 10, minimum: 1, maximum: 100 })
+  @ApiPropertyOptional({ type: Number, example: 10, minimum: 1, maximum: 100 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
   topK?: number;
 }
 
+export class SemanticTextQueryDto {
+  @ApiProperty({
+    type: String,
+    example: 'Cambodia Labor Law NSSF ពន្ធលើប្រាក់បៀវត្ស',
+    description: 'Bilingual EN/KM text query embedded server-side into 384 dimensions',
+  })
+  @IsString()
+  @IsNotEmpty()
+  textQuery!: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    description: 'Optional job requisition filter; searches across all tenant jobs when omitted',
+  })
+  @IsOptional()
+  @IsUUID()
+  jobId?: string;
+
+  @ApiPropertyOptional({ type: Number, example: 10, minimum: 1, maximum: 100 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit?: number;
+}
+
+export class ConvertCandidateToEmployeeDto {
+  @ApiProperty({ type: String, example: 'JL-031' })
+  @IsString()
+  @IsNotEmpty()
+  employeeCode!: string;
+
+  @ApiProperty({ type: String, example: 'Chan Dara' })
+  @IsString()
+  @IsNotEmpty()
+  fullNameEn!: string;
+
+  @ApiProperty({ type: String, example: 'ចាន់ ដារ៉ា' })
+  @IsString()
+  @IsNotEmpty()
+  fullNameKh!: string;
+
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID()
+  branchId!: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    description: 'Defaults to the job requisition departmentId when omitted',
+  })
+  @IsOptional()
+  @IsUUID()
+  departmentId?: string;
+
+  @ApiProperty({ type: String, format: 'date', example: '2026-12-01' })
+  @IsString()
+  @IsNotEmpty()
+  hireDate!: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    example: '+855 12 999 888',
+    description: 'Encrypted at rest via AES-256-GCM',
+  })
+  @IsOptional()
+  @IsString()
+  phone?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    example: 'chan.dara@example.kh',
+    description: 'Encrypted at rest via AES-256-GCM',
+  })
+  @IsOptional()
+  @IsString()
+  email?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description: 'Optional plaintext national ID (encrypted server-side via AES-256-GCM)',
+  })
+  @IsOptional()
+  @IsString()
+  nationalId?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description: 'Optional pre-encrypted or plaintext national ID alias',
+  })
+  @IsOptional()
+  @IsString()
+  nationalIdEnc?: string | null;
+
+  @ApiProperty({ type: String, enum: CONTRACT_TYPES, example: 'FDC' })
+  @IsIn(CONTRACT_TYPES)
+  contractType!: ContractTypeDto;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: PAY_BASIS_VALUES,
+    default: 'MONTHLY_FIXED',
+  })
+  @IsOptional()
+  @IsIn(PAY_BASIS_VALUES)
+  payBasis?: PayBasisDto;
+
+  @ApiProperty({ type: Number, example: 650, minimum: 0.01 })
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0.01)
+  baseSalary!: number;
+
+  @ApiPropertyOptional({ type: String, example: 'USD', default: 'USD' })
+  @IsOptional()
+  @IsString()
+  salaryCurrency?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'date',
+    nullable: true,
+    example: '2027-11-30',
+    description: 'Required when contractType is FDC (<= 24 months statutory cap)',
+  })
+  @IsOptional()
+  @IsString()
+  validTo?: string | null;
+
+  @ApiPropertyOptional({ type: Number, example: 3, minimum: 0, maximum: 12 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(12)
+  probationMonths?: number;
+}
+
+export class ConvertCandidateToEmployeeResponseDto {
+  @ApiProperty({ type: String, format: 'uuid' })
+  applicationId!: string;
+
+  @ApiProperty({ type: String, format: 'uuid' })
+  jobId!: string;
+
+  @ApiProperty({ type: String, format: 'uuid' })
+  employeeId!: string;
+
+  @ApiProperty({ type: String, example: 'JL-031' })
+  employeeCode!: string;
+
+  @ApiProperty({ type: String, format: 'uuid' })
+  contractId!: string;
+
+  @ApiProperty({ type: String, enum: CONTRACT_TYPES })
+  contractType!: ContractTypeDto;
+
+  @ApiProperty({ type: String, enum: ['RUNNING'], example: 'RUNNING' })
+  contractStatus!: 'RUNNING';
+
+  @ApiProperty({ type: String, format: 'uuid' })
+  branchId!: string;
+
+  @ApiProperty({ type: String, format: 'uuid' })
+  departmentId!: string;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  hireDate!: Date;
+
+  @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true })
+  validTo!: Date | null;
+
+  @ApiProperty({ type: Number, example: 1 })
+  hiredCount!: number;
+
+  @ApiProperty({ type: Number, example: 1 })
+  headcount!: number;
+
+  @ApiProperty({ type: String, enum: JOB_STATUSES, example: 'CLOSED' })
+  jobStatus!: JobStatusDto;
+
+  @ApiProperty({ type: Boolean, example: true })
+  jobAutoClosed!: boolean;
+}
+
 export class ChannelAnalyticsQueryDto {
-  @ApiPropertyOptional({ format: 'uuid', description: 'Optional job requisition filter' })
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    description: 'Optional job requisition filter',
+  })
+  @IsOptional()
+  @IsUUID()
   jobId?: string;
 }
 
-export class ProblemDetailsErrorDto {
-  @ApiPropertyOptional({ example: 'fileName' })
-  field?: string;
-
-  @ApiPropertyOptional({ example: 'VALIDATION_ERROR' })
-  code?: string;
-
-  @ApiProperty({ example: 'fileName is required when uploading fileBase64 JSON.' })
-  message!: string;
-}
-
-export class ProblemDetailsDto {
-  @ApiProperty({ example: 'https://docs.nexhr.io/problems/http-403' })
-  type!: string;
-
-  @ApiProperty({ example: 'FORBIDDEN' })
-  title!: string;
-
-  @ApiProperty({ example: 403 })
-  status!: number;
-
-  @ApiProperty({ example: 'Access denied for recruitment:pii:unmask.' })
-  detail!: string;
-
-  @ApiProperty({ example: '/api/v1/recruitment/jobs/1111/candidates?blindMode=false' })
-  instance!: string;
-
-  @ApiPropertyOptional({ type: [ProblemDetailsErrorDto] })
-  errors?: ProblemDetailsErrorDto[];
-}
-
 export class JobWithRubricResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   jobId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   departmentId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   snapshotId!: string;
 
-  @ApiProperty({ example: 'HR & Payroll Officer' })
+  @ApiProperty({ type: String, example: 'HR & Payroll Officer' })
   jobTitle!: string;
 
   @ApiProperty({ type: [String] })
   requiredSkills!: string[];
 
-  @ApiProperty({ type: RubricWeightsDto })
+  @ApiProperty({ type: () => RubricWeightsDto })
   rubricWeights!: RubricWeightsDto;
 
-  @ApiProperty({ example: 1 })
+  @ApiProperty({ type: Number, example: 1 })
   headcount!: number;
 
-  @ApiProperty({ enum: ['DRAFT', 'OPEN', 'CLOSED'] })
+  @ApiProperty({ type: String, enum: JOB_STATUSES })
   status!: JobStatusDto;
 
   @ApiProperty({ type: String, format: 'date-time' })
@@ -330,29 +715,59 @@ export class JobWithRubricResponseDto {
   updatedAt!: Date;
 }
 
+export class CandidateUnmaskedPiiDto {
+  @ApiPropertyOptional({ type: String, nullable: true, example: 'Chan Dara' })
+  name?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, example: 'chan.dara@example.kh' })
+  email?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, example: '+855 12 999 888' })
+  phone?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, example: 'candidate-cv.pdf' })
+  fileName?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, example: 'CV-HR-01' })
+  candidate_id?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, example: 'ANON-CV-HR-01' })
+  anonymized_code?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  raw?: string | null;
+}
+
 export class CandidateShortlistItemResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   applicationId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   jobId!: string;
 
-  @ApiProperty({ example: 'ANON-1234ABCD' })
+  @ApiProperty({ type: String, example: 'ANON-1234ABCD' })
   anonymizedCode!: string;
 
-  @ApiProperty({ example: true })
+  @ApiProperty({ type: Boolean, example: true })
   blindMode!: boolean;
 
-  @ApiProperty({ type: Object, nullable: true, description: 'Null when blindMode=true (BR-22)' })
-  candidate!: Record<string, unknown> | null;
+  @ApiPropertyOptional({
+    type: () => CandidateUnmaskedPiiDto,
+    nullable: true,
+    description: 'Null when blindMode=true (BR-22)',
+  })
+  candidate!: CandidateUnmaskedPiiDto | null;
 
-  @ApiProperty({ example: 'TELEGRAM' })
+  @ApiProperty({ type: String, example: 'TELEGRAM' })
   sourceChannel!: string;
 
-  @ApiProperty({ example: 'SCREENING' })
+  @ApiProperty({ type: String, example: 'SCREENING' })
   stage!: string;
 
-  @ApiProperty({ example: 'tenants/jl/recruitment/job/uuid-cv.pdf' })
+  @ApiProperty({
+    type: String,
+    example: 'tenants/11111111-1111-1111-1111-111111111111/recruitment/job/uuid.pdf',
+  })
   cvObjectKey!: string;
 
   @ApiProperty({ type: Number, nullable: true })
@@ -370,14 +785,17 @@ export class CandidateShortlistItemResponseDto {
   @ApiProperty({ type: Number, nullable: true })
   totalScore!: number | null;
 
-  @ApiProperty({ enum: ['A', 'B', 'C', 'D'], nullable: true })
-  rankTier!: 'A' | 'B' | 'C' | 'D' | null;
+  @ApiProperty({ type: String, enum: RANK_TIERS, nullable: true })
+  rankTier!: RankTierDto | null;
 
-  @ApiProperty({ enum: ['A', 'B', 'C', 'D'], nullable: true })
-  tier!: 'A' | 'B' | 'C' | 'D' | null;
+  @ApiProperty({ type: String, enum: RANK_TIERS, nullable: true })
+  tier!: RankTierDto | null;
 
-  @ApiProperty({ example: true })
+  @ApiProperty({ type: Boolean, example: true })
   knockoutPassed!: boolean;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  convertedEmployeeId!: string | null;
 
   @ApiProperty({ type: String, format: 'date-time' })
   createdAt!: Date;
@@ -387,19 +805,22 @@ export class CandidateShortlistItemResponseDto {
 }
 
 export class SavedCandidateResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   applicationId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   jobId!: string;
 
-  @ApiProperty({ example: 'DIRECT' })
+  @ApiProperty({ type: String, example: 'DIRECT' })
   sourceChannel!: string;
 
-  @ApiProperty({ example: 'tenants/jl/recruitment/job/uuid-cv.pdf' })
+  @ApiProperty({
+    type: String,
+    example: 'tenants/11111111-1111-1111-1111-111111111111/recruitment/job/uuid.pdf',
+  })
   cvObjectKey!: string;
 
   @ApiProperty({ type: Number, nullable: true })
@@ -414,11 +835,17 @@ export class SavedCandidateResponseDto {
   @ApiProperty({ type: Number, nullable: true })
   compositeScore!: number | null;
 
-  @ApiProperty({ enum: ['A', 'B', 'C', 'D'], nullable: true })
-  rankTier!: 'A' | 'B' | 'C' | 'D' | null;
+  @ApiProperty({ type: String, enum: RANK_TIERS, nullable: true })
+  rankTier!: RankTierDto | null;
 
-  @ApiProperty({ example: 'SCREENING' })
+  @ApiProperty({ type: Boolean, example: true })
+  knockoutPassed!: boolean;
+
+  @ApiProperty({ type: String, example: 'SCREENING' })
   stage!: string;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  convertedEmployeeId!: string | null;
 
   @ApiProperty({ type: String, format: 'date-time' })
   createdAt!: Date;
@@ -428,36 +855,40 @@ export class SavedCandidateResponseDto {
 }
 
 export class ParsedCvSectionsDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   SUMMARY!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   EXPERIENCE!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   EDUCATION!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   SKILLS!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   LANGUAGES!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   CONTACT!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   OTHER!: string;
 }
 
 export class ParsedCvDocumentResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   fileName!: string;
 
   @ApiProperty({
+    type: String,
     enum: [
       'application/pdf',
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'image/png',
+      'image/jpeg',
+      'image/webp',
       'text/plain',
       'text/markdown',
       'UNKNOWN',
@@ -465,85 +896,85 @@ export class ParsedCvDocumentResponseDto {
   })
   mimeType!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   magicByteValid!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   pageCount!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   charsPerPage!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   usedOcr!: boolean;
 
   @ApiProperty({ type: [String] })
-  ocrLanguages!: string[];
+  ocrLanguages!: readonly string[];
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   rawText!: string;
 
-  @ApiProperty({ type: ParsedCvSectionsDto })
+  @ApiProperty({ type: () => ParsedCvSectionsDto })
   sections!: ParsedCvSectionsDto;
 
-  @ApiProperty({ enum: ['LOCAL_ZERO_COST'] })
+  @ApiProperty({ type: String, enum: ['LOCAL_ZERO_COST'] })
   engine!: 'LOCAL_ZERO_COST';
 
-  @ApiProperty({ example: 0 })
+  @ApiProperty({ type: Number, example: 0 })
   marginalCostUsd!: 0;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   processingMs!: number;
 }
 
 export class RedactedCountsDto {
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   emails!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   phones!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   nationalIds!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   names!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   honorifics!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   ageHints!: number;
 }
 
 export class BlindScreenResultResponseDto {
-  @ApiProperty()
+  @ApiProperty({ type: String })
   scrubbedText!: string;
 
-  @ApiProperty({ type: RedactedCountsDto })
+  @ApiProperty({ type: () => RedactedCountsDto })
   redactedCounts!: RedactedCountsDto;
 
-  @ApiProperty({ enum: ['BR-22'] })
+  @ApiProperty({ type: String, enum: ['BR-22'] })
   policyTag!: 'BR-22';
 }
 
 export class HybridScoreBreakdownDto {
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   detScore!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   bm25Score!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   semanticScore!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   compositeScore!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   recencyMultiplier!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   educationScore!: number;
 }
 
@@ -551,27 +982,27 @@ export class SkillMatchResultDto {
   @ApiProperty({ type: [String] })
   matchedSkills!: string[];
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   matchCount!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   coverageRatio!: number;
 }
 
 export class HybridEvaluationResultResponseDto {
-  @ApiProperty({ type: HybridScoreBreakdownDto })
+  @ApiProperty({ type: () => HybridScoreBreakdownDto })
   scores!: HybridScoreBreakdownDto;
 
-  @ApiProperty({ enum: ['A', 'B', 'C', 'D'] })
-  rankTier!: 'A' | 'B' | 'C' | 'D';
+  @ApiProperty({ type: String, enum: RANK_TIERS })
+  rankTier!: RankTierDto;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   knockoutPassed!: boolean;
 
   @ApiProperty({ type: [String] })
   missingKnockoutSkills!: string[];
 
-  @ApiProperty({ type: SkillMatchResultDto })
+  @ApiProperty({ type: () => SkillMatchResultDto })
   skillMatch!: SkillMatchResultDto;
 
   @ApiProperty({ type: [Number] })
@@ -580,50 +1011,50 @@ export class HybridEvaluationResultResponseDto {
   @ApiProperty({ type: [String] })
   explainLines!: string[];
 
-  @ApiProperty({ example: 0 })
+  @ApiProperty({ type: Number, example: 0 })
   externalApiCalls!: 0;
 
-  @ApiProperty({ example: 0 })
+  @ApiProperty({ type: Number, example: 0 })
   marginalCostUsd!: 0;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   processingMs!: number;
 }
 
 export class EvaluateCandidateOutcomeResponseDto {
-  @ApiProperty({ type: SavedCandidateResponseDto })
+  @ApiProperty({ type: () => SavedCandidateResponseDto })
   candidate!: SavedCandidateResponseDto;
 
-  @ApiProperty({ type: ParsedCvDocumentResponseDto })
+  @ApiProperty({ type: () => ParsedCvDocumentResponseDto })
   parsedCv!: ParsedCvDocumentResponseDto;
 
-  @ApiProperty({ type: BlindScreenResultResponseDto })
+  @ApiProperty({ type: () => BlindScreenResultResponseDto })
   blindScreen!: BlindScreenResultResponseDto;
 
-  @ApiProperty({ type: HybridEvaluationResultResponseDto })
+  @ApiProperty({ type: () => HybridEvaluationResultResponseDto })
   evaluation!: HybridEvaluationResultResponseDto;
 
-  @ApiProperty({ example: 1 })
+  @ApiProperty({ type: Number, example: 1 })
   traceSeq!: number;
 }
 
 export class PersistedStageTransitionResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   applicationId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   allowed!: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, enum: ATS_STAGES })
   fromStage!: AtsStageDto;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, enum: ATS_STAGES })
   toStage!: AtsStageDto;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   reason!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: Boolean })
   persisted!: boolean;
 
   @ApiProperty({ type: String, format: 'date-time' })
@@ -631,44 +1062,44 @@ export class PersistedStageTransitionResponseDto {
 }
 
 export class SemanticCandidateMatchResponseDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   applicationId!: string;
 
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   jobId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   sourceChannel!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String })
   stage!: string;
 
-  @ApiProperty({ enum: ['A', 'B', 'C', 'D'], nullable: true })
-  rankTier!: 'A' | 'B' | 'C' | 'D' | null;
+  @ApiProperty({ type: String, enum: RANK_TIERS, nullable: true })
+  rankTier!: RankTierDto | null;
 
   @ApiProperty({ type: Number, nullable: true })
   compositeScore!: number | null;
 
-  @ApiProperty({ example: 0.87 })
+  @ApiProperty({ type: Number, example: 0.87 })
   cosineSimilarity!: number;
 }
 
 export class ChannelAnalyticsSummaryResponseDto {
-  @ApiProperty({ example: 'TELEGRAM' })
+  @ApiProperty({ type: String, example: 'TELEGRAM' })
   channel!: string;
 
-  @ApiProperty({ example: 12 })
+  @ApiProperty({ type: Number, example: 12 })
   totalApplications!: number;
 
-  @ApiProperty({ example: 5 })
+  @ApiProperty({ type: Number, example: 5 })
   interviewedCount!: number;
 
-  @ApiProperty({ example: 2 })
+  @ApiProperty({ type: Number, example: 2 })
   hiredCount!: number;
 
-  @ApiProperty({ example: 3 })
+  @ApiProperty({ type: Number, example: 3 })
   rejectedCount!: number;
 
-  @ApiProperty({ example: 16.67 })
+  @ApiProperty({ type: Number, example: 16.67 })
   conversionRatePct!: number;
 }

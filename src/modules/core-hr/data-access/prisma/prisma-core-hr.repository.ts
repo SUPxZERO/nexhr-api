@@ -1,7 +1,13 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   Prisma,
   type Branch,
+  type CustomFieldDefinition,
   type Department,
   type Employee,
   type EmploymentContract,
@@ -12,13 +18,19 @@ import type {
   BranchRecord,
   ContractTypeValue,
   ContractWithPriorTenureRecord,
+  CoreHrCustomFieldDefinitionRecord,
+  CoreHrCustomFieldValidationRules,
   CreateBranchInput,
   CreateContractInput,
   CreateDepartmentInput,
+  CreateEmployeeWithContractAtomicInput,
+  CreateEmployeeWithContractAtomicResult,
+  CsvImportAtomicRowInput,
   DepartmentRecord,
   DepartureReasonValue,
   EmployeeRecord,
   ICoreHrRepository,
+  ImportEmployeesAtomicResult,
   ImportOpeningBalancesAtomicResult,
   ListEmployeesQuery,
   OffboardingBundleInput,
@@ -35,6 +47,14 @@ import type {
   UpsertBranchInput,
   UpsertEmployeeInput,
 } from '../interfaces/core-hr.repository.interface';
+
+function toPrismaNullableJson(
+  value: Record<string, unknown> | null | undefined,
+): Prisma.InputJsonValue | Prisma.NullableJsonNullValueInput | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return Prisma.DbNull;
+  return value as Prisma.InputJsonValue;
+}
 
 function mapTenant(row: Tenant): TenantRecord {
   return {
@@ -93,6 +113,28 @@ function mapDepartment(row: Department): DepartmentRecord {
     costCenterCode: row.costCenterCode,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
+  };
+}
+
+function mapCustomFieldDefinition(
+  row: CustomFieldDefinition,
+): CoreHrCustomFieldDefinitionRecord {
+  return {
+    fieldDefId: row.fieldDefId,
+    tenantId: row.tenantId,
+    entityType: row.entityType,
+    fieldKey: row.fieldKey,
+    labelEn: row.labelEn,
+    labelKh: row.labelKh,
+    dataType: row.dataType,
+    validationJson:
+      row.validationJson &&
+      typeof row.validationJson === 'object' &&
+      !Array.isArray(row.validationJson)
+        ? (row.validationJson as CoreHrCustomFieldValidationRules)
+        : null,
+    sensitivity: row.sensitivity,
+    version: row.version,
   };
 }
 
@@ -182,12 +224,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
           khmerName: input.khmerName,
           taxId: input.taxId,
           defaultCurrency: input.defaultCurrency,
-          retentionPolicyJson:
-            input.retentionPolicyJson === undefined
-              ? undefined
-              : input.retentionPolicyJson === null
-                ? undefined
-                : (input.retentionPolicyJson as Prisma.InputJsonValue),
+          retentionPolicyJson: toPrismaNullableJson(input.retentionPolicyJson),
         },
       });
       return mapTenant(row);
@@ -533,6 +570,27 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     }, tenantId);
   }
 
+  async listCustomFieldDefinitions(
+    tenantId: string,
+    entityType = 'employees',
+  ): Promise<CoreHrCustomFieldDefinitionRecord[]> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as Prisma.TransactionClient;
+      const entityTypes =
+        entityType === 'employees' || entityType === 'employee'
+          ? ['employees', 'employee']
+          : [entityType];
+      const rows = await db.customFieldDefinition.findMany({
+        where: {
+          tenantId,
+          entityType: { in: entityTypes },
+        },
+        orderBy: [{ fieldKey: 'asc' }],
+      });
+      return rows.map(mapCustomFieldDefinition);
+    }, tenantId);
+  }
+
   async listEmployees(
     tenantId: string,
     query: ListEmployeesQuery,
@@ -584,39 +642,175 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     }, tenantId);
   }
 
+  async findEmployeeByCode(
+    tenantId: string,
+    employeeCode: string,
+  ): Promise<EmployeeRecord | null> {
+    const trimmed = employeeCode.trim();
+    if (!trimmed) return null;
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as Prisma.TransactionClient;
+      const row = await db.employee.findFirst({
+        where: {
+          tenantId,
+          employeeCode: { equals: trimmed, mode: 'insensitive' },
+        },
+      });
+      return row ? mapEmployee(row) : null;
+    }, tenantId);
+  }
+
+  private buildEmployeeCreateData(
+    input: UpsertEmployeeInput,
+  ): Prisma.EmployeeUncheckedCreateInput {
+    return {
+      employeeId: input.employeeId,
+      tenantId: input.tenantId,
+      branchId: input.branchId,
+      departmentId: input.departmentId,
+      managerId: input.managerId ?? null,
+      userId: input.userId ?? null,
+      employeeCode: input.employeeCode,
+      fullNameEn: input.fullNameEn,
+      fullNameKh: input.fullNameKh,
+      nationalIdEnc: input.nationalIdEnc ?? null,
+      nssfId: input.nssfId ?? null,
+      bankCode: input.bankCode ?? null,
+      bankAccountEnc: input.bankAccountEnc ?? null,
+      dependentsCount: input.dependentsCount ?? 0,
+      residencyStatus: input.residencyStatus ?? 'RESIDENT',
+      enableSalaryTax: input.enableSalaryTax ?? true,
+      enableSeniority: input.enableSeniority ?? true,
+      payGroupId: input.payGroupId ?? null,
+      devicePin: input.devicePin ?? null,
+      hireDate: input.hireDate,
+      status: input.status ?? 'ACTIVE',
+      customFields: toPrismaNullableJson(input.customFields),
+    };
+  }
+
   async createEmployee(input: UpsertEmployeeInput): Promise<EmployeeRecord> {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as Prisma.TransactionClient;
       const row = await db.employee.create({
-        data: {
-          employeeId: input.employeeId,
-          tenantId: input.tenantId,
-          branchId: input.branchId,
-          departmentId: input.departmentId,
-          managerId: input.managerId ?? null,
-          userId: input.userId ?? null,
-          employeeCode: input.employeeCode,
-          fullNameEn: input.fullNameEn,
-          fullNameKh: input.fullNameKh,
-          nationalIdEnc: input.nationalIdEnc ?? null,
-          nssfId: input.nssfId ?? null,
-          bankCode: input.bankCode ?? null,
-          bankAccountEnc: input.bankAccountEnc ?? null,
-          dependentsCount: input.dependentsCount ?? 0,
-          residencyStatus: input.residencyStatus ?? 'RESIDENT',
-          enableSalaryTax: input.enableSalaryTax ?? true,
-          enableSeniority: input.enableSeniority ?? true,
-          payGroupId: input.payGroupId ?? null,
-          devicePin: input.devicePin ?? null,
-          hireDate: input.hireDate,
-          status: input.status ?? 'ACTIVE',
-          customFields: input.customFields
-            ? (input.customFields as Prisma.InputJsonValue)
-            : undefined,
-        },
+        data: this.buildEmployeeCreateData(input),
       });
       return mapEmployee(row);
     }, input.tenantId);
+  }
+
+  async createEmployeeWithContractAtomic(
+    input: CreateEmployeeWithContractAtomicInput,
+  ): Promise<CreateEmployeeWithContractAtomicResult> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as Prisma.TransactionClient;
+      const empRow = await db.employee.create({
+        data: this.buildEmployeeCreateData(input.employee),
+      });
+      const contractRow = await db.employmentContract.create({
+        data: {
+          tenantId: input.initialContract.tenantId,
+          employeeId: empRow.employeeId,
+          contractType: input.initialContract.contractType,
+          payBasis: input.initialContract.payBasis,
+          baseSalaryEnc: input.initialContract.baseSalaryEnc,
+          salaryCurrency: input.initialContract.salaryCurrency ?? 'USD',
+          validFrom: input.initialContract.validFrom,
+          validTo: input.initialContract.validTo ?? null,
+          supersedesContractId: null,
+          cumulativeFdcMonths: input.initialContract.cumulativeFdcMonths ?? 0,
+          priorCumulativeFdcMonths:
+            input.initialContract.priorCumulativeFdcMonths ?? 0,
+          priorFdcStartDate: input.initialContract.priorFdcStartDate ?? null,
+          priorFdcGrossWagesTotal:
+            input.initialContract.priorFdcGrossWagesTotal ?? 0,
+          probationMonths: input.initialContract.probationMonths ?? 3,
+          tacitUdcConversionPending:
+            input.initialContract.tacitUdcConversionPending ?? false,
+          status: input.initialContract.status ?? 'RUNNING',
+        },
+      });
+      return {
+        employee: mapEmployee(empRow),
+        contract: mapContract(contractRow),
+      };
+    }, input.employee.tenantId);
+  }
+
+  async importEmployeesWithContractsAtomic(
+    tenantId: string,
+    rows: CsvImportAtomicRowInput[],
+    actorUserId: string,
+  ): Promise<ImportEmployeesAtomicResult> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as Prisma.TransactionClient;
+      const codes = rows.map((r) => r.employee.employeeCode);
+      const existing = await db.employee.findMany({
+        where: { tenantId, employeeCode: { in: codes } },
+        select: { employeeCode: true },
+      });
+      if (existing.length > 0) {
+        const dupList = existing.map((e) => e.employeeCode).join(', ');
+        throw new ConflictException(
+          `Duplicate employeeCode(s) already exist in active tenant: ${dupList}`,
+        );
+      }
+
+      const createdEmployees: EmployeeRecord[] = [];
+      for (const item of rows) {
+        const empRow = await db.employee.create({
+          data: this.buildEmployeeCreateData(item.employee),
+        });
+        await db.employmentContract.create({
+          data: {
+            tenantId,
+            employeeId: empRow.employeeId,
+            contractType: item.contract.contractType,
+            payBasis: item.contract.payBasis,
+            baseSalaryEnc: item.contract.baseSalaryEnc,
+            salaryCurrency: item.contract.salaryCurrency ?? 'USD',
+            validFrom: item.contract.validFrom,
+            validTo: item.contract.validTo ?? null,
+            supersedesContractId: null,
+            cumulativeFdcMonths: item.contract.cumulativeFdcMonths ?? 0,
+            priorCumulativeFdcMonths:
+              item.contract.priorCumulativeFdcMonths ?? 0,
+            priorFdcStartDate: item.contract.priorFdcStartDate ?? null,
+            priorFdcGrossWagesTotal:
+              item.contract.priorFdcGrossWagesTotal ?? 0,
+            probationMonths: item.contract.probationMonths ?? 3,
+            tacitUdcConversionPending:
+              item.contract.tacitUdcConversionPending ?? false,
+            status: item.contract.status ?? 'RUNNING',
+          },
+        });
+        createdEmployees.push(mapEmployee(empRow));
+      }
+
+      const audit = await db.wormAuditLog.create({
+        data: {
+          tenantId,
+          actorUserId,
+          actorKind: 'HUMAN',
+          action: 'EMPLOYEES_CSV_IMPORTED',
+          entityType: 'Employee',
+          summaryEn: `Atomically imported ${createdEmployees.length} employee(s) with initial RUNNING contracts via CSV`,
+          summaryKh: `បាននាំចូលបុគ្គលិក ${createdEmployees.length} នាក់ និងកិច្ចសន្យាដំបូងតាម CSV`,
+          beforeAfterJson: {
+            after: {
+              createdCount: createdEmployees.length,
+              employeeCodes: createdEmployees.map((e) => e.employeeCode),
+            },
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      return {
+        createdCount: createdEmployees.length,
+        auditId: audit.auditId,
+        employees: createdEmployees,
+      };
+    }, tenantId);
   }
 
   async updateEmployee(
@@ -647,12 +841,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
           devicePin: input.devicePin,
           status: input.status,
           version: { increment: 1 },
-          customFields:
-            input.customFields === undefined
-              ? undefined
-              : input.customFields === null
-                ? undefined
-                : (input.customFields as Prisma.InputJsonValue),
+          customFields: toPrismaNullableJson(input.customFields),
         },
       });
       return mapEmployee(row);
@@ -669,32 +858,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
             employeeCode: input.employeeCode,
           },
         },
-        create: {
-          employeeId: input.employeeId,
-          tenantId: input.tenantId,
-          branchId: input.branchId,
-          departmentId: input.departmentId,
-          managerId: input.managerId ?? null,
-          userId: input.userId ?? null,
-          employeeCode: input.employeeCode,
-          fullNameEn: input.fullNameEn,
-          fullNameKh: input.fullNameKh,
-          nationalIdEnc: input.nationalIdEnc ?? null,
-          nssfId: input.nssfId ?? null,
-          bankCode: input.bankCode ?? null,
-          bankAccountEnc: input.bankAccountEnc ?? null,
-          dependentsCount: input.dependentsCount ?? 0,
-          residencyStatus: input.residencyStatus ?? 'RESIDENT',
-          enableSalaryTax: input.enableSalaryTax ?? true,
-          enableSeniority: input.enableSeniority ?? true,
-          payGroupId: input.payGroupId ?? null,
-          devicePin: input.devicePin ?? null,
-          hireDate: input.hireDate,
-          status: input.status ?? 'ACTIVE',
-          customFields: input.customFields
-            ? (input.customFields as Prisma.InputJsonValue)
-            : undefined,
-        },
+        create: this.buildEmployeeCreateData(input),
         update: {
           branchId: input.branchId,
           departmentId: input.departmentId,
@@ -714,9 +878,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
           devicePin: input.devicePin,
           status: input.status,
           version: { increment: 1 },
-          customFields: input.customFields
-            ? (input.customFields as Prisma.InputJsonValue)
-            : undefined,
+          customFields: toPrismaNullableJson(input.customFields),
         },
       });
       return mapEmployee(row);
@@ -787,6 +949,28 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
   ): Promise<ContractWithPriorTenureRecord> {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as Prisma.TransactionClient;
+
+      // Atomically mark superseded contract BEFORE inserting new RUNNING contract
+      // so Postgres GiST exclusion `exclude_overlapping_running_contracts` is satisfied.
+      if (input.supersedesContractId) {
+        const superseded = await db.employmentContract.updateMany({
+          where: {
+            tenantId: input.tenantId,
+            employeeId: input.employeeId,
+            contractId: input.supersedesContractId,
+          },
+          data: {
+            status: 'SUPERSEDED',
+            version: { increment: 1 },
+          },
+        });
+        if (superseded.count === 0) {
+          throw new BadRequestException(
+            `Superseded contract ${input.supersedesContractId} not found for employee ${input.employeeId}.`,
+          );
+        }
+      }
+
       const row = await db.employmentContract.create({
         data: {
           tenantId: input.tenantId,
@@ -878,14 +1062,26 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
       );
 
       for (const entry of input.openingLeaveBalances) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(entry.asOfDate)) {
+          throw new BadRequestException(
+            `Invalid non-ISO asOfDate "${entry.asOfDate}"; expected YYYY-MM-DD.`,
+          );
+        }
+        const parsedDate = new Date(`${entry.asOfDate}T00:00:00.000Z`);
+        if (Number.isNaN(parsedDate.getTime())) {
+          throw new BadRequestException(
+            `Invalid calendar asOfDate "${entry.asOfDate}"; expected YYYY-MM-DD.`,
+          );
+        }
         const leaveTypeId = leaveTypeByCode.get(
-          entry.leaveTypeCode.toUpperCase(),
+          entry.leaveTypeCode.trim().toUpperCase(),
         );
-        if (!leaveTypeId) continue;
-        const parsedYear = new Date(entry.asOfDate).getUTCFullYear();
-        const year = Number.isFinite(parsedYear)
-          ? parsedYear
-          : new Date().getUTCFullYear();
+        if (!leaveTypeId) {
+          throw new BadRequestException(
+            `Unknown leaveTypeCode "${entry.leaveTypeCode}" in tenant ${input.tenantId}.`,
+          );
+        }
+        const year = parsedDate.getUTCFullYear();
 
         await db.leaveBalance.upsert({
           where: {
@@ -915,13 +1111,23 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
       input.priorFdcGrossWagesTotal !== undefined ||
       input.priorFdcStartDate !== undefined
     ) {
-      const latestContract = await db.employmentContract.findFirst({
-        where: { tenantId: input.tenantId, employeeId: input.employeeId },
-        orderBy: [{ validFrom: 'desc' }, { version: 'desc' }],
-      });
-      if (latestContract) {
+      const targetContract =
+        (await db.employmentContract.findFirst({
+          where: {
+            tenantId: input.tenantId,
+            employeeId: input.employeeId,
+            contractType: 'FDC',
+          },
+          orderBy: [{ validFrom: 'desc' }, { version: 'desc' }],
+        })) ??
+        (await db.employmentContract.findFirst({
+          where: { tenantId: input.tenantId, employeeId: input.employeeId },
+          orderBy: [{ validFrom: 'desc' }, { version: 'desc' }],
+        }));
+
+      if (targetContract) {
         await db.employmentContract.update({
-          where: { contractId: latestContract.contractId },
+          where: { contractId: targetContract.contractId },
           data: {
             priorCumulativeFdcMonths: input.priorCumulativeFdcMonths,
             priorFdcStartDate: input.priorFdcStartDate,
@@ -959,7 +1165,11 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
           ...item,
           tenantId,
         });
-        results.push({ employeeId: item.employeeId, ok: true });
+        results.push({
+          employeeId: item.employeeId,
+          ...(item.employeeCode ? { employeeCode: item.employeeCode } : {}),
+          ok: true,
+        });
       }
 
       const audit = await db.wormAuditLog.create({
@@ -996,6 +1206,20 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as Prisma.TransactionClient;
 
+      const existing = await db.employee.findFirst({
+        where: { tenantId: input.tenantId, employeeId: input.employeeId },
+      });
+      if (!existing) {
+        throw new NotFoundException(
+          `Employee ${input.employeeId} not found in tenant ${input.tenantId}`,
+        );
+      }
+      if (existing.status === 'TERMINATED') {
+        throw new ConflictException(
+          `Employee ${existing.employeeCode} is already TERMINATED.`,
+        );
+      }
+
       const employee = await db.employee.update({
         where: { employeeId: input.employeeId },
         data: {
@@ -1003,6 +1227,17 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
           terminationDate: input.terminationDate,
           departureReason: input.departureReason,
           version: { increment: 1 },
+        },
+      });
+
+      // Detach direct reports so terminated employee no longer holds subordinate hierarchy
+      await db.employee.updateMany({
+        where: {
+          tenantId: input.tenantId,
+          managerId: input.employeeId,
+        },
+        data: {
+          managerId: null,
         },
       });
 
@@ -1015,6 +1250,18 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
         data: {
           status: 'TERMINATED',
           validTo: input.terminationDate,
+        },
+      });
+
+      const closedEnrollments = await db.employeeDeviceEnrollment.updateMany({
+        where: {
+          tenantId: input.tenantId,
+          employeeId: input.employeeId,
+          validTo: null,
+        },
+        data: {
+          syncState: 'PENDING_DELETE',
+          validTo: new Date(),
         },
       });
 
@@ -1078,6 +1325,9 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
         }
       }
 
+      const biometricWipeQueued =
+        Boolean(employee.devicePin) || closedEnrollments.count > 0;
+
       const beforeAfterJson = {
         after: {
           status: employee.status,
@@ -1085,7 +1335,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
           departureReason: input.departureReason,
           contractsClosedCount: closedContracts.count,
           userAccountDeactivated,
-          biometricWipeQueued: Boolean(employee.devicePin),
+          biometricWipeQueued,
           reasonNote: input.reasonNote ?? null,
         },
       };
@@ -1113,7 +1363,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
         departureReason: input.departureReason,
         contractsClosedCount: closedContracts.count,
         userAccountDeactivated,
-        biometricWipeQueued: Boolean(employee.devicePin),
+        biometricWipeQueued,
         auditId: audit.auditId,
       };
     }, input.tenantId);

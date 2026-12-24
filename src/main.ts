@@ -2,33 +2,58 @@ import 'reflect-metadata';
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import { SwaggerModule } from '@nestjs/swagger';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
 import { ProblemDetailsFilter } from './common/filters/problem-details.filter';
+import {
+  buildOpenApiDocument,
+  createOpenApiConfig,
+  normalizeOpenApi31Document,
+} from './openapi.config';
 
-export function buildOpenApiConfig() {
-  return new DocumentBuilder()
-    .setTitle('NEXHR Enterprise HRIS API')
-    .setDescription(
-      'Multi-tenant HRIS REST API (OpenAPI 3.1) following the 5-layer modular monolith architecture on Railway.',
-    )
-    .setVersion('0.1.0')
-    .setOpenAPIVersion('3.1.0')
-    .addBearerAuth()
-    .addApiKey(
-      { type: 'apiKey', name: 'Idempotency-Key', in: 'header' },
-      'idempotency-key',
-    )
-    .build();
+// Safe BigInt JSON serialization (e.g. WORM audit tenantSeq, BIGINT counters)
+(BigInt.prototype as unknown as { toJSON: () => string }).toJSON =
+  function (): string {
+    return this.toString();
+  };
+
+const DEFAULT_DEV_CORS_ORIGINS = [
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+];
+
+export {
+  buildOpenApiDocument,
+  createOpenApiConfig,
+  createOpenApiConfig as buildOpenApiConfig,
+  normalizeOpenApi31Document,
+};
+
+function resolveTrustProxyHops(): number {
+  const parsed = Number(process.env.TRUST_PROXY_HOPS ?? 1);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 1;
+}
+
+function resolveCorsOrigin(): string[] | boolean {
+  const raw = process.env.CORS_ORIGIN?.trim();
+  if (raw) {
+    return raw
+      .split(',')
+      .map((origin) => origin.trim())
+      .filter(Boolean);
+  }
+  return process.env.NODE_ENV === 'production'
+    ? false
+    : DEFAULT_DEV_CORS_ORIGINS;
 }
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
   app.enableShutdownHooks();
-  app.set('trust proxy', 1);
+  app.set('trust proxy', resolveTrustProxyHops());
   app.setGlobalPrefix('api/v1');
   app.use(helmet());
   app.use(cookieParser());
@@ -42,11 +67,7 @@ async function bootstrap(): Promise<void> {
   );
   app.useGlobalFilters(new ProblemDetailsFilter());
   app.enableCors({
-    origin: process.env.CORS_ORIGIN
-      ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim())
-      : process.env.NODE_ENV === 'production'
-        ? false
-        : true,
+    origin: resolveCorsOrigin(),
     credentials: true,
     allowedHeaders: [
       'Content-Type',
@@ -60,7 +81,7 @@ async function bootstrap(): Promise<void> {
     process.env.NODE_ENV !== 'production' ||
     process.env.ENABLE_SWAGGER === 'true'
   ) {
-    const document = SwaggerModule.createDocument(app, buildOpenApiConfig());
+    const document = buildOpenApiDocument(app);
     SwaggerModule.setup('api/docs', app, document);
   }
 

@@ -1,21 +1,50 @@
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+} from '@nestjs/common';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AttendanceModeRegistry } from './attendance-mode.registry';
+import type {
+  AttendancePunchRecord,
+  IAttendanceRepository,
+} from '../data-access/interfaces/attendance.repository.interface';
 import { AttendanceLeaveService } from './attendance-leave.service';
+import { AttendanceModeRegistry } from './attendance-mode.registry';
 import { AntiSpoofingGeofenceService } from './sub-modules/anti-spoofing-geofence.service';
 import { CrossMidnightSplitOtService } from './sub-modules/cross-midnight-split-ot.service';
 import { HolidayCalendarClashService } from './sub-modules/holiday-calendar-clash.service';
 import { MultiPunchFsmIngestService } from './sub-modules/multi-punch-fsm-ingest.service';
 import { PolicyInheritanceScheduleService } from './sub-modules/policy-inheritance-schedule.service';
 import { StatutoryLeaveGistService } from './sub-modules/statutory-leave-gist.service';
-import type { IAttendanceRepository } from '../data-access/interfaces/attendance.repository.interface';
 
 function buildService(repoOverrides: Partial<IAttendanceRepository> = {}) {
+  const consumedNonces = new Set<string>();
+  const punchesByKey = new Map<string, AttendancePunchRecord>();
+
   const repo = {
-    appendPunchWithIdempotency: vi.fn(async (input) => ({
-      deduplicated: false,
-      punch: {
-        punchId: 'punch-1',
+    findPunchByIdempotencyKey: vi.fn(
+      async (_tenantId: string, key: string) => punchesByKey.get(key) ?? null,
+    ),
+    consumeQrStepNonce: vi.fn(
+      async (
+        tenantId: string,
+        branchId: string,
+        employeeId: string,
+        stepCounter: number,
+      ) => {
+        const k = `${tenantId}:${branchId}:${employeeId}:${stepCounter}`;
+        if (consumedNonces.has(k)) return false;
+        consumedNonces.add(k);
+        return true;
+      },
+    ),
+    appendPunchWithIdempotency: vi.fn(async (input) => {
+      const existing = punchesByKey.get(input.idempotencyKey);
+      if (existing) {
+        return { deduplicated: true, punch: existing };
+      }
+      const punch: AttendancePunchRecord = {
+        punchId: `punch-${punchesByKey.size + 1}`,
         tenantId: input.tenantId,
         employeeId: input.employeeId,
         branchId: input.branchId,
@@ -29,15 +58,21 @@ function buildService(repoOverrides: Partial<IAttendanceRepository> = {}) {
         riskScore: input.riskScore ?? 0,
         clientRequestId: input.clientRequestId ?? null,
         idempotencyKey: input.idempotencyKey,
-      },
-    })),
+      };
+      punchesByKey.set(input.idempotencyKey, punch);
+      return { deduplicated: false, punch };
+    }),
     findLatestPunch: vi.fn().mockResolvedValue(null),
     findPunchesForDay: vi.fn().mockResolvedValue([]),
     checkBranchGeofencePostgis: vi.fn().mockResolvedValue(null),
     upsertDailyAttendanceSummary: vi.fn().mockResolvedValue({}),
     createAttendanceException: vi.fn().mockResolvedValue({}),
+    resolveAttendanceExceptionAtomic: vi.fn(),
     upsertSavedDailySchedule: vi.fn(),
     findOverlappingLeaveGiST: vi.fn().mockResolvedValue([]),
+    findHolidayCalendar: vi.fn().mockResolvedValue([]),
+    listLeaveTypes: vi.fn().mockResolvedValue([]),
+    listLeaveBalances: vi.fn().mockResolvedValue([]),
     getYtdSickLeaveDays: vi.fn().mockResolvedValue(0),
     createLeaveRequest: vi.fn(async (input) => ({
       leaveId: 'leave-1',
@@ -76,10 +111,9 @@ function buildService(repoOverrides: Partial<IAttendanceRepository> = {}) {
   return { service, repo, antiSpoofing };
 }
 
-describe('H5: Cross-Midnight Split-OT Regression', () => {
+describe('H5 & S5-03: Cross-Midnight Split-OT & 48h Event-Loop DoS Cap', () => {
   it('classifies 22:00-06:00 (480m) + 06:00-07:00 OT (60m) as 150% Day OT, NOT 200% Night OT', () => {
     const splitOt = new CrossMidnightSplitOtService();
-    // Local UTC+7: 2026-12-23 22:00 -> 2026-12-24 07:00
     const result = splitOt.calculateSplitAndNightOt({
       shiftStartAt: new Date('2026-12-23T15:00:00.000Z'),
       shiftEndAt: new Date('2026-12-24T00:00:00.000Z'),
@@ -88,16 +122,15 @@ describe('H5: Cross-Midnight Split-OT Regression', () => {
     });
 
     expect(result.totalMinutes).toBe(540);
-    expect(result.nightMinutes2205).toBe(420); // 22:00-05:00
+    expect(result.nightMinutes2205).toBe(420);
     expect(result.overtimeMinutes).toBe(60);
-    expect(result.dayOvertimeMinutes).toBe(60); // 06:00-07:00
+    expect(result.dayOvertimeMinutes).toBe(60);
     expect(result.nightOvertimeMinutes).toBe(0);
     expect(result.applicableOtMultiplier).toBe(1.5);
   });
 
   it('classifies OT inside 22:00-05:00 as 200% Night OT', () => {
     const splitOt = new CrossMidnightSplitOtService();
-    // Local UTC+7: 2026-12-23 22:00 -> 2026-12-24 03:00 (300m, 240m scheduled -> 60m night OT)
     const result = splitOt.calculateSplitAndNightOt({
       shiftStartAt: new Date('2026-12-23T15:00:00.000Z'),
       shiftEndAt: new Date('2026-12-23T20:00:00.000Z'),
@@ -110,9 +143,39 @@ describe('H5: Cross-Midnight Split-OT Regression', () => {
     expect(result.dayOvertimeMinutes).toBe(0);
     expect(result.applicableOtMultiplier).toBe(2.0);
   });
+
+  it('rejects shifts exceeding 48h (2880m) or negative spans immediately without event-loop DoS', () => {
+    const splitOt = new CrossMidnightSplitOtService();
+
+    // 48h exact succeeds
+    const maxAllowed = splitOt.calculateSplitAndNightOt({
+      shiftStartAt: new Date('2026-12-23T00:00:00.000Z'),
+      shiftEndAt: new Date('2026-12-25T00:00:00.000Z'),
+      scheduledMinutes: 480,
+    });
+    expect(maxAllowed.totalMinutes).toBe(2880);
+
+    // 2881m throws BadRequestException
+    expect(() =>
+      splitOt.calculateSplitAndNightOt({
+        shiftStartAt: new Date('2026-12-23T00:00:00.000Z'),
+        shiftEndAt: new Date('2026-12-25T00:01:00.000Z'),
+        scheduledMinutes: 480,
+      }),
+    ).toThrow(BadRequestException);
+
+    // Multi-century shiftEndAt throws BadRequestException instantaneously
+    expect(() =>
+      splitOt.calculateSplitAndNightOt({
+        shiftStartAt: new Date('2026-12-23T00:00:00.000Z'),
+        shiftEndAt: new Date('2526-12-23T00:00:00.000Z'),
+        scheduledMinutes: 480,
+      }),
+    ).toThrow(BadRequestException);
+  });
 });
 
-describe('SEC-14: QR_TOTP_SECRET fail-fast & ±1 step verification', () => {
+describe('SEC-14 & S5-02: QR_TOTP_SECRET fail-fast & 15s server-time anti-replay', () => {
   const origEnv = process.env.NODE_ENV;
   const origSecret = process.env.QR_TOTP_SECRET;
 
@@ -138,49 +201,200 @@ describe('SEC-14: QR_TOTP_SECRET fail-fast & ±1 step verification', () => {
     expect(() => antiSpoofing.onModuleInit()).not.toThrow();
   });
 
-  it('validates QR token within ±1 step tolerance', () => {
-    const antiSpoofing = new AntiSpoofingGeofenceService();
-    const now = new Date('2026-12-24T01:00:15.000Z');
-    const tok = antiSpoofing.generateQrToken('t1', 'b1', now);
-    // +15s (next step) still valid under ±1 step
-    expect(
-      antiSpoofing.verifyQrToken(
-        't1',
-        'b1',
-        tok.token,
-        new Date(now.getTime() + 15000),
-      ),
-    ).toBe(true);
-    // +45s (3 steps away) rejected
-    expect(
-      antiSpoofing.verifyQrToken(
-        't1',
-        'b1',
-        tok.token,
-        new Date(now.getTime() + 45000),
-      ),
-    ).toBe(false);
-    expect(antiSpoofing.verifyQrToken('t1', 'b1', '000000', now)).toBe(false);
-  });
-});
+  it('validates QR token strictly against serverReceivedAt (never client punchedAt) and rejects replays with 409', async () => {
+    const { service, repo, antiSpoofing } = buildService();
+    const historicalTime = new Date('2026-12-24T01:00:00.000Z');
+    const capturedHistoricalQr = antiSpoofing.generateQrToken(
+      't1',
+      'b1',
+      historicalTime,
+    );
+    const liveServerNow = new Date('2026-12-24T03:00:00.000Z'); // 2h later
 
-describe('C5/C6: RulePipelineRunner & hardened ingestPunch', () => {
-  it('rejects QR punch when qrToken is missing or invalid', async () => {
-    const { service } = buildService();
+    // Attacker replays captured historical QR + matching historical punchedAt -> MUST fail 403!
     await expect(
       service.ingestPunch({
         tenantId: 't1',
         employeeId: 'e1',
         branchId: 'b1',
-        punchedAt: new Date('2026-12-24T01:00:00.000Z'),
+        punchedAt: historicalTime,
+        serverReceivedAt: liveServerNow,
         source: 'QR',
-        qrToken: '999999',
-        idempotencyKey: 'k1',
+        qrToken: capturedHistoricalQr.token,
+        idempotencyKey: 'replay-historical',
       }),
     ).rejects.toThrow(ForbiddenException);
+
+    // Valid live QR token at serverReceivedAt succeeds once
+    const liveQr = antiSpoofing.generateQrToken('t1', 'b1', liveServerNow);
+    const first = await service.ingestPunch({
+      tenantId: 't1',
+      employeeId: 'e1',
+      branchId: 'b1',
+      punchedAt: liveServerNow,
+      serverReceivedAt: liveServerNow,
+      source: 'QR',
+      qrToken: liveQr.token,
+      idempotencyKey: 'live-qr-1',
+    });
+    expect(first.deduplicated).toBe(false);
+    expect(repo.consumeQrStepNonce).toHaveBeenCalledTimes(1);
+
+    // Legitimate idempotent retry with SAME idempotencyKey returns deduplicated: true
+    const retry = await service.ingestPunch({
+      tenantId: 't1',
+      employeeId: 'e1',
+      branchId: 'b1',
+      punchedAt: liveServerNow,
+      serverReceivedAt: liveServerNow,
+      source: 'QR',
+      qrToken: liveQr.token,
+      idempotencyKey: 'live-qr-1',
+    });
+    expect(retry.deduplicated).toBe(true);
+
+    // Second punch attempt with DIFFERENT idempotencyKey in same 15s window -> 409 ConflictException!
+    await expect(
+      service.ingestPunch({
+        tenantId: 't1',
+        employeeId: 'e1',
+        branchId: 'b1',
+        punchedAt: new Date(liveServerNow.getTime() + 3000),
+        serverReceivedAt: new Date(liveServerNow.getTime() + 3000),
+        source: 'QR',
+        qrToken: liveQr.token,
+        idempotencyKey: 'live-qr-replay-2',
+      }),
+    ).rejects.toThrow(ConflictException);
+  });
+});
+
+describe('S5-01 & S5-14: PostGIS Missing-GPS Anti-Spoofing, High-Risk Quarantine & Exception Resolution', () => {
+  it('quarantines PWA punches without GPS (geofenceValid=false, riskScore>=45, MISSING_GPS exception, 0.00 presence)', async () => {
+    const { service, repo } = buildService();
+    const now = new Date('2026-12-24T01:00:00.000Z');
+
+    const res = await service.ingestPunch({
+      tenantId: 't1',
+      employeeId: 'e1',
+      branchId: 'b1',
+      punchedAt: now,
+      serverReceivedAt: now,
+      source: 'PWA',
+      idempotencyKey: 'pwa-no-gps-1',
+    });
+
+    expect(res.punch.geofenceValid).toBe(false);
+    expect(res.punch.riskScore).toBeGreaterThanOrEqual(45);
+    expect(res.punch.fsmState).toBeNull(); // Quarantined from advancing FSM
+
+    expect(repo.upsertDailyAttendanceSummary).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'QUARANTINED',
+        presentDayFraction: '0.00',
+        scanCount: 0,
+      }),
+    );
+    expect(repo.createAttendanceException).toHaveBeenCalledWith(
+      expect.objectContaining({
+        exceptionType: 'MISSING_GPS',
+        detailsJson: expect.objectContaining({
+          punchId: res.punch.punchId,
+          quarantined: true,
+        }),
+      }),
+    );
   });
 
-  it('accepts valid QR punch, flags UNCONFIGURED_GEOFENCE, upserts summary & exception', async () => {
+  it('quarantines OUTSIDE_GEOFENCE and MOCK_LOCATION_FLAG punches and resolves exception cleanly', async () => {
+    const { service, repo } = buildService({
+      checkBranchGeofencePostgis: vi.fn().mockResolvedValue({
+        branchId: 'b1',
+        withinGeofence: false,
+        geofenceConfigured: true,
+        distanceMeters: 920,
+        radiusMeters: 150,
+      }),
+      resolveAttendanceExceptionAtomic: vi.fn().mockResolvedValue({
+        exception: {
+          exceptionId: 'ex-geo-1',
+          tenantId: 't1',
+          employeeId: 'e1',
+          employeeCode: 'JL-001',
+          fullNameEn: 'Sokha Chan',
+          fullNameKh: 'ចាន់ សុខា',
+          rawLogId: null,
+          workDate: new Date('2026-12-24T00:00:00.000Z'),
+          exceptionType: 'OUTSIDE_GEOFENCE',
+          detailsJson: { quarantined: true },
+          status: 'APPROVED',
+          createdAt: new Date('2026-12-24T01:00:00.000Z'),
+        },
+        summary: {
+          summaryId: 'sum-1',
+          tenantId: 't1',
+          employeeId: 'e1',
+          employeeCode: 'JL-001',
+          fullNameEn: 'Sokha Chan',
+          fullNameKh: 'ចាន់ សុខា',
+          workDate: new Date('2026-12-24T00:00:00.000Z'),
+          version: 1,
+          status: 'DRAFT',
+          attendanceMode: 'FIXED_SHIFT',
+          scanCount: 1,
+          presentDayFraction: '0.50',
+          halfDayFlag: true,
+          absentDayFraction: '0.00',
+          leaveDayFraction: '0.00',
+          workedMinutes: 0,
+          dayNormalMinutes: 0,
+          night2205NormalMinutes: 0,
+          dayOtMinutes: 0,
+          nightOt2205Minutes: 0,
+          lateMinutes: 0,
+          earlyLeaveMinutes: 0,
+        },
+        auditAction: 'ATTENDANCE_EXCEPTION_APPROVED',
+      }),
+    });
+
+    const now = new Date('2026-12-24T01:00:00.000Z');
+    const outsideRes = await service.ingestPunch({
+      tenantId: 't1',
+      employeeId: 'e1',
+      branchId: 'b1',
+      punchedAt: now,
+      serverReceivedAt: now,
+      source: 'PWA',
+      latitude: 11.65,
+      longitude: 104.99,
+      mockLocationDetected: true,
+      idempotencyKey: 'pwa-outside-mock',
+    });
+
+    expect(outsideRes.punch.geofenceValid).toBe(false);
+    expect(outsideRes.punch.riskScore).toBeGreaterThanOrEqual(95);
+    expect(repo.upsertDailyAttendanceSummary).toHaveBeenCalledWith(
+      expect.objectContaining({
+        presentDayFraction: '0.00',
+        status: 'QUARANTINED',
+      }),
+    );
+
+    const resolved = await service.resolveAttendanceException({
+      tenantId: 't1',
+      exceptionId: 'ex-geo-1',
+      actorUserId: 'mgr-1',
+      action: 'APPROVE',
+      resolutionNote: 'Client site installation verified',
+    });
+
+    expect(resolved.exception.status).toBe('APPROVED');
+    expect(resolved.summary?.presentDayFraction).toBe('0.50');
+    expect(resolved.auditAction).toBe('ATTENDANCE_EXCEPTION_APPROVED');
+  });
+
+  it('accepts valid QR punch, flags UNCONFIGURED_GEOFENCE (riskScore < 40), upserts summary & exception', async () => {
     const { service, repo, antiSpoofing } = buildService({
       checkBranchGeofencePostgis: vi.fn().mockResolvedValue({
         branchId: 'b1',
@@ -209,15 +423,218 @@ describe('C5/C6: RulePipelineRunner & hardened ingestPunch', () => {
 
     expect(res.deduplicated).toBe(false);
     expect(res.punch.geofenceValid).toBe(false);
-    expect(res.punch.riskScore).toBeGreaterThan(0);
-    expect(repo.upsertDailyAttendanceSummary).toHaveBeenCalledTimes(1);
+    expect(res.punch.riskScore).toBe(25);
+    expect(repo.upsertDailyAttendanceSummary).toHaveBeenCalledWith(
+      expect.objectContaining({
+        presentDayFraction: '0.50',
+        status: 'DRAFT',
+      }),
+    );
     expect(repo.createAttendanceException).toHaveBeenCalledWith(
       expect.objectContaining({ exceptionType: 'UNCONFIGURED_GEOFENCE' }),
     );
   });
 });
 
-describe('H3/M1/H6/L1: Sick tier, Locked schedule, Holidays, ADMS exclusion', () => {
+describe('S5-13: Offline 72h Sync Chronological Direction & No False Clock-Skew Penalty', () => {
+  it('processes out-of-order offline IN/OUT punches chronologically without false >5m clock-skew exceptions and rejects >5m future timestamps', async () => {
+    const storedPunches: AttendancePunchRecord[] = [];
+    const { service, repo } = buildService({
+      checkBranchGeofencePostgis: vi.fn().mockResolvedValue({
+        branchId: 'b1',
+        withinGeofence: true,
+        geofenceConfigured: true,
+        distanceMeters: 12,
+        radiusMeters: 150,
+      }),
+      findLatestPunch: vi.fn(
+        async (_t: string, _e: string, beforeOrAt?: Date) => {
+          const candidates = storedPunches
+            .filter(
+              (p) =>
+                p.fsmState !== null &&
+                (!beforeOrAt || p.punchedAt.getTime() <= beforeOrAt.getTime()),
+            )
+            .sort((a, b) => b.punchedAt.getTime() - a.punchedAt.getTime());
+          return candidates[0] ?? null;
+        },
+      ),
+      findPunchesForDay: vi.fn(async () => [...storedPunches]),
+      appendPunchWithIdempotency: vi.fn(async (input) => {
+        const punch: AttendancePunchRecord = {
+          punchId: `p-${storedPunches.length + 1}`,
+          tenantId: input.tenantId,
+          employeeId: input.employeeId,
+          branchId: input.branchId,
+          punchedAt: input.punchedAt,
+          source: input.source,
+          fsmState: input.fsmState ?? null,
+          geofenceValid: input.geofenceValid ?? true,
+          debounced: input.debounced ?? false,
+          overtimeMinutes: 0,
+          nightMinutes2205: 0,
+          riskScore: input.riskScore ?? 0,
+          clientRequestId: input.clientRequestId ?? null,
+          idempotencyKey: input.idempotencyKey,
+        };
+        storedPunches.push(punch);
+        return { deduplicated: false, punch };
+      }),
+    });
+
+    const serverNow = new Date('2026-12-24T12:00:00.000Z');
+    // Sent out-of-order: OUT (10:00) before IN (01:00), plus a >5m future punch (12:10)
+    const batch = await service.syncOfflinePunches(
+      't1',
+      [
+        {
+          employeeId: 'e1',
+          branchId: 'b1',
+          punchedAt: new Date('2026-12-24T10:00:00.000Z'), // 2h ago, explicit OUT
+          source: 'PWA',
+          direction: 'OUT',
+          latitude: 11.5564,
+          longitude: 104.9282,
+          clientRequestId: 'sync-out',
+        },
+        {
+          employeeId: 'e1',
+          branchId: 'b1',
+          punchedAt: new Date('2026-12-24T01:00:00.000Z'), // 11h ago, explicit IN
+          source: 'PWA',
+          direction: 'IN',
+          latitude: 11.5564,
+          longitude: 104.9282,
+          clientRequestId: 'sync-in',
+        },
+        {
+          employeeId: 'e1',
+          branchId: 'b1',
+          punchedAt: new Date('2026-12-24T12:10:00.000Z'), // 10m in the future -> reject!
+          source: 'PWA',
+          direction: 'IN',
+          latitude: 11.5564,
+          longitude: 104.9282,
+          clientRequestId: 'sync-future',
+        },
+      ],
+      serverNow,
+    );
+
+    expect(batch.acceptedCount).toBe(2);
+    expect(batch.rejectedCount).toBe(1);
+    // Original result indices preserved while chronological states honored!
+    expect(batch.results[0].clientRequestId).toBe('sync-out');
+    expect(batch.results[0].punch?.fsmState).toBe('CHECKED_OUT');
+    expect(batch.results[1].clientRequestId).toBe('sync-in');
+    expect(batch.results[1].punch?.fsmState).toBe('CHECKED_IN');
+    expect(batch.results[2].accepted).toBe(false);
+
+    // Zero false EXCESSIVE_CLOCK_SKEW exceptions created for valid <=72h offline punches!
+    expect(repo.createAttendanceException).not.toHaveBeenCalled();
+  });
+});
+
+describe('H3/M1/H6/S5-18/LVH-03: Holiday-Aware Leave Deduction, Balance Check & Sick Tier', () => {
+  it('excludes observed HolidayCalendar public holidays from deductible totalDays and rejects all-holiday leave ranges', async () => {
+    const { service } = buildService({
+      findHolidayCalendar: vi.fn().mockResolvedValue([
+        {
+          holidayId: 'h1',
+          tenantId: 't1',
+          officialKhDate: new Date('2026-04-14T00:00:00.000Z'),
+          observedDate: new Date('2026-04-14T00:00:00.000Z'),
+          holidayNameKh: 'ចូលឆ្នាំថ្ងៃទី១',
+          holidayNameEn: 'KNY Day 1',
+          calendarMode: 'FOLLOW',
+          clashRules: {},
+          year: 2026,
+        },
+        {
+          holidayId: 'h2',
+          tenantId: 't1',
+          officialKhDate: new Date('2026-04-15T00:00:00.000Z'),
+          observedDate: new Date('2026-04-15T00:00:00.000Z'),
+          holidayNameKh: 'ចូលឆ្នាំថ្ងៃទី២',
+          holidayNameEn: 'KNY Day 2',
+          calendarMode: 'FOLLOW',
+          clashRules: {},
+          year: 2026,
+        },
+      ]),
+      listLeaveTypes: vi.fn().mockResolvedValue([
+        {
+          leaveTypeId: 'lt-al',
+          tenantId: 't1',
+          code: 'AL',
+          nameEn: 'Annual Leave',
+          nameKh: 'ច្បាប់ប្រចាំឆ្នាំ',
+          isPaid: true,
+          annualQuotaDays: '18',
+          requiresDoc: false,
+          isStatutory: true,
+        },
+      ]),
+      listLeaveBalances: vi.fn().mockResolvedValue([
+        {
+          balanceId: 'bal-1',
+          tenantId: 't1',
+          employeeId: 'e1',
+          employeeCode: 'JL-001',
+          employeeNameEn: 'Sokha',
+          employeeNameKh: 'សុខា',
+          leaveTypeId: 'lt-al',
+          leaveTypeCode: 'AL',
+          leaveTypeNameEn: 'Annual Leave',
+          leaveTypeNameKh: 'ច្បាប់ប្រចាំឆ្នាំ',
+          year: 2026,
+          openingDays: '18',
+          accruedDays: '0',
+          usedDays: '16',
+          carriedDays: '0',
+          remainingDays: '2.00',
+        },
+      ]),
+    });
+
+    // Apr 13..16 (4 calendar days) includes 2 observed holidays (Apr 14 & 15) -> 2 deductible days (fits 2.00 remaining balance!)
+    const created = await service.createLeaveRequest({
+      tenantId: 't1',
+      employeeId: 'e1',
+      leaveType: 'AL', // leaveTypeId omitted -> auto-resolved to 'lt-al'
+      startDate: new Date('2026-04-13T00:00:00.000Z'),
+      endDate: new Date('2026-04-16T00:00:00.000Z'),
+      totalDays: '4',
+    });
+
+    expect(created.leaveTypeId).toBe('lt-al');
+    expect(created.totalDays).toBe('2');
+
+    // Requesting Apr 13..17 (3 non-holiday days > 2.00 remaining balance) -> rejected on submission!
+    await expect(
+      service.createLeaveRequest({
+        tenantId: 't1',
+        employeeId: 'e1',
+        leaveType: 'AL',
+        startDate: new Date('2026-04-13T00:00:00.000Z'),
+        endDate: new Date('2026-04-17T00:00:00.000Z'),
+        totalDays: '5',
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // Requesting ONLY Apr 14..15 (100% observed holidays -> 0 deductible days) -> rejected!
+    await expect(
+      service.createLeaveRequest({
+        tenantId: 't1',
+        employeeId: 'e1',
+        leaveType: 'AL',
+        startDate: new Date('2026-04-14T00:00:00.000Z'),
+        endDate: new Date('2026-04-15T00:00:00.000Z'),
+        totalDays: '2',
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
   it('auto-computes sickMonthTier from YTD sick leave days', async () => {
     const { service, repo } = buildService({
       getYtdSickLeaveDays: vi.fn().mockResolvedValue(28),
@@ -230,11 +647,11 @@ describe('H3/M1/H6/L1: Sick tier, Locked schedule, Holidays, ADMS exclusion', ()
       startDate: new Date('2026-12-01T00:00:00.000Z'),
       endDate: new Date('2026-12-05T00:00:00.000Z'),
       totalDays: '5',
-      sickMonthTier: 1, // caller tries to spoof Tier 1
+      sickMonthTier: 1,
     });
 
     expect(repo.getYtdSickLeaveDays).toHaveBeenCalledWith('t1', 'e1', 2026);
-    expect(created.sickMonthTier).toBe(2); // 28 + 5 = 33 -> Tier 2 (60%)
+    expect(created.sickMonthTier).toBe(2);
   });
 
   it('rejects updates to locked SavedDailySchedule with 409 ConflictException', async () => {
@@ -258,7 +675,6 @@ describe('H3/M1/H6/L1: Sick tier, Locked schedule, Holidays, ADMS exclusion', ()
 
   it('creates holiday with 7-case Sunday clash resolution', async () => {
     const { service } = buildService();
-    // 2026-03-08 is a Sunday
     const result = await service.createHoliday({
       tenantId: 't1',
       officialKhDate: new Date('2026-03-08T00:00:00.000Z'),

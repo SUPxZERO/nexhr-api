@@ -5,6 +5,7 @@ import {
   type AppendPunchResult,
   type FsmStateKey,
   type IAttendanceRepository,
+  type PunchDirectionKey,
 } from '../../data-access/interfaces/attendance.repository.interface';
 import { ATTENDANCE_INGEST_DEFAULTS } from '../constants/statutory-attendance.constants';
 import {
@@ -12,6 +13,12 @@ import {
   type AttendanceModeEvalInput,
   type AttendanceModeEvalResult,
 } from '../attendance-mode.registry';
+
+export interface EvaluateTransitionOptions {
+  direction?: PunchDirectionKey | null;
+  isOfflineSync?: boolean;
+  reportedClockSkewSeconds?: number;
+}
 
 export interface PunchTransitionResult {
   nextState: FsmStateKey;
@@ -22,8 +29,9 @@ export interface PunchTransitionResult {
 
 /**
  * Multi-Punch FSM Ingest sub-module (Rule Engine Module #2: Facts/Rule/Filter).
- * Handles 120s duplicate debounce, UUIDv7 idempotency, grace/rounding rules,
- * clock-skew checks, and 14-hour missing check-out auto-regularization flags.
+ * Handles 120s duplicate debounce, UUIDv7 idempotency, explicit IN/OUT direction,
+ * grace/rounding rules, clock-skew checks (skipping offline queue delay on <=72h syncs),
+ * and 14-hour missing check-out auto-regularization flags.
  */
 @Injectable()
 export class MultiPunchFsmIngestService {
@@ -38,6 +46,7 @@ export class MultiPunchFsmIngestService {
     previousPunchedAt: Date | null,
     currentPunchedAt: Date,
     serverReceivedAt: Date = new Date(),
+    options: EvaluateTransitionOptions = {},
   ): PunchTransitionResult {
     const deltaSeconds = previousPunchedAt
       ? Math.abs(
@@ -47,16 +56,47 @@ export class MultiPunchFsmIngestService {
         )
       : Number.POSITIVE_INFINITY;
 
-    const debounced =
-      deltaSeconds < ATTENDANCE_INGEST_DEFAULTS.DEBOUNCE_WINDOW_SECONDS;
+    const explicitDirection =
+      options.direction === 'IN' || options.direction === 'OUT'
+        ? options.direction
+        : null;
+    const explicitTargetState: FsmStateKey | null =
+      explicitDirection === 'IN'
+        ? 'CHECKED_IN'
+        : explicitDirection === 'OUT'
+          ? 'CHECKED_OUT'
+          : null;
 
-    const skewSeconds = Math.abs(
-      Math.round(
-        (serverReceivedAt.getTime() - currentPunchedAt.getTime()) / 1000,
-      ),
-    );
-    const clockSkewFlagged =
-      skewSeconds > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS;
+    const isWithinDebounceWindow =
+      deltaSeconds < ATTENDANCE_INGEST_DEFAULTS.DEBOUNCE_WINDOW_SECONDS;
+    const debounced =
+      isWithinDebounceWindow &&
+      (!explicitTargetState ||
+        previousState === null ||
+        previousState === explicitTargetState);
+
+    let clockSkewFlagged: boolean;
+    if (options.isOfflineSync) {
+      // On valid <=72h offline batch syncs, serverReceivedAt - currentPunchedAt is offline queue delay,
+      // not device clock skew. Only flag future timestamps >5m ahead of server or reported skew >5m.
+      const futureSkewSeconds = Math.round(
+        (currentPunchedAt.getTime() - serverReceivedAt.getTime()) / 1000,
+      );
+      const reportedSkewSeconds = Math.abs(
+        options.reportedClockSkewSeconds ?? 0,
+      );
+      clockSkewFlagged =
+        futureSkewSeconds > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS ||
+        reportedSkewSeconds > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS;
+    } else {
+      const skewSeconds = Math.abs(
+        Math.round(
+          (serverReceivedAt.getTime() - currentPunchedAt.getTime()) / 1000,
+        ),
+      );
+      clockSkewFlagged =
+        skewSeconds > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS;
+    }
 
     const hoursSincePrev = previousPunchedAt
       ? (currentPunchedAt.getTime() - previousPunchedAt.getTime()) / 3600000
@@ -66,7 +106,10 @@ export class MultiPunchFsmIngestService {
       hoursSincePrev >=
         ATTENDANCE_INGEST_DEFAULTS.MISSING_CHECKOUT_AUTO_REG_HOURS;
 
-    const nextState = this.resolveNextFsmState(previousState, debounced);
+    const nextState =
+      explicitTargetState && !debounced
+        ? explicitTargetState
+        : this.resolveNextFsmState(previousState, debounced);
 
     return {
       nextState,

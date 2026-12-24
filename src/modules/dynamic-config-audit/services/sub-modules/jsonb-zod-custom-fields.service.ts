@@ -26,6 +26,60 @@ const VALID_SENSITIVITY_TIERS: ReadonlySet<SensitivityTier> = new Set([
 const MAX_REGEX_PATTERN_LENGTH = 200;
 const MAX_COMPILED_CACHE_ENTRIES = 500;
 
+const strictServiceValidationRulesSchema = z
+  .object({
+    required: z.boolean().optional(),
+    min: z.number().finite().optional(),
+    max: z.number().finite().optional(),
+    minLength: z.number().int().min(0).optional(),
+    maxLength: z.number().int().min(0).optional(),
+    pattern: z.string().max(MAX_REGEX_PATTERN_LENGTH).optional(),
+    enumValues: z.array(z.string()).optional(),
+    defaultValue: z.unknown().optional(),
+  })
+  .strict()
+  .refine(
+    (v) =>
+      (v.min === undefined || v.minLength === undefined || v.min === v.minLength) &&
+      (v.max === undefined || v.maxLength === undefined || v.max === v.maxLength),
+    {
+      message:
+        'Conflicting min/minLength or max/maxLength values in validationJson.',
+    },
+  )
+  .transform(({ minLength, maxLength, min, max, ...rest }) => ({
+    ...rest,
+    ...(min !== undefined
+      ? { min }
+      : minLength !== undefined
+        ? { min: minLength }
+        : {}),
+    ...(max !== undefined
+      ? { max }
+      : maxLength !== undefined
+        ? { max: maxLength }
+        : {}),
+  }));
+
+export function normalizeCustomFieldValidationRules(
+  raw: CustomFieldValidationRules | null | undefined,
+): CustomFieldValidationRules | null | undefined {
+  if (raw === undefined || raw === null) {
+    return raw;
+  }
+  const parsed = strictServiceValidationRulesSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new BadRequestException({
+      message: 'Invalid custom field validationJson schema',
+      errors: parsed.error.issues.map((issue) => ({
+        path: issue.path.join('.'),
+        message: issue.message,
+      })),
+    });
+  }
+  return parsed.data;
+}
+
 export interface CustomFieldValidationDefinitionInput {
   fieldDefId: string;
   entityType: string;
@@ -176,20 +230,28 @@ export class JsonbZodCustomFieldsService {
       );
     }
 
+    const normalizedValidation = normalizeCustomFieldValidationRules(
+      input.validationJson,
+    );
+
     if (
       input.dataType === 'ENUM' &&
-      (!input.validationJson?.enumValues || input.validationJson.enumValues.length === 0)
+      (!normalizedValidation?.enumValues ||
+        normalizedValidation.enumValues.length === 0)
     ) {
       throw new BadRequestException(
         'ENUM custom fields must define at least one value in validationJson.enumValues.',
       );
     }
 
-    if (input.validationJson?.pattern) {
-      assertSafeRegexPattern(input.validationJson.pattern);
+    if (normalizedValidation?.pattern) {
+      assertSafeRegexPattern(normalizedValidation.pattern);
     }
 
-    const saved = await this.repository.saveCustomFieldDefinition(input);
+    const saved = await this.repository.saveCustomFieldDefinition({
+      ...input,
+      validationJson: normalizedValidation,
+    });
     this.invalidateFieldCache(input.tenantId, input.fieldKey);
     return saved;
   }
@@ -213,11 +275,14 @@ export class JsonbZodCustomFieldsService {
       );
     }
 
+    const normalizedValidation = normalizeCustomFieldValidationRules(
+      input.validationJson,
+    );
     const effectiveType = input.dataType ?? existing.dataType;
     const effectiveValidation =
-      input.validationJson === undefined
+      normalizedValidation === undefined
         ? existing.validationJson
-        : input.validationJson;
+        : normalizedValidation;
 
     if (
       effectiveType === 'ENUM' &&
@@ -229,11 +294,14 @@ export class JsonbZodCustomFieldsService {
       );
     }
 
-    if (input.validationJson?.pattern) {
-      assertSafeRegexPattern(input.validationJson.pattern);
+    if (normalizedValidation?.pattern) {
+      assertSafeRegexPattern(normalizedValidation.pattern);
     }
 
-    const updated = await this.repository.updateCustomFieldDefinition(input);
+    const updated = await this.repository.updateCustomFieldDefinition({
+      ...input,
+      validationJson: normalizedValidation,
+    });
     this.invalidateFieldCache(existing.tenantId, existing.fieldKey);
     return updated;
   }
@@ -337,13 +405,15 @@ export class JsonbZodCustomFieldsService {
     def: CustomFieldValidationDefinitionInput,
   ): ZodTypeAny {
     const rules = def.validationJson ?? {};
+    const effectiveMin = rules.min ?? rules.minLength;
+    const effectiveMax = rules.max ?? rules.maxLength;
     let fieldSchema: ZodTypeAny;
 
     switch (def.dataType) {
       case 'STRING': {
         let s = z.string();
-        if (rules.min !== undefined) s = s.min(rules.min);
-        if (rules.max !== undefined) s = s.max(rules.max);
+        if (effectiveMin !== undefined) s = s.min(effectiveMin);
+        if (effectiveMax !== undefined) s = s.max(effectiveMax);
         if (rules.pattern) {
           s = s.regex(assertSafeRegexPattern(rules.pattern));
         }
@@ -352,8 +422,8 @@ export class JsonbZodCustomFieldsService {
       }
       case 'NUMBER': {
         let n = z.number().finite();
-        if (rules.min !== undefined) n = n.min(rules.min);
-        if (rules.max !== undefined) n = n.max(rules.max);
+        if (effectiveMin !== undefined) n = n.min(effectiveMin);
+        if (effectiveMax !== undefined) n = n.max(effectiveMax);
         fieldSchema = n;
         break;
       }
@@ -377,8 +447,8 @@ export class JsonbZodCustomFieldsService {
       }
       case 'ARRAY': {
         let arr = z.array(z.unknown());
-        if (rules.min !== undefined) arr = arr.min(rules.min);
-        if (rules.max !== undefined) arr = arr.max(rules.max);
+        if (effectiveMin !== undefined) arr = arr.min(effectiveMin);
+        if (effectiveMax !== undefined) arr = arr.max(effectiveMax);
         fieldSchema = arr;
         break;
       }

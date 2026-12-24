@@ -50,8 +50,10 @@ export class DepartmentsController {
   constructor(private readonly coreHrService: CoreHrService) {}
 
   @Get()
-  @RequirePermission('core-hr:departments:read', 'TENANT')
-  @ApiOperation({ summary: 'List departments visible to caller scope in the active tenant' })
+  @RequirePermission('core-hr:departments:read', 'SELF')
+  @ApiOperation({
+    summary: 'List departments visible to caller scope in the active tenant',
+  })
   @ApiOkResponse({ type: [DepartmentResponseDto] })
   async listDepartments(
     @CurrentTenant() tenantId: string | null,
@@ -62,19 +64,20 @@ export class DepartmentsController {
     const rbac = resolveRbacContext(req, user);
     const departments =
       await this.coreHrService.listDepartments(resolvedTenantId);
-    if (rbac.effectiveScope === 'BRANCH' && rbac.actorBranchId) {
+    if (rbac.effectiveScope === 'BRANCH') {
       return departments.filter(
         (d) => d.branchId === null || d.branchId === rbac.actorBranchId,
       );
     }
-    if (
-      (rbac.effectiveScope === 'DEPARTMENT' ||
-        rbac.effectiveScope === 'SELF') &&
-      rbac.actorDepartmentId
-    ) {
+    if (rbac.effectiveScope === 'GROUP') {
       return departments.filter(
         (d) => d.departmentId === rbac.actorDepartmentId,
       );
+    }
+    if (rbac.effectiveScope === 'SELF') {
+      return rbac.actorDepartmentId
+        ? departments.filter((d) => d.departmentId === rbac.actorDepartmentId)
+        : [];
     }
     return departments;
   }

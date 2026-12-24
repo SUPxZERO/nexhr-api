@@ -27,8 +27,13 @@ import {
 } from './sub-modules/bitemporal-contract-fdc.service';
 import {
   EmployeeLifecycleService,
+  type CreateEmployeeCommand,
   type EmployeeDetailView,
   type EmployeePublicView,
+  type ImportEmployeesCsvCommand,
+  type ImportEmployeesCsvResult,
+  type OrgTreeResult,
+  type OrgTreeScopeFilter,
 } from './sub-modules/employee-lifecycle.service';
 import {
   ExtendedEmployeeAssetsService,
@@ -109,8 +114,16 @@ export class CoreHrService {
   listEmployees(
     tenantId: string,
     query: ListEmployeesQuery,
+    options?: { includeSensitive?: boolean },
   ): Promise<EmployeePublicView[]> {
-    return this.employeeLifecycle.listEmployees(tenantId, query);
+    return this.employeeLifecycle.listEmployees(tenantId, query, options);
+  }
+
+  getOrgTree(
+    tenantId: string,
+    scope: OrgTreeScopeFilter,
+  ): Promise<OrgTreeResult> {
+    return this.employeeLifecycle.getOrgTree(tenantId, scope);
   }
 
   getEmployeeById(
@@ -125,8 +138,20 @@ export class CoreHrService {
     );
   }
 
-  createEmployee(input: UpsertEmployeeInput): Promise<EmployeePublicView> {
+  createEmployee(input: CreateEmployeeCommand): Promise<EmployeePublicView> {
     return this.employeeLifecycle.createEmployee(input);
+  }
+
+  importEmployeesCsv(
+    tenantId: string,
+    command: ImportEmployeesCsvCommand,
+    actorUserId: string,
+  ): Promise<ImportEmployeesCsvResult> {
+    return this.employeeLifecycle.importEmployeesCsv(
+      tenantId,
+      command,
+      actorUserId,
+    );
   }
 
   updateEmployee(

@@ -19,6 +19,13 @@ export interface GeofenceCheckInput {
   precomputedDistanceMeters?: number;
 }
 
+export interface MissingGpsCheckInput {
+  mockLocationDetected?: boolean;
+  clockSkewSeconds?: number;
+  hasSelfie?: boolean;
+  skipClockSkewCheck?: boolean;
+}
+
 export interface AntiSpoofingAssessment {
   distanceMeters: number;
   geofenceValid: boolean;
@@ -37,12 +44,13 @@ export interface QrTotpTokenResult {
 }
 
 const MIN_QR_TOTP_SECRET_BYTES = 32;
+const MAX_LOCAL_NONCE_CACHE_SIZE = 10_000;
 
 /**
  * Anti-Spoofing & Geofence sub-module.
  * Computes Haversine distance (pre-check before PostGIS ST_DWithin in Layer 4),
- * evaluates composite check-in risk score, defers ATT-06 iBeacon out of R1,
- * and generates/verifies 15s rotating TOTP QR codes.
+ * evaluates composite check-in risk score, flags MISSING_GPS on PWA punches,
+ * defers ATT-06 iBeacon out of R1, and generates/verifies 15s rotating TOTP QR codes.
  */
 @Injectable()
 export class AntiSpoofingGeofenceService implements OnModuleInit {
@@ -50,6 +58,12 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
     ATTENDANCE_INGEST_DEFAULTS.TOTP_QR_ROTATION_SECONDS;
   readonly ibeaconEnabledInR1 =
     ATTENDANCE_INGEST_DEFAULTS.IBEACON_ATT06_ENABLED_IN_R1;
+
+  /**
+   * Local bounded TTL nonce fallback used only when a unit-test mock repository
+   * omits `consumeQrStepNonce` (production executes atomic Redis `SET ... NX EX 60`).
+   */
+  private readonly localQrNonces = new Map<string, number>();
 
   onModuleInit(): void {
     // Fail-fast in production if QR_TOTP_SECRET is missing or weaker than 32 bytes.
@@ -61,7 +75,10 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
   private getQrTotpSecret(): string {
     const secret = process.env.QR_TOTP_SECRET;
     if (process.env.NODE_ENV === 'production') {
-      if (!secret || Buffer.byteLength(secret, 'utf8') < MIN_QR_TOTP_SECRET_BYTES) {
+      if (
+        !secret ||
+        Buffer.byteLength(secret, 'utf8') < MIN_QR_TOTP_SECRET_BYTES
+      ) {
         throw new Error(
           `QR_TOTP_SECRET must be set and at least ${MIN_QR_TOTP_SECRET_BYTES} bytes in production.`,
         );
@@ -155,6 +172,40 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
   }
 
   /**
+   * Evaluates a PWA punch omitted device GPS coordinates (S5-01).
+   * Enforces geofenceValid=false, riskScore >= 45, requiresHumanReview=true, and MISSING_GPS signal.
+   */
+  assessMissingGpsPwa(input: MissingGpsCheckInput = {}): AntiSpoofingAssessment {
+    const signals: string[] = ['MISSING_GPS'];
+    let riskScore = 45;
+
+    if (input.mockLocationDetected) {
+      riskScore += 50;
+      signals.push('MOCK_LOCATION_FLAG');
+    }
+    if (
+      !input.skipClockSkewCheck &&
+      Math.abs(input.clockSkewSeconds ?? 0) >
+        ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
+    ) {
+      riskScore += 20;
+      signals.push('EXCESSIVE_CLOCK_SKEW');
+    }
+    if (!input.hasSelfie) {
+      riskScore += 10;
+      signals.push('MISSING_SELFIE_ON_ELEVATED_RISK');
+    }
+
+    return {
+      distanceMeters: 0,
+      geofenceValid: false,
+      riskScore: Math.min(100, riskScore),
+      requiresHumanReview: true,
+      signals,
+    };
+  }
+
+  /**
    * Generates a 6-digit RFC 6238-style TOTP QR token rotating every 15 seconds.
    */
   generateQrToken(
@@ -181,37 +232,92 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
   }
 
   /**
-   * Validates a 6-digit QR TOTP token with ±1 step tolerance (constant-time compare).
+   * Matches a 6-digit QR TOTP token strictly against `serverReceivedAt` (±1 step = ±15s)
+   * using constant-time comparison, returning the matched stepCounter or null.
    */
-  verifyQrToken(
+  matchQrTokenCounter(
     tenantId: string,
     branchId: string,
     token: string,
-    now: Date = new Date(),
+    serverReceivedAt: Date = new Date(),
     windowSteps = 1,
-  ): boolean {
+  ): number | null {
     if (!/^\d{6}$/.test(token)) {
-      return false;
+      return null;
     }
-    const nowSec = Math.floor(now.getTime() / 1000);
+    const nowSec = Math.floor(serverReceivedAt.getTime() / 1000);
     const currentCounter = Math.floor(nowSec / this.qrRotationSeconds);
     const providedBuf = Buffer.from(token, 'utf8');
 
-    for (let delta = -windowSteps; delta <= windowSteps; delta += 1) {
+    const deltas: number[] = [0];
+    for (let step = 1; step <= windowSteps; step += 1) {
+      deltas.push(-step, step);
+    }
+
+    for (const delta of deltas) {
+      const candidateCounter = currentCounter + delta;
       const candidate = this.computeTotpForCounter(
         tenantId,
         branchId,
-        currentCounter + delta,
+        candidateCounter,
       );
       const candidateBuf = Buffer.from(candidate, 'utf8');
       if (
         candidateBuf.length === providedBuf.length &&
         timingSafeEqual(candidateBuf, providedBuf)
       ) {
-        return true;
+        return candidateCounter;
       }
     }
-    return false;
+    return null;
+  }
+
+  /**
+   * Validates a 6-digit QR TOTP token strictly against `serverReceivedAt` (±1 step = ±15s).
+   */
+  verifyQrToken(
+    tenantId: string,
+    branchId: string,
+    token: string,
+    serverReceivedAt: Date = new Date(),
+    windowSteps = 1,
+  ): boolean {
+    return (
+      this.matchQrTokenCounter(
+        tenantId,
+        branchId,
+        token,
+        serverReceivedAt,
+        windowSteps,
+      ) !== null
+    );
+  }
+
+  /**
+   * In-memory atomic NX step-nonce consumer fallback when Layer 4 Redis consumer is omitted in tests.
+   */
+  consumeLocalStepNonce(
+    tenantId: string,
+    branchId: string,
+    employeeId: string,
+    stepCounter: number,
+    ttlSeconds = 60,
+    nowMs: number = Date.now(),
+  ): boolean {
+    if (this.localQrNonces.size >= MAX_LOCAL_NONCE_CACHE_SIZE) {
+      for (const [k, exp] of this.localQrNonces) {
+        if (exp <= nowMs) {
+          this.localQrNonces.delete(k);
+        }
+      }
+    }
+    const key = `qr:nonce:${tenantId}:${branchId}:${employeeId}:${stepCounter}`;
+    const existingExpiry = this.localQrNonces.get(key);
+    if (existingExpiry !== undefined && existingExpiry > nowMs) {
+      return false;
+    }
+    this.localQrNonces.set(key, nowMs + ttlSeconds * 1000);
+    return true;
   }
 
   private haversineDistanceMeters(

@@ -6,6 +6,8 @@ export type ScopeTierType = 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT';
 
 export type FieldSensitivityTier = 'Basic' | 'Personal' | 'Sensitive';
 
+export type BreakGlassLeaseStatus = 'PENDING_APPROVAL' | 'APPROVED' | 'REVOKED';
+
 export interface ActiveUserRoleRecord {
   userRoleId: string;
   tenantId: string;
@@ -17,15 +19,6 @@ export interface ActiveUserRoleRecord {
   assignedAt: Date;
 }
 
-export interface RoleRecord {
-  roleId: string;
-  tenantId: string;
-  roleName: string;
-  permissionStrings: string[];
-  roleVersion: number;
-  isSystemDefault: boolean;
-}
-
 export interface RoleGrantRecord {
   grantId: string;
   tenantId: string;
@@ -35,6 +28,16 @@ export interface RoleGrantRecord {
   scopeTier: ScopeTierType;
   conditionsJson: Record<string, unknown> | null;
   version: number;
+}
+
+export interface RoleRecord {
+  roleId: string;
+  tenantId: string;
+  roleName: string;
+  permissionStrings: string[];
+  roleVersion: number;
+  isSystemDefault: boolean;
+  grants?: RoleGrantRecord[];
 }
 
 export interface RoleGrantInput {
@@ -71,7 +74,7 @@ export interface BreakGlassLeaseInput {
   reason: string;
   ttlMinutes: number;
   grantedScopes: string[];
-  status: 'PENDING_APPROVAL' | 'APPROVED';
+  status: BreakGlassLeaseStatus;
   expiresAt: Date;
 }
 
@@ -80,10 +83,12 @@ export interface BreakGlassLeaseRecord {
   tenantId: string;
   requesterUserId: string;
   approverUserId: string | null;
+  revokedByUserId?: string | null;
+  revokedAt?: Date | null;
   reason: string;
   ttlMinutes: number;
   grantedScopes: string[];
-  status: 'PENDING_APPROVAL' | 'APPROVED';
+  status: BreakGlassLeaseStatus;
   expiresAt: Date;
   createdAt: Date;
 }
@@ -108,6 +113,8 @@ export interface UserAccountRecord {
   webauthnCredentialsJson: unknown;
   passkeySignCount: bigint;
   telegramChatId: string | null;
+  failedLoginAttempts?: number;
+  lockedUntil?: Date | null;
   isSystemPrincipal: boolean;
   status: string;
 }
@@ -115,6 +122,7 @@ export interface UserAccountRecord {
 export interface UserSessionRecord {
   sessionId: string;
   userId: string;
+  familyId?: string | null;
   activeTenantId: string | null;
   refreshTokenHash: string;
   tokenVersion: number;
@@ -128,6 +136,7 @@ export interface UserSessionRecord {
 export interface CreateUserSessionInput {
   sessionId?: string;
   userId: string;
+  familyId?: string | null;
   activeTenantId: string | null;
   refreshTokenHash: string;
   tokenVersion: number;
@@ -140,6 +149,11 @@ export interface ActorEmployeeContext {
   employeeId: string;
   branchId: string;
   departmentId: string;
+}
+
+export interface EphemeralEntrySnapshot {
+  value: string;
+  remainingTtlSeconds: number;
 }
 
 export interface EphemeralChallengeRecord {
@@ -160,6 +174,8 @@ export interface IAuthRbacRepository {
   ): Promise<RoleGrantRecord[]>;
 
   listRoles(tenantId: string): Promise<RoleRecord[]>;
+
+  findRoleById?(tenantId: string, roleId: string): Promise<RoleRecord | null>;
 
   createRole(
     tenantId: string,
@@ -202,6 +218,14 @@ export interface IAuthRbacRepository {
     tenantId: string,
     leaseId: string,
     approverUserId: string,
+    expiresAt?: Date,
+  ): Promise<BreakGlassLeaseRecord>;
+
+  revokeBreakGlassLease?(
+    tenantId: string,
+    leaseId: string,
+    actorUserId: string,
+    reason?: string,
   ): Promise<BreakGlassLeaseRecord>;
 
   listUserMemberships(userId: string): Promise<UserMembershipSummary[]>;
@@ -212,9 +236,17 @@ export interface IAuthRbacRepository {
 
   incrementUserTokenVersion(userId: string): Promise<number>;
 
+  recordFailedLoginAttempt?(
+    userId: string,
+    failedLoginAttempts: number,
+    lockedUntil: Date | null,
+  ): Promise<void>;
+
+  resetFailedLoginAttempts?(userId: string): Promise<void>;
+
   updateUserTotpSecret(
     userId: string,
-    totpSecretEnc: string,
+    totpSecretEnc: string | null,
     mfaEnabled: boolean,
   ): Promise<void>;
 
@@ -249,7 +281,10 @@ export interface IAuthRbacRepository {
    */
   atomicRevokeSessionForRefresh?(sessionId: string): Promise<boolean>;
 
-  revokeSessionFamily(userId: string, familyId?: string): Promise<void>;
+  revokeSessionFamily(
+    userId: string,
+    familyId?: string | null,
+  ): Promise<string[] | void>;
 
   findActorEmployeeContext?(
     tenantId: string,
@@ -262,9 +297,17 @@ export interface IAuthRbacRepository {
     otp: string;
     dedupeKey: string;
     expiresInSeconds: number;
-  }): Promise<void>;
+  }): Promise<{ outboxId?: string } | void>;
 
-  saveEphemeralEntry(key: string, value: string, ttlSeconds: number): Promise<void>;
+  saveEphemeralEntry(
+    key: string,
+    value: string,
+    ttlSeconds: number,
+  ): Promise<void>;
+
+  getEphemeralEntry?(key: string): Promise<EphemeralEntrySnapshot | null>;
+
+  deleteEphemeralEntry?(key: string): Promise<void>;
 
   consumeEphemeralEntry(key: string): Promise<string | null>;
 }

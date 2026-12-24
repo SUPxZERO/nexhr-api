@@ -95,7 +95,8 @@ export class CambodianStatutoryEnginesService {
     const rawHealthEmployer = riskHealthBaseKhr
       .mul(policy.nssfHealthEmployerRate)
       .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
-    const healthEmployerKhr = Decimal.min(rawHealthEmployer, NSSF_HEALTH_EMPLOYER_CAP_KHR);
+    const healthCapKhr = policy.nssfHealthEmployerCapKhr ?? NSSF_HEALTH_EMPLOYER_CAP_KHR;
+    const healthEmployerKhr = Decimal.min(rawHealthEmployer, healthCapKhr);
     const healthEmployeeKhr = new Decimal('0');
 
     const pensionEmployeeKhr = pensionBaseKhr
@@ -162,12 +163,22 @@ export class CambodianStatutoryEnginesService {
         : taxableGrossKhr.minus(dependentReliefKhr),
     );
 
-    let matchedBracket = GDT_TOS_BRACKETS_KHR[0];
-    for (const bracket of GDT_TOS_BRACKETS_KHR) {
-      if (
-        taxableIncomeKhr.gte(bracket.minInclusiveKhr) &&
-        (bracket.maxInclusiveKhr === null || taxableIncomeKhr.lte(bracket.maxInclusiveKhr))
-      ) {
+    // Contiguous bracket matching: eliminates fractional KHR gaps (e.g. 1,500,000.50)
+    // while keeping 100% identical behavior on every integer KHR value.
+    const brackets = policy.gdtTosBrackets ?? GDT_TOS_BRACKETS_KHR;
+    let matchedBracket = brackets[0];
+    for (let idx = 0; idx < brackets.length; idx += 1) {
+      const bracket = brackets[idx];
+      const prevMax = idx > 0 ? brackets[idx - 1].maxInclusiveKhr : null;
+      const meetsLower =
+        idx === 0
+          ? taxableIncomeKhr.gte(bracket.minInclusiveKhr)
+          : prevMax !== null
+            ? taxableIncomeKhr.gt(prevMax)
+            : taxableIncomeKhr.gte(bracket.minInclusiveKhr);
+      const meetsUpper =
+        bracket.maxInclusiveKhr === null || taxableIncomeKhr.lte(bracket.maxInclusiveKhr);
+      if (meetsLower && meetsUpper) {
         matchedBracket = bracket;
         break;
       }
@@ -232,6 +243,62 @@ export class CambodianStatutoryEnginesService {
     const taxExemptKhr = policy.prakas443TaxExemptAll
       ? grossIndemnityKhr
       : Decimal.min(grossIndemnityKhr, semesterCapKhr);
+    const taxablePortionKhr = Decimal.max(zero, grossIndemnityKhr.minus(taxExemptKhr));
+
+    return {
+      averageDailyWageKhr: averageDailyWageKhr.toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN),
+      entitledDays,
+      grossIndemnityKhr,
+      taxExemptKhr,
+      taxablePortionKhr,
+    };
+  }
+
+  /**
+   * Prakas 443 Art. 4 UDC final termination seniority indemnity (`PAY-18`):
+   * - Unfinished semester with >= 1 month (>= 26 worked days) and < 156 days -> 7 days indemnity
+   * - Full completed semester (>= 156 worked days) -> 7.5 days indemnity
+   * - Plus optional accelerated pre-2019 back-pay days on non-fault exit.
+   */
+  calculatePrakas443UdcTerminationSeniority(
+    enableSeniority: boolean,
+    workedDaysInSemester: number,
+    opening6mWageHistoryKhr: Decimal[],
+    policy: EffectiveStatutoryPolicy,
+    departureReason?: string | null,
+    pre2019BackPayDays: Decimal = new Decimal('0'),
+  ): Prakas443Result {
+    const zero = new Decimal('0');
+    if (
+      !enableSeniority ||
+      departureReason === 'SERIOUS_MISCONDUCT' ||
+      (workedDaysInSemester < 26 && pre2019BackPayDays.lte(0))
+    ) {
+      return {
+        averageDailyWageKhr: zero,
+        entitledDays: zero,
+        grossIndemnityKhr: zero,
+        taxExemptKhr: zero,
+        taxablePortionKhr: zero,
+      };
+    }
+
+    const total6mWages = opening6mWageHistoryKhr.reduce((acc, w) => acc.plus(w), zero);
+    const averageDailyWageKhr = total6mWages.div(policy.prakas443Divisor);
+    const currentSemesterDays =
+      workedDaysInSemester >= policy.prakas443SemesterDaysBase
+        ? policy.prakas443FullSemesterDays
+        : workedDaysInSemester >= 26
+          ? new Decimal('7')
+          : zero;
+    const entitledDays = currentSemesterDays.plus(Decimal.max(zero, pre2019BackPayDays));
+    const grossIndemnityKhr = averageDailyWageKhr
+      .mul(entitledDays)
+      .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
+
+    const taxExemptKhr = policy.prakas443TaxExemptAll
+      ? grossIndemnityKhr
+      : Decimal.min(grossIndemnityKhr, policy.prakas443AnnualExemptionCapKhr);
     const taxablePortionKhr = Decimal.max(zero, grossIndemnityKhr.minus(taxExemptKhr));
 
     return {
@@ -308,8 +375,10 @@ export class CambodianStatutoryEnginesService {
         .minus(input.loanDeductionKhr)
         .minus(input.advanceDeductionKhr),
     );
+    const shouldRoundTo100 =
+      input.roundNetTo100Khr !== undefined ? input.roundNetTo100Khr : policy.roundNetTo100Khr;
     const netPayRoundedKhr =
-      input.roundNetTo100Khr === false
+      shouldRoundTo100 === false
         ? netPayExactKhr.toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN)
         : roundToNearest100Khr(netPayExactKhr);
 

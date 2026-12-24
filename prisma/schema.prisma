@@ -385,6 +385,38 @@ model Tenant {
   telegramOutbox        TelegramOutbox[]
   webPushSubscriptions  WebPushSubscription[]
   featureFlags          FeatureFlag[]
+  biometricRawLogs             BiometricRawLog[]
+  deviceCommandQueue           DeviceCommandQueue[]
+  employeeDeviceEnrollments    EmployeeDeviceEnrollment[]
+  dutyInstances                DutyInstance[]
+  dailyAttendanceSummaries     DailyAttendanceSummary[]
+  attendanceAdjustments        AttendanceAdjustment[]
+  attendanceExceptions         AttendanceException[]
+  payGroups                    PayGroup[]
+  countableMetricDefinitions   CountableMetricDefinition[]
+  employeeMetricEntries        EmployeeMetricEntry[]
+  payrollComponentDefinitions  PayrollComponentDefinition[]
+  contractComponentAssignments ContractComponentAssignment[]
+  payslipLineItems             PayslipLineItem[]
+  payrollAdjustments           PayrollAdjustment[]
+  deductionCarryForwards       DeductionCarryForward[]
+  statutoryParameterTables     StatutoryParameterTable[]
+  glAccountMappings            GlAccountMapping[]
+  glExportBatches              GlExportBatch[]
+  customFieldDefinitions       CustomFieldDefinition[]
+  changeRequests               ChangeRequest[]
+  approvalPolicies             ApprovalPolicy[]
+  approvalStages               ApprovalStage[]
+  approvalDelegations          ApprovalDelegation[]
+  approvalActionLogs           ApprovalActionLog[]
+  deviceNumberRanges           DeviceNumberRange[]
+  enrollIdLedgers              EnrollIdLedger[]
+  employeeBiometricCredentials EmployeeBiometricCredential[]
+  deviceSyncGroups             DeviceSyncGroup[]
+  deviceSyncGroupDevices       DeviceSyncGroupDevice[]
+  deviceSyncRules              DeviceSyncRule[]
+  deviceSyncJobs               DeviceSyncJob[]
+  deviceUserInventories        DeviceUserInventory[]
 
   @@index([status])
   @@map("tenants")
@@ -455,8 +487,10 @@ model UserAccount {
   webauthnCredentialsJson Json?    @map("webauthn_credentials_json") /// @sensitivity Sensitive
   passkeySignCount        BigInt   @default(0) @map("passkey_sign_count") /// @sensitivity Personal
   telegramChatId          String?  @unique @map("telegram_chat_id") @db.VarChar(64) /// @sensitivity Personal
-  telegramLinkTokenHash   String?  @map("telegram_link_token_hash") @db.Char(64) /// @sensitivity Sensitive
-  isSystemPrincipal       Boolean  @default(false) @map("is_system_principal") /// @sensitivity Basic
+  telegramLinkTokenHash   String?   @map("telegram_link_token_hash") @db.Char(64) /// @sensitivity Sensitive
+  failedLoginAttempts     Int       @default(0) @map("failed_login_attempts") /// @sensitivity Basic
+  lockedUntil             DateTime? @map("locked_until") @db.Timestamptz(6) /// @sensitivity Basic
+  isSystemPrincipal       Boolean   @default(false) @map("is_system_principal") /// @sensitivity Basic
   status                  String   @default("ACTIVE") @map("status") @db.VarChar(32) /// @sensitivity Basic
   createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
   updatedAt               DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
@@ -563,10 +597,12 @@ model Employee {
   attendancePunches   AttendancePunch[]
   leaveBalances       LeaveBalance[]
   leaveRequests       LeaveRequest[]
-  payslips            Payslip[]
-  staffAdvances       StaffAdvance[]
+  payslips                 Payslip[]
+  staffAdvances            StaffAdvance[]
+  convertedFromApplication CandidateApplication? @relation("CandidateConvertedEmployee")
 
   @@unique([tenantId, employeeCode])
+  @@index([userId])
   @@index([tenantId, branchId])
   @@index([tenantId, departmentId])
   @@index([tenantId, managerId])
@@ -718,6 +754,7 @@ model PolicyOverride {
   department            Department?           @relation(fields: [departmentId], references: [departmentId], onDelete: Cascade)
   employee              Employee?             @relation(fields: [employeeId], references: [employeeId], onDelete: Cascade)
 
+  @@index([tenantId, snapshotId])
   @@index([tenantId, layerScope])
   @@index([tenantId, validFrom, validTo])
   @@map("policy_overrides")
@@ -759,6 +796,7 @@ model AttendancePunch {
 
   @@unique([tenantId, idempotencyKey])
   @@unique([tenantId, rawLogId])
+  @@index([deviceId])
   @@index([tenantId, employeeId, punchedAt])
   @@index([tenantId, branchId, punchedAt])
   @@map("attendance_punches")
@@ -817,6 +855,8 @@ model ApprovalWorkflowInstance {
   knowledgeRuleSnapshot KnowledgeRuleSnapshot? @relation(fields: [snapshotId], references: [snapshotId], onDelete: Restrict)
   approverUser          UserAccount?          @relation("ApproverUser", fields: [approverId], references: [userId], onDelete: SetNull)
 
+  @@index([approverId])
+  @@index([tenantId, snapshotId])
   @@index([tenantId, targetEntityType, targetEntityId])
   @@index([tenantId, approverId, decision])
   @@map("approval_workflow_instances")
@@ -856,6 +896,7 @@ model PayrollCycle {
   advanceDeductions     StaffAdvanceDeduction[]
 
   @@unique([tenantId, periodMonth, cycleCode])
+  @@index([tenantId, snapshotId])
   @@index([tenantId, cycleStatus])
   @@index([tenantId, branchId])
   @@map("payroll_cycles")
@@ -886,11 +927,13 @@ model Payslip {
   isReversed         Boolean  @default(false) @map("is_reversed") /// @sensitivity Basic
   createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
 
-  payrollCycle PayrollCycle @relation(fields: [cycleId], references: [cycleId], onDelete: Cascade)
-  tenant       Tenant       @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
-  employee     Employee     @relation(fields: [employeeId], references: [employeeId], onDelete: Restrict)
+  payrollCycle PayrollCycle      @relation(fields: [cycleId], references: [cycleId], onDelete: Cascade)
+  tenant       Tenant            @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  employee     Employee          @relation(fields: [employeeId], references: [employeeId], onDelete: Restrict)
+  lineItems    PayslipLineItem[]
 
   @@id([cycleId, payslipSeq])
+  @@unique([tenantId, cycleId, employeeId])
   @@index([tenantId, employeeId])
   @@map("payslips")
 }
@@ -918,6 +961,7 @@ model JobRequisition {
   knowledgeRuleSnapshot KnowledgeRuleSnapshot  @relation(fields: [snapshotId], references: [snapshotId], onDelete: Restrict)
   candidateApplications CandidateApplication[]
 
+  @@index([tenantId, snapshotId])
   @@index([tenantId, status])
   @@index([tenantId, departmentId])
   @@map("job_requisitions")
@@ -936,13 +980,16 @@ model CandidateApplication {
   bm25Score       Decimal?                    @map("bm25_score") @db.Decimal(7, 4) /// @sensitivity Basic
   semanticScore   Decimal?                    @map("semantic_score") @db.Decimal(7, 4) /// @sensitivity Basic
   compositeScore  Decimal?                    @map("composite_score") @db.Decimal(7, 4) /// @sensitivity Basic
-  rankTier        RankTier?                   @map("rank_tier") /// @sensitivity Basic
-  stage           String                      @default("APPLIED") @map("stage") @db.VarChar(64) /// @sensitivity Basic
-  createdAt       DateTime                    @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
-  updatedAt       DateTime                    @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+  rankTier            RankTier?                   @map("rank_tier") /// @sensitivity Basic
+  knockoutPassed      Boolean                     @default(true) @map("knockout_passed") /// @sensitivity Basic
+  stage               String                      @default("APPLIED") @map("stage") @db.VarChar(64) /// @sensitivity Basic
+  convertedEmployeeId String?                     @unique @map("converted_employee_id") @db.Uuid /// @sensitivity Basic
+  createdAt           DateTime                    @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt           DateTime                    @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
 
-  tenant         Tenant         @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
-  jobRequisition JobRequisition @relation(fields: [jobId], references: [jobId], onDelete: Cascade)
+  tenant            Tenant         @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  jobRequisition    JobRequisition @relation(fields: [jobId], references: [jobId], onDelete: Cascade)
+  convertedEmployee Employee?      @relation("CandidateConvertedEmployee", fields: [convertedEmployeeId], references: [employeeId], onDelete: SetNull)
 
   @@index([tenantId, jobId, rankTier])
   @@index([tenantId, stage])
@@ -1005,6 +1052,7 @@ model RuleExecutionTrace {
   tenant                Tenant                @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
 
   @@id([snapshotId, traceSeq])
+  @@index([tenantId, snapshotId])
   @@index([tenantId, moduleKey, executedAt])
   @@index([tenantId, targetRecordId])
   @@map("rule_execution_traces")
@@ -1036,6 +1084,8 @@ model WormAuditLog {
   knowledgeRuleSnapshot KnowledgeRuleSnapshot? @relation(fields: [snapshotId], references: [snapshotId], onDelete: Restrict)
 
   @@unique([tenantId, tenantSeq])
+  @@index([actorUserId])
+  @@index([tenantId, snapshotId])
   @@index([tenantId, createdAt])
   @@index([tenantId, entityType, entityId])
   @@index([tenantId, rowHash])
@@ -1086,6 +1136,7 @@ model UserRole {
 model UserSession {
   sessionId        String    @id @default(dbgenerated("uuid_generate_v4()")) @map("session_id") @db.Uuid /// @sensitivity Basic
   userId           String    @map("user_id") @db.Uuid /// @sensitivity Personal
+  familyId         String?   @map("family_id") @db.Uuid /// @sensitivity Basic
   activeTenantId   String?   @map("active_tenant_id") @db.Uuid /// @sensitivity Basic
   refreshTokenHash String    @unique @map("refresh_token_hash") @db.Char(64) /// @sensitivity Sensitive
   tokenVersion     Int       @default(1) @map("token_version") /// @sensitivity Basic
@@ -1098,6 +1149,7 @@ model UserSession {
   user UserAccount @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@index([userId, revokedAt])
+  @@index([familyId])
   @@index([expiresAt])
   @@map("user_sessions")
 }
@@ -1247,6 +1299,7 @@ model StaffAdvanceDeduction {
   staffAdvance StaffAdvance @relation(fields: [advanceId], references: [advanceId], onDelete: Restrict)
   payrollCycle PayrollCycle @relation(fields: [cycleId], references: [cycleId], onDelete: Restrict)
 
+  @@index([advanceId])
   @@index([tenantId, cycleId])
   @@map("staff_advance_deductions")
 }
@@ -1315,6 +1368,7 @@ model WebPushSubscription {
   user   UserAccount @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@unique([tenantId, endpoint])
+  @@index([userId])
   @@index([tenantId, userId])
   @@map("web_push_subscriptions")
 }
@@ -1371,6 +1425,7 @@ model BiometricRawLog {
   mappedEnrollmentId String?         @map("mapped_enrollment_id") @db.Uuid /// @sensitivity Basic
   receivedAt         DateTime        @default(now()) @map("received_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant          @relation(fields: [tenantId], references: [tenantId], onDelete: Restrict)
   device BiometricDevice @relation(fields: [deviceId], references: [deviceId], onDelete: Restrict)
 
   @@unique([tenantId, dedupKey])
@@ -1396,6 +1451,7 @@ model DeviceCommandQueue {
   lastError      String?           @map("last_error") @db.Text /// @sensitivity Basic
   createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant          @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
   device BiometricDevice @relation(fields: [deviceId], references: [deviceId], onDelete: Restrict)
 
   @@unique([tenantId, dedupeKey])
@@ -1420,6 +1476,7 @@ model EmployeeDeviceEnrollment {
   validFrom      DateTime            @default(now()) @map("valid_from") @db.Timestamptz(6) /// @sensitivity Basic
   validTo        DateTime?           @map("valid_to") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant          @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
   device BiometricDevice @relation(fields: [deviceId], references: [deviceId], onDelete: Restrict)
 
   @@index([tenantId, employeeId])
@@ -1437,6 +1494,8 @@ model DutyInstance {
   actualEndAt  DateTime? @map("actual_end_at") @db.Timestamptz(6) /// @sensitivity Personal
   status       String    @default("ACTIVE") @map("status") @db.VarChar(32) /// @sensitivity Basic
   createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
 
   @@index([tenantId, employeeId, status])
   @@map("duty_instances")
@@ -1477,6 +1536,8 @@ model DailyAttendanceSummary {
   approvalWorkflowId      String?        @map("approval_workflow_id") @db.Uuid /// @sensitivity Basic
   createdAt               DateTime       @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Restrict)
+
   @@unique([tenantId, employeeId, workDate, version])
   @@index([tenantId, workDate, status])
   @@map("daily_attendance_summaries")
@@ -1495,6 +1556,8 @@ model AttendanceAdjustment {
   approvalWorkflowId String?  @map("approval_workflow_id") @db.Uuid /// @sensitivity Basic
   createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Restrict)
+
   @@index([tenantId, employeeId, workDate])
   @@map("attendance_adjustments")
 }
@@ -1511,6 +1574,8 @@ model AttendanceException {
   status             String   @default("OPEN") @map("status") @db.VarChar(32) /// @sensitivity Basic
   approvalWorkflowId String?  @map("approval_workflow_id") @db.Uuid /// @sensitivity Basic
   createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
 
   @@index([tenantId, status, exceptionType])
   @@map("attendance_exceptions")
@@ -1531,6 +1596,8 @@ model PayGroup {
   version         Int              @default(1) @map("version") /// @sensitivity Basic
   createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
   @@unique([tenantId, code])
   @@map("pay_groups")
 }
@@ -1548,6 +1615,8 @@ model CountableMetricDefinition {
   approvalThreshold Decimal?          @map("approval_threshold") @db.Decimal(14, 4) /// @sensitivity Basic
   isSystem          Boolean           @default(false) @map("is_system") /// @sensitivity Basic
   createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
 
   @@unique([tenantId, metricKey])
   @@map("countable_metric_definitions")
@@ -1567,6 +1636,8 @@ model EmployeeMetricEntry {
   status             String       @default("APPROVED") @map("status") @db.VarChar(32) /// @sensitivity Basic
   approvalWorkflowId String?      @map("approval_workflow_id") @db.Uuid /// @sensitivity Basic
   createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
 
   @@unique([tenantId, source, externalRef])
   @@index([tenantId, employeeId, metricDate])
@@ -1597,6 +1668,8 @@ model PayrollComponentDefinition {
   status                  String            @default("PUBLISHED") @map("status") @db.VarChar(32) /// @sensitivity Basic
   createdAt               DateTime          @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
   @@unique([tenantId, code, version])
   @@map("payroll_component_definitions")
 }
@@ -1611,6 +1684,8 @@ model ContractComponentAssignment {
   currency      String    @default("USD") @map("currency") @db.VarChar(8) /// @sensitivity Basic
   validFrom     DateTime  @map("valid_from") @db.Date /// @sensitivity Basic
   validTo       DateTime? @map("valid_to") @db.Date /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
 
   @@index([tenantId, contractId])
   @@map("contract_component_assignments")
@@ -1635,6 +1710,9 @@ model PayslipLineItem {
   explainText    String?        @map("explain_text") @db.Text /// @sensitivity Sensitive
   adjustmentId   String?        @map("adjustment_id") @db.Uuid /// @sensitivity Basic
 
+  tenant  Tenant  @relation(fields: [tenantId], references: [tenantId], onDelete: Restrict)
+  payslip Payslip @relation(fields: [cycleId, payslipSeq], references: [cycleId, payslipSeq], onDelete: Cascade)
+
   @@unique([cycleId, payslipSeq, lineSeq])
   @@index([tenantId, cycleId])
   @@map("payslip_line_items")
@@ -1655,6 +1733,8 @@ model PayrollAdjustment {
   approvalWorkflowId String?  @map("approval_workflow_id") @db.Uuid /// @sensitivity Basic
   createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Restrict)
+
   @@index([tenantId, targetCycleId, status])
   @@map("payroll_adjustments")
 }
@@ -1670,6 +1750,8 @@ model DeductionCarryForward {
   remainingKhr  Decimal  @map("remaining_khr") @db.Decimal(14, 0) /// @sensitivity Sensitive
   status        String   @default("OPEN") @map("status") @db.VarChar(32) /// @sensitivity Basic
   createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Restrict)
 
   @@index([tenantId, employeeId, status])
   @@map("deduction_carry_forwards")
@@ -1688,6 +1770,8 @@ model StatutoryParameterTable {
   supersedesId String?   @map("supersedes_id") @db.Uuid /// @sensitivity Basic
   createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
   @@index([tenantId, paramKey, status])
   @@map("statutory_parameter_tables")
 }
@@ -1700,6 +1784,8 @@ model GlAccountMapping {
   debitAccount  String  @map("debit_account") @db.VarChar(64) /// @sensitivity Basic
   creditAccount String  @map("credit_account") @db.VarChar(64) /// @sensitivity Basic
   costCenter    String? @map("cost_center") @db.VarChar(64) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
 
   @@unique([tenantId, componentCode])
   @@map("gl_account_mappings")
@@ -1714,6 +1800,8 @@ model GlExportBatch {
   isReversal    Boolean  @default(false) @map("is_reversal") /// @sensitivity Basic
   journalJson   Json     @map("journal_json") /// @sensitivity Sensitive
   exportedAt    DateTime @default(now()) @map("exported_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Restrict)
 
   @@index([tenantId, cycleId])
   @@map("gl_export_batches")
@@ -1732,6 +1820,8 @@ model CustomFieldDefinition {
   sensitivity   String   @default("Personal") @map("sensitivity") @db.VarChar(16) /// @sensitivity Basic
   version       Int      @default(1) @map("version") /// @sensitivity Basic
   createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
 
   @@unique([tenantId, entityType, fieldKey])
   @@map("custom_field_definitions")
@@ -1757,6 +1847,8 @@ model ChangeRequest {
   createdAt       DateTime            @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
   updatedAt       DateTime            @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Restrict)
+
   @@index([tenantId, entityType, status])
   @@map("change_requests")
 }
@@ -1774,6 +1866,8 @@ model ApprovalPolicy {
   validFrom          DateTime  @default(now()) @map("valid_from") @db.Timestamptz(6) /// @sensitivity Basic
   validTo            DateTime? @map("valid_to") @db.Timestamptz(6) /// @sensitivity Basic
   version            Int       @default(1) @map("version") /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
 
   @@index([tenantId, actionKey, priority])
   @@map("approval_policies")
@@ -1793,6 +1887,8 @@ model ApprovalStage {
   escalateToRef   String?   @map("escalate_to_ref") @db.VarChar(128) /// @sensitivity Basic
   allowInlineEdit Boolean   @default(false) @map("allow_inline_edit") /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
   @@index([tenantId, policyId, stageOrder])
   @@map("approval_stages")
 }
@@ -1807,6 +1903,8 @@ model ApprovalDelegation {
   validFrom    DateTime @map("valid_from") @db.Timestamptz(6) /// @sensitivity Basic
   validTo      DateTime @map("valid_to") @db.Timestamptz(6) /// @sensitivity Basic
   isActive     Boolean  @default(true) @map("is_active") /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
 
   @@index([tenantId, fromUserId, isActive])
   @@map("approval_delegations")
@@ -1825,6 +1923,8 @@ model ApprovalActionLog {
   comment       String?          @map("comment") @db.Text /// @sensitivity Personal
   wormAuditId   String?          @map("worm_audit_id") @db.Uuid /// @sensitivity Basic
   decidedAt     DateTime         @default(now()) @map("decided_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Restrict)
 
   @@index([tenantId, workflowId, stageOrder])
   @@map("approval_action_logs")
@@ -1851,6 +1951,8 @@ model DeviceNumberRange {
   status        String              @default("ACTIVE") @map("status") @db.VarChar(32) /// @sensitivity Basic
   createdAt     DateTime            @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
   @@index([tenantId, scope, branchId])
   @@map("device_number_ranges")
 }
@@ -1866,6 +1968,8 @@ model EnrollIdLedger {
   heldFrom      DateTime         @default(now()) @map("held_from") @db.Timestamptz(6) /// @sensitivity Basic
   heldTo        DateTime?        @map("held_to") @db.Timestamptz(6) /// @sensitivity Basic
   reusableAfter DateTime?        @map("reusable_after") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Restrict)
 
   @@index([tenantId, namespace, enrollId])
   @@map("enroll_id_ledger")
@@ -1888,6 +1992,8 @@ model EmployeeBiometricCredential {
   revokedAt      DateTime?               @map("revoked_at") @db.Timestamptz(6) /// @sensitivity Basic
   createdAt      DateTime                @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
   @@index([tenantId, employeeId, backupNum])
   @@map("employee_biometric_credentials")
 }
@@ -1900,6 +2006,8 @@ model DeviceSyncGroup {
   defaultSyncMode DeviceSyncMode @default(MANUAL_ON_DEMAND) @map("default_sync_mode") /// @sensitivity Basic
   createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
   @@unique([tenantId, name])
   @@map("device_sync_groups")
 }
@@ -1910,6 +2018,8 @@ model DeviceSyncGroupDevice {
   tenantId String @map("tenant_id") @db.Uuid /// @sensitivity Basic
   groupId  String @map("group_id") @db.Uuid /// @sensitivity Basic
   deviceId String @map("device_id") @db.Uuid /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
 
   @@unique([tenantId, groupId, deviceId])
   @@map("device_sync_group_devices")
@@ -1927,6 +2037,8 @@ model DeviceSyncRule {
   validFrom  DateTime       @default(now()) @map("valid_from") @db.Timestamptz(6) /// @sensitivity Basic
   validTo    DateTime?      @map("valid_to") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
   @@index([tenantId, deviceId, effect])
   @@map("device_sync_rules")
 }
@@ -1942,6 +2054,8 @@ model DeviceSyncJob {
   createdByUserId    String        @map("created_by_user_id") @db.Uuid /// @sensitivity Personal
   createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
   @@index([tenantId, status])
   @@map("device_sync_jobs")
 }
@@ -1956,6 +2070,7 @@ model DeviceUserInventory {
   deviceName  String?  @map("device_name") @db.VarChar(128) /// @sensitivity Personal
   seenAt      DateTime @default(now()) @map("seen_at") @db.Timestamptz(6) /// @sensitivity Basic
 
+  tenant Tenant          @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
   device BiometricDevice @relation(fields: [deviceId], references: [deviceId], onDelete: Restrict)
 
   @@unique([tenantId, deviceId, enrollId])

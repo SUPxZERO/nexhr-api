@@ -24,6 +24,14 @@ export interface KnowledgeSnapshot<TPayload = Record<string, unknown>> {
   readonly payload: Readonly<TPayload>;
   readonly createdBy: string;
   readonly createdAt: Date;
+  readonly versionTag?: string;
+  readonly status?: string;
+  readonly isStatutoryOverride?: boolean;
+  readonly supersedesId?: string | null;
+  readonly revertOfId?: string | null;
+  readonly approvedBy?: string | null;
+  readonly approvalWorkflowId?: string | null;
+  readonly publishedAt?: Date | null;
 }
 
 export interface DryRunVarianceReport {
@@ -65,6 +73,14 @@ export interface FreezeSnapshotInput<TPayload = Record<string, unknown>> {
   readonly validFrom: Date;
   readonly validTo?: Date | null;
   readonly createdBy: string;
+  readonly snapshotId?: string;
+  readonly frozenBy?: string;
+  readonly isStatutoryOverride?: boolean;
+  readonly supersedesId?: string | null;
+  readonly revertOfId?: string | null;
+  readonly approvalWorkflowId?: string | null;
+  readonly changeRequestId?: string | null;
+  readonly recordWormAudit?: boolean;
 }
 
 export interface AppendWormRecordInput {
@@ -73,6 +89,13 @@ export interface AppendWormRecordInput {
   readonly snapshotId: string;
   readonly action: string;
   readonly actorId: string;
+  readonly actorKind?: 'HUMAN' | 'SYSTEM' | 'BOT';
+  readonly changeRequestId?: string | null;
+  readonly workflowId?: string | null;
+  readonly entityId?: string | null;
+  readonly isStatutoryOverride?: boolean;
+  readonly summaryEn?: string | null;
+  readonly summaryKh?: string | null;
   readonly beforeState: Record<string, unknown> | null;
   readonly afterState: Record<string, unknown> | null;
 }

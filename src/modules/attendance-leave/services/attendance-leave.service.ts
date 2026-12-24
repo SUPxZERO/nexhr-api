@@ -16,15 +16,19 @@ import {
   type AppendPunchResult,
   type ApproveLeaveRequestResult,
   type AttendanceExceptionRecord,
+  type AttendanceExceptionScopeTargetRecord,
   type AttendancePunchRecord,
   type BranchGeofencePostgisQuery,
   type BranchGeofencePostgisResult,
+  type CancelLeaveRequestInput,
+  type CancelLeaveRequestResult,
   type CreateHolidayCalendarInput,
   type CreateLeaveRequestInput,
   type CreateShiftScheduleTemplateInput,
   type DailyAttendanceSummaryRecord,
   type DailyScheduleListQuery,
   type DeductLeaveBalanceInput,
+  type EmployeeScopeTargetRecord,
   type ExceptionListQuery,
   type FsmStateKey,
   type HolidayCalendarRecord,
@@ -35,11 +39,15 @@ import {
   type LeaveOverlapQuery,
   type LeaveRequestListQuery,
   type LeaveRequestRecord,
+  type LeaveRequestScopeTargetRecord,
   type LeaveTypeRecord,
   type OverlappingLeaveRecord,
   type PolicyHierarchyQuery,
+  type PunchDirectionKey,
   type PunchListQuery,
   type PunchSourceKey,
+  type ResolveAttendanceExceptionInput,
+  type ResolveAttendanceExceptionResult,
   type SavedDailyScheduleInput,
   type SavedDailyScheduleRecord,
   type ShiftScheduleTemplateRecord,
@@ -63,6 +71,7 @@ import {
 } from './sub-modules/anti-spoofing-geofence.service';
 import {
   CrossMidnightSplitOtService,
+  MAX_SPLIT_OT_SHIFT_MINUTES,
   type SplitShiftOtInput,
   type SplitShiftOtResult,
 } from './sub-modules/cross-midnight-split-ot.service';
@@ -80,11 +89,48 @@ import {
   type LeaveEntitlementEstimate,
 } from './sub-modules/statutory-leave-gist.service';
 
+export const MAX_OFFLINE_SYNC_BATCH_SIZE = 200;
+
+const LEAVE_CODE_ALIASES: Readonly<Record<string, string>> = {
+  ANNUAL: 'AL',
+  ANNUAL_LEAVE: 'AL',
+  SICK: 'SL',
+  SICK_LEAVE: 'SL',
+  SPECIAL: 'SP',
+  SPECIAL_LEAVE: 'SP',
+  MATERNITY: 'ML',
+  MATERNITY_LEAVE: 'ML',
+  PATERNITY: 'PL',
+  PATERNITY_LEAVE: 'PL',
+  COMPENSATORY: 'HL',
+  COMP_OFF: 'HL',
+  UNPAID: 'UL',
+  UNPAID_LEAVE: 'UL',
+  TRAVEL: 'TL',
+  BUSINESS: 'TL',
+};
+
+export function normalizeLeaveTypeCode(rawCode: string): string {
+  const upper = rawCode.trim().toUpperCase();
+  return LEAVE_CODE_ALIASES[upper] ?? upper;
+}
+
+function toUtcDateString(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function formatLeaveDays(days: number): string {
+  const rounded = Math.round(days * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
+}
+
 export interface IngestPunchCommand extends AppendPunchInput {
   qrToken?: string | null;
+  direction?: PunchDirectionKey | null;
   mockLocationDetected?: boolean;
   hasSelfie?: boolean;
   serverReceivedAt?: Date;
+  isOfflineSync?: boolean;
 }
 
 export interface CreateHolidayCommand {
@@ -111,6 +157,7 @@ export interface OfflinePunchSyncItem {
   punchedAt: Date;
   source: PunchSourceKey;
   clientRequestId: string;
+  direction?: PunchDirectionKey | null;
   shiftId?: string | null;
   dailySchedId?: string | null;
   deviceId?: string | null;
@@ -231,25 +278,188 @@ export class AttendanceLeaveService {
     return this.attendanceRepo.resolveUserEmployeeScope(tenantId, userId);
   }
 
+  async findEmployeeScopeTarget(
+    tenantId: string,
+    employeeId: string,
+  ): Promise<EmployeeScopeTargetRecord | null> {
+    if (typeof this.attendanceRepo.findEmployeeScopeTarget === 'function') {
+      return this.attendanceRepo.findEmployeeScopeTarget(tenantId, employeeId);
+    }
+    return null;
+  }
+
+  async findLeaveRequestScopeTarget(
+    tenantId: string,
+    leaveId: string,
+  ): Promise<LeaveRequestScopeTargetRecord | null> {
+    if (typeof this.attendanceRepo.findLeaveRequestScopeTarget === 'function') {
+      return this.attendanceRepo.findLeaveRequestScopeTarget(tenantId, leaveId);
+    }
+    return null;
+  }
+
+  async findAttendanceExceptionScopeTarget(
+    tenantId: string,
+    exceptionId: string,
+  ): Promise<AttendanceExceptionScopeTargetRecord | null> {
+    if (
+      typeof this.attendanceRepo.findAttendanceExceptionScopeTarget ===
+      'function'
+    ) {
+      return this.attendanceRepo.findAttendanceExceptionScopeTarget(
+        tenantId,
+        exceptionId,
+      );
+    }
+    return null;
+  }
+
   listPunches(query: PunchListQuery): Promise<AttendancePunchRecord[]> {
     return this.attendanceRepo.listPunches(query);
+  }
+
+  private evaluatePunchAntiSpoofing(
+    input: IngestPunchCommand,
+    geoResult: BranchGeofencePostgisResult | null,
+  ): {
+    hasCoords: boolean;
+    geofenceConfigured: boolean;
+    antiSpoof: AntiSpoofingAssessment;
+  } {
+    const hasCoords =
+      typeof input.latitude === 'number' &&
+      Number.isFinite(input.latitude) &&
+      typeof input.longitude === 'number' &&
+      Number.isFinite(input.longitude);
+
+    if (hasCoords) {
+      const geofenceConfigured = geoResult
+        ? geoResult.geofenceConfigured
+        : false;
+      const antiSpoof = this.antiSpoofing.assessCheckIn({
+        latitude: input.latitude!,
+        longitude: input.longitude!,
+        branchCenterLat: input.latitude!,
+        branchCenterLng: input.longitude!,
+        accuracyMeters: input.accuracyMeters ?? null,
+        mockLocationDetected: input.mockLocationDetected,
+        clockSkewSeconds: input.clockSkewSeconds ?? 0,
+        hasSelfie: input.hasSelfie,
+        geofenceConfigured,
+        precomputedGeofenceValid: geoResult ? geoResult.withinGeofence : false,
+        precomputedDistanceMeters: geoResult?.distanceMeters ?? 0,
+      });
+      return { hasCoords, geofenceConfigured, antiSpoof };
+    }
+
+    // S5-01: PWA punches without device GPS coordinates MUST be marked MISSING_GPS & quarantined
+    if (input.source === 'PWA') {
+      const antiSpoof = this.antiSpoofing.assessMissingGpsPwa({
+        mockLocationDetected: input.mockLocationDetected,
+        clockSkewSeconds: input.clockSkewSeconds ?? 0,
+        hasSelfie: input.hasSelfie,
+        skipClockSkewCheck: Boolean(input.isOfflineSync),
+      });
+      return {
+        hasCoords: false,
+        geofenceConfigured: true,
+        antiSpoof,
+      };
+    }
+
+    // Non-PWA sources (biometric hardware, branch QR kiosk without client GPS, etc.)
+    const signals: string[] = [];
+    let riskScore = 0;
+    let geofenceValid = input.geofenceValid ?? true;
+
+    if (input.mockLocationDetected) {
+      riskScore += 50;
+      geofenceValid = false;
+      signals.push('MOCK_LOCATION_FLAG');
+    }
+    if (
+      !input.isOfflineSync &&
+      Math.abs(input.clockSkewSeconds ?? 0) >
+        ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
+    ) {
+      riskScore += 20;
+      signals.push('EXCESSIVE_CLOCK_SKEW');
+    }
+
+    const capped = Math.min(100, riskScore);
+    return {
+      hasCoords: false,
+      geofenceConfigured: true,
+      antiSpoof: {
+        distanceMeters: 0,
+        geofenceValid,
+        riskScore: capped,
+        requiresHumanReview: capped >= 40,
+        signals,
+      },
+    };
   }
 
   async ingestPunch(input: IngestPunchCommand): Promise<AppendPunchResult> {
     const serverReceivedAt = input.serverReceivedAt ?? new Date();
 
-    // SEC-14 / C6: Enforce ±1 step TOTP QR validation on QR check-ins
+    if (Number.isNaN(input.punchedAt.getTime())) {
+      throw new BadRequestException(
+        'punchedAt must be a valid ISO-8601 timestamp.',
+      );
+    }
+
+    // Pre-check idempotency before consuming one-time QR nonces so legitimate HTTP retries succeed
+    if (typeof this.attendanceRepo.findPunchByIdempotencyKey === 'function') {
+      const existing = await this.attendanceRepo.findPunchByIdempotencyKey(
+        input.tenantId,
+        input.idempotencyKey,
+      );
+      if (existing) {
+        return {
+          punch: existing,
+          deduplicated: true,
+        };
+      }
+    }
+
+    // S5-02: Enforce 15-second TOTP QR validation strictly against serverReceivedAt (±1 step = ±15s)
+    // and atomically consume (tenantId, branchId, employeeId, stepCounter) in Redis (SET ... NX EX 60)
     if (input.source === 'QR') {
-      if (
-        !input.qrToken ||
-        !this.antiSpoofing.verifyQrToken(
-          input.tenantId,
-          input.branchId,
-          input.qrToken,
-          input.punchedAt,
-        )
-      ) {
+      const matchedCounter = input.qrToken
+        ? this.antiSpoofing.matchQrTokenCounter(
+            input.tenantId,
+            input.branchId,
+            input.qrToken,
+            serverReceivedAt,
+          )
+        : null;
+      if (matchedCounter === null) {
         throw new ForbiddenException('Invalid or expired QR check-in token.');
+      }
+
+      const nonceConsumed =
+        typeof this.attendanceRepo.consumeQrStepNonce === 'function'
+          ? await this.attendanceRepo.consumeQrStepNonce(
+              input.tenantId,
+              input.branchId,
+              input.employeeId,
+              matchedCounter,
+              60,
+            )
+          : this.antiSpoofing.consumeLocalStepNonce(
+              input.tenantId,
+              input.branchId,
+              input.employeeId,
+              matchedCounter,
+              60,
+              serverReceivedAt.getTime(),
+            );
+
+      if (!nonceConsumed) {
+        throw new ConflictException(
+          'QR check-in token has already been used in this 15-second window.',
+        );
       }
     }
 
@@ -258,6 +468,7 @@ export class AttendanceLeaveService {
         ? await this.attendanceRepo.findLatestPunch(
             input.tenantId,
             input.employeeId,
+            input.punchedAt,
           )
         : null;
 
@@ -273,7 +484,9 @@ export class AttendanceLeaveService {
     let geoResult: BranchGeofencePostgisResult | null = null;
     if (
       typeof input.latitude === 'number' &&
+      Number.isFinite(input.latitude) &&
       typeof input.longitude === 'number' &&
+      Number.isFinite(input.longitude) &&
       typeof this.attendanceRepo.checkBranchGeofencePostgis === 'function'
     ) {
       geoResult = await this.attendanceRepo.checkBranchGeofencePostgis({
@@ -327,6 +540,12 @@ export class AttendanceLeaveService {
       PunchPipelineExplain
     >;
 
+    const transitionOptions = {
+      direction: input.direction ?? null,
+      isOfflineSync: Boolean(input.isOfflineSync),
+      reportedClockSkewSeconds: input.clockSkewSeconds ?? 0,
+    };
+
     const pipelineResult = await typedPipeline.execute(
       { input, latestPunch, dayPunches, geoResult, serverReceivedAt },
       frozenCtx,
@@ -341,55 +560,22 @@ export class AttendanceLeaveService {
               facts.latestPunch?.punchedAt ?? null,
               facts.input.punchedAt,
               facts.serverReceivedAt,
+              transitionOptions,
             );
 
-            const hasCoords =
-              typeof facts.input.latitude === 'number' &&
-              typeof facts.input.longitude === 'number';
-            const geofenceConfigured = facts.geoResult
-              ? facts.geoResult.geofenceConfigured
-              : !hasCoords
-                ? true
-                : false;
-
-            const antiSpoof = hasCoords
-              ? this.antiSpoofing.assessCheckIn({
-                  latitude: facts.input.latitude!,
-                  longitude: facts.input.longitude!,
-                  branchCenterLat: facts.input.latitude!,
-                  branchCenterLng: facts.input.longitude!,
-                  accuracyMeters: facts.input.accuracyMeters ?? null,
-                  mockLocationDetected: facts.input.mockLocationDetected,
-                  clockSkewSeconds: facts.input.clockSkewSeconds ?? 0,
-                  hasSelfie: facts.input.hasSelfie,
-                  geofenceConfigured,
-                  precomputedGeofenceValid: facts.geoResult
-                    ? facts.geoResult.withinGeofence
-                    : false,
-                  precomputedDistanceMeters: facts.geoResult?.distanceMeters ?? 0,
-                })
-              : {
-                  distanceMeters: 0,
-                  geofenceValid: facts.input.geofenceValid ?? true,
-                  riskScore:
-                    Math.abs(facts.input.clockSkewSeconds ?? 0) >
-                    ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
-                      ? 20
-                      : 0,
-                  requiresHumanReview: false,
-                  signals:
-                    Math.abs(facts.input.clockSkewSeconds ?? 0) >
-                    ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
-                      ? ['EXCESSIVE_CLOCK_SKEW']
-                      : [],
-                };
+            const { antiSpoof } = this.evaluatePunchAntiSpoofing(
+              facts.input,
+              facts.geoResult,
+            );
 
             const anomalies: PunchRuleOutcome[] = [];
             for (const sig of antiSpoof.signals) {
               anomalies.push({
                 code: sig,
                 severity:
-                  sig === 'MOCK_LOCATION_FLAG' || sig === 'OUTSIDE_GEOFENCE'
+                  sig === 'MOCK_LOCATION_FLAG' ||
+                  sig === 'OUTSIDE_GEOFENCE' ||
+                  sig === 'MISSING_GPS'
                     ? 90
                     : sig === 'UNCONFIGURED_GEOFENCE'
                       ? 60
@@ -434,8 +620,7 @@ export class AttendanceLeaveService {
         },
         rankStrategy: {
           rank: (filtered) => {
-            const sorted = [...filtered].sort((a, b) => b.severity - a.severity);
-            return sorted;
+            return [...filtered].sort((a, b) => b.severity - a.severity);
           },
         },
         explainBuilder: {
@@ -448,94 +633,172 @@ export class AttendanceLeaveService {
       },
     );
 
-    // Compute canonical FSM/anti-spoof/mode values deterministically
     const transition = this.fsmIngest.evaluateTransition(
       latestPunch?.fsmState ?? null,
       latestPunch?.punchedAt ?? null,
       input.punchedAt,
       serverReceivedAt,
+      transitionOptions,
     );
 
-    const hasCoords =
-      typeof input.latitude === 'number' && typeof input.longitude === 'number';
-    const geofenceConfigured = geoResult
-      ? geoResult.geofenceConfigured
-      : !hasCoords
-        ? true
-        : false;
-    const antiSpoof = hasCoords
-      ? this.antiSpoofing.assessCheckIn({
-          latitude: input.latitude!,
-          longitude: input.longitude!,
-          branchCenterLat: input.latitude!,
-          branchCenterLng: input.longitude!,
-          accuracyMeters: input.accuracyMeters ?? null,
-          mockLocationDetected: input.mockLocationDetected,
-          clockSkewSeconds: input.clockSkewSeconds ?? 0,
-          hasSelfie: input.hasSelfie,
-          geofenceConfigured,
-          precomputedGeofenceValid: geoResult ? geoResult.withinGeofence : false,
-          precomputedDistanceMeters: geoResult?.distanceMeters ?? 0,
-        })
-      : {
-          distanceMeters: 0,
-          geofenceValid: input.geofenceValid ?? true,
-          riskScore:
-            Math.abs(input.clockSkewSeconds ?? 0) >
-            ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
-              ? 20
-              : 0,
-          requiresHumanReview: false,
-          signals: [] as string[],
-        };
+    const { geofenceConfigured, antiSpoof } = this.evaluatePunchAntiSpoofing(
+      input,
+      geoResult,
+    );
+
+    // S5-14: High-risk punches requiring human review are quarantined (fsmState=null)
+    // so they cannot corrupt FSM state or credit presentDayFraction until exception approval.
+    const isQuarantined = antiSpoof.requiresHumanReview;
 
     const result = await this.fsmIngest.ingestPunch({
       ...input,
-      fsmState: transition.nextState as FsmStateKey,
+      fsmState: isQuarantined ? null : (transition.nextState as FsmStateKey),
       debounced: transition.debounced,
-      geofenceValid: geofenceConfigured ? antiSpoof.geofenceValid : false,
+      geofenceValid: isQuarantined
+        ? false
+        : geofenceConfigured
+          ? antiSpoof.geofenceValid
+          : false,
       riskScore: antiSpoof.riskScore,
     });
 
     if (!result.deduplicated) {
+      const priorEligiblePunches = dayPunches.filter(
+        (p) => !(p.riskScore >= 40 && p.fsmState === null),
+      );
+      const eligiblePunches = isQuarantined
+        ? priorEligiblePunches.map((p) => ({ punchedAt: p.punchedAt }))
+        : [
+            ...priorEligiblePunches.map((p) => ({ punchedAt: p.punchedAt })),
+            {
+              punchedAt: input.punchedAt,
+              ...(input.direction ? { direction: input.direction } : {}),
+            },
+          ];
+
+      const dailySchedule =
+        typeof this.attendanceRepo.findDailyScheduleForDate === 'function'
+          ? await this.attendanceRepo.findDailyScheduleForDate(
+              input.tenantId,
+              input.employeeId,
+              input.punchedAt,
+            )
+          : null;
+
+      const resolvedMode = dailySchedule?.attendanceMode ?? 'FIXED_SHIFT';
       const modeEval = this.modeRegistry.evaluate({
-        mode: 'FIXED_SHIFT',
+        mode: resolvedMode,
         workDate: input.punchedAt,
-        punches: [
-          ...dayPunches.map((p) => ({ punchedAt: p.punchedAt })),
-          { punchedAt: input.punchedAt },
-        ],
+        punches: eligiblePunches,
       });
+
+      let dayNormalMinutes = modeEval.workedMinutes;
+      let night2205NormalMinutes = isQuarantined
+        ? 0
+        : (input.nightMinutes2205 ?? 0);
+      let dayOtMinutes = isQuarantined ? 0 : (input.overtimeMinutes ?? 0);
+      let nightOt2205Minutes = 0;
+
+      if (eligiblePunches.length >= 2) {
+        const sortedEligible = [...eligiblePunches].sort(
+          (a, b) => a.punchedAt.getTime() - b.punchedAt.getTime(),
+        );
+        const firstPunchAt = sortedEligible[0].punchedAt;
+        const lastPunchAt =
+          sortedEligible[sortedEligible.length - 1].punchedAt;
+        const spanMinutes = Math.round(
+          (lastPunchAt.getTime() - firstPunchAt.getTime()) / 60000,
+        );
+        if (spanMinutes > 0 && spanMinutes <= MAX_SPLIT_OT_SHIFT_MINUTES) {
+          const splitBreakdown = this.splitOt.calculateSplitAndNightOt({
+            shiftStartAt: firstPunchAt,
+            shiftEndAt: lastPunchAt,
+            scheduledMinutes: 480,
+          });
+          dayNormalMinutes = Math.max(
+            0,
+            splitBreakdown.daytimeMinutes - splitBreakdown.dayOvertimeMinutes,
+          );
+          night2205NormalMinutes = Math.max(
+            0,
+            splitBreakdown.nightMinutes2205 -
+              splitBreakdown.nightOvertimeMinutes,
+          );
+          dayOtMinutes = splitBreakdown.dayOvertimeMinutes;
+          nightOt2205Minutes = splitBreakdown.nightOvertimeMinutes;
+        }
+      }
 
       const anomalyCodes = Array.from(
         new Set(pipelineResult.ranked.map((r) => r.code)),
       );
 
       if (typeof this.attendanceRepo.upsertDailyAttendanceSummary === 'function') {
+        const presentDayFraction =
+          eligiblePunches.length === 0 && isQuarantined
+            ? '0.00'
+            : modeEval.presenceCreditDays.toFixed(2);
+        const halfDayFlag =
+          !(eligiblePunches.length === 0 && isQuarantined) &&
+          modeEval.presenceCreditDays === 0.5;
+        const summaryStatus =
+          isQuarantined && eligiblePunches.length === 0
+            ? 'QUARANTINED'
+            : 'DRAFT';
+
         await this.attendanceRepo.upsertDailyAttendanceSummary({
           tenantId: input.tenantId,
           employeeId: input.employeeId,
           workDate: input.punchedAt,
+          status: summaryStatus,
           attendanceMode: modeEval.mode,
-          scanCount: dayPunches.length + 1,
-          presentDayFraction: modeEval.presenceCreditDays.toFixed(2),
-          halfDayFlag: modeEval.presenceCreditDays === 0.5,
-          workedMinutes: modeEval.workedMinutes,
-          dayNormalMinutes: modeEval.workedMinutes,
-          night2205NormalMinutes: input.nightMinutes2205 ?? 0,
-          dayOtMinutes: input.overtimeMinutes ?? 0,
-          nightOt2205Minutes: 0,
+          scanCount: eligiblePunches.length,
+          presentDayFraction,
+          halfDayFlag,
+          workedMinutes:
+            eligiblePunches.length === 0 && isQuarantined
+              ? 0
+              : modeEval.workedMinutes,
+          dayNormalMinutes:
+            eligiblePunches.length === 0 && isQuarantined
+              ? 0
+              : dayNormalMinutes,
+          night2205NormalMinutes,
+          dayOtMinutes,
+          nightOt2205Minutes,
           anomaliesJson:
             anomalyCodes.length > 0
-              ? { codes: anomalyCodes, traceId: pipelineResult.trace.traceId }
+              ? {
+                  codes: anomalyCodes,
+                  quarantined: isQuarantined,
+                  ...(isQuarantined
+                    ? { quarantinedPunchIds: [result.punch.punchId] }
+                    : {}),
+                  traceId: pipelineResult.trace.traceId,
+                }
               : null,
         });
       }
 
       if (typeof this.attendanceRepo.createAttendanceException === 'function') {
-        const exceptionCodes = anomalyCodes.filter(
-          (code) => code !== 'DEBOUNCED_DUPLICATE',
+        const hasPrimaryQuarantineSignal = anomalyCodes.some(
+          (code) =>
+            code === 'MISSING_GPS' ||
+            code === 'OUTSIDE_GEOFENCE' ||
+            code === 'MOCK_LOCATION_FLAG',
         );
+        const exceptionCodes = anomalyCodes.filter((code) => {
+          if (code === 'DEBOUNCED_DUPLICATE') return false;
+          if (
+            hasPrimaryQuarantineSignal &&
+            (code === 'MISSING_SELFIE_ON_ELEVATED_RISK' ||
+              code === 'ELEVATED_SPOOF_RISK')
+          ) {
+            return false;
+          }
+          return true;
+        });
+
         for (const code of exceptionCodes) {
           await this.attendanceRepo.createAttendanceException({
             tenantId: input.tenantId,
@@ -545,7 +808,11 @@ export class AttendanceLeaveService {
             exceptionType: code,
             detailsJson: {
               punchId: result.punch.punchId,
+              branchId: input.branchId,
+              quarantined: isQuarantined,
+              nextFsmState: transition.nextState,
               riskScore: antiSpoof.riskScore,
+              signals: antiSpoof.signals,
               traceId: pipelineResult.trace.traceId,
             },
           });
@@ -557,33 +824,118 @@ export class AttendanceLeaveService {
   }
 
   /**
-   * Batch offline Dexie punch queue sync (max 72h age) with clientRequestId idempotency.
+   * Resolves an OPEN attendance exception (APPROVE un-quarantines punch & updates DailyAttendanceSummary;
+   * REJECT keeps punch quarantined and appends WORM audit entry).
+   */
+  async resolveAttendanceException(
+    input: ResolveAttendanceExceptionInput,
+  ): Promise<ResolveAttendanceExceptionResult> {
+    if (
+      typeof this.attendanceRepo.resolveAttendanceExceptionAtomic !== 'function'
+    ) {
+      throw new NotFoundException('Attendance exception resolution unavailable.');
+    }
+    try {
+      return await this.attendanceRepo.resolveAttendanceExceptionAtomic(input);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.startsWith('EXCEPTION_NOT_FOUND:')) {
+        throw new NotFoundException('Attendance exception not found.');
+      }
+      if (message.startsWith('EXCEPTION_INVALID_STATUS:')) {
+        throw new ConflictException(
+          'Only OPEN attendance exceptions can be resolved.',
+        );
+      }
+      if (message.startsWith('FOUR_EYES_VIOLATION:')) {
+        throw new ForbiddenException(
+          'Four-Eyes Segregation of Duties violation: employees cannot resolve their own attendance exceptions.',
+        );
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Batch offline Dexie punch queue sync (max 72h age, max 200 items, max +5m future skew)
+   * anchored chronologically with explicit IN/OUT direction support and without offline queue delay penalty.
    */
   async syncOfflinePunches(
     tenantId: string,
     items: OfflinePunchSyncItem[],
     now: Date = new Date(),
   ): Promise<OfflinePunchSyncBatchResult> {
+    if (items.length > MAX_OFFLINE_SYNC_BATCH_SIZE) {
+      throw new BadRequestException(
+        `Offline punch sync batch cannot exceed ${MAX_OFFLINE_SYNC_BATCH_SIZE} items.`,
+      );
+    }
+
     const maxAgeMs =
       ATTENDANCE_INGEST_DEFAULTS.OFFLINE_SYNC_MAX_AGE_HOURS * 3600 * 1000;
-    const results: OfflinePunchSyncItemResult[] = [];
+    const maxFutureSkewMs =
+      ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS * 1000;
+
+    const results: Array<OfflinePunchSyncItemResult | undefined> = new Array(
+      items.length,
+    );
     let acceptedCount = 0;
     let deduplicatedCount = 0;
     let rejectedCount = 0;
 
-    for (const item of items) {
-      const ageMs = now.getTime() - item.punchedAt.getTime();
+    const validIndexedItems: Array<{
+      index: number;
+      item: OfflinePunchSyncItem;
+    }> = [];
+
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
+      const punchedMs = item.punchedAt.getTime();
+      if (!Number.isFinite(punchedMs)) {
+        rejectedCount += 1;
+        results[index] = {
+          clientRequestId: item.clientRequestId,
+          accepted: false,
+          deduplicated: false,
+          error: 'Invalid punchedAt timestamp.',
+        };
+        continue;
+      }
+
+      const ageMs = now.getTime() - punchedMs;
       if (ageMs > maxAgeMs) {
         rejectedCount += 1;
-        results.push({
+        results[index] = {
           clientRequestId: item.clientRequestId,
           accepted: false,
           deduplicated: false,
           error: `Offline punch exceeds ${ATTENDANCE_INGEST_DEFAULTS.OFFLINE_SYNC_MAX_AGE_HOURS}h sync window.`,
-        });
+        };
         continue;
       }
 
+      if (ageMs < -maxFutureSkewMs) {
+        rejectedCount += 1;
+        results[index] = {
+          clientRequestId: item.clientRequestId,
+          accepted: false,
+          deduplicated: false,
+          error: `Offline punch timestamp exceeds ${ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS}s future clock-skew tolerance.`,
+        };
+        continue;
+      }
+
+      validIndexedItems.push({ index, item });
+    }
+
+    // S5-13: Process valid offline batch punches in chronological order while preserving original result index
+    validIndexedItems.sort((left, right) => {
+      const diff =
+        left.item.punchedAt.getTime() - right.item.punchedAt.getTime();
+      return diff !== 0 ? diff : left.index - right.index;
+    });
+
+    for (const { index, item } of validIndexedItems) {
       try {
         const ingested = await this.ingestPunch({
           tenantId,
@@ -594,6 +946,7 @@ export class AttendanceLeaveService {
           deviceId: item.deviceId ?? null,
           punchedAt: item.punchedAt,
           source: item.source,
+          direction: item.direction ?? null,
           qrToken: item.qrToken ?? null,
           latitude: item.latitude ?? null,
           longitude: item.longitude ?? null,
@@ -602,6 +955,7 @@ export class AttendanceLeaveService {
           clientRequestId: item.clientRequestId,
           idempotencyKey: item.clientRequestId,
           serverReceivedAt: now,
+          isOfflineSync: true,
         });
 
         if (ingested.deduplicated) {
@@ -610,20 +964,20 @@ export class AttendanceLeaveService {
           acceptedCount += 1;
         }
 
-        results.push({
+        results[index] = {
           clientRequestId: item.clientRequestId,
           accepted: true,
           deduplicated: ingested.deduplicated,
           punch: ingested.punch,
-        });
+        };
       } catch (err) {
         rejectedCount += 1;
-        results.push({
+        results[index] = {
           clientRequestId: item.clientRequestId,
           accepted: false,
           deduplicated: false,
           error: err instanceof Error ? err.message : String(err),
-        });
+        };
       }
     }
 
@@ -632,7 +986,7 @@ export class AttendanceLeaveService {
       acceptedCount,
       deduplicatedCount,
       rejectedCount,
-      results,
+      results: results as OfflinePunchSyncItemResult[],
     };
   }
 
@@ -729,12 +1083,149 @@ export class AttendanceLeaveService {
     return this.attendanceRepo.listLeaveRequests(query);
   }
 
+  /**
+   * Computes deductible leave days after excluding observed tenant public holidays (S5-18).
+   */
+  private async computeHolidayAdjustedLeaveDays(
+    tenantId: string,
+    startDate: Date,
+    endDate: Date,
+    rawTotalDays: string,
+  ): Promise<{ deductibleDays: number; deductibleDaysStr: string }> {
+    const requestedDays = Number(rawTotalDays);
+    if (!Number.isFinite(requestedDays) || requestedDays <= 0) {
+      throw new BadRequestException('totalDays must be a positive number > 0.');
+    }
+
+    const startDayMs = Date.UTC(
+      startDate.getUTCFullYear(),
+      startDate.getUTCMonth(),
+      startDate.getUTCDate(),
+    );
+    const endDayMs = Date.UTC(
+      endDate.getUTCFullYear(),
+      endDate.getUTCMonth(),
+      endDate.getUTCDate(),
+    );
+    const calendarSpanDays = Math.floor((endDayMs - startDayMs) / 86400000) + 1;
+
+    if (requestedDays > calendarSpanDays) {
+      throw new BadRequestException(
+        `totalDays (${requestedDays}) cannot exceed the requested date span (${calendarSpanDays} day(s)).`,
+      );
+    }
+
+    const observedHolidaySet = new Set<string>();
+    if (typeof this.attendanceRepo.findHolidayCalendar === 'function') {
+      const startYear = startDate.getUTCFullYear();
+      const endYear = endDate.getUTCFullYear();
+      for (let yr = startYear; yr <= endYear; yr += 1) {
+        const holidays =
+          (await this.attendanceRepo.findHolidayCalendar(tenantId, yr)) ?? [];
+        for (const h of holidays) {
+          observedHolidaySet.add(toUtcDateString(new Date(h.observedDate)));
+        }
+      }
+    }
+
+    if (observedHolidaySet.size === 0) {
+      return {
+        deductibleDays: requestedDays,
+        deductibleDaysStr: rawTotalDays.trim(),
+      };
+    }
+
+    let holidayCount = 0;
+    let nonSundaySpanDays = 0;
+    let nonSundayHolidayCount = 0;
+    let monFriSpanDays = 0;
+    let monFriHolidayCount = 0;
+
+    for (let ms = startDayMs; ms <= endDayMs; ms += 86400000) {
+      const d = new Date(ms);
+      const ymd = toUtcDateString(d);
+      const dow = d.getUTCDay();
+      const isHoliday = observedHolidaySet.has(ymd);
+
+      if (isHoliday) {
+        holidayCount += 1;
+      }
+      if (dow !== 0) {
+        nonSundaySpanDays += 1;
+        if (isHoliday) nonSundayHolidayCount += 1;
+      }
+      if (dow >= 1 && dow <= 5) {
+        monFriSpanDays += 1;
+        if (isHoliday) monFriHolidayCount += 1;
+      }
+    }
+
+    if (holidayCount === 0) {
+      return {
+        deductibleDays: requestedDays,
+        deductibleDaysStr: rawTotalDays.trim(),
+      };
+    }
+
+    const nonHolidayCalendarDays = calendarSpanDays - holidayCount;
+    if (nonHolidayCalendarDays <= 0) {
+      throw new BadRequestException(
+        'Requested leave range falls entirely on observed public holidays (0 deductible days).',
+      );
+    }
+
+    let adjustedDays = requestedDays;
+    if (requestedDays === calendarSpanDays) {
+      adjustedDays = nonHolidayCalendarDays;
+    } else if (
+      nonSundayHolidayCount > 0 &&
+      requestedDays === nonSundaySpanDays
+    ) {
+      adjustedDays = nonSundaySpanDays - nonSundayHolidayCount;
+    } else if (monFriHolidayCount > 0 && requestedDays === monFriSpanDays) {
+      adjustedDays = monFriSpanDays - monFriHolidayCount;
+    } else if (requestedDays > nonHolidayCalendarDays) {
+      adjustedDays = nonHolidayCalendarDays;
+    }
+
+    if (adjustedDays <= 0) {
+      throw new BadRequestException(
+        'Requested leave range falls entirely on observed public holidays (0 deductible days).',
+      );
+    }
+
+    return {
+      deductibleDays: adjustedDays,
+      deductibleDaysStr:
+        adjustedDays === requestedDays
+          ? rawTotalDays.trim()
+          : formatLeaveDays(adjustedDays),
+    };
+  }
+
   async createLeaveRequest(
     input: CreateLeaveRequestInput,
   ): Promise<LeaveRequestRecord> {
+    if (
+      Number.isNaN(input.startDate.getTime()) ||
+      Number.isNaN(input.endDate.getTime())
+    ) {
+      throw new BadRequestException(
+        'startDate and endDate must be valid ISO-8601 dates.',
+      );
+    }
     if (input.endDate.getTime() < input.startDate.getTime()) {
       throw new BadRequestException('endDate must be on or after startDate.');
     }
+
+    const { deductibleDays, deductibleDaysStr } =
+      await this.computeHolidayAdjustedLeaveDays(
+        input.tenantId,
+        input.startDate,
+        input.endDate,
+        input.totalDays,
+      );
+
     const overlaps = await this.leaveGist.checkOverlaps({
       tenantId: input.tenantId,
       employeeId: input.employeeId,
@@ -747,14 +1238,78 @@ export class AttendanceLeaveService {
       );
     }
 
+    const normalizedCode = normalizeLeaveTypeCode(input.leaveType);
+    let resolvedLeaveTypeId = input.leaveTypeId ?? null;
+    let matchedLeaveType: LeaveTypeRecord | undefined;
+
+    if (typeof this.attendanceRepo.listLeaveTypes === 'function') {
+      const catalog =
+        (await this.attendanceRepo.listLeaveTypes(input.tenantId)) ?? [];
+      matchedLeaveType = catalog.find(
+        (lt) =>
+          (input.leaveTypeId && lt.leaveTypeId === input.leaveTypeId) ||
+          lt.code.trim().toUpperCase() === normalizedCode ||
+          lt.code.trim().toUpperCase() === input.leaveType.trim().toUpperCase(),
+      );
+      if (matchedLeaveType && !resolvedLeaveTypeId) {
+        resolvedLeaveTypeId = matchedLeaveType.leaveTypeId;
+      }
+    }
+
+    // Verify available LeaveBalance on submission for capped paid leave types (S5-04 / LVH-03)
+    const year = input.startDate.getUTCFullYear();
+    if (matchedLeaveType && matchedLeaveType.isPaid) {
+      const annualQuota = Number(matchedLeaveType.annualQuotaDays ?? 0);
+      if (annualQuota > 0 && deductibleDays > annualQuota) {
+        throw new BadRequestException(
+          `Requested leave (${deductibleDays}d) exceeds annual quota (${annualQuota}d) for ${matchedLeaveType.code}.`,
+        );
+      }
+
+      if (
+        resolvedLeaveTypeId &&
+        typeof this.attendanceRepo.listLeaveBalances === 'function'
+      ) {
+        const balances =
+          (await this.attendanceRepo.listLeaveBalances({
+            tenantId: input.tenantId,
+            employeeId: input.employeeId,
+            leaveTypeId: resolvedLeaveTypeId,
+            year,
+          })) ?? [];
+        if (balances.length > 0) {
+          const remaining = Number(balances[0].remainingDays ?? 0);
+          if (remaining < deductibleDays) {
+            throw new BadRequestException(
+              `Insufficient leave balance: ${balances[0].remainingDays} day(s) remaining, ${deductibleDays} requested.`,
+            );
+          }
+        }
+      }
+    } else if (
+      resolvedLeaveTypeId &&
+      typeof this.attendanceRepo.listLeaveBalances === 'function'
+    ) {
+      const balances =
+        (await this.attendanceRepo.listLeaveBalances({
+          tenantId: input.tenantId,
+          employeeId: input.employeeId,
+          leaveTypeId: resolvedLeaveTypeId,
+          year,
+        })) ?? [];
+      if (balances.length > 0) {
+        const remaining = Number(balances[0].remainingDays ?? 0);
+        if (remaining < deductibleDays) {
+          throw new BadRequestException(
+            `Insufficient leave balance: ${balances[0].remainingDays} day(s) remaining, ${deductibleDays} requested.`,
+          );
+        }
+      }
+    }
+
     let resolvedSickMonthTier = input.sickMonthTier ?? null;
-    const normalizedType = input.leaveType.trim().toUpperCase();
-    const isSickLeave =
-      normalizedType === 'SL' ||
-      normalizedType === 'SICK' ||
-      normalizedType === 'SICK_LEAVE';
+    const isSickLeave = normalizedCode === 'SL';
     if (isSickLeave) {
-      const year = input.startDate.getUTCFullYear();
       const ytdSickDays =
         typeof this.attendanceRepo.getYtdSickLeaveDays === 'function'
           ? await this.attendanceRepo.getYtdSickLeaveDays(
@@ -763,12 +1318,14 @@ export class AttendanceLeaveService {
               year,
             )
           : 0;
-      const cumulative = ytdSickDays + Number(input.totalDays || 0);
+      const cumulative = ytdSickDays + deductibleDays;
       resolvedSickMonthTier = this.leaveGist.getSickLeaveTier(cumulative);
     }
 
     return this.attendanceRepo.createLeaveRequest({
       ...input,
+      leaveTypeId: resolvedLeaveTypeId,
+      totalDays: deductibleDaysStr,
       sickMonthTier: resolvedSickMonthTier,
     });
   }
@@ -804,6 +1361,19 @@ export class AttendanceLeaveService {
         approverUserId,
         comment,
       });
+    } catch (err) {
+      this.rethrowLeaveDomainError(err);
+    }
+  }
+
+  async cancelLeaveRequest(
+    input: CancelLeaveRequestInput,
+  ): Promise<CancelLeaveRequestResult> {
+    if (typeof this.attendanceRepo.cancelLeaveRequestAtomic !== 'function') {
+      throw new NotFoundException('Leave cancellation unavailable.');
+    }
+    try {
+      return await this.attendanceRepo.cancelLeaveRequestAtomic(input);
     } catch (err) {
       this.rethrowLeaveDomainError(err);
     }
@@ -848,7 +1418,12 @@ export class AttendanceLeaveService {
     }
     if (message.startsWith('FOUR_EYES_VIOLATION:')) {
       throw new ForbiddenException(
-        'Four-Eyes Segregation of Duties violation: requester cannot approve their own leave request.',
+        'Four-Eyes Segregation of Duties violation: requester cannot approve, reject, or self-refund their own leave request.',
+      );
+    }
+    if (message.startsWith('LEAVE_FORBIDDEN_CANCEL:')) {
+      throw new ForbiddenException(
+        'Insufficient permission or scope to cancel this leave request.',
       );
     }
     if (message.startsWith('LEAVE_OVERLAP_CONFLICT:')) {
@@ -858,7 +1433,7 @@ export class AttendanceLeaveService {
     }
     if (message.startsWith('LEAVE_INVALID_STATUS:')) {
       throw new ConflictException(
-        'Only PENDING leave requests can be approved or rejected.',
+        'Leave request cannot transition from its current status.',
       );
     }
     if (message.startsWith('INSUFFICIENT_LEAVE_BALANCE:')) {

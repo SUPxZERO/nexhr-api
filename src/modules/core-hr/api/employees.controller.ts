@@ -15,6 +15,7 @@ import {
 import {
   ApiBadRequestResponse,
   ApiBody,
+  ApiConflictResponse,
   ApiCreatedResponse,
   ApiForbiddenResponse,
   ApiNotFoundResponse,
@@ -35,10 +36,13 @@ import { CoreHrService } from '../services/core-hr.service';
 import type {
   EmployeeDetailView,
   EmployeePublicView,
+  ImportEmployeesCsvResult,
+  OrgTreeResult,
 } from '../services/sub-modules/employee-lifecycle.service';
 import type { ExtendedModuleCapability } from '../services/sub-modules/extended-employee-assets.service';
 import type { ImportOpeningBalancesResult } from '../services/sub-modules/migration-opening-balances.service';
 import {
+  assertEmployeeInRbacScope,
   canViewSensitiveSalary,
   parseBody,
   requireActorUser,
@@ -48,18 +52,23 @@ import {
 } from './core-hr-context.util';
 import {
   CreateEmployeeDto,
+  EMPLOYEE_STATUSES,
   EmployeeDetailResponseDto,
   EmployeePublicResponseDto,
   ExecuteOffboardingBundleDto,
   ExtendedModuleCapabilityDto,
   FdcTenureEvaluationResponseDto,
+  ImportEmployeesCsvDto,
+  ImportEmployeesCsvResponseDto,
   ImportOpeningBalancesDto,
   ImportOpeningBalancesResponseDto,
   OffboardingBundleResponseDto,
+  OrgTreeResponseDto,
   SaveOpeningBalancesDto,
   UpdateEmployeeDto,
   createEmployeeSchema,
   executeOffboardingBundleSchema,
+  importEmployeesCsvSchema,
   importOpeningBalancesSchema,
   listEmployeesQuerySchema,
   saveOpeningBalancesSchema,
@@ -73,42 +82,45 @@ import {
 export class EmployeesController {
   constructor(private readonly coreHrService: CoreHrService) {}
 
-  private assertScopeOnEmployee(
-    rbac: ReturnType<typeof resolveRbacContext>,
-    employee: Pick<
-      EmployeePublicView,
-      'employeeId' | 'userId' | 'branchId' | 'departmentId'
-    >,
-  ): void {
-    if (
-      rbac.effectiveScope === 'SELF' &&
-      employee.employeeId !== rbac.actorEmployeeId &&
-      employee.userId !== rbac.actorUserId
-    ) {
-      throw new ForbiddenException('Access denied outside SELF scope.');
-    }
-    if (
-      rbac.effectiveScope === 'BRANCH' &&
-      rbac.actorBranchId &&
-      employee.branchId !== rbac.actorBranchId
-    ) {
-      throw new ForbiddenException('Access denied outside BRANCH scope.');
-    }
-    if (
-      rbac.effectiveScope === 'DEPARTMENT' &&
-      rbac.actorDepartmentId &&
-      employee.departmentId !== rbac.actorDepartmentId
-    ) {
-      throw new ForbiddenException('Access denied outside DEPARTMENT scope.');
-    }
+  private runOpeningBalancesBatchImport(
+    tenantId: string | null,
+    user: AuthenticatedUser | undefined,
+    body: unknown,
+  ): Promise<ImportOpeningBalancesResult> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const actor = requireActorUser(user);
+    const dto = parseBody(importOpeningBalancesSchema, body);
+    return this.coreHrService.importOpeningBalances(
+      resolvedTenantId,
+      dto.items.map((item) => ({
+        employeeId: item.employeeId,
+        employeeCode: item.employeeCode,
+        opening6mWageHistory: item.opening6mWageHistory,
+        openingWorkedDaysInSemester: item.openingWorkedDaysInSemester,
+        openingLeaveBalances: item.openingLeaveBalances,
+        priorCumulativeFdcMonths: item.priorCumulativeFdcMonths,
+        priorFdcStartDate: item.priorFdcStartDate
+          ? new Date(`${item.priorFdcStartDate}T00:00:00.000Z`)
+          : null,
+        priorFdcGrossWagesTotal: item.priorFdcGrossWagesTotal,
+      })),
+      actor.userId,
+    );
   }
 
   @Get()
-  @RequirePermission('core-hr:employees:read', 'TENANT', 'Personal')
-  @ApiOperation({ summary: 'List employees visible to caller scope in the active tenant' })
+  @RequirePermission('core-hr:employees:read', 'SELF', 'Personal')
+  @ApiOperation({
+    summary: 'List employees visible to caller scope in the active tenant',
+  })
   @ApiQuery({ name: 'branchId', required: false, type: String })
   @ApiQuery({ name: 'departmentId', required: false, type: String })
-  @ApiQuery({ name: 'status', required: false, type: String })
+  @ApiQuery({
+    name: 'status',
+    required: false,
+    enum: EMPLOYEE_STATUSES,
+    type: String,
+  })
   @ApiQuery({ name: 'search', required: false, type: String })
   @ApiOkResponse({ type: [EmployeePublicResponseDto] })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
@@ -121,6 +133,22 @@ export class EmployeesController {
     const resolvedTenantId = requireTenant(tenantId);
     const rbac = resolveRbacContext(req, user);
     const query = parseBody(listEmployeesQuerySchema, rawQuery);
+    const includeSensitive = canViewSensitiveSalary(rbac, user);
+
+    if (
+      rbac.effectiveScope === 'BRANCH' &&
+      query.branchId &&
+      query.branchId !== rbac.actorBranchId
+    ) {
+      throw new ForbiddenException('Access denied outside BRANCH scope.');
+    }
+    if (
+      rbac.effectiveScope === 'GROUP' &&
+      query.departmentId &&
+      query.departmentId !== rbac.actorDepartmentId
+    ) {
+      throw new ForbiddenException('Access denied outside GROUP scope.');
+    }
 
     const scopedQuery = {
       ...query,
@@ -129,23 +157,68 @@ export class EmployeesController {
           ? { employeeId: rbac.actorEmployeeId }
           : { userId: rbac.actorUserId }
         : {}),
-      ...(rbac.effectiveScope === 'BRANCH' && rbac.actorBranchId
-        ? { branchId: rbac.actorBranchId }
+      ...(rbac.effectiveScope === 'BRANCH'
+        ? { branchId: rbac.actorBranchId! }
         : {}),
-      ...(rbac.effectiveScope === 'DEPARTMENT' && rbac.actorDepartmentId
-        ? { departmentId: rbac.actorDepartmentId }
+      ...(rbac.effectiveScope === 'GROUP'
+        ? { departmentId: rbac.actorDepartmentId! }
         : {}),
     };
 
-    return this.coreHrService.listEmployees(resolvedTenantId, scopedQuery);
+    return this.coreHrService.listEmployees(resolvedTenantId, scopedQuery, {
+      includeSensitive,
+    });
+  }
+
+  @Get('org-tree')
+  @RequirePermission('core-hr:employees:read', 'SELF')
+  @ApiOperation({
+    summary:
+      'Get hierarchical branches -> departments -> manager/direct-report org tree plus tenant status summary counts (PEO-08)',
+  })
+  @ApiOkResponse({ type: OrgTreeResponseDto })
+  getOrgTree(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
+  ): Promise<OrgTreeResult> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const rbac = resolveRbacContext(req, user);
+    return this.coreHrService.getOrgTree(resolvedTenantId, rbac);
   }
 
   @Get('capabilities/extended')
-  @RequirePermission('core-hr:employees:read', 'TENANT')
+  @RequirePermission('core-hr:employees:read', 'SELF')
   @ApiOperation({ summary: 'List extended HR/asset module capabilities' })
   @ApiOkResponse({ type: [ExtendedModuleCapabilityDto] })
   listExtendedCapabilities(): readonly ExtendedModuleCapability[] {
     return this.coreHrService.listExtendedCapabilities();
+  }
+
+  @Post('import-csv')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('core-hr:employees:write', 'TENANT', 'Sensitive')
+  @ApiOperation({
+    summary:
+      'Bulk import employees and initial RUNNING contracts from UTF-8 CSV with dryRun preview (PEO-05)',
+  })
+  @ApiBody({ type: ImportEmployeesCsvDto })
+  @ApiOkResponse({ type: ImportEmployeesCsvResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiConflictResponse({ type: ProblemDetailsDto })
+  importEmployeesCsv(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Body() body: unknown,
+  ): Promise<ImportEmployeesCsvResult> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const actor = requireActorUser(user);
+    const dto = parseBody(importEmployeesCsvSchema, body);
+    return this.coreHrService.importEmployeesCsv(
+      resolvedTenantId,
+      dto,
+      actor.userId,
+    );
   }
 
   @Post('import-opening-balances')
@@ -153,7 +226,7 @@ export class EmployeesController {
   @RequirePermission('core-hr:employees:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
-      'Atomically batch import Day-1 migration opening balances for employees',
+      'Atomically batch import Day-1 migration opening balances for employees (by employeeId or employeeCode)',
   })
   @ApiBody({ type: ImportOpeningBalancesDto })
   @ApiOkResponse({ type: ImportOpeningBalancesResponseDto })
@@ -164,28 +237,30 @@ export class EmployeesController {
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Body() body: unknown,
   ): Promise<ImportOpeningBalancesResult> {
-    const resolvedTenantId = requireTenant(tenantId);
-    const actor = requireActorUser(user);
-    const dto = parseBody(importOpeningBalancesSchema, body);
-    return this.coreHrService.importOpeningBalances(
-      resolvedTenantId,
-      dto.items.map((item) => ({
-        employeeId: item.employeeId,
-        opening6mWageHistory: item.opening6mWageHistory,
-        openingWorkedDaysInSemester: item.openingWorkedDaysInSemester,
-        openingLeaveBalances: item.openingLeaveBalances,
-        priorCumulativeFdcMonths: item.priorCumulativeFdcMonths,
-        priorFdcStartDate: item.priorFdcStartDate
-          ? new Date(item.priorFdcStartDate)
-          : null,
-        priorFdcGrossWagesTotal: item.priorFdcGrossWagesTotal,
-      })),
-      actor.userId,
-    );
+    return this.runOpeningBalancesBatchImport(tenantId, user, body);
+  }
+
+  @Post('opening-balances/import')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('core-hr:employees:write', 'TENANT', 'Sensitive')
+  @ApiOperation({
+    summary:
+      'Atomically batch import Day-1 migration opening balances keyed by employeeCode or employeeId',
+  })
+  @ApiBody({ type: ImportOpeningBalancesDto })
+  @ApiOkResponse({ type: ImportOpeningBalancesResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  importOpeningBalancesByCode(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Body() body: unknown,
+  ): Promise<ImportOpeningBalancesResult> {
+    return this.runOpeningBalancesBatchImport(tenantId, user, body);
   }
 
   @Get(':id')
-  @RequirePermission('core-hr:employees:read', 'TENANT', 'Sensitive')
+  @RequirePermission('core-hr:employees:read', 'SELF', 'Personal')
   @ApiOperation({
     summary:
       'Get employee detail with masked PII, active contract, and FDC tenure alert',
@@ -206,7 +281,7 @@ export class EmployeesController {
       id,
       { includeSensitive },
     );
-    this.assertScopeOnEmployee(rbac, detail);
+    assertEmployeeInRbacScope(rbac, detail);
     return detail;
   }
 
@@ -214,11 +289,13 @@ export class EmployeesController {
   @HttpCode(HttpStatus.CREATED)
   @RequirePermission('core-hr:employees:write', 'TENANT', 'Sensitive')
   @ApiOperation({
-    summary: 'Create an employee canonical profile (PII encrypted server-side)',
+    summary:
+      'Create an employee canonical profile (with optional atomic initialContract; PII encrypted server-side)',
   })
   @ApiBody({ type: CreateEmployeeDto })
   @ApiCreatedResponse({ type: EmployeePublicResponseDto })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiConflictResponse({ type: ProblemDetailsDto })
   createEmployee(
     @CurrentTenant() tenantId: string | null,
     @Body() body: unknown,
@@ -244,9 +321,32 @@ export class EmployeesController {
       enableSeniority: dto.enableSeniority,
       payGroupId: dto.payGroupId ?? null,
       devicePin: dto.devicePin ?? null,
-      hireDate: new Date(dto.hireDate),
+      hireDate: new Date(`${dto.hireDate}T00:00:00.000Z`),
       status: dto.status,
-      customFields: dto.customFields ?? null,
+      customFields: dto.customFields,
+      initialContract: dto.initialContract
+        ? {
+            contractType: dto.initialContract.contractType,
+            payBasis: dto.initialContract.payBasis ?? 'MONTHLY_FIXED',
+            baseSalary: String(dto.initialContract.baseSalary),
+            salaryCurrency: dto.initialContract.salaryCurrency,
+            validFrom: new Date(`${dto.initialContract.validFrom}T00:00:00.000Z`),
+            validTo: dto.initialContract.validTo
+              ? new Date(`${dto.initialContract.validTo}T00:00:00.000Z`)
+              : null,
+            priorCumulativeFdcMonths:
+              dto.initialContract.priorCumulativeFdcMonths,
+            priorFdcStartDate: dto.initialContract.priorFdcStartDate
+              ? new Date(
+                  `${dto.initialContract.priorFdcStartDate}T00:00:00.000Z`,
+                )
+              : null,
+            priorFdcGrossWagesTotal:
+              dto.initialContract.priorFdcGrossWagesTotal,
+            probationMonths: dto.initialContract.probationMonths,
+            status: dto.initialContract.status,
+          }
+        : null,
     });
   }
 
@@ -291,7 +391,7 @@ export class EmployeesController {
   }
 
   @Get(':id/fdc-tenure')
-  @RequirePermission('core-hr:employees:read', 'TENANT', 'Personal')
+  @RequirePermission('core-hr:employees:read', 'SELF', 'Personal')
   @ApiOperation({
     summary: 'Evaluate cumulative FDC tenure against the 24-month statutory cap',
   })
@@ -310,7 +410,7 @@ export class EmployeesController {
       id,
       { includeSensitive: false },
     );
-    this.assertScopeOnEmployee(rbac, detail);
+    assertEmployeeInRbacScope(rbac, detail);
     return {
       employeeId: detail.fdcTenure.employeeId,
       tenantId: detail.fdcTenure.tenantId,
@@ -346,7 +446,7 @@ export class EmployeesController {
       openingLeaveBalances: dto.openingLeaveBalances,
       priorCumulativeFdcMonths: dto.priorCumulativeFdcMonths,
       priorFdcStartDate: dto.priorFdcStartDate
-        ? new Date(dto.priorFdcStartDate)
+        ? new Date(`${dto.priorFdcStartDate}T00:00:00.000Z`)
         : null,
       priorFdcGrossWagesTotal: dto.priorFdcGrossWagesTotal,
     });
@@ -375,6 +475,7 @@ export class EmployeesController {
   @ApiOkResponse({ type: OffboardingBundleResponseDto })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  @ApiConflictResponse({ type: ProblemDetailsDto })
   executeOffboardingBundle(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
@@ -387,7 +488,7 @@ export class EmployeesController {
     return this.coreHrService.executeOffboardingBundle({
       tenantId: resolvedTenantId,
       employeeId: id,
-      terminationDate: new Date(dto.terminationDate),
+      terminationDate: new Date(`${dto.terminationDate}T00:00:00.000Z`),
       departureReason: dto.departureReason,
       actorUserId: actor.userId,
       reasonNote: dto.reasonNote,

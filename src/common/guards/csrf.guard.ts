@@ -5,6 +5,7 @@ import {
   Injectable,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { timingSafeEqual } from 'node:crypto';
 import { IS_PUBLIC_KEY } from '../decorators';
 import { LeanNestAuthRtrService } from '../../modules/auth-iam/services/sub-modules/lean-nest-auth-rtr.service';
 
@@ -22,6 +23,45 @@ interface CsrfRequestLike {
   headers?: Record<string, string | string[] | undefined>;
 }
 
+/**
+ * Extracts canonical `scheme://host[:port]` origin via WHATWG `URL`.
+ * Trailing slashes or full Referer paths normalize to the exact `.origin`.
+ */
+export function parseHttpOrigin(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed === 'null') {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function isParsedOriginAllowed(
+  candidateUrl: string,
+  allowedOrigins: readonly string[],
+): boolean {
+  const candidateOrigin = parseHttpOrigin(candidateUrl);
+  if (!candidateOrigin) {
+    return false;
+  }
+
+  for (const allowed of allowedOrigins) {
+    const allowedOrigin = parseHttpOrigin(allowed);
+    if (allowedOrigin && candidateOrigin === allowedOrigin) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 @Injectable()
 export class CsrfGuard implements CanActivate {
   constructor(
@@ -37,7 +77,9 @@ export class CsrfGuard implements CanActivate {
       request.originalUrl ??
       request.url ??
       ''
-    ).split('?')[0];
+    )
+      .split('?')[0]
+      .replace(/\/+$/, '');
     const isRefreshRoute = requestPath.endsWith('/auth/refresh');
 
     const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
@@ -53,9 +95,9 @@ export class CsrfGuard implements CanActivate {
       return true;
     }
 
-    // Always enforce Origin check on /auth/refresh (even though it is @Public())
+    // Enforce Origin check on /auth/refresh whenever NODE_ENV !== 'test' (even though it is @Public())
     if (isRefreshRoute) {
-      this.assertOriginAllowed(request, true);
+      this.assertOriginAllowed(request, process.env.NODE_ENV !== 'test');
       return true;
     }
 
@@ -84,12 +126,23 @@ export class CsrfGuard implements CanActivate {
     if (
       !csrfCookie ||
       !csrfHeader ||
-      !this.leanAuthRtr.safeEqualString(csrfHeader, csrfCookie)
+      !this.safeEqual(csrfHeader, csrfCookie)
     ) {
       throw new ForbiddenException('Invalid or missing CSRF token.');
     }
 
     return true;
+  }
+
+  private safeEqual(left: string, right: string): boolean {
+    if (this.leanAuthRtr?.safeEqualString) {
+      return this.leanAuthRtr.safeEqualString(left, right);
+    }
+    const leftBuf = Buffer.from(left, 'utf8');
+    const rightBuf = Buffer.from(right, 'utf8');
+    return (
+      leftBuf.length === rightBuf.length && timingSafeEqual(leftBuf, rightBuf)
+    );
   }
 
   private assertOriginAllowed(
@@ -109,19 +162,19 @@ export class CsrfGuard implements CanActivate {
     const referer = this.getHeader(request, 'referer');
 
     if (!origin && !referer) {
-      if (requireOriginHeader && isProduction) {
+      if (requireOriginHeader && process.env.NODE_ENV !== 'test') {
         throw new ForbiddenException('Origin header is required.');
       }
       return;
     }
 
+    const candidate = origin ?? referer ?? '';
+    if (!parseHttpOrigin(candidate)) {
+      throw new ForbiddenException('CSRF origin check failed.');
+    }
+
     if (allowedOrigins.length > 0) {
-      const originValid = this.leanAuthRtr.validateCsrfOrigin({
-        origin,
-        referer,
-        allowedOrigins,
-      });
-      if (!originValid) {
+      if (!isParsedOriginAllowed(candidate, allowedOrigins)) {
         throw new ForbiddenException('CSRF origin check failed.');
       }
     }

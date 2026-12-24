@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   TypstPayslipService,
+  normalizePayslipRenderInput,
   type PayslipRenderInput,
 } from './typst-payslip.service';
 
@@ -18,23 +19,44 @@ const samplePayslip: PayslipRenderInput = {
   payslipSeq: 42,
   nbcFxRate: 4050,
   baseSalaryUsd: 400,
+  baseSalaryKhr: 1620000,
   dayOtHours: 8,
   dayOtPayUsd: 24,
+  dayOtPayKhr: 97200,
   nightOtHours: 4,
   nightOtPayUsd: 16,
+  nightOtPayKhr: 64800,
   allowancesUsd: 35,
+  allowancesKhr: 141750,
+  bonusUsd: 0,
+  bonusKhr: 0,
+  prakas443SeniorityUsd: 0,
+  prakas443SeniorityKhr: 0,
+  fdcSeveranceUsd: 0,
+  fdcSeveranceKhr: 0,
   grossPayUsd: 475,
   grossPayKhr: 1923750,
   nssfHealthCareUsd: 10.4,
+  nssfHealthCareKhr: 31200,
   nssfEmploymentInjuryUsd: 3.2,
+  nssfEmploymentInjuryKhr: 9600,
+  nssfPensionEmployerUsd: 8,
+  nssfPensionEmployerKhr: 24000,
+  fbtEmployerUsd: 10,
+  fbtEmployerKhr: 40500,
   nssfPensionEmployeeUsd: 8,
+  nssfPensionEmployeeKhr: 24000,
   gdtTosUsd: 12.5,
   gdtTosKhr: 50625,
+  loanDeductionUsd: 0,
+  loanDeductionKhr: 0,
+  advanceDeductionUsd: 2.07,
+  advanceDeductionKhr: 8400,
   prakas443FdcUsd: 0,
-  totalDeductionsUsd: 20.5,
+  totalDeductionsUsd: 22.57,
   totalDeductionsKhr: 83025,
   netPayUsd: 454.5,
-  netPayKhr: 1840725,
+  netPayKhr: 1840700,
 };
 
 describe('TypstPayslipService', () => {
@@ -54,7 +76,34 @@ describe('TypstPayslipService', () => {
     if (result.renderer === 'fallback-dev-pdf') {
       expect(text).toContain('fallback-dev-pdf');
       expect(text).toContain('22:00-05:00');
-      expect(text).toContain('NET PAY: $454.50');
+      expect(text).toContain('NET PAY: $454.50 | 1840700 KHR');
+      expect(text).toContain('FBT \\(ER 20%\\): 40500 KHR');
     }
+  });
+
+  it('preserves exact integer KHR values without back-multiplying rounded USD', () => {
+    // $333.33 * 4050 = 1,349,986.50 -> 1,349,987 if back-multiplied, whereas exact KHR is 1,350,000
+    const normalized = normalizePayslipRenderInput({
+      ...samplePayslip,
+      baseSalaryUsd: 333.33,
+      baseSalaryKhr: 1350000,
+      dayOtPayUsd: 17.31,
+      dayOtPayKhr: 70096,
+      prakas443SeniorityUsd: 227.92,
+      prakas443SeniorityKhr: 923077,
+      fdcSeveranceUsd: 207.41,
+      fdcSeveranceKhr: 840000,
+      advanceDeductionUsd: 49.38,
+      advanceDeductionKhr: 200000,
+      fbtEmployerUsd: 19.75,
+      fbtEmployerKhr: 80000,
+    });
+
+    expect(normalized.baseSalaryKhr).toBe(1350000);
+    expect(normalized.dayOtPayKhr).toBe(70096);
+    expect(normalized.prakas443SeniorityKhr).toBe(923077);
+    expect(normalized.fdcSeveranceKhr).toBe(840000);
+    expect(normalized.advanceDeductionKhr).toBe(200000);
+    expect(normalized.fbtEmployerKhr).toBe(80000);
   });
 });
