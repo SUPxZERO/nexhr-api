@@ -4,6 +4,9 @@ import { ClsService } from 'nestjs-cls';
 
 export const TENANT_ID_CLS_KEY = 'tenantId';
 
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const PAAS_SHARED_PUBLIC_SUFFIXES = new Set([
   'up.railway.app',
   'railway.app',
@@ -198,18 +201,25 @@ export class TenantPrismaService
   }
 
   /**
-   * Resolves the active tenant identifier from `tenantIdOverride` or CLS context.
+   * Resolves and strictly validates the active tenant UUID from `tenantIdOverride` or CLS context.
    */
   resolveTenantId(tenantIdOverride?: string): string {
-    const tenantId =
+    const rawTenantId =
       tenantIdOverride ?? this.cls.get<string>(TENANT_ID_CLS_KEY);
-    if (
-      !tenantId ||
-      typeof tenantId !== 'string' ||
-      tenantId.trim().length === 0
-    ) {
+    if (typeof rawTenantId !== 'string') {
       throw new Error(
         'Tenant context missing: provide tenantIdOverride or set CLS key "tenantId".',
+      );
+    }
+    const tenantId = rawTenantId.trim();
+    if (!tenantId) {
+      throw new Error(
+        'Tenant context missing: provide tenantIdOverride or set CLS key "tenantId".',
+      );
+    }
+    if (!UUID_REGEX.test(tenantId)) {
+      throw new Error(
+        `Invalid tenant context: tenantId must be a valid UUID (received "${tenantId}").`,
       );
     }
     return tenantId;

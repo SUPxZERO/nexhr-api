@@ -424,4 +424,87 @@ describe('Unified IKnowledgeRepository & PrismaKnowledgeRepository', () => {
       ],
     });
   });
+
+  it('rejects non-UUID tenantId on execute/freeze/append and writes WORM audit in direct mint mode', async () => {
+    const tx = createMockTx();
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async (fn: (client: unknown) => Promise<unknown>) => fn(tx),
+      ),
+    } as unknown as TenantPrismaService;
+    const repo = new PrismaKnowledgeRepository(tenantPrisma);
+
+    await expect(
+      repo.execute({
+        tenantId: 'not-a-uuid',
+        moduleKey: 'PAYROLL',
+        baseline: {},
+        proposed: { a: 1 },
+        actorId: CREATOR_ID,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      repo.freeze(
+        {
+          tenantId: 'not-a-uuid',
+          moduleKey: 'PAYROLL',
+          payload: {},
+          validFrom: new Date(),
+          createdBy: CREATOR_ID,
+        },
+        'a'.repeat(64),
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      repo.append({
+        tenantId: 'not-a-uuid',
+        moduleKey: 'PAYROLL',
+        snapshotId: SANDBOX_SNAP_ID,
+        action: 'TEST',
+        actorId: FREEZER_ID,
+        beforeState: null,
+        afterState: null,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    tx.knowledgeRuleSnapshot.findMany.mockResolvedValueOnce([]);
+    tx.knowledgeRuleSnapshot.findFirst.mockResolvedValueOnce(null);
+    tx.knowledgeRuleSnapshot.create.mockResolvedValueOnce({
+      snapshotId: SANDBOX_SNAP_ID,
+      tenantId: TENANT_ID,
+      moduleKey: 'PAYROLL',
+      versionTag: 'v1-aaaaaaaa',
+      rulePayload: { rate: 1.5 },
+      validFrom: new Date('2026-03-01T00:00:00.000Z'),
+      validTo: null,
+      frozenHash: 'a'.repeat(64),
+      isStatutoryOverride: true,
+      status: 'PUBLISHED',
+      supersedesId: null,
+      revertOfId: null,
+      approvalWorkflowId: null,
+      createdByUserId: CREATOR_ID,
+      approvedByUserId: FREEZER_ID,
+      publishedAt: new Date(),
+      version: 1,
+      createdAt: new Date('2026-03-01T00:00:00.000Z'),
+    });
+
+    await repo.freeze(
+      {
+        tenantId: TENANT_ID,
+        moduleKey: 'PAYROLL',
+        payload: { rate: 1.5 },
+        validFrom: new Date('2026-03-01T00:00:00.000Z'),
+        createdBy: CREATOR_ID,
+        frozenBy: FREEZER_ID,
+        isStatutoryOverride: true,
+        recordWormAudit: true,
+      },
+      'a'.repeat(64),
+    );
+    expect(tx.wormAuditLog.create).toHaveBeenCalledTimes(1);
+  });
 });

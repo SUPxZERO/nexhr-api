@@ -38,22 +38,44 @@ interface ParsedByteRange {
   readonly end: number;
 }
 
+const MAX_OBJECT_KEY_BYTES = 1024;
+const DEFAULT_MAX_OBJECT_BYTES = 25 * 1024 * 1024; // 25 MiB
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MIME_TYPE_RE =
+  /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:\s*;\s*[a-z0-9._-]+=(?:[a-z0-9._-]+|"[^"\r\n]*"))*$/i;
+
 function sanitizeObjectKey(rawKey: string): string {
   if (typeof rawKey !== 'string') {
     throw new Error('Object key must be a string.');
   }
-  if (rawKey.includes('\0')) {
-    throw new Error('Invalid object key: null byte detected.');
+  if (CONTROL_CHAR_RE.test(rawKey)) {
+    throw new Error('Invalid object key: control character or null byte detected.');
   }
 
   const normalized = rawKey.replace(/\\/g, '/').trim();
   if (!normalized || normalized.startsWith('/')) {
     throw new Error('Invalid object key: must be a non-empty relative path.');
   }
+  if (Buffer.byteLength(normalized, 'utf8') > MAX_OBJECT_KEY_BYTES) {
+    throw new Error(
+      `Invalid object key: exceeds maximum length of ${MAX_OBJECT_KEY_BYTES} bytes.`,
+    );
+  }
 
   const segments = normalized.split('/');
   for (const segment of segments) {
-    if (!segment || segment === '.' || segment === '..') {
+    const lowerSegment = segment.toLowerCase();
+    if (
+      !segment ||
+      segment === '.' ||
+      segment === '..' ||
+      lowerSegment === '%2e' ||
+      lowerSegment === '%2e%2e' ||
+      lowerSegment === '.%2e' ||
+      lowerSegment === '%2e.'
+    ) {
       throw new Error(`Invalid object key segment: "${segment}".`);
     }
     if (/^[a-zA-Z]:$/.test(segment)) {
@@ -62,6 +84,17 @@ function sanitizeObjectKey(rawKey: string): string {
   }
 
   return segments.join('/');
+}
+
+function validateContentType(contentType: string): string {
+  if (typeof contentType !== 'string') {
+    throw new Error('Invalid content type: must be a string.');
+  }
+  const trimmed = contentType.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || !MIME_TYPE_RE.test(trimmed)) {
+    throw new Error(`Invalid content type: "${trimmed}".`);
+  }
+  return trimmed;
 }
 
 /**
@@ -155,11 +188,18 @@ export class R2StorageService implements OnModuleDestroy {
   private readonly bucket: string;
   private readonly localRootDir: string;
   private readonly useLocalFallback: boolean;
+  private readonly maxObjectBytes: number;
+  private readonly requestTimeoutMs: number;
 
   constructor(
     @Optional()
     @Inject('R2_STORAGE_OPTIONS')
-    options?: { client?: S3Client; bucket?: string },
+    options?: {
+      client?: S3Client;
+      bucket?: string;
+      maxObjectBytes?: number;
+      requestTimeoutMs?: number;
+    },
   ) {
     const endpoint = process.env.R2_ENDPOINT?.trim();
     const accessKeyId = process.env.R2_ACCESS_KEY_ID?.trim();
@@ -180,6 +220,15 @@ export class R2StorageService implements OnModuleDestroy {
       );
     }
 
+    const envMaxBytes = Number.parseInt(process.env.R2_MAX_OBJECT_BYTES ?? '', 10);
+    this.maxObjectBytes =
+      options?.maxObjectBytes ??
+      (Number.isFinite(envMaxBytes) && envMaxBytes > 0
+        ? envMaxBytes
+        : DEFAULT_MAX_OBJECT_BYTES);
+    this.requestTimeoutMs =
+      options?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+
     this.bucket = configuredBucket || 'nexhr-storage';
     this.localRootDir = path.resolve(
       process.env.LOCAL_R2_DIR?.trim() || path.join(process.cwd(), '.local-r2'),
@@ -189,9 +238,16 @@ export class R2StorageService implements OnModuleDestroy {
       this.client = options.client;
       this.useLocalFallback = false;
     } else if (endpoint && accessKeyId && secretAccessKey) {
+      const parsedEndpoint = new URL(endpoint);
+      if (isProd && parsedEndpoint.protocol !== 'https:') {
+        throw new Error(
+          'FATAL R2 CONFIG: In NODE_ENV=production, R2_ENDPOINT must use https:.',
+        );
+      }
       this.client = new S3Client({
         region: 'auto',
         endpoint,
+        maxAttempts: 3,
         credentials: {
           accessKeyId,
           secretAccessKey,
@@ -246,6 +302,15 @@ export class R2StorageService implements OnModuleDestroy {
     tenantId?: string,
   ): Promise<PutObjectResult> {
     const safeKey = this.resolveSafeKey(key, tenantId);
+    const safeContentType = validateContentType(contentType);
+    if (!Buffer.isBuffer(buffer)) {
+      throw new Error('Object payload must be a Buffer.');
+    }
+    if (buffer.byteLength > this.maxObjectBytes) {
+      throw new Error(
+        `Object payload exceeds maximum allowed size (${this.maxObjectBytes} bytes).`,
+      );
+    }
 
     if (this.useLocalFallback || !this.client) {
       const targetPath = this.resolveLocalPath(safeKey);
@@ -255,7 +320,7 @@ export class R2StorageService implements OnModuleDestroy {
         key: safeKey,
         storage: 'local-fallback',
         size: buffer.byteLength,
-        contentType,
+        contentType: safeContentType,
       };
     }
 
@@ -264,15 +329,16 @@ export class R2StorageService implements OnModuleDestroy {
         Bucket: this.bucket,
         Key: safeKey,
         Body: buffer,
-        ContentType: contentType,
+        ContentType: safeContentType,
       }),
+      { abortSignal: AbortSignal.timeout(this.requestTimeoutMs) },
     );
 
     return {
       key: safeKey,
       storage: 'r2',
       size: buffer.byteLength,
-      contentType,
+      contentType: safeContentType,
     };
   }
 
@@ -289,6 +355,7 @@ export class R2StorageService implements OnModuleDestroy {
         Bucket: this.bucket,
         Key: safeKey,
       }),
+      { abortSignal: AbortSignal.timeout(this.requestTimeoutMs) },
     );
 
     if (!result.Body) {
@@ -330,6 +397,7 @@ export class R2StorageService implements OnModuleDestroy {
         Key: safeKey,
         Range: range,
       }),
+      { abortSignal: AbortSignal.timeout(this.requestTimeoutMs) },
     );
 
     if (!result.Body) {
@@ -366,6 +434,7 @@ export class R2StorageService implements OnModuleDestroy {
         Bucket: this.bucket,
         Key: safeKey,
       }),
+      { abortSignal: AbortSignal.timeout(this.requestTimeoutMs) },
     );
   }
 
@@ -375,10 +444,13 @@ export class R2StorageService implements OnModuleDestroy {
     options?: PresignedDownloadOptions,
   ): Promise<string> {
     const safeKey = this.resolveSafeKey(key, options?.tenantId);
-    const boundedTtl = Math.max(1, Math.min(3600, Math.floor(ttlSeconds)));
+    const safeTtl = Number.isFinite(ttlSeconds) ? ttlSeconds : 300;
+    const boundedTtl = Math.max(1, Math.min(3600, Math.floor(safeTtl)));
     const sanitizedFilename = options?.filename
       ?.trim()
-      .replace(/["\\\r\n]/g, '_');
+      // eslint-disable-next-line no-control-regex
+      .replace(/["\\/\r\n\x00-\x1f\x7f]/g, '_')
+      .slice(0, 180);
     const responseContentDisposition = sanitizedFilename
       ? `attachment; filename="${sanitizedFilename}"`
       : 'attachment';

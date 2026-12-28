@@ -106,4 +106,21 @@ describe('TypstPayslipService', () => {
     expect(normalized.advanceDeductionKhr).toBe(200000);
     expect(normalized.fbtEmployerKhr).toBe(80000);
   });
+
+  it('sanitizes control chars, caps text length, and guards against NaN/Infinity values', () => {
+    const normalized = normalizePayslipRenderInput({
+      ...samplePayslip,
+      employeeNameEn: `Sok\x00\x07\x1f${'A'.repeat(400)}`,
+      dayOtHours: Number.NaN,
+      bonusUsd: Number.POSITIVE_INFINITY,
+      nbcFxRate: Number.NaN,
+    });
+
+    // eslint-disable-next-line no-control-regex
+    expect(normalized.employeeNameEn).not.toMatch(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/);
+    expect(normalized.employeeNameEn.length).toBeLessThanOrEqual(240);
+    expect(normalized.dayOtHours).toBe(0);
+    expect(normalized.bonusUsd).toBe(0);
+    expect(normalized.nbcFxRate).toBe(1);
+  });
 });

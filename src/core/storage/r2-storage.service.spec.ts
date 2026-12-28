@@ -165,5 +165,44 @@ describe('R2StorageService (local fallback & tenant isolation)', () => {
     ).rejects.toThrow();
     await expect(service.getObject('a\\..\\b.pdf')).rejects.toThrow();
     await expect(service.deleteObject('bad\0key.pdf')).rejects.toThrow();
+    await expect(
+      service.putObject('tenants/t1/%2e%2e/secret.pdf', buf, 'application/pdf'),
+    ).rejects.toThrow();
+    await expect(
+      service.putObject('tenants/t1/bad\r\nkey.pdf', buf, 'application/pdf'),
+    ).rejects.toThrow();
+  });
+
+  it('enforces MIME header validation, max size bounds, and safe TTL on NaN', async () => {
+    await expect(
+      service.putObject(
+        'tenants/t1/ok.pdf',
+        Buffer.from('ok'),
+        'application/pdf\r\nX-Injected: 1',
+        't1',
+      ),
+    ).rejects.toThrow(/Invalid content type/);
+
+    const smallStorage = new R2StorageService({ maxObjectBytes: 4 });
+    try {
+      await expect(
+        smallStorage.putObject(
+          'tenants/t1/too-big.bin',
+          Buffer.from('12345'),
+          'application/octet-stream',
+          't1',
+        ),
+      ).rejects.toThrow(/exceeds maximum allowed size/);
+    } finally {
+      smallStorage.onModuleDestroy();
+    }
+
+    const url = await service.getPresignedDownloadUrl(
+      'tenants/t1/payslip.pdf',
+      Number.NaN,
+      { tenantId: 't1', filename: 'a/b\\c\r\n.pdf' },
+    );
+    expect(url).not.toContain('expires=NaN');
+    expect(url).toContain('response-content-disposition=attachment');
   });
 });

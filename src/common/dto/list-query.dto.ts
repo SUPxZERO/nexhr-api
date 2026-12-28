@@ -278,6 +278,7 @@ export function parseListQuery(
 }
 
 const BASE64URL_REGEX = /^[A-Za-z0-9_-]+$/;
+const MAX_CURSOR_LENGTH = 2048;
 
 /**
  * Encodes a keyset pagination cursor payload into an opaque base64url string.
@@ -300,7 +301,11 @@ export function decodeCursor<T = Record<string, string | number>>(
   }
 
   const trimmed = cursor.trim();
-  if (!trimmed || !BASE64URL_REGEX.test(trimmed)) {
+  if (
+    !trimmed ||
+    trimmed.length > MAX_CURSOR_LENGTH ||
+    !BASE64URL_REGEX.test(trimmed)
+  ) {
     return null;
   }
 

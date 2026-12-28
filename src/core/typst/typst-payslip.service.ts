@@ -141,6 +141,47 @@ export interface PayslipRenderResult {
   readonly byteLength: number;
 }
 
+const MAX_TEXT_FIELD_LEN = 240;
+// eslint-disable-next-line no-control-regex
+const UNSAFE_CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+
+function cleanTextField(value: unknown, maxLen = MAX_TEXT_FIELD_LEN): string {
+  if (typeof value !== 'string') {
+    return value == null ? '' : String(value).replace(UNSAFE_CONTROL_RE, '').slice(0, maxLen);
+  }
+  return value.replace(UNSAFE_CONTROL_RE, '').slice(0, maxLen);
+}
+
+function finiteNum(value: number | undefined, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function buildSanitizedTypstEnv(): NodeJS.ProcessEnv {
+  const allowedKeys = [
+    'PATH',
+    'PATHEXT',
+    'SYSTEMROOT',
+    'WINDIR',
+    'HOME',
+    'USERPROFILE',
+    'TMPDIR',
+    'TEMP',
+    'TMP',
+    'LANG',
+    'LC_ALL',
+    'FONTCONFIG_FILE',
+    'FONTCONFIG_PATH',
+    'XDG_CACHE_HOME',
+  ];
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of allowedKeys) {
+    if (process.env[key] !== undefined) {
+      env[key] = process.env[key];
+    }
+  }
+  return env;
+}
+
 /**
  * Normalizes a `PayslipRenderInput` so exact integer KHR values are NEVER
  * overwritten or back-multiplied from rounded USD values.
@@ -152,17 +193,23 @@ export function normalizePayslipRenderInput(
   const exactKhr = (khr: number | undefined, usdFallback: number): number =>
     typeof khr === 'number' && Number.isFinite(khr)
       ? Math.round(khr)
-      : Math.round(usdFallback * fx);
+      : Math.round(finiteNum(usdFallback) * fx);
   const exactUsd = (usd: number | undefined, khrVal: number): number =>
     typeof usd === 'number' && Number.isFinite(usd)
       ? Number(usd.toFixed(2))
       : Number((khrVal / fx).toFixed(2));
 
-  const baseSalaryKhr = exactKhr(input.baseSalaryKhr, input.baseSalaryUsd);
-  const dayOtPayKhr = exactKhr(input.dayOtPayKhr, input.dayOtPayUsd);
-  const nightOtPayKhr = exactKhr(input.nightOtPayKhr, input.nightOtPayUsd);
-  const allowancesKhr = exactKhr(input.allowancesKhr, input.allowancesUsd);
-  const bonusKhr = exactKhr(input.bonusKhr, input.bonusUsd ?? 0);
+  const baseSalaryUsd = finiteNum(input.baseSalaryUsd);
+  const baseSalaryKhr = exactKhr(input.baseSalaryKhr, baseSalaryUsd);
+  const dayOtHours = finiteNum(input.dayOtHours);
+  const dayOtPayUsd = finiteNum(input.dayOtPayUsd);
+  const dayOtPayKhr = exactKhr(input.dayOtPayKhr, dayOtPayUsd);
+  const nightOtHours = finiteNum(input.nightOtHours);
+  const nightOtPayUsd = finiteNum(input.nightOtPayUsd);
+  const nightOtPayKhr = exactKhr(input.nightOtPayKhr, nightOtPayUsd);
+  const allowancesUsd = finiteNum(input.allowancesUsd);
+  const allowancesKhr = exactKhr(input.allowancesKhr, allowancesUsd);
+  const bonusKhr = exactKhr(input.bonusKhr, finiteNum(input.bonusUsd));
   const bonusUsd = exactUsd(input.bonusUsd, bonusKhr);
 
   const hasSplitSeniorityFdc =
@@ -172,13 +219,14 @@ export function normalizePayslipRenderInput(
     input.fdcSeveranceUsd !== undefined;
 
   const prakas443SeniorityUsd = hasSplitSeniorityFdc
-    ? (input.prakas443SeniorityUsd ?? 0)
-    : input.prakas443FdcUsd;
+    ? finiteNum(input.prakas443SeniorityUsd)
+    : finiteNum(input.prakas443FdcUsd);
   const prakas443SeniorityKhr = exactKhr(input.prakas443SeniorityKhr, prakas443SeniorityUsd);
-  const fdcSeveranceUsd = input.fdcSeveranceUsd ?? 0;
+  const fdcSeveranceUsd = finiteNum(input.fdcSeveranceUsd);
   const fdcSeveranceKhr = exactKhr(input.fdcSeveranceKhr, fdcSeveranceUsd);
 
-  const grossPayKhr = Math.round(input.grossPayKhr);
+  const grossPayUsd = finiteNum(input.grossPayUsd);
+  const grossPayKhr = Math.round(finiteNum(input.grossPayKhr));
   const totalEarningsKhr =
     typeof input.totalEarningsKhr === 'number' && Number.isFinite(input.totalEarningsKhr)
       ? Math.round(input.totalEarningsKhr)
@@ -188,37 +236,43 @@ export function normalizePayslipRenderInput(
     totalEarningsKhr,
   );
 
+  const nssfPensionEmployeeUsd = finiteNum(input.nssfPensionEmployeeUsd);
   const nssfPensionEmployeeKhr = exactKhr(
     input.nssfPensionEmployeeKhr,
-    input.nssfPensionEmployeeUsd,
+    nssfPensionEmployeeUsd,
   );
-  const gdtTosKhr = Math.round(input.gdtTosKhr);
-  const loanDeductionKhr = exactKhr(input.loanDeductionKhr, input.loanDeductionUsd ?? 0);
+  const gdtTosUsd = finiteNum(input.gdtTosUsd);
+  const gdtTosKhr = Math.round(finiteNum(input.gdtTosKhr));
+  const loanDeductionKhr = exactKhr(input.loanDeductionKhr, finiteNum(input.loanDeductionUsd));
   const loanDeductionUsd = exactUsd(input.loanDeductionUsd, loanDeductionKhr);
   const advanceDeductionKhr = exactKhr(
     input.advanceDeductionKhr,
-    input.advanceDeductionUsd ?? 0,
+    finiteNum(input.advanceDeductionUsd),
   );
   const advanceDeductionUsd = exactUsd(input.advanceDeductionUsd, advanceDeductionKhr);
-  const totalDeductionsKhr = Math.round(input.totalDeductionsKhr);
+  const totalDeductionsUsd = finiteNum(input.totalDeductionsUsd);
+  const totalDeductionsKhr = Math.round(finiteNum(input.totalDeductionsKhr));
 
+  const nssfEmploymentInjuryUsd = finiteNum(input.nssfEmploymentInjuryUsd);
   const nssfEmploymentInjuryKhr = exactKhr(
     input.nssfEmploymentInjuryKhr,
-    input.nssfEmploymentInjuryUsd,
+    nssfEmploymentInjuryUsd,
   );
-  const nssfHealthCareKhr = exactKhr(input.nssfHealthCareKhr, input.nssfHealthCareUsd);
+  const nssfHealthCareUsd = finiteNum(input.nssfHealthCareUsd);
+  const nssfHealthCareKhr = exactKhr(input.nssfHealthCareKhr, nssfHealthCareUsd);
   const nssfPensionEmployerKhr =
     typeof input.nssfPensionEmployerKhr === 'number' &&
     Number.isFinite(input.nssfPensionEmployerKhr)
       ? Math.round(input.nssfPensionEmployerKhr)
-      : input.nssfPensionEmployerUsd !== undefined
+      : input.nssfPensionEmployerUsd !== undefined &&
+          Number.isFinite(input.nssfPensionEmployerUsd)
         ? Math.round(input.nssfPensionEmployerUsd * fx)
         : nssfPensionEmployeeKhr;
   const nssfPensionEmployerUsd = exactUsd(
     input.nssfPensionEmployerUsd,
     nssfPensionEmployerKhr,
   );
-  const fbtEmployerKhr = exactKhr(input.fbtEmployerKhr, input.fbtEmployerUsd ?? 0);
+  const fbtEmployerKhr = exactKhr(input.fbtEmployerKhr, finiteNum(input.fbtEmployerUsd));
   const fbtEmployerUsd = exactUsd(input.fbtEmployerUsd, fbtEmployerKhr);
 
   const totalEmployerContribKhr =
@@ -235,27 +289,27 @@ export function normalizePayslipRenderInput(
   );
 
   return {
-    companyNameKh: input.companyNameKh,
-    companyNameEn: input.companyNameEn,
-    employeeNameKh: input.employeeNameKh,
-    employeeNameEn: input.employeeNameEn,
-    employeeCode: input.employeeCode,
-    department: input.department,
-    position: input.position,
-    contractType: input.contractType,
-    payPeriod: input.payPeriod,
-    payDate: input.payDate,
-    payslipSeq: input.payslipSeq,
-    nbcFxRate: input.nbcFxRate,
-    baseSalaryUsd: input.baseSalaryUsd,
+    companyNameKh: cleanTextField(input.companyNameKh),
+    companyNameEn: cleanTextField(input.companyNameEn),
+    employeeNameKh: cleanTextField(input.employeeNameKh),
+    employeeNameEn: cleanTextField(input.employeeNameEn),
+    employeeCode: cleanTextField(input.employeeCode, 64),
+    department: cleanTextField(input.department, 128),
+    position: cleanTextField(input.position, 128),
+    contractType: cleanTextField(input.contractType, 64),
+    payPeriod: cleanTextField(input.payPeriod, 32),
+    payDate: cleanTextField(input.payDate, 32),
+    payslipSeq: Math.max(0, Math.round(finiteNum(input.payslipSeq))),
+    nbcFxRate: fx,
+    baseSalaryUsd,
     baseSalaryKhr,
-    dayOtHours: input.dayOtHours,
-    dayOtPayUsd: input.dayOtPayUsd,
+    dayOtHours,
+    dayOtPayUsd,
     dayOtPayKhr,
-    nightOtHours: input.nightOtHours,
-    nightOtPayUsd: input.nightOtPayUsd,
+    nightOtHours,
+    nightOtPayUsd,
     nightOtPayKhr,
-    allowancesUsd: input.allowancesUsd,
+    allowancesUsd,
     allowancesKhr,
     bonusUsd,
     bonusKhr,
@@ -263,23 +317,23 @@ export function normalizePayslipRenderInput(
     prakas443SeniorityKhr,
     fdcSeveranceUsd: exactUsd(fdcSeveranceUsd, fdcSeveranceKhr),
     fdcSeveranceKhr,
-    grossPayUsd: input.grossPayUsd,
+    grossPayUsd,
     grossPayKhr,
     totalEarningsUsd,
     totalEarningsKhr,
-    nssfPensionEmployeeUsd: input.nssfPensionEmployeeUsd,
+    nssfPensionEmployeeUsd,
     nssfPensionEmployeeKhr,
-    gdtTosUsd: input.gdtTosUsd,
+    gdtTosUsd,
     gdtTosKhr,
     loanDeductionUsd,
     loanDeductionKhr,
     advanceDeductionUsd,
     advanceDeductionKhr,
-    totalDeductionsUsd: input.totalDeductionsUsd,
+    totalDeductionsUsd,
     totalDeductionsKhr,
-    nssfEmploymentInjuryUsd: input.nssfEmploymentInjuryUsd,
+    nssfEmploymentInjuryUsd,
     nssfEmploymentInjuryKhr,
-    nssfHealthCareUsd: input.nssfHealthCareUsd,
+    nssfHealthCareUsd,
     nssfHealthCareKhr,
     nssfPensionEmployerUsd,
     nssfPensionEmployerKhr,
@@ -287,8 +341,8 @@ export function normalizePayslipRenderInput(
     fbtEmployerKhr,
     totalEmployerContribUsd,
     totalEmployerContribKhr,
-    netPayUsd: input.netPayUsd,
-    netPayKhr: Math.round(input.netPayKhr),
+    netPayUsd: finiteNum(input.netPayUsd),
+    netPayKhr: Math.round(finiteNum(input.netPayKhr)),
   };
 }
 
@@ -462,7 +516,13 @@ export class TypstPayslipService implements OnModuleInit {
           localTemplate,
           outputPdf,
         ],
-        { timeout: 15000 },
+        {
+          timeout: 15000,
+          killSignal: 'SIGKILL',
+          windowsHide: true,
+          maxBuffer: 1024 * 1024,
+          env: buildSanitizedTypstEnv(),
+        },
       );
 
       const buffer = await fs.readFile(outputPdf);
@@ -473,7 +533,15 @@ export class TypstPayslipService implements OnModuleInit {
         byteLength: buffer.byteLength,
       };
     } finally {
-      await fs.rm(workDir, { recursive: true, force: true });
+      try {
+        await fs.rm(workDir, { recursive: true, force: true });
+      } catch (cleanupErr) {
+        const msg =
+          cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+        this.logger.warn(
+          `Failed to clean up Typst temp dir "${workDir}": ${msg}`,
+        );
+      }
     }
   }
 }

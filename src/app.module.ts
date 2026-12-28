@@ -6,6 +6,7 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { ClsModule } from 'nestjs-cls';
 import { CsrfGuard, JwtAuthGuard, RbacGuard } from './common/guards';
 import { IdempotencyInterceptor } from './common/interceptors/idempotency.interceptor';
+import { validateEnv } from './core/config/env.schema';
 import { CryptoModule } from './core/crypto/crypto.module';
 import { KnowledgePrepModule } from './core/knowledge-prep/knowledge-prep.module';
 import { PrismaModule } from './core/prisma/prisma.module';
@@ -25,7 +26,10 @@ import { SearchModule } from './modules/search/search.module';
 
 @Module({
   imports: [
-    ConfigModule.forRoot({ isGlobal: true }),
+    ConfigModule.forRoot({
+      isGlobal: true,
+      validate: (config) => validateEnv(config),
+    }),
     ClsModule.forRoot({
       global: true,
       middleware: { mount: true },

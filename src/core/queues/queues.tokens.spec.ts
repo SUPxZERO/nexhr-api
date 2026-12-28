@@ -13,6 +13,7 @@ import {
   QUEUE_DEFAULT_JOB_OPTIONS,
   REPORT_EXPORTS_QUEUE,
   getQueueDefaultJobOptions,
+  parseCoreRedisConnection,
 } from './queues.tokens';
 
 describe('BullMQ canonical queue tokens and Master Spec §2.4 retry matrix', () => {
@@ -48,5 +49,28 @@ describe('BullMQ canonical queue tokens and Master Spec §2.4 retry matrix', () 
       expect(opts.removeOnFail).toBe(1000);
       expect(typeof opts.priority).toBe('number');
     }
+  });
+
+  it('validates REDIS_URL protocol, port, and db index and sets connectTimeout', () => {
+    const conn = parseCoreRedisConnection('rediss://user:pass@redis.internal:6380/2');
+    expect(conn).toMatchObject({
+      host: 'redis.internal',
+      port: 6380,
+      db: 2,
+      connectTimeout: 10_000,
+    });
+
+    expect(() => parseCoreRedisConnection('http://localhost:6379')).toThrow(
+      /Invalid Redis protocol/,
+    );
+    expect(() => parseCoreRedisConnection('redis://localhost:6379/-1')).toThrow(
+      /Invalid Redis database index/,
+    );
+    expect(() => parseCoreRedisConnection('redis://localhost:6379/abc')).toThrow(
+      /Invalid Redis database index/,
+    );
+    expect(() => parseCoreRedisConnection('redis://localhost:99999')).toThrow(
+      /Invalid URL|Invalid Redis port/,
+    );
   });
 });

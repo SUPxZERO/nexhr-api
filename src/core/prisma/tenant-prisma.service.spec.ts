@@ -91,4 +91,46 @@ describe('TenantPrismaService startup RLS & cookie domain guards', () => {
       }),
     ).not.toThrow();
   });
+
+  it('validates tenantId is a non-empty UUID in resolveTenantId and runInTenantTransaction', async () => {
+    const cls = {
+      get: vi.fn().mockReturnValue(undefined),
+    } as unknown as ClsService;
+    const service = new TenantPrismaService(cls);
+
+    const validTenantId = '11111111-2222-3333-4444-555555555555';
+
+    try {
+      expect(() => service.resolveTenantId()).toThrow(/Tenant context missing/);
+      expect(() => service.resolveTenantId('   ')).toThrow(
+        /Tenant context missing/,
+      );
+      expect(() => service.resolveTenantId('not-a-uuid')).toThrow(
+        /Invalid tenant context/,
+      );
+      expect(() =>
+        service.resolveTenantId(`${validTenantId}; DROP TABLE tenants;--`),
+      ).toThrow(/Invalid tenant context/);
+
+      expect(service.resolveTenantId(`  ${validTenantId}  `)).toBe(
+        validTenantId,
+      );
+
+      // Verify runInTenantTransaction sets transaction-local config (is_local=true)
+      const executeRawSpy = vi.fn().mockResolvedValue(1);
+      const txMock = { $executeRaw: executeRawSpy };
+      vi.spyOn(service, '$transaction').mockImplementation(((
+        fn: (tx: unknown) => Promise<unknown>,
+      ) => fn(txMock)) as typeof service.$transaction);
+
+      const result = await service.runInTenantTransaction(
+        async () => 'ok',
+        validTenantId,
+      );
+      expect(result).toBe('ok');
+      expect(executeRawSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
 });

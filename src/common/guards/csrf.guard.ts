@@ -80,7 +80,7 @@ export class CsrfGuard implements CanActivate {
     )
       .split('?')[0]
       .replace(/\/+$/, '');
-    const isRefreshRoute = requestPath.endsWith('/auth/refresh');
+    const isRefreshRoute = requestPath.toLowerCase().endsWith('/auth/refresh');
 
     const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
       context.getHandler(),
@@ -105,9 +105,9 @@ export class CsrfGuard implements CanActivate {
       request.cookies?.[ACCESS_COOKIE_NAME] ||
         request.cookies?.[REFRESH_COOKIE_NAME],
     );
-    const authHeader = request.headers?.authorization;
+    const authHeader = this.getHeader(request, 'authorization');
     const isBearerAuth =
-      typeof authHeader === 'string' && authHeader.startsWith('Bearer ');
+      typeof authHeader === 'string' && /^Bearer\s+\S+/i.test(authHeader.trim());
 
     // Allow Bearer-only non-cookie API calls cleanly
     if (!hasAuthCookie && isBearerAuth) {
@@ -120,8 +120,8 @@ export class CsrfGuard implements CanActivate {
 
     this.assertOriginAllowed(request, process.env.NODE_ENV === 'production');
 
-    const csrfCookie = request.cookies?.[CSRF_COOKIE_NAME];
-    const csrfHeader = this.getHeader(request, 'x-csrf-token');
+    const csrfCookie = request.cookies?.[CSRF_COOKIE_NAME]?.trim();
+    const csrfHeader = this.getHeader(request, 'x-csrf-token')?.trim();
 
     if (
       !csrfCookie ||
@@ -135,6 +135,9 @@ export class CsrfGuard implements CanActivate {
   }
 
   private safeEqual(left: string, right: string): boolean {
+    if (!left || !right) {
+      return false;
+    }
     if (this.leanAuthRtr?.safeEqualString) {
       return this.leanAuthRtr.safeEqualString(left, right);
     }
@@ -181,8 +184,21 @@ export class CsrfGuard implements CanActivate {
   }
 
   private getHeader(req: CsrfRequestLike, name: string): string | undefined {
-    const val = req.headers?.[name];
-    return typeof val === 'string' ? val : undefined;
+    const headers = req.headers;
+    if (!headers) {
+      return undefined;
+    }
+    const lower = name.toLowerCase();
+    const direct = headers[lower];
+    if (typeof direct === 'string') {
+      return direct;
+    }
+    for (const [key, val] of Object.entries(headers)) {
+      if (key.toLowerCase() === lower) {
+        return typeof val === 'string' ? val : undefined;
+      }
+    }
+    return undefined;
   }
 
   private getAllowedOrigins(): string[] {

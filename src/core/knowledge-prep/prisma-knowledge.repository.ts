@@ -299,6 +299,11 @@ export class PrismaKnowledgeRepository implements IKnowledgeRepository {
   }
 
   async execute(input: DryRunSandboxInput): Promise<DryRunVarianceReport> {
+    if (!UUID_RE.test(input.tenantId)) {
+      throw new BadRequestException(
+        'Valid tenant UUID is required for dry-run sandbox.',
+      );
+    }
     const moduleKey = resolveRuleModuleKey(input.moduleKey);
     const createdByUserId = UUID_RE.test(input.actorId) ? input.actorId : null;
     const probeHash = computeCanonicalSha256(input.proposed);
@@ -370,6 +375,16 @@ export class PrismaKnowledgeRepository implements IKnowledgeRepository {
     input: FreezeSnapshotInput<TPayload>,
     frozenHash: string,
   ): Promise<KnowledgeSnapshot<TPayload>> {
+    if (!UUID_RE.test(input.tenantId)) {
+      throw new BadRequestException(
+        'Valid tenant UUID is required to freeze a knowledge snapshot.',
+      );
+    }
+    if (input.snapshotId && !UUID_RE.test(input.snapshotId)) {
+      throw new BadRequestException(
+        'Valid snapshot UUID is required when promoting an existing snapshot.',
+      );
+    }
     const freezerRaw = input.frozenBy ?? input.createdBy;
     const freezerUserId = UUID_RE.test(freezerRaw) ? freezerRaw : null;
 
@@ -683,6 +698,37 @@ export class PrismaKnowledgeRepository implements IKnowledgeRepository {
         },
       });
 
+      if (input.recordWormAudit && freezerUserId) {
+        await tx.wormAuditLog.create({
+          data: {
+            tenantId: input.tenantId,
+            actorUserId: freezerUserId,
+            actorKind: 'HUMAN',
+            snapshotId: created.snapshotId,
+            changeRequestId: null,
+            workflowId: created.approvalWorkflowId,
+            action: 'SNAPSHOT_FROZEN',
+            entityType: created.moduleKey,
+            entityId: created.snapshotId,
+            isStatutoryOverride: created.isStatutoryOverride,
+            beforeAfterJson: {
+              before: {
+                supersededSnapshotIds: priorPublished.map((p) => p.snapshotId),
+              },
+              after: {
+                snapshotId: created.snapshotId,
+                status: created.status,
+                frozenHash: created.frozenHash.trim(),
+                version: created.version,
+                isStatutoryOverride: created.isStatutoryOverride,
+                supersedesId: created.supersedesId,
+                revertOfId: created.revertOfId,
+              },
+            } as Prisma.InputJsonValue,
+          },
+        });
+      }
+
       return {
         snapshotId: created.snapshotId,
         tenantId: created.tenantId,
@@ -708,6 +754,11 @@ export class PrismaKnowledgeRepository implements IKnowledgeRepository {
   }
 
   async append(input: AppendWormRecordInput): Promise<WormAuditEntry> {
+    if (!UUID_RE.test(input.tenantId)) {
+      throw new BadRequestException(
+        'Valid tenant UUID is required for WORM audit entry.',
+      );
+    }
     if (!UUID_RE.test(input.actorId)) {
       throw new BadRequestException(
         'Valid actor UUID is required for WORM audit entry.',

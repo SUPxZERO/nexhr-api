@@ -213,6 +213,16 @@ function deriveSubtleDarkHex(darkHex: string): string {
   );
 }
 
+function hasControlCharOrBackslash(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x5c) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isSafeLogoObjectKey(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) {
@@ -220,7 +230,7 @@ function isSafeLogoObjectKey(value: string): boolean {
   }
 
   // Reject control characters, backslashes, and directory traversal segments
-  if (/[\u0000-\u001F\u007F\\]/.test(trimmed) || trimmed.includes('..')) {
+  if (hasControlCharOrBackslash(trimmed) || trimmed.includes('..')) {
     return false;
   }
 

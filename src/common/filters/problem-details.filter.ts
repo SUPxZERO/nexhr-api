@@ -71,6 +71,17 @@ export class ProblemDetailsFilter implements ExceptionFilter {
           });
         }
       }
+
+      if (status >= HttpStatus.INTERNAL_SERVER_ERROR && process.env.NODE_ENV === 'production') {
+        detail = 'An unexpected error occurred.';
+        errors = undefined;
+      }
+    } else if (isPrismaKnownError(exception)) {
+      const mapped = mapPrismaError(exception.code);
+      status = mapped.status;
+      title = mapped.title;
+      type = mapped.type;
+      detail = mapped.detail;
     } else if (exception instanceof Error) {
       detail =
         process.env.NODE_ENV === 'production'
@@ -91,5 +102,60 @@ export class ProblemDetailsFilter implements ExceptionFilter {
       .status(status)
       .type('application/problem+json')
       .json(body);
+  }
+}
+
+interface PrismaKnownErrorLike {
+  name?: string;
+  code: string;
+}
+
+function isPrismaKnownError(err: unknown): err is PrismaKnownErrorLike {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const candidate = err as { name?: unknown; code?: unknown };
+  return (
+    typeof candidate.code === 'string' &&
+    (candidate.name === 'PrismaClientKnownRequestError' ||
+      /^P\d{4}$/.test(candidate.code))
+  );
+}
+
+function mapPrismaError(code: string): {
+  status: number;
+  title: string;
+  type: string;
+  detail: string;
+} {
+  switch (code) {
+    case 'P2002':
+      return {
+        status: HttpStatus.CONFLICT,
+        title: 'Conflict',
+        type: 'https://docs.nexhr.io/problems/conflict',
+        detail: 'A record with the same unique value already exists.',
+      };
+    case 'P2003':
+      return {
+        status: HttpStatus.BAD_REQUEST,
+        title: 'Invalid Reference',
+        type: 'https://docs.nexhr.io/problems/foreign-key-violation',
+        detail: 'Referenced record does not exist or cannot be modified.',
+      };
+    case 'P2025':
+      return {
+        status: HttpStatus.NOT_FOUND,
+        title: 'Not Found',
+        type: 'https://docs.nexhr.io/problems/not-found',
+        detail: 'The requested record was not found.',
+      };
+    default:
+      return {
+        status: HttpStatus.INTERNAL_SERVER_ERROR,
+        title: 'Internal Server Error',
+        type: 'https://docs.nexhr.io/problems/internal-server-error',
+        detail: 'An unexpected error occurred.',
+      };
   }
 }

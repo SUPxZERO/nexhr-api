@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import {
   FieldEncryptionService,
   buildFieldAad,
+  timingSafeEqualBuffers,
+  timingSafeEqualStrings,
 } from './field-encryption.service';
 
 describe('FieldEncryptionService', () => {
@@ -123,6 +125,40 @@ describe('FieldEncryptionService', () => {
       () =>
         new FieldEncryptionService({
           piiKey: Buffer.from('too-short').toString('base64'),
+          telegramKey,
+        }),
+    ).toThrow(/32 bytes/);
+  });
+
+  it('provides timing-safe string/buffer comparison and rejects identical keys in production', () => {
+    expect(timingSafeEqualStrings('secret-token', 'secret-token')).toBe(true);
+    expect(timingSafeEqualStrings('secret-token', 'secret-tokeN')).toBe(false);
+    expect(timingSafeEqualStrings('short', 'much-longer-string')).toBe(false);
+
+    expect(
+      timingSafeEqualBuffers(Buffer.from('abc'), Buffer.from('abc')),
+    ).toBe(true);
+    expect(
+      timingSafeEqualBuffers(Buffer.from('abc'), Buffer.from('ab')),
+    ).toBe(false);
+
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const sameKey = randomBytes(32).toString('base64');
+      expect(
+        () =>
+          new FieldEncryptionService({ piiKey: sameKey, telegramKey: sameKey }),
+      ).toThrow(/distinct keys/);
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+    }
+
+    // Rejects non-canonical base64 with embedded invalid characters
+    expect(
+      () =>
+        new FieldEncryptionService({
+          piiKey: `${'A'.repeat(42)}!@`,
           telegramKey,
         }),
     ).toThrow(/32 bytes/);

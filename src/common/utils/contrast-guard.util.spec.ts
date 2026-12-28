@@ -104,6 +104,12 @@ describe('contrast-guard.util', () => {
         validateTenantBranding({ logoObjectKey: 'http://insecure.example/logo.png' })
           .valid,
       ).toBe(false);
+      expect(
+        validateTenantBranding({ logoObjectKey: 'tenants\\abc\\logo.png' }).valid,
+      ).toBe(false);
+      expect(
+        validateTenantBranding({ logoObjectKey: 'tenants/abc/\u0000logo.png' }).valid,
+      ).toBe(false);
     });
   });
 });

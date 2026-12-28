@@ -47,7 +47,7 @@ export class JwtAuthGuard implements CanActivate {
     }
 
     const claims = await this.leanAuthRtr.verifyToken(token);
-    if (!claims || claims.typ !== 'access') {
+    if (!claims || claims.typ !== 'access' || !claims.sub) {
       throw new UnauthorizedException('Invalid or expired access token.');
     }
 
@@ -89,15 +89,19 @@ export class JwtAuthGuard implements CanActivate {
   }
 
   private extractToken(req: GuardRequestLike): string | null {
-    const cookieToken = req.cookies?.[ACCESS_COOKIE_NAME];
+    const cookieToken = req.cookies?.[ACCESS_COOKIE_NAME]?.trim();
     if (cookieToken) {
       return cookieToken;
     }
 
-    const authHeader = req.headers?.authorization;
-    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-      const bearer = authHeader.slice(7).trim();
-      return bearer || null;
+    const authHeader =
+      req.headers?.authorization ?? req.headers?.Authorization;
+    if (typeof authHeader === 'string') {
+      const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+      if (match?.[1]) {
+        const bearer = match[1].trim();
+        return bearer || null;
+      }
     }
 
     return null;

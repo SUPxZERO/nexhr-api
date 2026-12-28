@@ -74,6 +74,16 @@ export function computeRequestHash(
   return createHash('sha256').update(payload, 'utf8').digest('hex');
 }
 
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isBinaryResponse(value: unknown): boolean {
   return (
     value instanceof StreamableFile ||
@@ -133,11 +143,11 @@ export class IdempotencyInterceptor implements NestInterceptor {
       return next.handle();
     }
 
-    if (key.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    if (key.length > MAX_IDEMPOTENCY_KEY_LENGTH || hasControlChars(key)) {
       throw new BadRequestException({
         type: 'https://docs.nexhr.io/problems/invalid-idempotency-key',
         title: 'Invalid Idempotency-Key',
-        detail: `Idempotency-Key must not exceed ${MAX_IDEMPOTENCY_KEY_LENGTH} characters.`,
+        detail: `Idempotency-Key must not exceed ${MAX_IDEMPOTENCY_KEY_LENGTH} characters or contain control characters.`,
       });
     }
 
@@ -156,7 +166,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
     const requestMethod = request.method.toUpperCase();
     const requestHash = computeRequestHash(
       requestMethod,
-      requestPath,
+      rawUrl,
       request.body,
       userId,
     );
@@ -339,6 +349,11 @@ export class IdempotencyInterceptor implements NestInterceptor {
     statusCode: number;
     responseBody: unknown;
   }): Promise<void> {
+    if (params.statusCode >= 500) {
+      await this.releaseLock(params.tenantId, params.idempotencyKey);
+      return;
+    }
+
     let safeJsonBody: Prisma.InputJsonValue | typeof Prisma.JsonNull;
 
     if (params.responseBody === undefined) {

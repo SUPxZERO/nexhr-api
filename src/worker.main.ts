@@ -16,6 +16,10 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { AppModule } from './app.module';
 import {
+  setActiveServiceProfile,
+  validateEnv,
+} from './core/config/env.schema';
+import {
   buildFieldAad,
   FieldEncryptionService,
 } from './core/crypto/field-encryption.service';
@@ -1078,6 +1082,9 @@ export async function bootstrapWorkers(): Promise<{
   workers: Worker[];
   connection: ConnectionOptions;
 }> {
+  setActiveServiceProfile('worker');
+  validateEnv(process.env, 'worker');
+
   const app = await NestFactory.createApplicationContext(AppModule, {
     logger: ['error', 'warn', 'log'],
   });

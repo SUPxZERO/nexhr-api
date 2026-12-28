@@ -268,4 +268,64 @@ describe('IdempotencyInterceptor hardening', () => {
     ).rejects.toBeInstanceOf(ServiceUnavailableException);
     expect(handlerSpy).not.toHaveBeenCalled();
   });
+
+  it('rejects overly long or control-character Idempotency-Key values', () => {
+    const interceptor = new IdempotencyInterceptor(
+      { runInTenantTransaction: vi.fn() } as unknown as TenantPrismaService,
+      { get: () => 'tenant-1' } as unknown as ClsService,
+    );
+
+    const longCtx = createHttpContext({
+      headers: { 'idempotency-key': 'a'.repeat(129) },
+    });
+    expect(() =>
+      interceptor.intercept(longCtx.context, { handle: () => of({ ok: true }) }),
+    ).toThrow();
+
+    const crlfCtx = createHttpContext({
+      headers: { 'idempotency-key': 'bad\r\nkey' },
+    });
+    expect(() =>
+      interceptor.intercept(crlfCtx.context, { handle: () => of({ ok: true }) }),
+    ).toThrow();
+  });
+
+  it('releases the IN_PROGRESS lock instead of caching 5xx responses', async () => {
+    const deleteMany = vi.fn().mockResolvedValue({ count: 1 });
+    const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const mockPrisma = {
+      runInTenantTransaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+        fn({
+          idempotencyRecord: {
+            create: async () => undefined,
+            updateMany,
+            deleteMany,
+          },
+        }),
+    } as unknown as TenantPrismaService;
+
+    const interceptor = new IdempotencyInterceptor(
+      mockPrisma,
+      {
+        get: (key: string) =>
+          key === 'tenantId' ? 'tenant-1' : key === 'userId' ? 'user-1' : undefined,
+      } as unknown as ClsService,
+    );
+
+    const { context } = createHttpContext({
+      headers: { 'idempotency-key': 'key-500' },
+    });
+    const res = context.switchToHttp().getResponse<{ statusCode: number }>();
+    res.statusCode = 500;
+
+    const result = await lastValueFrom(
+      interceptor.intercept(context, {
+        handle: () => of({ error: 'downstream failure' }),
+      }),
+    );
+
+    expect(result).toEqual({ error: 'downstream failure' });
+    expect(updateMany).not.toHaveBeenCalled();
+    expect(deleteMany).toHaveBeenCalledTimes(1);
+  });
 });

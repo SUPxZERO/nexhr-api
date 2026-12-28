@@ -159,4 +159,46 @@ describe('RulePipelineRunner', () => {
     expect(swapped.ranked).toEqual([10, 16, 20]);
     expect(swapped.explain).toBe('10,16,20');
   });
+
+  it('freezes emitted trace records and re-throws stage errors without swallowing', async () => {
+    const runner = new RulePipelineRunner<number[], number[], number, number[], string>();
+    const okResult = await runner.execute([1, 2], sampleContext, {
+      factNormalizer: { normalize: (i) => i },
+      ruleEvaluator: { evaluate: (f) => f },
+      filterStrategy: { filter: (i) => i },
+      rankStrategy: { rank: (i) => i },
+      explainBuilder: { build: () => 'ok' },
+    });
+    expect(Object.isFrozen(okResult.trace)).toBe(true);
+    expect(Object.isFrozen(okResult.trace.stageTimingsMs)).toBe(true);
+
+    const boom = new Error('stage-rule-boom');
+    await expect(
+      runner.execute([1, 2], sampleContext, {
+        factNormalizer: { normalize: (i) => i },
+        ruleEvaluator: {
+          evaluate: () => {
+            throw boom;
+          },
+        },
+        filterStrategy: { filter: (i) => i },
+        rankStrategy: { rank: (i) => i },
+        explainBuilder: { build: () => 'ok' },
+      }),
+    ).rejects.toBe(boom);
+
+    await expect(
+      runner.execute(
+        [1],
+        { ...sampleContext, snapshotId: '   ' },
+        {
+          factNormalizer: { normalize: (i) => i },
+          ruleEvaluator: { evaluate: (f) => f },
+          filterStrategy: { filter: (i) => i },
+          rankStrategy: { rank: (i) => i },
+          explainBuilder: { build: () => 'ok' },
+        },
+      ),
+    ).rejects.toThrow(/non-empty snapshotId/);
+  });
 });

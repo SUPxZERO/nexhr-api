@@ -73,13 +73,16 @@ psql -v ON_ERROR_STOP=1 \
   DO $$
   BEGIN
     IF to_regclass('public._prisma_migrations') IS NOT NULL THEN
-      REVOKE INSERT, UPDATE, DELETE ON TABLE public._prisma_migrations FROM nexhr_app;
+      REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public._prisma_migrations FROM nexhr_app;
     END IF;
     IF to_regclass('public.worm_audit_logs') IS NOT NULL THEN
-      REVOKE DELETE ON TABLE public.worm_audit_logs FROM nexhr_app;
+      REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.worm_audit_logs FROM nexhr_app;
     END IF;
     IF to_regclass('public.biometric_raw_logs') IS NOT NULL THEN
-      REVOKE DELETE ON TABLE public.biometric_raw_logs FROM nexhr_app;
+      REVOKE DELETE, TRUNCATE ON TABLE public.biometric_raw_logs FROM nexhr_app;
+    END IF;
+    IF to_regclass('public.approval_action_logs') IS NOT NULL THEN
+      REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.approval_action_logs FROM nexhr_app;
     END IF;
   END
   $$;

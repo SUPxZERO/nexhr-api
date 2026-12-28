@@ -2,7 +2,9 @@ import { Inject, Injectable, Optional } from '@nestjs/common';
 import {
   createCipheriv,
   createDecipheriv,
+  createHash,
   randomBytes,
+  timingSafeEqual,
 } from 'node:crypto';
 
 const ALGORITHM = 'aes-256-gcm';
@@ -32,6 +34,29 @@ export function buildFieldAad(
   return `${t}:${tbl}:${col}`;
 }
 
+const HEX_KEY_RE = /^[0-9a-fA-F]{64}$/;
+const BASE64_KEY_RE = /^[A-Za-z0-9+/]{43}=$/;
+
+/**
+ * Constant-time string equality check that hashes both inputs with SHA-256
+ * first so neither content nor length leaks via timing side channels.
+ */
+export function timingSafeEqualStrings(a: string, b: string): boolean {
+  const hashA = createHash('sha256').update(a, 'utf8').digest();
+  const hashB = createHash('sha256').update(b, 'utf8').digest();
+  return timingSafeEqual(hashA, hashB);
+}
+
+/**
+ * Constant-time Buffer equality check. Returns false when byte lengths differ.
+ */
+export function timingSafeEqualBuffers(a: Buffer, b: Buffer): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  return timingSafeEqual(a, b);
+}
+
 function parseKeyFromEnv(envVarName: string, raw?: string): Buffer {
   const value = raw?.trim();
   if (!value) {
@@ -40,18 +65,21 @@ function parseKeyFromEnv(envVarName: string, raw?: string): Buffer {
     );
   }
 
-  // Accept 64-char hex or base64 encoding of exactly 32 bytes
-  if (/^[0-9a-fA-F]{64}$/.test(value)) {
+  // Accept 64-char hex or strict canonical base64 encoding of exactly 32 bytes
+  if (HEX_KEY_RE.test(value)) {
     return Buffer.from(value, 'hex');
   }
 
-  const decoded = Buffer.from(value, 'base64');
-  if (decoded.length === KEY_LENGTH_BYTES) {
-    return decoded;
+  if (BASE64_KEY_RE.test(value)) {
+    const decoded = Buffer.from(value, 'base64');
+    if (decoded.length === KEY_LENGTH_BYTES) {
+      return decoded;
+    }
   }
 
+  const fallbackLen = Buffer.from(value, 'base64').length;
   throw new Error(
-    `${envVarName} must decode to exactly ${KEY_LENGTH_BYTES} bytes (got ${decoded.length}).`,
+    `${envVarName} must decode to exactly ${KEY_LENGTH_BYTES} bytes using valid 64-char hex or canonical base64 (got ${fallbackLen}).`,
   );
 }
 
@@ -77,6 +105,14 @@ export class FieldEncryptionService {
       'TELEGRAM_BOT_SECRET_KEY',
       options?.telegramKey ?? process.env.TELEGRAM_BOT_SECRET_KEY,
     );
+    if (
+      process.env.NODE_ENV === 'production' &&
+      timingSafeEqualBuffers(this.piiKey, this.telegramKey)
+    ) {
+      throw new Error(
+        'FATAL CRYPTO CONFIG: In NODE_ENV=production, PII_ENCRYPTION_KEY and TELEGRAM_BOT_SECRET_KEY must be distinct keys.',
+      );
+    }
   }
 
   /**
@@ -168,7 +204,7 @@ export class FieldEncryptionService {
     });
 
     if (version === 'v2') {
-      if (!aad || aad.length === 0) {
+      if (!aad || aad.trim().length === 0) {
         throw new Error(
           'AAD is required to decrypt v2 encrypted field envelope.',
         );

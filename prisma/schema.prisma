@@ -448,6 +448,7 @@ model Branch {
   payrollCycles     PayrollCycle[]
   featureFlags      FeatureFlag[]
 
+  @@unique([tenantId, branchId])
   @@index([tenantId])
   @@index([tenantId, isPilot])
   @@map("branches")
@@ -499,12 +500,14 @@ model UserAccount {
   createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
   updatedAt               DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
 
-  memberships          TenantMembership[]
-  sessions             UserSession[]
-  employees            Employee[]
-  approvals            ApprovalWorkflowInstance[] @relation("ApproverUser")
-  wormAuditLogs        WormAuditLog[]
-  webPushSubscriptions WebPushSubscription[]
+  memberships           TenantMembership[]
+  sessions              UserSession[]
+  employees             Employee[]
+  approvals             ApprovalWorkflowInstance[] @relation("ApproverUser")
+  wormAuditLogs         WormAuditLog[]
+  webPushSubscriptions  WebPushSubscription[]
+  savedFilterViews      SavedFilterView[]
+  roleLayoutPreferences RoleLayoutPreference[]
 
   @@index([status])
   @@index([telegramChatId])
@@ -522,10 +525,12 @@ model Role {
   createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
   updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
 
-  tenant     Tenant      @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
-  roleGrants RoleGrant[]
-  userRoles  UserRole[]
+  tenant                Tenant                 @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  roleGrants            RoleGrant[]
+  userRoles             UserRole[]
+  roleLayoutPreferences RoleLayoutPreference[]
 
+  @@unique([tenantId, roleId])
   @@unique([tenantId, roleName])
   @@index([tenantId])
   @@map("roles")
@@ -1389,7 +1394,7 @@ model FeatureFlag {
   updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
 
   tenant Tenant  @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
-  branch Branch? @relation(fields: [branchId], references: [branchId], onDelete: Cascade)
+  branch Branch? @relation(fields: [tenantId, branchId], references: [tenantId, branchId], onDelete: Cascade)
 
   @@unique([tenantId, flagKey, branchId])
   @@index([tenantId, flagKey])
@@ -2104,7 +2109,8 @@ model SavedFilterView {
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
   updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
 
-  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  tenant    Tenant      @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  ownerUser UserAccount @relation(fields: [ownerUserId], references: [userId], onDelete: Cascade)
 
   @@index([tenantId, entityKey, ownerUserId])
   @@map("saved_filter_views")
@@ -2120,7 +2126,9 @@ model RoleLayoutPreference {
   layoutJson Json     @map("layout_json") /// @sensitivity Basic
   updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
 
-  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  tenant Tenant       @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  role   Role?        @relation(fields: [tenantId, roleId], references: [tenantId, roleId], onDelete: Cascade)
+  user   UserAccount? @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@index([tenantId, surface, roleId, userId])
   @@map("role_layout_preferences")

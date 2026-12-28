@@ -126,9 +126,17 @@ export function parseCoreRedisConnection(
   redisUrl: string = process.env.REDIS_URL ?? 'redis://localhost:6379',
 ): ConnectionOptions {
   const parsed = new URL(redisUrl);
+  if (parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:') {
+    throw new Error(
+      `Invalid Redis protocol in REDIS_URL: "${parsed.protocol}" (expected redis: or rediss:)`,
+    );
+  }
   const isTls = parsed.protocol === 'rediss:';
   const dbPath = parsed.pathname.replace(/^\//, '').trim();
   const db = dbPath.length > 0 ? Number.parseInt(dbPath, 10) : undefined;
+  if (db !== undefined && (!Number.isFinite(db) || db < 0)) {
+    throw new Error(`Invalid Redis database index in REDIS_URL: "${dbPath}"`);
+  }
   const port = parsed.port ? Number.parseInt(parsed.port, 10) : 6379;
 
   if (!Number.isFinite(port) || port <= 0 || port > 65535) {
@@ -144,8 +152,9 @@ export function parseCoreRedisConnection(
     ...(parsed.password
       ? { password: decodeURIComponent(parsed.password) }
       : {}),
-    ...(db !== undefined && Number.isFinite(db) ? { db } : {}),
+    ...(db !== undefined ? { db } : {}),
     ...(isTls ? { tls: {} } : {}),
+    connectTimeout: 10_000,
     maxRetriesPerRequest: null,
     enableReadyCheck: false,
     lazyConnect: true,

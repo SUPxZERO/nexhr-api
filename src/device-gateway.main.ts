@@ -2,6 +2,10 @@ import 'reflect-metadata';
 import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { Queue } from 'bullmq';
+import {
+  setActiveServiceProfile,
+  validateEnv,
+} from './core/config/env.schema';
 import { TenantPrismaService } from './core/prisma/tenant-prisma.service';
 import {
   CORE_QUEUE_NAMES,
@@ -31,6 +35,9 @@ export {
 };
 
 export async function bootstrapDeviceGateway(): Promise<DeviceGatewayHandle> {
+  setActiveServiceProfile('device-gateway');
+  validateEnv(process.env, 'device-gateway');
+
   const cfg = loadGatewayConfig();
   const app = await NestFactory.createApplicationContext(DeviceGatewayModule, {
     logger: ['error', 'warn', 'log'],

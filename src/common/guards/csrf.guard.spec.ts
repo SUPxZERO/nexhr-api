@@ -140,4 +140,76 @@ describe('CsrfGuard parsed origin and non-test /auth/refresh enforcement', () =>
       ),
     ).toBe(true);
   });
+
+  it('rejects whitespace-only CSRF token and handles alternate header casing & /auth/REFRESH', () => {
+    process.env.CORS_ORIGIN = 'https://app.nexhr.io';
+    const guard = new CsrfGuard(new Reflector(), new LeanNestAuthRtrService());
+    process.env.NODE_ENV = 'production';
+
+    // Whitespace-only cookie + header must fail closed
+    expect(() =>
+      guard.canActivate(
+        makeContext({
+          method: 'POST',
+          cookies: { nexhr_access: 'jwt', nexhr_csrf: '   ' },
+          headers: {
+            origin: 'https://app.nexhr.io',
+            'x-csrf-token': '   ',
+          },
+        }),
+      ),
+    ).toThrow(ForbiddenException);
+
+    // Uppercase header names still validate properly (matching succeeds)
+    expect(
+      guard.canActivate(
+        makeContext({
+          method: 'POST',
+          cookies: { nexhr_access: 'jwt', nexhr_csrf: 'tok-abc' },
+          headers: {
+            Origin: 'https://app.nexhr.io',
+            'X-CSRF-Token': 'tok-abc',
+          },
+        }),
+      ),
+    ).toBe(true);
+
+    // Uppercase Origin with evil domain must still be rejected
+    expect(() =>
+      guard.canActivate(
+        makeContext({
+          method: 'POST',
+          cookies: { nexhr_access: 'jwt', nexhr_csrf: 'tok-abc' },
+          headers: {
+            Origin: 'https://evil.example',
+            'X-CSRF-Token': 'tok-abc',
+          },
+        }),
+      ),
+    ).toThrow(ForbiddenException);
+
+    // Mixed-case /auth/REFRESH cannot bypass Origin requirement
+    expect(() =>
+      guard.canActivate(
+        makeContext({
+          method: 'POST',
+          path: '/api/v1/auth/REFRESH',
+          isPublic: true,
+          cookies: { nexhr_refresh: 'rt' },
+          headers: {},
+        }),
+      ),
+    ).toThrow(ForbiddenException);
+
+    // Case-insensitive Bearer header allows cookie-less API call
+    expect(
+      guard.canActivate(
+        makeContext({
+          method: 'POST',
+          cookies: {},
+          headers: { Authorization: 'bearer eyJ.valid.token' },
+        }),
+      ),
+    ).toBe(true);
+  });
 });

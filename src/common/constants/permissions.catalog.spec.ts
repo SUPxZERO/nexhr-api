@@ -122,4 +122,26 @@ describe('Canonical RBAC permissions catalog', () => {
     expect(hrAdminDenies.has('payroll:cycles:approve')).toBe(true);
     expect(hrAdminAllows.has('rbac:break-glass:request')).toBe(true);
   });
+
+  it('has no duplicate PERMISSIONS values and only valid ROLE_DEFAULT_GRANTS entries', () => {
+    const values = Object.values(PERMISSIONS);
+    expect(new Set(values).size).toBe(values.length);
+
+    const catalogSet = new Set<string>(values);
+    const validEffects = new Set(['ALLOW', 'DENY']);
+    const validScopes = new Set(['SELF', 'GROUP', 'BRANCH', 'TENANT']);
+
+    for (const [roleKey, grants] of Object.entries(ROLE_DEFAULT_GRANTS)) {
+      const seen = new Set<string>();
+      for (const grant of grants) {
+        expect(validEffects.has(grant.effect), `${roleKey} invalid effect: ${grant.effect}`).toBe(true);
+        expect(validScopes.has(grant.scopeTier), `${roleKey} invalid scope: ${grant.scopeTier}`).toBe(true);
+        expect(catalogSet.has(grant.permissionTarget), `${roleKey} unknown target: ${grant.permissionTarget}`).toBe(true);
+
+        const pairKey = `${grant.effect}:${grant.permissionTarget}`;
+        expect(seen.has(pairKey), `${roleKey} duplicate grant: ${pairKey}`).toBe(false);
+        seen.add(pairKey);
+      }
+    }
+  });
 });

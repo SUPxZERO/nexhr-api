@@ -17,6 +17,10 @@ import {
   type PayslipQueueDispatcherPort,
 } from './queues.tokens';
 
+const queueLogger = new Logger('QueuesModule');
+const ERROR_LOG_THROTTLE_MS = 30_000;
+const lastErrorLogAt = new Map<CoreQueueName, number>();
+
 function createManagedQueue(
   name: CoreQueueName,
   registry: Queue[],
@@ -31,8 +35,16 @@ function createManagedQueue(
         : {}),
     },
   });
-  queue.on('error', () => {
-    // Prevent unhandled EventEmitter errors when Redis is offline in dev/test
+  queue.on('error', (err: Error) => {
+    // Prevent unhandled EventEmitter errors when Redis is offline while preserving observability.
+    const now = Date.now();
+    const prev = lastErrorLogAt.get(name) ?? 0;
+    if (now - prev >= ERROR_LOG_THROTTLE_MS) {
+      lastErrorLogAt.set(name, now);
+      queueLogger.warn(
+        `BullMQ queue "${name}" connection error: ${err?.message ?? 'unknown error'}`,
+      );
+    }
   });
   registry.push(queue);
   return queue;
