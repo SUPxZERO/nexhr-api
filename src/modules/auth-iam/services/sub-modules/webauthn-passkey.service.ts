@@ -1,4 +1,4 @@
-import { Inject, Injectable, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -13,6 +13,10 @@ import {
   AUTH_RBAC_REPOSITORY,
   type IAuthRbacRepository,
 } from '../../data-access/interfaces/auth-rbac.repository.interface';
+
+const MAX_UINT32 = 0xffffffff;
+const WEBAUTHN_CEREMONY_TIMEOUT_MS = 60_000;
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '0.0.0.0']);
 
 export interface StoredPasskeyCredential {
   id: string;
@@ -56,6 +60,8 @@ export interface RevokeDeviceResult {
 
 @Injectable()
 export class WebAuthnPasskeyService {
+  private readonly logger = new Logger(WebAuthnPasskeyService.name);
+
   constructor(
     @Optional()
     @Inject(AUTH_RBAC_REPOSITORY)
@@ -66,48 +72,143 @@ export class WebAuthnPasskeyService {
     }
   }
 
+  private isLoopbackHost(hostname: string): boolean {
+    const normalized = hostname.toLowerCase();
+    return (
+      LOOPBACK_HOSTNAMES.has(normalized) ||
+      normalized.endsWith('.localhost') ||
+      normalized === 'localhost'
+    );
+  }
+
   private getRpConfig(): { rpName: string; rpID: string; origins: string[] } {
-    const rpName = process.env.WEBAUTHN_RP_NAME ?? 'NEXHR';
-    const rpID = (process.env.WEBAUTHN_RP_ID ?? 'localhost').trim();
+    const isProd = process.env.NODE_ENV === 'production';
+    const rpName = (process.env.WEBAUTHN_RP_NAME ?? 'NEXHR').trim() || 'NEXHR';
+    const rpID = (process.env.WEBAUTHN_RP_ID ?? 'localhost').trim().toLowerCase();
     const rawOrigins =
       process.env.WEBAUTHN_ORIGIN ??
       process.env.WEBAUTHN_EXPECTED_ORIGINS ??
       process.env.CORS_ORIGIN ??
-      (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:3000');
+      (isProd ? '' : 'http://localhost:3000');
 
     const origins = rawOrigins
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
 
-    if (process.env.NODE_ENV === 'production') {
-      if (!rpID || rpID === 'localhost' || rpID.includes('localhost')) {
+    if (
+      !rpID ||
+      rpID.includes('*') ||
+      rpID.includes('://') ||
+      rpID.includes('/') ||
+      rpID.includes(':') ||
+      /\s/.test(rpID)
+    ) {
+      throw new Error(
+        'FATAL: WEBAUTHN_RP_ID must be a valid bare hostname without wildcard, scheme, port, or path.',
+      );
+    }
+
+    if (isProd && (this.isLoopbackHost(rpID) || rpID.endsWith('.local'))) {
+      throw new Error(
+        'FATAL: WEBAUTHN_RP_ID must be set to a production domain (not localhost/loopback/.local).',
+      );
+    }
+
+    if (origins.length === 0) {
+      throw new Error(
+        'FATAL: WEBAUTHN_ORIGIN / WEBAUTHN_EXPECTED_ORIGINS / CORS_ORIGIN must be configured.',
+      );
+    }
+
+    const validatedOrigins: string[] = [];
+    for (const rawOrigin of origins) {
+      if (rawOrigin.includes('*')) {
         throw new Error(
-          'FATAL: WEBAUTHN_RP_ID must be set to a production domain (not localhost).',
+          'FATAL: Wildcard WebAuthn origins are strictly forbidden.',
+        );
+      }
+
+      let parsed: URL;
+      try {
+        parsed = new URL(rawOrigin);
+      } catch {
+        throw new Error('FATAL: WEBAUTHN_ORIGIN contains an invalid URL.');
+      }
+
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error(
+          'FATAL: WEBAUTHN_ORIGIN must use https (or http in non-production).',
         );
       }
       if (
-        origins.length === 0 ||
-        origins.some((o) => o.toLowerCase().includes('localhost'))
+        parsed.username ||
+        parsed.password ||
+        parsed.search ||
+        parsed.hash ||
+        (parsed.pathname !== '/' && parsed.pathname !== '')
       ) {
         throw new Error(
-          'FATAL: WEBAUTHN_ORIGIN / WEBAUTHN_EXPECTED_ORIGINS / CORS_ORIGIN must be configured without localhost in production.',
+          'FATAL: WEBAUTHN_ORIGIN entries must be bare origins without credentials, path, query, or hash.',
         );
       }
+
+      if (isProd) {
+        if (parsed.protocol !== 'https:') {
+          throw new Error(
+            'FATAL: WEBAUTHN_ORIGIN must use HTTPS in production.',
+          );
+        }
+        if (this.isLoopbackHost(parsed.hostname)) {
+          throw new Error(
+            'FATAL: WEBAUTHN_ORIGIN must not contain localhost/loopback hosts in production.',
+          );
+        }
+        const host = parsed.hostname.toLowerCase();
+        if (host !== rpID && !host.endsWith(`.${rpID}`)) {
+          throw new Error(
+            'FATAL: WEBAUTHN_ORIGIN hostname must match WEBAUTHN_RP_ID or be a subdomain of it.',
+          );
+        }
+      }
+
+      validatedOrigins.push(parsed.origin);
     }
 
-    return { rpName, rpID, origins };
+    return { rpName, rpID, origins: validatedOrigins };
   }
 
   /**
    * W3C WebAuthn §7.2 monotonic signCount check:
+   * - Reject negative, non-integer, or > uint32 max counters.
    * - If both previous and incoming are 0, authenticator does not implement counters (safe pass).
    * - If previous > 0 and incoming <= previous, reject as possible cloned credential.
    */
   verifyMonotonicSignCount(
     input: PasskeyVerificationInput,
   ): PasskeyVerificationResult {
-    if (input.previousSignCount === 0 && input.incomingSignCount === 0) {
+    const safePrev =
+      Number.isInteger(input.previousSignCount) &&
+      input.previousSignCount >= 0 &&
+      input.previousSignCount <= MAX_UINT32
+        ? input.previousSignCount
+        : -1;
+
+    if (
+      safePrev < 0 ||
+      !Number.isInteger(input.incomingSignCount) ||
+      input.incomingSignCount < 0 ||
+      input.incomingSignCount > MAX_UINT32
+    ) {
+      return {
+        accepted: false,
+        reason: 'INVALID_SIGN_COUNT',
+        nextSignCount: Math.max(0, safePrev),
+        deviceId: input.deviceId,
+      };
+    }
+
+    if (safePrev === 0 && input.incomingSignCount === 0) {
       return {
         accepted: true,
         reason: 'OK_NO_COUNTER',
@@ -116,14 +217,11 @@ export class WebAuthnPasskeyService {
       };
     }
 
-    if (
-      input.previousSignCount > 0 &&
-      input.incomingSignCount <= input.previousSignCount
-    ) {
+    if (safePrev > 0 && input.incomingSignCount <= safePrev) {
       return {
         accepted: false,
         reason: 'SIGN_COUNT_REPLAY_DETECTED',
-        nextSignCount: input.previousSignCount,
+        nextSignCount: safePrev,
         deviceId: input.deviceId,
       };
     }
@@ -147,6 +245,7 @@ export class WebAuthnPasskeyService {
       rpID,
       userName: email,
       userID: new Uint8Array(Buffer.from(userId, 'utf8')),
+      timeout: WEBAUTHN_CEREMONY_TIMEOUT_MS,
       attestationType: 'none',
       excludeCredentials: existingCredentials.map((cred) => ({
         id: cred.id,
@@ -167,14 +266,24 @@ export class WebAuthnPasskeyService {
     verified: boolean;
     credential?: StoredPasskeyCredential;
   }> {
+    if (!expectedChallenge || !expectedChallenge.trim()) {
+      return { verified: false };
+    }
+
     const { rpID, origins } = this.getRpConfig();
-    const verification = await verifyRegistrationResponse({
-      response,
-      expectedChallenge,
-      expectedOrigin: origins,
-      expectedRPID: rpID,
-      requireUserVerification: true,
-    });
+    let verification: Awaited<ReturnType<typeof verifyRegistrationResponse>>;
+    try {
+      verification = await verifyRegistrationResponse({
+        response,
+        expectedChallenge,
+        expectedOrigin: origins,
+        expectedRPID: rpID,
+        requireUserVerification: true,
+      });
+    } catch {
+      this.logger.warn('WebAuthn registration verification rejected.');
+      return { verified: false };
+    }
 
     if (!verification.verified || !verification.registrationInfo) {
       return { verified: false };
@@ -209,6 +318,7 @@ export class WebAuthnPasskeyService {
     const { rpID } = this.getRpConfig();
     return generateAuthenticationOptions({
       rpID,
+      timeout: WEBAUTHN_CEREMONY_TIMEOUT_MS,
       userVerification: 'required',
       allowCredentials: allowedCredentials.map((cred) => ({
         id: cred.id,
@@ -227,6 +337,19 @@ export class WebAuthnPasskeyService {
     newCounter: number;
     reason: string;
   }> {
+    if (
+      !expectedChallenge ||
+      !expectedChallenge.trim() ||
+      !storedCredential.publicKeyB64 ||
+      response.id !== storedCredential.id
+    ) {
+      return {
+        verified: false,
+        newCounter: storedCredential.counter,
+        reason: 'WEBAUTHN_ASSERTION_INVALID',
+      };
+    }
+
     const { rpID, origins } = this.getRpConfig();
     const credential: WebAuthnCredential = {
       id: storedCredential.id,
@@ -237,14 +360,24 @@ export class WebAuthnPasskeyService {
       transports: storedCredential.transports,
     };
 
-    const verification = await verifyAuthenticationResponse({
-      response,
-      expectedChallenge,
-      expectedOrigin: origins,
-      expectedRPID: rpID,
-      credential,
-      requireUserVerification: true,
-    });
+    let verification: Awaited<ReturnType<typeof verifyAuthenticationResponse>>;
+    try {
+      verification = await verifyAuthenticationResponse({
+        response,
+        expectedChallenge,
+        expectedOrigin: origins,
+        expectedRPID: rpID,
+        credential,
+        requireUserVerification: true,
+      });
+    } catch {
+      this.logger.warn('WebAuthn authentication assertion rejected.');
+      return {
+        verified: false,
+        newCounter: storedCredential.counter,
+        reason: 'WEBAUTHN_ASSERTION_INVALID',
+      };
+    }
 
     if (!verification.verified) {
       return {
@@ -280,47 +413,72 @@ export class WebAuthnPasskeyService {
     input: RevokeDeviceInput,
   ): Promise<RevokeDeviceResult> {
     const revokedAt = new Date().toISOString();
+    const trimmedDeviceId = input.deviceId.trim();
+    if (!trimmedDeviceId) {
+      return {
+        revoked: false,
+        deviceId: input.deviceId,
+        revokedAt,
+        reason: 'INVALID_DEVICE_ID',
+      };
+    }
 
-    if (this.authRbacRepo) {
-      const account = await this.authRbacRepo.findUserAccountById(input.userId);
-      if (account && Array.isArray(account.webauthnCredentialsJson)) {
-        const existing =
-          account.webauthnCredentialsJson as StoredPasskeyCredential[];
-        const remaining = existing.filter((c) => c && c.id !== input.deviceId);
-        if (remaining.length === existing.length) {
-          return {
-            revoked: false,
-            deviceId: input.deviceId,
-            revokedAt,
-            reason: 'CREDENTIAL_NOT_FOUND',
-          };
-        }
-        await this.authRbacRepo.updateUserWebAuthnCredentials(
-          input.userId,
-          remaining,
-          account.passkeySignCount,
-        );
-      }
-      if (input.tenantId) {
-        await this.authRbacRepo.logSecurityEvent({
-          tenantId: input.tenantId,
-          actorUserId: input.userId,
-          action: 'PASSKEY_REVOKED',
-          entityType: 'WEBAUTHN_CREDENTIAL',
-          entityId: input.deviceId,
-          summaryEn: `Trusted passkey device revoked (${input.reason})`,
-          details: {
-            deviceId: input.deviceId,
-            reason: input.reason,
-            revokedAt,
-          },
-        });
-      }
+    if (!this.authRbacRepo) {
+      return {
+        revoked: false,
+        deviceId: trimmedDeviceId,
+        revokedAt,
+        reason: 'CREDENTIAL_NOT_FOUND',
+      };
+    }
+
+    const account = await this.authRbacRepo.findUserAccountById(input.userId);
+    if (!account || !Array.isArray(account.webauthnCredentialsJson)) {
+      return {
+        revoked: false,
+        deviceId: trimmedDeviceId,
+        revokedAt,
+        reason: 'CREDENTIAL_NOT_FOUND',
+      };
+    }
+
+    const existing =
+      account.webauthnCredentialsJson as StoredPasskeyCredential[];
+    const remaining = existing.filter((c) => c && c.id !== trimmedDeviceId);
+    if (remaining.length === existing.length) {
+      return {
+        revoked: false,
+        deviceId: trimmedDeviceId,
+        revokedAt,
+        reason: 'CREDENTIAL_NOT_FOUND',
+      };
+    }
+
+    await this.authRbacRepo.updateUserWebAuthnCredentials(
+      input.userId,
+      remaining,
+      account.passkeySignCount,
+    );
+
+    if (input.tenantId) {
+      await this.authRbacRepo.logSecurityEvent({
+        tenantId: input.tenantId,
+        actorUserId: input.userId,
+        action: 'PASSKEY_REVOKED',
+        entityType: 'WEBAUTHN_CREDENTIAL',
+        entityId: trimmedDeviceId,
+        summaryEn: `Trusted passkey device revoked (${input.reason.slice(0, 200)})`,
+        details: {
+          deviceId: trimmedDeviceId,
+          reason: input.reason.slice(0, 500),
+          revokedAt,
+        },
+      });
     }
 
     return {
       revoked: true,
-      deviceId: input.deviceId,
+      deviceId: trimmedDeviceId,
       revokedAt,
       reason: input.reason,
     };

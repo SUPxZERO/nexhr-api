@@ -89,6 +89,13 @@ export const SCOPE_ORDER: Readonly<Record<ScopeTierType, number>> = {
   TENANT: 4,
 };
 
+function isValidScopeTier(scope: unknown): scope is ScopeTierType {
+  return (
+    typeof scope === 'string' &&
+    Object.prototype.hasOwnProperty.call(SCOPE_ORDER, scope)
+  );
+}
+
 /**
  * Canonical Sensitive permission targets requiring explicit non-wildcard grants (ADM-15).
  */
@@ -108,18 +115,24 @@ export function matchesPermissionPattern(
   pattern: string,
   target: string,
 ): boolean {
+  const normalizedPattern = pattern.trim();
+  const normalizedTarget = target.trim();
+  if (!normalizedPattern || !normalizedTarget) {
+    return false;
+  }
+
   if (
-    pattern === '*' ||
-    pattern === '*:*' ||
-    pattern === '*:*:*' ||
-    pattern === target
+    normalizedPattern === '*' ||
+    normalizedPattern === '*:*' ||
+    normalizedPattern === '*:*:*' ||
+    normalizedPattern === normalizedTarget
   ) {
     return true;
   }
 
-  if (pattern.endsWith(':*')) {
-    const prefix = pattern.slice(0, -1);
-    return target.startsWith(prefix);
+  if (normalizedPattern.endsWith(':*')) {
+    const prefix = normalizedPattern.slice(0, -1);
+    return normalizedTarget.startsWith(prefix);
   }
 
   return false;
@@ -157,10 +170,13 @@ function stableStringifyRecord(
   return JSON.stringify(sortValue(value));
 }
 
-function pickHighestScope(scopes: ScopeTierType[]): ScopeTierType {
-  let highest: ScopeTierType = 'SELF';
+function pickHighestScope(scopes: ScopeTierType[]): ScopeTierType | null {
+  let highest: ScopeTierType | null = null;
   for (const scope of scopes) {
-    if (SCOPE_ORDER[scope] > SCOPE_ORDER[highest]) {
+    if (!isValidScopeTier(scope)) {
+      continue;
+    }
+    if (highest === null || SCOPE_ORDER[scope] > SCOPE_ORDER[highest]) {
       highest = scope;
     }
   }
@@ -191,6 +207,9 @@ export function evaluateConditionsJson(
   };
 
   for (const [key, expected] of Object.entries(conditions)) {
+    if (!(key in effectiveContext) || effectiveContext[key] === undefined) {
+      return false;
+    }
     const actual = effectiveContext[key];
 
     if (
@@ -199,13 +218,23 @@ export function evaluateConditionsJson(
       !Array.isArray(expected)
     ) {
       const ops = expected as Record<string, unknown>;
+      const opKeys = Object.keys(ops);
+      if (opKeys.length === 0) {
+        return false;
+      }
+      const allowedOps = new Set(['eq', 'neq', 'in', 'notIn', 'gte', 'lte']);
+      if (opKeys.some((op) => !allowedOps.has(op))) {
+        return false;
+      }
       if ('eq' in ops && actual !== ops.eq) return false;
       if ('neq' in ops && actual === ops.neq) return false;
       if ('in' in ops) {
         if (!Array.isArray(ops.in) || !ops.in.includes(actual)) return false;
       }
       if ('notIn' in ops) {
-        if (Array.isArray(ops.notIn) && ops.notIn.includes(actual)) return false;
+        if (!Array.isArray(ops.notIn) || ops.notIn.includes(actual)) {
+          return false;
+        }
       }
       if ('gte' in ops) {
         if (
@@ -388,6 +417,12 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
     actorUserId: string,
     requestedGrants: RoleGrantInput[],
   ): Promise<void> {
+    if (!tenantId?.trim() || !actorUserId?.trim()) {
+      throw new ForbiddenException(
+        'PRM-13 violation: valid tenant and actor context are required.',
+      );
+    }
+
     const callerRoles = await this.authRbacRepo.findActiveUserRoles(
       tenantId,
       actorUserId,
@@ -407,7 +442,22 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
     const callerDenies = callerGrants.filter((g) => g.effect === 'DENY');
 
     for (const reqGrant of requestedGrants) {
-      const target = reqGrant.permissionTarget.trim();
+      const target = reqGrant.permissionTarget?.trim() ?? '';
+      if (!target) {
+        throw new ForbiddenException(
+          'PRM-13 violation: permissionTarget must be non-empty.',
+        );
+      }
+      if (reqGrant.effect !== 'ALLOW' && reqGrant.effect !== 'DENY') {
+        throw new ForbiddenException(
+          `PRM-13 violation: invalid grant effect '${String(reqGrant.effect)}'.`,
+        );
+      }
+      if (!isValidScopeTier(reqGrant.scopeTier)) {
+        throw new ForbiddenException(
+          `PRM-13 violation: invalid scopeTier '${String(reqGrant.scopeTier)}'.`,
+        );
+      }
 
       if (isGlobalWildcardTarget(target)) {
         throw new ForbiddenException(
@@ -455,7 +505,10 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
           ) {
             return false;
           }
-          if (SCOPE_ORDER[allow.scopeTier] < SCOPE_ORDER[reqGrant.scopeTier]) {
+          if (
+            !isValidScopeTier(allow.scopeTier) ||
+            SCOPE_ORDER[allow.scopeTier] < SCOPE_ORDER[reqGrant.scopeTier]
+          ) {
             return false;
           }
           if (hasNonEmptyConditions(allow.conditionsJson)) {
@@ -502,12 +555,16 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
     );
 
     const roleKeys = Array.from(new Set(activeRoles.map((r) => r.roleName)));
-    const denied = new Set(
-      grants.filter((g) => g.effect === 'DENY').map((g) => g.permissionTarget),
-    );
+    const denyPatterns = grants
+      .filter((g) => g.effect === 'DENY')
+      .map((g) => g.permissionTarget.trim())
+      .filter(Boolean);
+    const isExplicitlyDenied = (target: string): boolean =>
+      denyPatterns.some((pattern) => matchesPermissionPattern(pattern, target));
+
     const allowed = new Set<string>();
     for (const grant of grants) {
-      if (grant.effect === 'ALLOW' && !denied.has(grant.permissionTarget)) {
+      if (grant.effect === 'ALLOW' && !isExplicitlyDenied(grant.permissionTarget)) {
         allowed.add(grant.permissionTarget);
       }
     }
@@ -516,7 +573,7 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
     const activeLeases = await this.getActiveBreakGlassLeases(tenantId, userId);
     for (const lease of activeLeases) {
       for (const scope of lease.grantedScopes) {
-        if (!scope.includes('*') && !denied.has(scope)) {
+        if (!scope.includes('*') && !isExplicitlyDenied(scope)) {
           allowed.add(scope);
         }
       }
@@ -530,25 +587,44 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
     userId: string,
   ): Promise<BreakGlassLeaseRecord[]> {
     const now = new Date();
-    if (this.authRbacRepo.findActiveBreakGlassLeasesForUser) {
-      return this.authRbacRepo.findActiveBreakGlassLeasesForUser(
-        tenantId,
-        userId,
-        now,
-      );
-    }
-    const all = await this.authRbacRepo.listBreakGlassLeases(tenantId);
-    return all.filter(
+    const raw = this.authRbacRepo.findActiveBreakGlassLeasesForUser
+      ? await this.authRbacRepo.findActiveBreakGlassLeasesForUser(
+          tenantId,
+          userId,
+          now,
+        )
+      : await this.authRbacRepo.listBreakGlassLeases(tenantId);
+
+    const nowMs = now.getTime();
+    return raw.filter(
       (lease) =>
+        lease.tenantId === tenantId &&
         lease.status === 'APPROVED' &&
         lease.requesterUserId === userId &&
-        lease.expiresAt.getTime() > now.getTime(),
+        lease.expiresAt instanceof Date &&
+        lease.expiresAt.getTime() > nowMs,
     );
   }
 
   async evaluatePermission(
     request: PermissionEvaluationRequest,
   ): Promise<PermissionEvaluationExplanation> {
+    if (
+      !request?.tenantId?.trim() ||
+      !request?.userId?.trim() ||
+      !request?.permissionTarget?.trim() ||
+      !isValidScopeTier(request.requestedScope)
+    ) {
+      return {
+        allowed: false,
+        effectiveScope: null,
+        roleVersion: 0,
+        decisionCode: 'DENIED_NO_MATCHING_GRANT',
+        matchedAllowGrantIds: [],
+        matchedDenyGrantIds: [],
+        evaluatedRoles: [],
+      };
+    }
     const roleVersion = await this.getCachedRoleVersion(request.tenantId);
     const [{ activeRoles, grants }, breakGlassLeases] = await Promise.all([
       this.getCachedRolesAndGrants(
@@ -619,8 +695,15 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
           }
         }
 
+        const nowMs = Date.now();
         for (const lease of facts.breakGlassLeases) {
-          if (lease.status !== 'APPROVED') {
+          if (
+            lease.tenantId !== facts.request.tenantId ||
+            lease.requesterUserId !== facts.request.userId ||
+            lease.status !== 'APPROVED' ||
+            !(lease.expiresAt instanceof Date) ||
+            lease.expiresAt.getTime() <= nowMs
+          ) {
             continue;
           }
           for (const scopePattern of lease.grantedScopes) {
@@ -770,7 +853,10 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
         const bestScope = pickHighestScope(
           conditionedAllows.map((g) => g.scopeTier),
         );
-        if (SCOPE_ORDER[bestScope] < SCOPE_ORDER[request.requestedScope]) {
+        if (
+          bestScope === null ||
+          SCOPE_ORDER[bestScope] < SCOPE_ORDER[request.requestedScope]
+        ) {
           return {
             allowed: false,
             effectiveScope: bestScope,

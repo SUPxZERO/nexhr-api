@@ -32,71 +32,184 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const DANGEROUS_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasDangerousKeys(value: unknown, depth = 0): boolean {
+  if (depth > 8 || value === null || typeof value !== 'object') {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => hasDangerousKeys(item, depth + 1));
+  }
+  for (const key of Object.keys(value)) {
+    if (DANGEROUS_OBJECT_KEYS.has(key)) {
+      return true;
+    }
+    if (hasDangerousKeys((value as Record<string, unknown>)[key], depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSafeBoundedRecord(
+  value: Record<string, unknown>,
+  maxKeys: number,
+  maxBytes: number,
+): boolean {
+  if (Object.keys(value).length > maxKeys || hasDangerousKeys(value)) {
+    return false;
+  }
+  try {
+    return JSON.stringify(value).length <= maxBytes;
+  } catch {
+    return false;
+  }
+}
+
+const safePermissionStringSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(255)
+  .refine((val) => !hasControlChars(val), {
+    message: 'Permission string must not contain control characters.',
+  });
+
+const boundedRecordSchema = z
+  .unknown()
+  .refine(
+    (val): val is Record<string, unknown> =>
+      isPlainRecord(val) && isSafeBoundedRecord(val, 50, 8192),
+    {
+      message: 'Object exceeds allowed size/key bounds or contains forbidden keys.',
+    },
+  )
+  .pipe(z.record(z.unknown()));
+
+const clientExtensionResultsSchema = z
+  .unknown()
+  .refine(
+    (val): val is Record<string, unknown> =>
+      isPlainRecord(val) && isSafeBoundedRecord(val, 20, 4096),
+    {
+      message: 'clientExtensionResults exceeds allowed bounds or contains forbidden keys.',
+    },
+  )
+  .pipe(z.record(z.unknown()));
+
 // --- Zod Schemas ---
 
-export const loginRequestSchema = z.object({
-  email: z.string().trim().email().max(255),
-  password: z.string().min(1).max(128),
-  totpCode: z.string().trim().min(6).max(8).optional(),
-});
+export const loginRequestSchema = z
+  .object({
+    email: z.string().trim().email().max(255),
+    password: z.string().min(1).max(128),
+    totpCode: z
+      .string()
+      .trim()
+      .regex(/^\d{6,8}$/, 'TOTP code must be 6 to 8 digits.')
+      .optional(),
+  })
+  .strict();
 
-export const switchTenantSchema = z.object({
-  tenantId: z.string().uuid(),
-});
+export const switchTenantSchema = z
+  .object({
+    tenantId: z.string().uuid(),
+  })
+  .strict();
 
 export const totpSetupSchema = z
   .object({
     currentPassword: z.string().min(1).max(128).optional(),
   })
+  .strict()
   .optional()
   .default({});
 
-export const totpVerifySchema = z.object({
-  code: z.string().trim().min(6).max(8),
-});
+export const totpVerifySchema = z
+  .object({
+    code: z
+      .string()
+      .trim()
+      .regex(/^\d{6,8}$/, 'TOTP code must be 6 to 8 digits.'),
+  })
+  .strict();
 
-export const totpDisableSchema = z.object({
-  password: z.string().min(1).max(128),
-  totpCode: z.string().trim().min(6).max(8),
-});
+export const totpDisableSchema = z
+  .object({
+    password: z.string().min(1).max(128),
+    totpCode: z
+      .string()
+      .trim()
+      .regex(/^\d{6,8}$/, 'TOTP code must be 6 to 8 digits.'),
+  })
+  .strict();
 
-export const webAuthnLoginOptionsSchema = z.object({
-  email: z.string().trim().email().max(255),
-});
+export const webAuthnLoginOptionsSchema = z
+  .object({
+    email: z.string().trim().email().max(255),
+  })
+  .strict();
 
 const webAuthnRegistrationResponseObjectSchema = z
   .object({
-    id: z.string().min(1),
-    rawId: z.string().min(1),
+    id: z.string().min(1).max(1024),
+    rawId: z.string().min(1).max(1024),
     type: z.literal('public-key'),
     response: z
       .object({
-        clientDataJSON: z.string().min(1),
-        attestationObject: z.string().min(1),
+        clientDataJSON: z.string().min(1).max(16_384),
+        attestationObject: z.string().min(1).max(65_536),
+        authenticatorData: z.string().max(16_384).optional(),
+        transports: z.array(z.enum(WEBAUTHN_TRANSPORTS)).max(10).optional(),
+        publicKeyAlgorithm: z.number().int().optional(),
+        publicKey: z.string().max(4096).optional(),
       })
-      .passthrough(),
-    clientExtensionResults: z.record(z.unknown()).optional().default({}),
+      .passthrough()
+      .refine((val) => !hasDangerousKeys(val), {
+        message: 'Forbidden key in WebAuthn attestation response.',
+      }),
+    clientExtensionResults: clientExtensionResultsSchema.optional().default({}),
     authenticatorAttachment: z.enum(['platform', 'cross-platform']).optional(),
   })
-  .passthrough();
+  .passthrough()
+  .refine((val) => !hasDangerousKeys(val), {
+    message: 'Forbidden key in WebAuthn registration payload.',
+  });
 
 const webAuthnAuthenticationResponseObjectSchema = z
   .object({
-    id: z.string().min(1),
-    rawId: z.string().min(1),
+    id: z.string().min(1).max(1024),
+    rawId: z.string().min(1).max(1024),
     type: z.literal('public-key'),
     response: z
       .object({
-        clientDataJSON: z.string().min(1),
-        authenticatorData: z.string().min(1),
-        signature: z.string().min(1),
-        userHandle: z.string().optional(),
+        clientDataJSON: z.string().min(1).max(16_384),
+        authenticatorData: z.string().min(1).max(16_384),
+        signature: z.string().min(1).max(4096),
+        userHandle: z.string().max(1024).optional(),
       })
-      .passthrough(),
-    clientExtensionResults: z.record(z.unknown()).optional().default({}),
+      .passthrough()
+      .refine((val) => !hasDangerousKeys(val), {
+        message: 'Forbidden key in WebAuthn assertion response.',
+      }),
+    clientExtensionResults: clientExtensionResultsSchema.optional().default({}),
     authenticatorAttachment: z.enum(['platform', 'cross-platform']).optional(),
   })
-  .passthrough();
+  .passthrough()
+  .refine((val) => !hasDangerousKeys(val), {
+    message: 'Forbidden key in WebAuthn authentication payload.',
+  });
 
 /**
  * Accepts EITHER `{ response: RegistrationResponseJSON, deviceName?: string }` (canonical OpenAPI shape)
@@ -135,10 +248,12 @@ export const webAuthnRegisterVerifySchema = z.preprocess(
     }
     return raw;
   },
-  z.object({
-    response: webAuthnRegistrationResponseObjectSchema,
-    deviceName: z.string().trim().min(1).max(128).optional(),
-  }),
+  z
+    .object({
+      response: webAuthnRegistrationResponseObjectSchema,
+      deviceName: z.string().trim().min(1).max(128).optional(),
+    })
+    .strict(),
 );
 
 /**
@@ -174,74 +289,98 @@ export const webAuthnLoginVerifySchema = z.preprocess(
     }
     return raw;
   },
-  z.object({
-    email: z.string().trim().email().max(255),
-    response: webAuthnAuthenticationResponseObjectSchema,
-  }),
+  z
+    .object({
+      email: z.string().trim().email().max(255),
+      response: webAuthnAuthenticationResponseObjectSchema,
+    })
+    .strict(),
 );
 
-export const telegramResetRequestSchema = z.object({
-  email: z.string().trim().email().max(255),
-});
+export const telegramResetRequestSchema = z
+  .object({
+    email: z.string().trim().email().max(255),
+  })
+  .strict();
 
-export const telegramResetConfirmSchema = z.object({
-  email: z.string().trim().email().max(255),
-  otp: z.string().trim().min(4).max(16),
-  newPassword: z.string().min(8).max(128),
-});
+export const telegramResetConfirmSchema = z
+  .object({
+    email: z.string().trim().email().max(255),
+    otp: z
+      .string()
+      .trim()
+      .min(4)
+      .max(16)
+      .regex(/^[A-Za-z0-9]+$/, 'OTP must be alphanumeric.'),
+    newPassword: z.string().min(8).max(128),
+  })
+  .strict();
 
-export const createRoleSchema = z.object({
-  roleName: z.string().trim().min(2).max(128),
-  permissionStrings: z.array(z.string().trim().min(1).max(255)).max(200).default([]),
-});
-
-export const replaceRoleGrantsSchema = z.object({
-  grants: z
-    .array(
-      z.object({
-        effect: z.enum(['ALLOW', 'DENY']),
-        permissionTarget: z.string().trim().min(1).max(255),
-        scopeTier: z
-          .enum(['SELF', 'GROUP', 'BRANCH', 'TENANT'])
-          .default('SELF'),
-        conditionsJson: z.record(z.unknown()).nullable().optional(),
+export const createRoleSchema = z
+  .object({
+    roleName: z
+      .string()
+      .trim()
+      .min(2)
+      .max(128)
+      .refine((val) => !hasControlChars(val), {
+        message: 'Role name must not contain control characters.',
       }),
-    )
-    .max(500),
-});
+    permissionStrings: z.array(safePermissionStringSchema).max(200).default([]),
+  })
+  .strict();
 
-export const rbacEvaluateSchema = z.object({
-  userId: z.string().uuid().optional(),
-  permissionTarget: z.string().trim().min(1).max(255),
-  requestedScope: z
-    .enum(['SELF', 'GROUP', 'BRANCH', 'TENANT'])
-    .default('TENANT'),
-  fieldSensitivity: z.enum(['Basic', 'Personal', 'Sensitive']).optional(),
-});
+export const replaceRoleGrantsSchema = z
+  .object({
+    grants: z
+      .array(
+        z
+          .object({
+            effect: z.enum(['ALLOW', 'DENY']),
+            permissionTarget: safePermissionStringSchema,
+            scopeTier: z
+              .enum(['SELF', 'GROUP', 'BRANCH', 'TENANT'])
+              .default('SELF'),
+            conditionsJson: boundedRecordSchema.nullable().optional(),
+          })
+          .strict(),
+      )
+      .max(500),
+  })
+  .strict();
 
-export const createBreakGlassSchema = z.object({
-  reason: z.string().trim().min(10).max(500),
-  ttlMinutes: z.number().int().min(1).max(240),
-  grantedScopes: z
-    .array(
-      z
-        .string()
-        .trim()
-        .min(1)
-        .max(255)
-        .refine((scope) => !scope.includes('*'), {
+export const rbacEvaluateSchema = z
+  .object({
+    userId: z.string().uuid().optional(),
+    permissionTarget: safePermissionStringSchema,
+    requestedScope: z
+      .enum(['SELF', 'GROUP', 'BRANCH', 'TENANT'])
+      .default('TENANT'),
+    fieldSensitivity: z.enum(['Basic', 'Personal', 'Sensitive']).optional(),
+  })
+  .strict();
+
+export const createBreakGlassSchema = z
+  .object({
+    reason: z.string().trim().min(10).max(500),
+    ttlMinutes: z.number().int().min(1).max(240),
+    grantedScopes: z
+      .array(
+        safePermissionStringSchema.refine((scope) => !scope.includes('*'), {
           message:
             'Wildcard (*) scopes are forbidden in break-glass leases (ADM-15).',
         }),
-    )
-    .min(1)
-    .max(32),
-});
+      )
+      .min(1)
+      .max(32),
+  })
+  .strict();
 
 export const revokeBreakGlassSchema = z
   .object({
     reason: z.string().trim().min(3).max(500).optional(),
   })
+  .strict()
   .optional()
   .default({});
 
@@ -511,17 +650,20 @@ export class WebAuthnClientExtensionResultsDto {
 }
 
 export class WebAuthnAttestationInnerResponseDto {
-  @ApiProperty({ example: 'eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0' })
+  @ApiProperty({ example: 'eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0', maxLength: 16384 })
   @IsString()
+  @MaxLength(16_384)
   clientDataJSON!: string;
 
-  @ApiProperty({ example: 'o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVjE' })
+  @ApiProperty({ example: 'o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVjE', maxLength: 65536 })
   @IsString()
+  @MaxLength(65_536)
   attestationObject!: string;
 
-  @ApiPropertyOptional({ example: 'SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2M' })
+  @ApiPropertyOptional({ example: 'SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2M', maxLength: 16384 })
   @IsOptional()
   @IsString()
+  @MaxLength(16_384)
   authenticatorData?: string;
 
   @ApiPropertyOptional({
@@ -531,6 +673,7 @@ export class WebAuthnAttestationInnerResponseDto {
   })
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(10)
   transports?: Array<(typeof WEBAUTHN_TRANSPORTS)[number]>;
 
   @ApiPropertyOptional({ example: -7 })
@@ -538,19 +681,22 @@ export class WebAuthnAttestationInnerResponseDto {
   @IsInt()
   publicKeyAlgorithm?: number;
 
-  @ApiPropertyOptional({ example: 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE' })
+  @ApiPropertyOptional({ example: 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE', maxLength: 4096 })
   @IsOptional()
   @IsString()
+  @MaxLength(4096)
   publicKey?: string;
 }
 
 export class WebAuthnRegistrationResponsePayloadDto {
-  @ApiProperty({ example: 'cred-id-base64url' })
+  @ApiProperty({ example: 'cred-id-base64url', maxLength: 1024 })
   @IsString()
+  @MaxLength(1024)
   id!: string;
 
-  @ApiProperty({ example: 'cred-id-base64url' })
+  @ApiProperty({ example: 'cred-id-base64url', maxLength: 1024 })
   @IsString()
+  @MaxLength(1024)
   rawId!: string;
 
   @ApiProperty({ type: () => WebAuthnAttestationInnerResponseDto })
@@ -589,31 +735,37 @@ export class WebAuthnRegisterVerifyRequestDto {
 }
 
 export class WebAuthnAssertionInnerResponseDto {
-  @ApiProperty({ example: 'eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0' })
+  @ApiProperty({ example: 'eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0', maxLength: 16384 })
   @IsString()
+  @MaxLength(16_384)
   clientDataJSON!: string;
 
-  @ApiProperty({ example: 'SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2M' })
+  @ApiProperty({ example: 'SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2M', maxLength: 16384 })
   @IsString()
+  @MaxLength(16_384)
   authenticatorData!: string;
 
-  @ApiProperty({ example: 'MEUCIQDf1xK7bL1t...' })
+  @ApiProperty({ example: 'MEUCIQDf1xK7bL1t...', maxLength: 4096 })
   @IsString()
+  @MaxLength(4096)
   signature!: string;
 
-  @ApiPropertyOptional({ example: 'MDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAx' })
+  @ApiPropertyOptional({ example: 'MDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAx', maxLength: 1024 })
   @IsOptional()
   @IsString()
+  @MaxLength(1024)
   userHandle?: string;
 }
 
 export class WebAuthnAuthenticationResponsePayloadDto {
-  @ApiProperty({ example: 'cred-id-base64url' })
+  @ApiProperty({ example: 'cred-id-base64url', maxLength: 1024 })
   @IsString()
+  @MaxLength(1024)
   id!: string;
 
-  @ApiProperty({ example: 'cred-id-base64url' })
+  @ApiProperty({ example: 'cred-id-base64url', maxLength: 1024 })
   @IsString()
+  @MaxLength(1024)
   rawId!: string;
 
   @ApiProperty({ type: () => WebAuthnAssertionInnerResponseDto })
@@ -864,6 +1016,8 @@ export class CreateRoleRequestDto {
   @IsArray()
   @ArrayMaxSize(200)
   @IsString({ each: true })
+  @MinLength(1, { each: true })
+  @MaxLength(255, { each: true })
   permissionStrings!: string[];
 }
 
@@ -1026,6 +1180,8 @@ export class CreateBreakGlassRequestDto {
   @ArrayMinSize(1)
   @ArrayMaxSize(32)
   @IsString({ each: true })
+  @MinLength(1, { each: true })
+  @MaxLength(255, { each: true })
   grantedScopes!: string[];
 }
 

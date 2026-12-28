@@ -55,6 +55,7 @@ describe('PrismaAuthRbacRepository SQL & Ephemeral Guarantees', () => {
         ],
       },
       orderBy: { updatedAt: 'desc' },
+      take: 50,
     });
     expect(active).toHaveLength(1);
     expect(active[0].leaseId).toBe(leaseId);
@@ -186,5 +187,75 @@ describe('PrismaAuthRbacRepository SQL & Ephemeral Guarantees', () => {
         version: 1,
       },
     ]);
+  });
+
+  it('guards replaceRoleGrants against cross-tenant or missing role before mutating', async () => {
+    const tenantId = randomUUID();
+    const roleId = randomUUID();
+    const deleteManyMock = vi.fn();
+    const txClient = {
+      role: {
+        findFirst: vi.fn().mockResolvedValue(null),
+      },
+      roleGrant: {
+        deleteMany: deleteManyMock,
+      },
+    };
+    const mockPrisma = {
+      runInTenantTransaction: vi
+        .fn()
+        .mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
+          fn(txClient),
+        ),
+    } as unknown as TenantPrismaService;
+
+    const repo = new PrismaAuthRbacRepository(mockPrisma);
+    await expect(
+      repo.replaceRoleGrants(tenantId, roleId, [
+        { effect: 'ALLOW', permissionTarget: 'core-hr:read', scopeTier: 'SELF' },
+      ]),
+    ).rejects.toThrow(/not found for tenant/i);
+    expect(deleteManyMock).not.toHaveBeenCalled();
+  });
+
+  it('hashes >128-char ephemeral keys to prevent truncation collisions and rejects non-positive TTL', async () => {
+    const keys: string[] = [];
+    const mockPrisma = {
+      schedulerLease: {
+        upsert: vi.fn().mockImplementation(async ({ create }: { create: { jobKey: string } }) => {
+          keys.push(create.jobKey);
+          return create;
+        }),
+      },
+    } as unknown as TenantPrismaService;
+
+    const repo = new PrismaAuthRbacRepository(mockPrisma);
+    const sharedPrefix = `ephemeral:${'a'.repeat(130)}`;
+    await repo.saveEphemeralEntry(`${sharedPrefix}-user-1`, 'val-1', 60);
+    await repo.saveEphemeralEntry(`${sharedPrefix}-user-2`, 'val-2', 60);
+
+    expect(keys[0]).toHaveLength(128);
+    expect(keys[1]).toHaveLength(128);
+    expect(keys[0]).not.toBe(keys[1]);
+
+    await expect(repo.saveEphemeralEntry('k', 'v', 0)).rejects.toThrow(/TTL/i);
+    await expect(repo.saveEphemeralEntry('k', 'v', -10)).rejects.toThrow(/TTL/i);
+  });
+
+  it('returns empty/false safely for non-UUID tenantId or sessionId without raw SQL cast error', async () => {
+    const queryRawMock = vi.fn();
+    const findManyMock = vi.fn();
+    const mockPrisma = {
+      $queryRaw: queryRawMock,
+      schedulerLease: { findMany: findManyMock, findUnique: vi.fn() },
+    } as unknown as TenantPrismaService;
+
+    const repo = new PrismaAuthRbacRepository(mockPrisma);
+    expect(await repo.listBreakGlassLeases('not-a-uuid')).toEqual([]);
+    expect(await repo.findBreakGlassLeaseById('not-a-uuid', 'lease-1')).toBeNull();
+    expect(await repo.listUserMemberships('not-a-uuid')).toEqual([]);
+    expect(await repo.atomicRevokeSessionForRefresh('not-a-uuid')).toBe(false);
+    expect(findManyMock).not.toHaveBeenCalled();
+    expect(queryRawMock).not.toHaveBeenCalled();
   });
 });

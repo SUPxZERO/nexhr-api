@@ -23,6 +23,7 @@ import {
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { ALL_PERMISSION_TARGETS } from '../../../common/constants/permissions.catalog';
 import {
   CurrentTenant,
   CurrentUser,
@@ -48,6 +49,10 @@ import {
   replaceRoleGrantsSchema,
   revokeBreakGlassSchema,
 } from './dto/auth-iam.dto';
+
+const CANONICAL_PERMISSION_TARGETS: ReadonlySet<string> = new Set(
+  ALL_PERMISSION_TARGETS,
+);
 
 @ApiTags('rbac')
 @Controller()
@@ -99,15 +104,22 @@ export class RbacController {
     @Body() body: unknown,
   ): Promise<RoleResponseDto> {
     const resolvedTenantId = this.requireTenant(tenantId);
+    const actor = this.requireActor(user);
     const parsed = createRoleSchema.safeParse(body);
     if (!parsed.success) {
       throw new BadRequestException('Invalid role payload.');
     }
+    if (parsed.data.roleName.trim().toUpperCase() === 'OWNER') {
+      throw new ForbiddenException(
+        'Cannot create a custom role using reserved system role name OWNER.',
+      );
+    }
+    this.assertCatalogPermissionStrings(parsed.data.permissionStrings);
     return this.authIamService.createRole(
       resolvedTenantId,
       parsed.data.roleName,
       parsed.data.permissionStrings,
-      user?.userId,
+      actor.userId,
     );
   }
 
@@ -144,15 +156,19 @@ export class RbacController {
     @Body() body: unknown,
   ): Promise<RoleGrantResponseDto[]> {
     const resolvedTenantId = this.requireTenant(tenantId);
+    const actor = this.requireActor(user);
     const parsed = replaceRoleGrantsSchema.safeParse(body);
     if (!parsed.success) {
       throw new BadRequestException('Invalid role grants payload.');
     }
+    this.assertCatalogPermissions(
+      parsed.data.grants.map((g) => g.permissionTarget),
+    );
     return this.authIamService.replaceRoleGrants(
       resolvedTenantId,
       roleId,
       parsed.data.grants,
-      user?.userId,
+      actor.userId,
     );
   }
 
@@ -178,17 +194,18 @@ export class RbacController {
   })
   async evaluate(
     @CurrentTenant() tenantId: string | null,
-    @CurrentUser() user: AuthenticatedUser,
+    @CurrentUser() user: AuthenticatedUser | undefined,
     @Body() body: unknown,
   ): Promise<RbacEvaluateResponseDto> {
     const resolvedTenantId = this.requireTenant(tenantId);
+    const actor = this.requireActor(user);
     const parsed = rbacEvaluateSchema.safeParse(body);
     if (!parsed.success) {
       throw new BadRequestException('Invalid RBAC evaluate payload.');
     }
     return this.authIamService.explainPermission({
       tenantId: resolvedTenantId,
-      userId: parsed.data.userId ?? user.userId,
+      userId: parsed.data.userId ?? actor.userId,
       permissionTarget: parsed.data.permissionTarget,
       requestedScope: parsed.data.requestedScope,
       fieldSensitivity: parsed.data.fieldSensitivity,
@@ -236,17 +253,18 @@ export class RbacController {
   })
   async requestBreakGlass(
     @CurrentTenant() tenantId: string | null,
-    @CurrentUser() user: AuthenticatedUser,
+    @CurrentUser() user: AuthenticatedUser | undefined,
     @Body() body: unknown,
   ): Promise<BreakGlassLeaseResponseDto> {
     const resolvedTenantId = this.requireTenant(tenantId);
+    const actor = this.requireActor(user);
     const parsed = createBreakGlassSchema.safeParse(body);
     if (!parsed.success) {
       throw new BadRequestException('Invalid break-glass request payload.');
     }
     const lease = await this.authIamService.requestBreakGlassLease({
       tenantId: resolvedTenantId,
-      requesterUserId: user.userId,
+      requesterUserId: actor.userId,
       reason: parsed.data.reason,
       ttlMinutes: parsed.data.ttlMinutes,
       grantedScopes: parsed.data.grantedScopes,
@@ -278,14 +296,15 @@ export class RbacController {
   })
   async approveBreakGlass(
     @CurrentTenant() tenantId: string | null,
-    @CurrentUser() user: AuthenticatedUser,
+    @CurrentUser() user: AuthenticatedUser | undefined,
     @Param('id') leaseId: string,
   ): Promise<BreakGlassLeaseResponseDto> {
     const resolvedTenantId = this.requireTenant(tenantId);
+    const actor = this.requireActor(user);
     const lease = await this.authIamService.approveBreakGlassLease(
       resolvedTenantId,
       leaseId,
-      user.userId,
+      actor.userId,
     );
     return this.toBreakGlassResponseDto(lease);
   }
@@ -321,11 +340,12 @@ export class RbacController {
   })
   async revokeBreakGlass(
     @CurrentTenant() tenantId: string | null,
-    @CurrentUser() user: AuthenticatedUser,
+    @CurrentUser() user: AuthenticatedUser | undefined,
     @Param('id') leaseId: string,
     @Body() body?: unknown,
   ): Promise<BreakGlassLeaseResponseDto> {
     const resolvedTenantId = this.requireTenant(tenantId);
+    const actor = this.requireActor(user);
     const parsed = revokeBreakGlassSchema.safeParse(body ?? {});
     if (!parsed.success) {
       throw new BadRequestException('Invalid break-glass revoke payload.');
@@ -333,7 +353,7 @@ export class RbacController {
     const lease = await this.authIamService.revokeBreakGlassLease(
       resolvedTenantId,
       leaseId,
-      user.userId,
+      actor.userId,
       parsed.data.reason,
     );
     return this.toBreakGlassResponseDto(lease);
@@ -359,9 +379,37 @@ export class RbacController {
   }
 
   private requireTenant(tenantId: string | null): string {
-    if (!tenantId) {
+    if (!tenantId || !tenantId.trim()) {
       throw new ForbiddenException('Active tenant context is required.');
     }
     return tenantId;
+  }
+
+  private requireActor(
+    user: AuthenticatedUser | undefined,
+  ): AuthenticatedUser {
+    if (!user?.userId?.trim()) {
+      throw new ForbiddenException('Authenticated actor context is required.');
+    }
+    return user;
+  }
+
+  private assertCatalogPermissionStrings(permissionStrings: string[]): void {
+    const targets = permissionStrings.map((raw) => {
+      const trimmed = raw.trim();
+      return trimmed.startsWith('!') ? trimmed.slice(1).trim() : trimmed;
+    });
+    this.assertCatalogPermissions(targets);
+  }
+
+  private assertCatalogPermissions(permissionTargets: string[]): void {
+    for (const target of permissionTargets) {
+      const trimmed = target.trim();
+      if (!trimmed || !CANONICAL_PERMISSION_TARGETS.has(trimmed)) {
+        throw new BadRequestException(
+          `Unknown permission target '${trimmed}'. Permissions must be defined in the canonical catalog.`,
+        );
+      }
+    }
   }
 }

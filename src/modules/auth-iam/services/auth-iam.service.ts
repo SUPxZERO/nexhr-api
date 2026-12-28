@@ -1,4 +1,4 @@
-import { createHmac, randomInt, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import {
   BadRequestException,
   ForbiddenException,
@@ -149,9 +149,9 @@ export class AuthIamService implements OnModuleDestroy {
   private readonly revokedSessionIds = new Map<string, number>();
   private readonly usedTotpCodes = new Map<string, number>();
   private readonly enumMaskSecret =
-    process.env.PII_ENCRYPTION_KEY ??
-    process.env.JWT_PUBLIC_KEY_PEM ??
-    'nexhr-webauthn-enum-mask-v1';
+    process.env.PII_ENCRYPTION_KEY?.trim() ||
+    process.env.TELEGRAM_BOT_SECRET_KEY?.trim() ||
+    randomBytes(32).toString('hex');
 
   constructor(
     @Inject(AUTH_RBAC_REPOSITORY)
@@ -290,6 +290,18 @@ export class AuthIamService implements OnModuleDestroy {
     }
   }
 
+  private filterActiveMemberships(
+    memberships: UserMembershipSummary[],
+  ): UserMembershipSummary[] {
+    return memberships.filter((m) => m.status === 'ACTIVE');
+  }
+
+  private hashResetOtp(userId: string, otp: string): string {
+    return createHmac('sha256', this.enumMaskSecret)
+      .update(`tg:reset:${userId}:${otp}`)
+      .digest('hex');
+  }
+
   private async resolveDefaultTenantId(
     userId: string,
     preferredTenantId?: string | null,
@@ -297,11 +309,12 @@ export class AuthIamService implements OnModuleDestroy {
     if (preferredTenantId) {
       return preferredTenantId;
     }
-    const memberships = await this.authRbacRepo.listUserMemberships(userId);
+    const activeMemberships = this.filterActiveMemberships(
+      await this.authRbacRepo.listUserMemberships(userId),
+    );
     const active =
-      memberships.find((m) => m.isDefault && m.status === 'ACTIVE') ??
-      memberships.find((m) => m.status === 'ACTIVE') ??
-      memberships[0] ??
+      activeMemberships.find((m) => m.isDefault) ??
+      activeMemberships[0] ??
       null;
     return active?.tenantId ?? null;
   }
@@ -354,8 +367,8 @@ export class AuthIamService implements OnModuleDestroy {
 
     await this.resetAccountLoginFailures(account);
 
-    const memberships = await this.authRbacRepo.listUserMemberships(
-      account.userId,
+    const memberships = this.filterActiveMemberships(
+      await this.authRbacRepo.listUserMemberships(account.userId),
     );
     const defaultMembership =
       memberships.find((m) => m.isDefault) ?? memberships[0] ?? null;
@@ -438,14 +451,21 @@ export class AuthIamService implements OnModuleDestroy {
       await this.revokeSessionAndCache(session.sessionId);
     }
 
-    const memberships = await this.authRbacRepo.listUserMemberships(
-      account.userId,
+    const activeMemberships = this.filterActiveMemberships(
+      await this.authRbacRepo.listUserMemberships(account.userId),
     );
+    const nextTenantId =
+      session.activeTenantId &&
+      activeMemberships.some((m) => m.tenantId === session.activeTenantId)
+        ? session.activeTenantId
+        : (activeMemberships.find((m) => m.isDefault)?.tenantId ??
+          activeMemberships[0]?.tenantId ??
+          null);
     return this.issueSessionTokens(
       account,
-      session.activeTenantId,
+      nextTenantId,
       meta,
-      memberships,
+      activeMemberships,
       resolvedFamilyId ?? undefined,
     );
   }
@@ -521,15 +541,14 @@ export class AuthIamService implements OnModuleDestroy {
       throw new UnauthorizedException('Account is inactive or token revoked.');
     }
 
-    const memberships = await this.authRbacRepo.listUserMemberships(userId);
+    const memberships = this.filterActiveMemberships(
+      await this.authRbacRepo.listUserMemberships(userId),
+    );
     const activeMembership =
       (preferredTenantId
-        ? memberships.find(
-            (m) => m.tenantId === preferredTenantId && m.status === 'ACTIVE',
-          )
+        ? memberships.find((m) => m.tenantId === preferredTenantId)
         : undefined) ??
-      memberships.find((m) => m.isDefault && m.status === 'ACTIVE') ??
-      memberships.find((m) => m.status === 'ACTIVE') ??
+      memberships.find((m) => m.isDefault) ??
       memberships[0] ??
       null;
 
@@ -549,10 +568,10 @@ export class AuthIamService implements OnModuleDestroy {
     targetTenantId: string,
     meta: LoginMeta = {},
   ): Promise<AuthSessionResult> {
-    const memberships = await this.authRbacRepo.listUserMemberships(userId);
-    const target = memberships.find(
-      (m) => m.tenantId === targetTenantId && m.status === 'ACTIVE',
+    const memberships = this.filterActiveMemberships(
+      await this.authRbacRepo.listUserMemberships(userId),
     );
+    const target = memberships.find((m) => m.tenantId === targetTenantId);
     if (!target) {
       throw new ForbiddenException(
         'User does not have an active membership in the requested tenant.',
@@ -565,18 +584,35 @@ export class AuthIamService implements OnModuleDestroy {
     }
 
     const existingSession = await this.authRbacRepo.findSessionById(sessionId);
+    if (
+      !existingSession ||
+      existingSession.userId !== userId ||
+      existingSession.revokedAt !== null
+    ) {
+      throw new UnauthorizedException('Session is invalid or revoked.');
+    }
+
     await this.authRbacRepo.updateSessionActiveTenant(
       sessionId,
       targetTenantId,
     );
-    await this.revokeSessionAndCache(sessionId);
+    if (this.authRbacRepo.atomicRevokeSessionForRefresh) {
+      const wonRace =
+        await this.authRbacRepo.atomicRevokeSessionForRefresh(sessionId);
+      if (!wonRace) {
+        throw new UnauthorizedException('Session has already been rotated.');
+      }
+      await this.markSessionRevokedInCache(sessionId);
+    } else {
+      await this.revokeSessionAndCache(sessionId);
+    }
 
     return this.issueSessionTokens(
       account,
       targetTenantId,
       meta,
       memberships,
-      existingSession?.familyId ?? undefined,
+      existingSession.familyId ?? undefined,
     );
   }
 
@@ -1102,8 +1138,8 @@ export class AuthIamService implements OnModuleDestroy {
     );
     await this.resetAccountLoginFailures(account);
 
-    const memberships = await this.authRbacRepo.listUserMemberships(
-      account.userId,
+    const memberships = this.filterActiveMemberships(
+      await this.authRbacRepo.listUserMemberships(account.userId),
     );
     const defaultMembership =
       memberships.find((m) => m.isDefault) ?? memberships[0] ?? null;
@@ -1128,7 +1164,7 @@ export class AuthIamService implements OnModuleDestroy {
     }
 
     const otp = String(randomInt(100000, 1000000));
-    const otpHash = this.leanAuthRtr.hashOpaqueToken(otp);
+    const otpHash = this.hashResetOtp(account.userId, otp);
     const initialState: StoredTelegramResetOtpState = {
       otpHash,
       attempts: 0,
@@ -1247,7 +1283,7 @@ export class AuthIamService implements OnModuleDestroy {
       throw new UnauthorizedException('Reset code missing or expired.');
     }
 
-    const incomingHash = this.leanAuthRtr.hashOpaqueToken(otp.trim());
+    const incomingHash = this.hashResetOtp(account.userId, otp.trim());
     if (!this.leanAuthRtr.safeEqualHex(incomingHash, state.otpHash)) {
       const nextAttempts = state.attempts + 1;
       if (nextAttempts >= MAX_PASSWORD_RESET_OTP_ATTEMPTS) {
@@ -1574,6 +1610,13 @@ export class AuthIamService implements OnModuleDestroy {
       return false;
     }
     this.usedTotpCodes.set(key, now + TOTP_REPLAY_TTL_SECONDS * 1000);
+    if (this.usedTotpCodes.size > 5_000) {
+      for (const [k, exp] of this.usedTotpCodes) {
+        if (exp <= now) {
+          this.usedTotpCodes.delete(k);
+        }
+      }
+    }
     return true;
   }
 

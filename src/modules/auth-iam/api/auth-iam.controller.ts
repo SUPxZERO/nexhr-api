@@ -175,6 +175,7 @@ export class AuthIamController {
   }
 
   @Public()
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Rotate session tokens using CSRF check and RTR' })
@@ -294,6 +295,7 @@ export class AuthIamController {
   }
 
   @AllowAuthenticated()
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @Post('switch-tenant')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -439,6 +441,13 @@ export class AuthIamController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('credentialId') credentialId: string,
   ): Promise<OkResponseDto> {
+    if (
+      !credentialId ||
+      credentialId.trim().length === 0 ||
+      credentialId.length > 512
+    ) {
+      throw new BadRequestException('Invalid credential ID.');
+    }
     return this.authIamService.deleteWebAuthnCredential(
       user.userId,
       credentialId,
@@ -535,6 +544,7 @@ export class AuthIamController {
   // --- TOTP MFA ---
 
   @AllowAuthenticated()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('totp/setup')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Generate and store pending encrypted TOTP secret' })

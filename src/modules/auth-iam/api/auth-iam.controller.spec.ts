@@ -1,6 +1,10 @@
 import 'reflect-metadata';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { authenticator } from 'otplib';
 
 const SWAGGER_DECORATORS = {
@@ -846,6 +850,48 @@ describe(
         additionalProperties: true,
         nullable: true,
       });
+    });
+
+    it('throttles refresh, totpSetup, and switchTenant and rejects invalid credentialId lengths', async () => {
+      expect(
+        Reflect.getMetadata(
+          'THROTTLER:LIMITdefault',
+          AuthIamController.prototype.refresh,
+        ),
+      ).toBe(30);
+      expect(
+        Reflect.getMetadata(
+          'THROTTLER:TTLdefault',
+          AuthIamController.prototype.refresh,
+        ),
+      ).toBe(60000);
+      expect(
+        Reflect.getMetadata(
+          'THROTTLER:LIMITdefault',
+          AuthIamController.prototype.totpSetup,
+        ),
+      ).toBe(10);
+      expect(
+        Reflect.getMetadata(
+          'THROTTLER:LIMITdefault',
+          AuthIamController.prototype.switchTenant,
+        ),
+      ).toBe(20);
+
+      const currentUser = {
+        userId,
+        email: 'owner@jl-enterprise.local',
+        tenantId,
+        roleKeys: ['OWNER'],
+        tokenVersion: 1,
+        sessionId: 'sid-1',
+      };
+      await expect(
+        authController.deleteWebAuthnCredential(currentUser, '   '),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        authController.deleteWebAuthnCredential(currentUser, 'x'.repeat(513)),
+      ).rejects.toThrow(BadRequestException);
     });
   },
 );

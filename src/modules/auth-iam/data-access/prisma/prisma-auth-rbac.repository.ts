@@ -210,11 +210,26 @@ interface AuthRbacTxClient {
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const MAX_BREAK_GLASS_LIST_LIMIT = 200;
+const MAX_ACTIVE_BREAK_GLASS_LIMIT = 50;
+
 function toUuidOrNull(value: string | null | undefined): string | null {
   if (!value || !UUID_REGEX.test(value)) {
     return null;
   }
   return value;
+}
+
+/**
+ * Keeps keys <= 128 chars unchanged; hashes longer keys deterministically
+ * so scheduler_leases VARCHAR(128) truncation cannot cause cross-key collisions.
+ */
+function normalizeEphemeralKey(key: string): string {
+  if (key.length <= 128) {
+    return key;
+  }
+  const digest = createHash('sha256').update(key).digest('hex');
+  return `${key.slice(0, 63)}:${digest}`;
 }
 
 const USER_ACCOUNT_SELECT = {
@@ -460,6 +475,13 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
   ): Promise<RoleGrantRecord[]> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as AuthRbacTxClient;
+      const existingRole = (await tx.role.findFirst({
+        where: { tenantId, roleId },
+      })) as PrismaRoleRow | null;
+      if (!existingRole) {
+        throw new Error(`Role ${roleId} not found for tenant.`);
+      }
+
       await tx.roleGrant.deleteMany({ where: { tenantId, roleId } });
 
       if (grants.length > 0) {
@@ -480,12 +502,12 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
         g.effect === 'DENY' ? `!${g.permissionTarget}` : g.permissionTarget,
       );
       await tx.role.update({
-        where: { roleId },
+        where: { roleId: existingRole.roleId },
         data: { permissionStrings: syncedPermissionStrings },
       });
 
       const rows = await tx.roleGrant.findMany({
-        where: { tenantId, roleId: { in: [roleId] } },
+        where: { tenantId, roleId: { in: [existingRole.roleId] } },
         orderBy: { version: 'asc' },
       });
       return rows.map((row) => this.mapRoleGrant(row));
@@ -577,10 +599,15 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
   }
 
   async listBreakGlassLeases(tenantId: string): Promise<BreakGlassLeaseRecord[]> {
-    const prefix = `break-glass:${tenantId}:`;
+    const validTenantId = toUuidOrNull(tenantId);
+    if (!validTenantId) {
+      return [];
+    }
+    const prefix = `break-glass:${validTenantId}:`;
     const rows = await this.tenantPrisma.schedulerLease.findMany({
       where: { jobKey: { startsWith: prefix } },
       orderBy: { updatedAt: 'desc' },
+      take: MAX_BREAK_GLASS_LIST_LIMIT,
     });
 
     const results: BreakGlassLeaseRecord[] = [];
@@ -597,7 +624,12 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     tenantId: string,
     leaseId: string,
   ): Promise<BreakGlassLeaseRecord | null> {
-    const jobKey = `break-glass:${tenantId}:${leaseId}`;
+    const validTenantId = toUuidOrNull(tenantId);
+    const trimmedLeaseId = leaseId.trim();
+    if (!validTenantId || !trimmedLeaseId || trimmedLeaseId.includes(':')) {
+      return null;
+    }
+    const jobKey = `break-glass:${validTenantId}:${trimmedLeaseId}`;
     const row = await this.tenantPrisma.schedulerLease.findUnique({
       where: { jobKey },
     });
@@ -609,7 +641,11 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     userId: string,
     at: Date = new Date(),
   ): Promise<BreakGlassLeaseRecord[]> {
-    const prefix = `break-glass:${tenantId}:`;
+    const validTenantId = toUuidOrNull(tenantId);
+    if (!validTenantId) {
+      return [];
+    }
+    const prefix = `break-glass:${validTenantId}:`;
     // Filter leasedUntil > at directly in SQL so historical/expired/revoked rows are never scanned
     const rows = await this.tenantPrisma.schedulerLease.findMany({
       where: {
@@ -621,6 +657,7 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
         ],
       },
       orderBy: { updatedAt: 'desc' },
+      take: MAX_ACTIVE_BREAK_GLASS_LIMIT,
     });
 
     const active: BreakGlassLeaseRecord[] = [];
@@ -856,8 +893,12 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
   }
 
   async listUserMemberships(userId: string): Promise<UserMembershipSummary[]> {
+    const validUserId = toUuidOrNull(userId);
+    if (!validUserId) {
+      return [];
+    }
     const rows = await this.tenantPrisma.$queryRaw<RawMembershipRow[]>`
-      SELECT * FROM list_user_memberships(${userId}::uuid)
+      SELECT * FROM list_user_memberships(${validUserId}::uuid)
     `;
 
     return rows.map((row) => ({
@@ -1024,10 +1065,14 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
   }
 
   async atomicRevokeSessionForRefresh(sessionId: string): Promise<boolean> {
+    const validSessionId = toUuidOrNull(sessionId);
+    if (!validSessionId) {
+      return false;
+    }
     const rows = await this.tenantPrisma.$queryRaw<Array<{ session_id: string }>>`
       UPDATE user_sessions
       SET revoked_at = NOW()
-      WHERE session_id = ${sessionId}::uuid
+      WHERE session_id = ${validSessionId}::uuid
         AND revoked_at IS NULL
       RETURNING session_id
     `;
@@ -1108,7 +1153,10 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     value: string,
     ttlSeconds: number,
   ): Promise<void> {
-    const jobKey = key.slice(0, 128);
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) {
+      throw new Error('Ephemeral entry TTL must be a positive finite number.');
+    }
+    const jobKey = normalizeEphemeralKey(key);
     const holderId = value.slice(0, 128);
     const leasedUntil = new Date(Date.now() + ttlSeconds * 1000);
     const payloadJson = { value };
@@ -1129,7 +1177,7 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
   }
 
   async getEphemeralEntry(key: string): Promise<EphemeralEntrySnapshot | null> {
-    const jobKey = key.slice(0, 128);
+    const jobKey = normalizeEphemeralKey(key);
     const row = await this.tenantPrisma.schedulerLease.findUnique({
       where: { jobKey },
     });
@@ -1152,14 +1200,14 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
   }
 
   async deleteEphemeralEntry(key: string): Promise<void> {
-    const jobKey = key.slice(0, 128);
+    const jobKey = normalizeEphemeralKey(key);
     await this.tenantPrisma.schedulerLease.deleteMany({
       where: { jobKey },
     });
   }
 
   async consumeEphemeralEntry(key: string): Promise<string | null> {
-    const jobKey = key.slice(0, 128);
+    const jobKey = normalizeEphemeralKey(key);
     // Atomic single-use consume via DELETE ... RETURNING
     const rows = await this.tenantPrisma.$queryRaw<
       Array<{

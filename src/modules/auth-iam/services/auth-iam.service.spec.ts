@@ -1546,4 +1546,162 @@ describe('AuthIamService & Security Guards', { timeout: 30_000 }, () => {
     expect(replay.accepted).toBe(false);
     expect(replay.reason).toBe('SIGN_COUNT_REPLAY_DETECTED');
   });
+
+  it('includes kid/aud/nbf/jti in RS256 JWTs, rejects alg:none/HS256/wrong-kid/wrong-aud, and validates canonical hex in safeEqualHex', async () => {
+    const token = await leanAuthRtr.signToken(
+      { sub: seededUser.userId, sid: 'sid-strict', typ: 'access', tv: 1 },
+      60,
+    );
+    const [rawHeader, rawPayload] = token.split('.');
+    const header = JSON.parse(
+      Buffer.from(rawHeader, 'base64url').toString('utf8'),
+    ) as { alg: string; kid?: string; typ?: string };
+    const payload = JSON.parse(
+      Buffer.from(rawPayload, 'base64url').toString('utf8'),
+    ) as { aud?: string; nbf?: number; jti?: string; iss?: string };
+
+    expect(header.alg).toBe('RS256');
+    expect(typeof header.kid).toBe('string');
+    expect(header.kid!.length).toBeGreaterThanOrEqual(8);
+    expect(payload.iss).toBe('nexhr-api');
+    expect(payload.aud).toBe('nexhr-web');
+    expect(typeof payload.nbf).toBe('number');
+    expect(typeof payload.jti).toBe('string');
+
+    // Reject alg: none
+    const noneHeader = Buffer.from(
+      JSON.stringify({ alg: 'none', typ: 'JWT' }),
+    ).toString('base64url');
+    expect(
+      await leanAuthRtr.verifyToken(`${noneHeader}.${rawPayload}.`),
+    ).toBeNull();
+
+    // Reject alg: HS256
+    const hsHeader = Buffer.from(
+      JSON.stringify({ alg: 'HS256', typ: 'JWT' }),
+    ).toString('base64url');
+    expect(
+      await leanAuthRtr.verifyToken(`${hsHeader}.${rawPayload}.fakeSig`),
+    ).toBeNull();
+
+    // Reject mismatched kid
+    const wrongKidHeader = Buffer.from(
+      JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'wrong-kid-0000' }),
+    ).toString('base64url');
+    expect(
+      await leanAuthRtr.verifyToken(
+        `${wrongKidHeader}.${rawPayload}.${token.split('.')[2]}`,
+      ),
+    ).toBeNull();
+
+    // Reject wrong audience via env override
+    const prevAud = process.env.JWT_AUDIENCE;
+    try {
+      process.env.JWT_AUDIENCE = 'other-audience';
+      expect(await leanAuthRtr.verifyToken(token)).toBeNull();
+    } finally {
+      if (prevAud === undefined) {
+        delete process.env.JWT_AUDIENCE;
+      } else {
+        process.env.JWT_AUDIENCE = prevAud;
+      }
+    }
+
+    // safeEqualHex rejects empty, odd-length, and non-hex strings
+    expect(leanAuthRtr.safeEqualHex('', '')).toBe(false);
+    expect(leanAuthRtr.safeEqualHex('abc', 'abc')).toBe(false);
+    expect(leanAuthRtr.safeEqualHex('zzzz', 'zzzz')).toBe(false);
+    expect(leanAuthRtr.safeEqualHex('deadbeef', 'deadbeef')).toBe(true);
+    expect(leanAuthRtr.safeEqualHex('deadbeef', 'deadbeee')).toBe(false);
+  });
+
+  it('never leaks inactive memberships, drops revoked tenant on refresh, rejects revoked switchTenant, and stores HMAC-hashed reset OTP', async () => {
+    const inactiveTenant = '00000000-0000-0000-0000-0000000000c3';
+    repo.memberships.set(seededUser.userId, [
+      {
+        membershipId: randomUUID(),
+        tenantId: inactiveTenant,
+        companyName: 'Suspended Co',
+        khmerName: null,
+        domainSlug: 'suspended-co',
+        isDefault: true,
+        status: 'SUSPENDED',
+      },
+      {
+        membershipId: randomUUID(),
+        tenantId: tenantA,
+        companyName: 'JL Enterprise',
+        khmerName: 'សិប្បកម្ម ជេអិល',
+        domainSlug: 'jl-enterprise',
+        isDefault: false,
+        status: 'ACTIVE',
+      },
+    ]);
+
+    // login selects active tenant and never returns suspended membership
+    const login = await service.login(seededUser.email, userPassword);
+    expect(login.activeTenantId).toBe(tenantA);
+    expect(login.memberships.map((m) => m.tenantId)).toEqual([tenantA]);
+
+    // getMeByUserId never returns suspended membership
+    const me = await service.getMeByUserId(
+      seededUser.userId,
+      seededUser.tokenVersion,
+      inactiveTenant,
+    );
+    expect(me.activeTenantId).toBe(tenantA);
+    expect(me.memberships.map((m) => m.tenantId)).toEqual([tenantA]);
+
+    // Suspend tenantA after login -> refresh drops activeTenantId to null and returns []
+    repo.memberships.set(seededUser.userId, [
+      {
+        membershipId: randomUUID(),
+        tenantId: tenantA,
+        companyName: 'JL Enterprise',
+        khmerName: null,
+        domainSlug: 'jl-enterprise',
+        isDefault: true,
+        status: 'SUSPENDED',
+      },
+    ]);
+    const refreshed = await service.refresh(login.refreshToken);
+    expect(refreshed.activeTenantId).toBeNull();
+    expect(refreshed.memberships).toEqual([]);
+
+    // Restore tenantA & verify switchTenant rejects an already-revoked session
+    repo.memberships.set(seededUser.userId, [
+      {
+        membershipId: randomUUID(),
+        tenantId: tenantA,
+        companyName: 'JL Enterprise',
+        khmerName: null,
+        domainSlug: 'jl-enterprise',
+        isDefault: true,
+        status: 'ACTIVE',
+      },
+      {
+        membershipId: randomUUID(),
+        tenantId: tenantB,
+        companyName: 'JL Subsidiary',
+        khmerName: null,
+        domainSlug: 'jl-sub',
+        isDefault: false,
+        status: 'ACTIVE',
+      },
+    ]);
+    await service.logout(refreshed.sessionId);
+    await expect(
+      service.switchTenant(seededUser.userId, refreshed.sessionId, tenantB),
+    ).rejects.toThrow(UnauthorizedException);
+
+    // Telegram password reset OTP is stored as keyed HMAC-SHA256 bound to userId (not unsalted SHA-256)
+    await service.requestTelegramPasswordReset(seededUser.email);
+    const issuedOtp = repo.otpOutbox[0].otp;
+    const storedEntry = repo.ephemeral.get(`tg:reset:${seededUser.userId}`);
+    expect(storedEntry).toBeDefined();
+    const parsed = JSON.parse(storedEntry!.value) as { otpHash: string };
+    expect(parsed.otpHash).not.toBe(issuedOtp);
+    expect(parsed.otpHash).not.toBe(leanAuthRtr.hashOpaqueToken(issuedOtp));
+    expect(parsed.otpHash).toMatch(/^[0-9a-f]{64}$/);
+  });
 });

@@ -6,6 +6,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { ALL_PERMISSION_TARGETS } from '../../../../common/constants/permissions.catalog';
 import {
   AUTH_RBAC_REPOSITORY,
   type BreakGlassLeaseRecord,
@@ -13,6 +14,10 @@ import {
 } from '../../data-access/interfaces/auth-rbac.repository.interface';
 
 export const MAX_BREAK_GLASS_TTL_MINUTES = 240; // 4 hours max TTL
+
+const CANONICAL_NON_WILDCARD_PERMISSIONS: ReadonlySet<string> = new Set(
+  ALL_PERMISSION_TARGETS.filter((p) => !p.includes('*')),
+);
 
 export interface RequestBreakGlassLeaseInput {
   tenantId: string;
@@ -37,7 +42,16 @@ export class BreakGlassJitService {
   async requestEmergencyLease(
     input: RequestBreakGlassLeaseInput,
   ): Promise<BreakGlassLeaseRecord> {
-    if (input.approverUserId && input.requesterUserId === input.approverUserId) {
+    if (!input.tenantId?.trim() || !input.requesterUserId?.trim()) {
+      throw new ForbiddenException(
+        'Break-glass elevation requires valid tenant and requester context.',
+      );
+    }
+
+    if (
+      input.approverUserId &&
+      input.requesterUserId.trim() === input.approverUserId.trim()
+    ) {
       throw new ForbiddenException(
         'Break-glass elevation requires dual-custody approval by a different administrator.',
       );
@@ -59,9 +73,9 @@ export class BreakGlassJitService {
       );
     }
 
-    const normalizedScopes = input.grantedScopes
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const normalizedScopes = Array.from(
+      new Set(input.grantedScopes.map((s) => s.trim()).filter(Boolean)),
+    );
     if (normalizedScopes.length === 0) {
       throw new BadRequestException(
         'Break-glass elevation requires at least one explicit scope.',
@@ -72,6 +86,14 @@ export class BreakGlassJitService {
       throw new BadRequestException(
         'Break-glass elevation forbids wildcard (*) scopes; specify explicit permission targets (ADM-15).',
       );
+    }
+
+    for (const scope of normalizedScopes) {
+      if (!CANONICAL_NON_WILDCARD_PERMISSIONS.has(scope)) {
+        throw new BadRequestException(
+          `Unknown break-glass scope '${scope}'. Scopes must be defined in the canonical permission catalog.`,
+        );
+      }
     }
 
     const expiresAt = new Date(Date.now() + input.ttlMinutes * 60_000);
@@ -93,11 +115,17 @@ export class BreakGlassJitService {
     leaseId: string,
     approverUserId: string,
   ): Promise<BreakGlassLeaseRecord> {
+    if (!tenantId?.trim() || !leaseId?.trim() || !approverUserId?.trim()) {
+      throw new ForbiddenException(
+        'Break-glass approval requires valid tenant, lease, and approver context.',
+      );
+    }
+
     const existing = await this.authRbacRepo.findBreakGlassLeaseById(
       tenantId,
       leaseId,
     );
-    if (!existing) {
+    if (!existing || existing.tenantId !== tenantId) {
       throw new NotFoundException('Break-glass lease not found.');
     }
 
@@ -107,9 +135,25 @@ export class BreakGlassJitService {
       );
     }
 
-    if (existing.requesterUserId === approverUserId) {
+    if (existing.expiresAt.getTime() <= Date.now()) {
+      throw new ConflictException(
+        'Break-glass lease request has expired and cannot be approved.',
+      );
+    }
+
+    if (existing.requesterUserId.trim() === approverUserId.trim()) {
       throw new ForbiddenException(
         'Break-glass elevation requires dual-custody approval by a different administrator.',
+      );
+    }
+
+    if (
+      !Number.isInteger(existing.ttlMinutes) ||
+      existing.ttlMinutes <= 0 ||
+      existing.ttlMinutes > MAX_BREAK_GLASS_TTL_MINUTES
+    ) {
+      throw new BadRequestException(
+        `Break-glass TTL must be between 1 and ${MAX_BREAK_GLASS_TTL_MINUTES} minutes.`,
       );
     }
 
@@ -132,11 +176,17 @@ export class BreakGlassJitService {
     actorUserId: string,
     reason?: string,
   ): Promise<BreakGlassLeaseRecord> {
+    if (!tenantId?.trim() || !leaseId?.trim() || !actorUserId?.trim()) {
+      throw new ForbiddenException(
+        'Break-glass revocation requires valid tenant, lease, and actor context.',
+      );
+    }
+
     const existing = await this.authRbacRepo.findBreakGlassLeaseById(
       tenantId,
       leaseId,
     );
-    if (!existing) {
+    if (!existing || existing.tenantId !== tenantId) {
       throw new NotFoundException('Break-glass lease not found.');
     }
 

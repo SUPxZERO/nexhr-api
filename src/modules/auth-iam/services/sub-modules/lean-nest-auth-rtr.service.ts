@@ -1,12 +1,14 @@
 import {
   createHash,
   randomBytes,
+  randomUUID,
   timingSafeEqual,
 } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import * as argon2 from 'argon2';
 import {
   SignJWT,
+  decodeProtectedHeader,
   generateKeyPair,
   importPKCS8,
   importSPKI,
@@ -51,6 +53,20 @@ export interface AuthTokenPayload {
 const ACCESS_TTL_SECONDS = 900; // 15 minutes
 const REFRESH_TTL_DAYS = 30;
 const JWT_ISSUER = 'nexhr-api';
+const DEFAULT_JWT_AUDIENCE = 'nexhr-web';
+const JWT_CLOCK_TOLERANCE_SECONDS = 5;
+const HEX_PATTERN = /^[0-9a-fA-F]+$/;
+
+function resolveJwtAudience(): string {
+  return process.env.JWT_AUDIENCE?.trim() || DEFAULT_JWT_AUDIENCE;
+}
+
+function deriveKeyId(material: string): string {
+  return (
+    process.env.JWT_KEY_ID?.trim() ||
+    createHash('sha256').update(material).digest('hex').slice(0, 16)
+  );
+}
 
 function decodePemFromEnv(rawValue: string | undefined): string | null {
   if (!rawValue) {
@@ -94,6 +110,7 @@ function parseCanonicalHttpOrigin(rawUrl: string): string | null {
 interface KeyPairHolder {
   privateKey: CryptoKey;
   publicKey: CryptoKey;
+  kid: string;
 }
 
 @Injectable()
@@ -133,10 +150,16 @@ export class LeanNestAuthRtrService {
     const pubPem = decodePemFromEnv(rawPub);
 
     if (privPem && pubPem) {
+      const kid = deriveKeyId(pubPem);
       this.keyPairPromise = Promise.all([
         importPKCS8(privPem, 'RS256'),
         importSPKI(pubPem, 'RS256'),
-      ]).then(([privateKey, publicKey]) => ({ privateKey, publicKey }));
+      ])
+        .then(([privateKey, publicKey]) => ({ privateKey, publicKey, kid }))
+        .catch((err) => {
+          this.keyPairPromise = null;
+          throw err;
+        });
       return this.keyPairPromise;
     }
 
@@ -150,7 +173,11 @@ export class LeanNestAuthRtrService {
     this.keyPairPromise = generateKeyPair('RS256', {
       modulusLength: 2048,
       extractable: true,
-    });
+    }).then(({ privateKey, publicKey }) => ({
+      privateKey,
+      publicKey,
+      kid: process.env.JWT_KEY_ID?.trim() || `dev-${randomBytes(6).toString('hex')}`,
+    }));
     return this.keyPairPromise;
   }
 
@@ -185,7 +212,11 @@ export class LeanNestAuthRtrService {
   }
 
   async verifyPassword(password: string, storedHash: string): Promise<boolean> {
-    if (!storedHash || !storedHash.startsWith('$argon2id$')) {
+    if (
+      typeof password !== 'string' ||
+      typeof storedHash !== 'string' ||
+      !storedHash.startsWith('$argon2id$')
+    ) {
       return false;
     }
     try {
@@ -199,7 +230,7 @@ export class LeanNestAuthRtrService {
     payload: Omit<AuthTokenPayload, 'iat' | 'exp'>,
     expiresInSeconds: number,
   ): Promise<string> {
-    const { privateKey } = await this.getKeys();
+    const { privateKey, kid } = await this.getKeys();
     const nowSec = Math.floor(Date.now() / 1000);
     return new SignJWT({
       sid: payload.sid,
@@ -209,9 +240,12 @@ export class LeanNestAuthRtrService {
       ...(payload.tid !== undefined ? { tid: payload.tid } : {}),
       ...(payload.fid !== undefined ? { fid: payload.fid } : {}),
     })
-      .setProtectedHeader({ alg: 'RS256', typ: 'JWT' })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
       .setIssuer(JWT_ISSUER)
+      .setAudience(resolveJwtAudience())
       .setSubject(payload.sub)
+      .setJti(randomUUID())
+      .setNotBefore(nowSec)
       .setIssuedAt(nowSec)
       .setExpirationTime(nowSec + expiresInSeconds)
       .sign(privateKey);
@@ -222,10 +256,20 @@ export class LeanNestAuthRtrService {
       return null;
     }
     try {
-      const { publicKey } = await this.getKeys();
+      const { publicKey, kid } = await this.getKeys();
+      const header = decodeProtectedHeader(token);
+      if (header.alg !== 'RS256') {
+        return null;
+      }
+      if (header.kid !== undefined && header.kid !== kid) {
+        return null;
+      }
+
       const { payload } = await jwtVerify(token, publicKey, {
         algorithms: ['RS256'],
         issuer: JWT_ISSUER,
+        audience: resolveJwtAudience(),
+        clockTolerance: JWT_CLOCK_TOLERANCE_SECONDS,
       });
 
       if (
@@ -269,7 +313,13 @@ export class LeanNestAuthRtrService {
   }
 
   safeEqualHex(leftHex: string, rightHex: string): boolean {
-    if (leftHex.length !== rightHex.length) {
+    if (
+      leftHex.length === 0 ||
+      leftHex.length % 2 !== 0 ||
+      leftHex.length !== rightHex.length ||
+      !HEX_PATTERN.test(leftHex) ||
+      !HEX_PATTERN.test(rightHex)
+    ) {
       return false;
     }
     try {
