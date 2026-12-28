@@ -117,13 +117,35 @@ export const DEFAULT_RUBRIC_WEIGHTS: RubricConfig = {
 export const DETERMINISTIC_EMBEDDING_LABEL =
   'Deterministic 384d bilingual hash embedding (pluggable ONNX_MODEL_PATH hook)';
 
+export const MAX_SCORING_TEXT_LENGTH = 200_000;
+export const MAX_REQUIRED_SKILLS = 200;
+export const MAX_SKILL_LENGTH = 128;
+export const MAX_ALIAS_COUNT_PER_SKILL = 30;
+export const MAX_RUBRIC_WEIGHT = 100;
+export const MAX_RECENCY_MULTIPLIER = 10;
+
+const DANGEROUS_PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeOwnKey(obj: object, key: string): boolean {
+  return (
+    !DANGEROUS_PROTOTYPE_KEYS.has(key) &&
+    Object.prototype.hasOwnProperty.call(obj, key)
+  );
+}
+
 /**
  * Normalizes bilingual EN/KM text to NFC and strips zero-width characters
  * (`U+200B` ZWSP, `U+200C` ZWNJ, `U+200D` ZWJ, `U+FEFF` BOM) so Khmer word-segmented
  * text matches canonical skill aliases and headers reliably.
+ * Bounds length to `MAX_SCORING_TEXT_LENGTH` to prevent CPU/memory DoS on giant CVs.
  */
 export function normalizeBilingualText(raw: string): string {
-  return raw.normalize('NFC').replace(/[\u200B-\u200D\uFEFF]/g, '');
+  const safe = typeof raw === 'string' ? raw : '';
+  const bounded =
+    safe.length > MAX_SCORING_TEXT_LENGTH
+      ? safe.slice(0, MAX_SCORING_TEXT_LENGTH)
+      : safe;
+  return bounded.normalize('NFC').replace(/[\u200B-\u200D\uFEFF]/g, '');
 }
 
 export function resolveBm25PlusParams(
@@ -157,21 +179,23 @@ export function normalizeRubricConfig(
     Pick<RubricConfig, 'detWeight' | 'bm25Weight' | 'semanticWeight'>
   >,
 ): RubricConfig {
-  const defaultDet =
-    typeof defaultOverrides?.detWeight === 'number' &&
-    Number.isFinite(defaultOverrides.detWeight)
-      ? Math.max(0, defaultOverrides.detWeight)
-      : DEFAULT_RUBRIC_WEIGHTS.detWeight;
-  const defaultBm25 =
-    typeof defaultOverrides?.bm25Weight === 'number' &&
-    Number.isFinite(defaultOverrides.bm25Weight)
-      ? Math.max(0, defaultOverrides.bm25Weight)
-      : DEFAULT_RUBRIC_WEIGHTS.bm25Weight;
-  const defaultSem =
-    typeof defaultOverrides?.semanticWeight === 'number' &&
-    Number.isFinite(defaultOverrides.semanticWeight)
-      ? Math.max(0, defaultOverrides.semanticWeight)
-      : DEFAULT_RUBRIC_WEIGHTS.semanticWeight;
+  const clampWeight = (val: unknown, fallback: number): number =>
+    typeof val === 'number' && Number.isFinite(val)
+      ? Math.min(MAX_RUBRIC_WEIGHT, Math.max(0, val))
+      : Math.min(MAX_RUBRIC_WEIGHT, Math.max(0, fallback));
+
+  const defaultDet = clampWeight(
+    defaultOverrides?.detWeight,
+    DEFAULT_RUBRIC_WEIGHTS.detWeight,
+  );
+  const defaultBm25 = clampWeight(
+    defaultOverrides?.bm25Weight,
+    DEFAULT_RUBRIC_WEIGHTS.bm25Weight,
+  );
+  const defaultSem = clampWeight(
+    defaultOverrides?.semanticWeight,
+    DEFAULT_RUBRIC_WEIGHTS.semanticWeight,
+  );
 
   if (!raw || typeof raw !== 'object') {
     return {
@@ -185,7 +209,9 @@ export function normalizeRubricConfig(
 
   const obj = raw as Record<string, unknown>;
   const nested =
-    obj.weights && typeof obj.weights === 'object'
+    isSafeOwnKey(obj, 'weights') &&
+    obj.weights &&
+    typeof obj.weights === 'object'
       ? (obj.weights as Record<string, unknown>)
       : undefined;
 
@@ -194,18 +220,24 @@ export function normalizeRubricConfig(
     nestedKey: 'det' | 'bm25' | 'sem',
     fallback: number,
   ): number => {
-    const flatVal = obj[flatKey];
-    if (typeof flatVal === 'number' && Number.isFinite(flatVal)) {
-      return Math.max(0, flatVal);
+    if (isSafeOwnKey(obj, flatKey)) {
+      const flatVal = obj[flatKey];
+      if (typeof flatVal === 'number' && Number.isFinite(flatVal)) {
+        return Math.min(MAX_RUBRIC_WEIGHT, Math.max(0, flatVal));
+      }
     }
-    const nestedVal = nested?.[nestedKey];
-    if (typeof nestedVal === 'number' && Number.isFinite(nestedVal)) {
-      return Math.max(0, nestedVal);
+    if (nested && isSafeOwnKey(nested, nestedKey)) {
+      const nestedVal = nested[nestedKey];
+      if (typeof nestedVal === 'number' && Number.isFinite(nestedVal)) {
+        return Math.min(MAX_RUBRIC_WEIGHT, Math.max(0, nestedVal));
+      }
     }
-    return Math.max(0, fallback);
+    return Math.min(MAX_RUBRIC_WEIGHT, Math.max(0, fallback));
   };
 
-  const preferredRaw = obj.preferredEducationTier;
+  const preferredRaw = isSafeOwnKey(obj, 'preferredEducationTier')
+    ? obj.preferredEducationTier
+    : undefined;
   const preferredEducationTier: EducationTier =
     preferredRaw === 'HIGH_SCHOOL' ||
     preferredRaw === 'ASSOCIATE' ||
@@ -216,31 +248,36 @@ export function normalizeRubricConfig(
       : 'BACHELOR';
 
   const recencyRaw =
-    obj.recencyMultipliers && typeof obj.recencyMultipliers === 'object'
+    isSafeOwnKey(obj, 'recencyMultipliers') &&
+    obj.recencyMultipliers &&
+    typeof obj.recencyMultipliers === 'object'
       ? (obj.recencyMultipliers as Partial<RecencyMultipliers>)
       : undefined;
+
+  const pickRecency = (key: keyof RecencyMultipliers): number => {
+    const val =
+      recencyRaw && isSafeOwnKey(recencyRaw, key) ? recencyRaw[key] : undefined;
+    return typeof val === 'number' && Number.isFinite(val)
+      ? Math.min(MAX_RECENCY_MULTIPLIER, Math.max(0, val))
+      : DEFAULT_RECENCY[key];
+  };
 
   return {
     detWeight: pickWeight('detWeight', 'det', defaultDet),
     bm25Weight: pickWeight('bm25Weight', 'bm25', defaultBm25),
     semanticWeight: pickWeight('semanticWeight', 'sem', defaultSem),
-    knockoutSkills: Array.isArray(obj.knockoutSkills)
-      ? obj.knockoutSkills.filter((s): s is string => typeof s === 'string')
-      : [],
+    knockoutSkills:
+      isSafeOwnKey(obj, 'knockoutSkills') && Array.isArray(obj.knockoutSkills)
+        ? obj.knockoutSkills
+            .filter((s): s is string => typeof s === 'string')
+            .slice(0, MAX_REQUIRED_SKILLS)
+            .map((s) => s.slice(0, MAX_SKILL_LENGTH))
+        : [],
     preferredEducationTier,
     recencyMultipliers: {
-      current:
-        typeof recencyRaw?.current === 'number' && Number.isFinite(recencyRaw.current)
-          ? Math.max(0, recencyRaw.current)
-          : DEFAULT_RECENCY.current,
-      recent:
-        typeof recencyRaw?.recent === 'number' && Number.isFinite(recencyRaw.recent)
-          ? Math.max(0, recencyRaw.recent)
-          : DEFAULT_RECENCY.recent,
-      older:
-        typeof recencyRaw?.older === 'number' && Number.isFinite(recencyRaw.older)
-          ? Math.max(0, recencyRaw.older)
-          : DEFAULT_RECENCY.older,
+      current: pickRecency('current'),
+      recent: pickRecency('recent'),
+      older: pickRecency('older'),
     },
   };
 }
@@ -312,6 +349,9 @@ const KM_WORD_SEGMENTER: Intl.Segmenter | null =
     : null;
 
 function clampScore(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
   return Number(Math.max(0, Math.min(100, value)).toFixed(4));
 }
 
@@ -396,8 +436,16 @@ export class HybridScoringTaxonomyService {
       outputs: [],
     };
 
-    for (const rawSkill of skills) {
-      const normalized = normalizeBilingualText(rawSkill).trim().toLowerCase();
+    const maxTriePatterns = MAX_REQUIRED_SKILLS * (1 + MAX_ALIAS_COUNT_PER_SKILL);
+    const boundedSkills = skills.slice(0, maxTriePatterns);
+    for (const rawSkill of boundedSkills) {
+      if (typeof rawSkill !== 'string') {
+        continue;
+      }
+      const normalized = normalizeBilingualText(rawSkill)
+        .trim()
+        .toLowerCase()
+        .slice(0, MAX_SKILL_LENGTH);
       if (!normalized) {
         continue;
       }
@@ -446,20 +494,34 @@ export class HybridScoringTaxonomyService {
     const uniqueRequired = Array.from(
       new Set(
         requiredSkills
-          .map((s) => normalizeBilingualText(s).trim().toLowerCase())
+          .filter((s): s is string => typeof s === 'string')
+          .map((s) =>
+            normalizeBilingualText(s).trim().toLowerCase().slice(0, MAX_SKILL_LENGTH),
+          )
           .filter(Boolean),
       ),
-    );
+    ).slice(0, MAX_REQUIRED_SKILLS);
     if (uniqueRequired.length === 0) {
       return { matchedSkills: [], matchCount: 0, coverageRatio: 1 };
     }
 
     const normalizedCustomMap = new Map<string, string[]>();
-    if (customAliases) {
+    if (customAliases && typeof customAliases === 'object') {
       for (const [rawKey, rawAliases] of Object.entries(customAliases)) {
-        const normKey = normalizeBilingualText(rawKey).trim().toLowerCase();
+        if (DANGEROUS_PROTOTYPE_KEYS.has(rawKey)) {
+          continue;
+        }
+        const normKey = normalizeBilingualText(rawKey)
+          .trim()
+          .toLowerCase()
+          .slice(0, MAX_SKILL_LENGTH);
         if (normKey && Array.isArray(rawAliases)) {
-          normalizedCustomMap.set(normKey, rawAliases);
+          normalizedCustomMap.set(
+            normKey,
+            rawAliases
+              .filter((a): a is string => typeof a === 'string')
+              .slice(0, MAX_ALIAS_COUNT_PER_SKILL),
+          );
         }
       }
     }
@@ -471,11 +533,16 @@ export class HybridScoringTaxonomyService {
       aliasToCanonical.set(canonical, canonical);
       triePatterns.push(canonical);
 
-      const defaultAliases = DEFAULT_BILINGUAL_SKILL_ALIASES[canonical] ?? [];
+      const defaultAliases = isSafeOwnKey(DEFAULT_BILINGUAL_SKILL_ALIASES, canonical)
+        ? DEFAULT_BILINGUAL_SKILL_ALIASES[canonical]
+        : [];
       const extraAliases = normalizedCustomMap.get(canonical) ?? [];
 
       for (const alias of [...defaultAliases, ...extraAliases]) {
-        const normalizedAlias = normalizeBilingualText(alias).trim().toLowerCase();
+        const normalizedAlias = normalizeBilingualText(alias)
+          .trim()
+          .toLowerCase()
+          .slice(0, MAX_SKILL_LENGTH);
         if (!normalizedAlias) continue;
         aliasToCanonical.set(normalizedAlias, canonical);
         triePatterns.push(normalizedAlias);
@@ -521,6 +588,7 @@ export class HybridScoringTaxonomyService {
     documentText: string,
     params: Bm25PlusParams = BM25_PLUS_DEFAULTS,
   ): number {
+    const safeParams = resolveBm25PlusParams(params);
     const queryTerms = Array.from(new Set(tokenize(queryText)));
     const docTokens = tokenize(documentText);
     if (queryTerms.length === 0 || docTokens.length === 0) {
@@ -533,8 +601,11 @@ export class HybridScoringTaxonomyService {
     }
 
     const docLen = docTokens.length;
-    const avgDl = Math.max(1, params.avgDocLength);
-    const normFactor = 1 - params.b + params.b * (docLen / avgDl);
+    const avgDl = Math.max(1, safeParams.avgDocLength);
+    const normFactor = Math.max(
+      0.0001,
+      1 - safeParams.b + safeParams.b * (docLen / avgDl),
+    );
 
     // Fixed single-doc IDF baseline (ln(2) ≈ 0.6931) scaled by query length for 0-100 stability
     const baseIdf = Math.log(2);
@@ -545,12 +616,13 @@ export class HybridScoringTaxonomyService {
       if (tf <= 0) {
         continue;
       }
-      const numerator = tf * (params.k1 + 1);
-      const denominator = tf + params.k1 * normFactor;
-      rawSum += baseIdf * (numerator / denominator + params.delta);
+      const numerator = tf * (safeParams.k1 + 1);
+      const denominator = tf + safeParams.k1 * normFactor;
+      rawSum += baseIdf * (numerator / Math.max(0.0001, denominator) + safeParams.delta);
     }
 
-    const maxPossible = queryTerms.length * baseIdf * (params.k1 + 1 + params.delta);
+    const maxPossible =
+      queryTerms.length * baseIdf * (safeParams.k1 + 1 + safeParams.delta);
     return clampScore((rawSum / Math.max(0.0001, maxPossible)) * 100);
   }
 
@@ -604,22 +676,35 @@ export class HybridScoringTaxonomyService {
     let magA = 0;
     let magB = 0;
     for (let i = 0; i < len; i += 1) {
-      dot += a[i] * b[i];
-      magA += a[i] * a[i];
-      magB += b[i] * b[i];
+      const av = a[i];
+      const bv = b[i];
+      if (!Number.isFinite(av) || !Number.isFinite(bv)) {
+        return 0;
+      }
+      dot += av * bv;
+      magA += av * av;
+      magB += bv * bv;
     }
     const denom = Math.sqrt(magA) * Math.sqrt(magB);
-    if (denom === 0) {
+    if (!Number.isFinite(denom) || denom === 0) {
       return 0;
     }
-    return Math.max(0, Math.min(1, dot / denom));
+    const sim = dot / denom;
+    if (!Number.isFinite(sim)) {
+      return 0;
+    }
+    return Math.max(0, Math.min(1, sim));
   }
 
   resolveRecencyMultiplier(
     yearsSinceRelevant?: number,
     config: RecencyMultipliers = DEFAULT_RECENCY,
   ): number {
-    if (yearsSinceRelevant === undefined || yearsSinceRelevant <= 1) {
+    if (
+      yearsSinceRelevant === undefined ||
+      !Number.isFinite(yearsSinceRelevant) ||
+      yearsSinceRelevant <= 1
+    ) {
       return config.current;
     }
     if (yearsSinceRelevant <= 3) {
@@ -697,8 +782,14 @@ export class HybridScoringTaxonomyService {
       rubric.recencyMultipliers ?? DEFAULT_RECENCY,
     );
 
-    const preferredEdu = rubric.preferredEducationTier ?? 'BACHELOR';
-    const candidateEdu = input.educationTier ?? 'BACHELOR';
+    const preferredEduRaw = rubric.preferredEducationTier ?? 'BACHELOR';
+    const preferredEdu: EducationTier = isSafeOwnKey(EDUCATION_RANK, preferredEduRaw)
+      ? preferredEduRaw
+      : 'BACHELOR';
+    const candidateEduRaw = input.educationTier ?? 'BACHELOR';
+    const candidateEdu: EducationTier = isSafeOwnKey(EDUCATION_RANK, candidateEduRaw)
+      ? candidateEduRaw
+      : 'BACHELOR';
     const educationScore =
       EDUCATION_RANK[candidateEdu] >= EDUCATION_RANK[preferredEdu]
         ? 100

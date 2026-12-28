@@ -90,19 +90,28 @@ interface UploadedCvFile {
 const MAX_BASE64_FIELD_BYTES = 15 * 1024 * 1024;
 
 function requireTenant(tenantId: string | null): string {
-  if (!tenantId) {
+  const trimmed = tenantId?.trim();
+  if (!trimmed) {
     throw new ForbiddenException(
       'Active tenant context is required for recruitment operations.',
     );
   }
-  return tenantId;
+  return trimmed;
 }
 
 function requireActor(user?: AuthenticatedUser): string {
-  if (!user?.userId) {
+  const trimmed = user?.userId?.trim();
+  if (!trimmed) {
     throw new ForbiddenException('Authenticated user context is required.');
   }
-  return user.userId;
+  return trimmed;
+}
+
+function clampLimit(raw: number | undefined, fallback: number, max: number): number {
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return fallback;
+  }
+  return Math.max(1, Math.min(max, Math.trunc(raw)));
 }
 
 function parseBlindMode(raw?: string | boolean): boolean {
@@ -158,7 +167,9 @@ export class RecruitmentController {
       ...(query.q !== undefined ? { q: query.q } : {}),
       ...(query.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
       ...(query.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
-      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+      ...(query.limit !== undefined
+        ? { limit: clampLimit(query.limit, 25, 200) }
+        : {}),
     });
   }
 
@@ -600,7 +611,7 @@ export class RecruitmentController {
       requireTenant(tenantId),
       dto.textQuery,
       dto.jobId,
-      dto.limit ?? 10,
+      clampLimit(dto.limit, 10, 100),
     );
   }
 
@@ -634,7 +645,7 @@ export class RecruitmentController {
     return this.recruitmentService.findSemanticTopK(
       jobId,
       dto.queryEmbedding,
-      dto.topK ?? 10,
+      clampLimit(dto.topK, 10, 100),
       requireTenant(tenantId),
     );
   }

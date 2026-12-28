@@ -10,7 +10,7 @@ import {
 } from '@nestjs/common';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -177,6 +177,202 @@ const SECTION_PATTERNS: ReadonlyArray<{ key: CvSectionKey; pattern: RegExp }> = 
 
 export const PDF_OCR_FALLBACK_MIN_CHARS = 50;
 
+export const MAX_DOCX_ZIP_ENTRIES = 500;
+export const MAX_DOCX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024; // 50 MB
+export const MAX_DOCX_COMPRESSION_RATIO = 100;
+export const MAX_RASTER_PAGE_BYTES = 20 * 1024 * 1024; // 20 MB per rasterized page
+export const MAX_EXTRACTED_TEXT_CHARS = 500_000;
+
+const SAFE_EXEC_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'LANG',
+  'LC_ALL',
+  'LD_LIBRARY_PATH',
+  'FONTCONFIG_PATH',
+] as const;
+
+export function buildSanitizedExecEnv(
+  source: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = {};
+  for (const key of SAFE_EXEC_ENV_KEYS) {
+    const val = source[key];
+    if (typeof val === 'string' && val.length > 0) {
+      sanitized[key] = val;
+    }
+  }
+  return sanitized;
+}
+
+/**
+ * Pure stdlib ZIP End-of-Central-Directory + Central Directory validator for DOCX uploads.
+ * Protects `mammoth` / `jszip` against zip bombs, excessive entry counts, encrypted entries,
+ * path traversal entry names, and arbitrary non-OOXML `.zip` archives renamed to `.docx`.
+ */
+export function inspectDocxZipSafety(buffer: Buffer): void {
+  const minEocdSize = 22;
+  if (buffer.length < minEocdSize) {
+    throw new BadRequestException('Invalid DOCX archive: file is truncated.');
+  }
+
+  // Locate EOCD signature (0x06054b50) searching backwards within max comment length (65535 + 22)
+  const searchStart = Math.max(0, buffer.length - 65557);
+  let eocdOffset = -1;
+  for (let i = buffer.length - minEocdSize; i >= searchStart; i -= 1) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+
+  if (eocdOffset < 0) {
+    throw new BadRequestException(
+      'Invalid DOCX archive: missing ZIP end-of-central-directory record.',
+    );
+  }
+
+  const diskNumber = buffer.readUInt16LE(eocdOffset + 4);
+  const cdDiskNumber = buffer.readUInt16LE(eocdOffset + 6);
+  const totalEntries = buffer.readUInt16LE(eocdOffset + 10);
+  const cdSize = buffer.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+
+  if (diskNumber !== 0 || cdDiskNumber !== 0) {
+    throw new BadRequestException(
+      'Unsupported DOCX archive: multi-disk ZIP archives are rejected.',
+    );
+  }
+  if (totalEntries === 0 || totalEntries === 0xffff) {
+    throw new BadRequestException(
+      'Unsupported or empty DOCX archive (ZIP64 or zero entries).',
+    );
+  }
+  if (totalEntries > MAX_DOCX_ZIP_ENTRIES) {
+    throw new PayloadTooLargeException(
+      `DOCX archive exceeds maximum allowed entry count (${MAX_DOCX_ZIP_ENTRIES}).`,
+    );
+  }
+  if (cdOffset === 0xffffffff || cdSize === 0xffffffff) {
+    throw new BadRequestException(
+      'Unsupported DOCX archive: ZIP64 central directory is rejected.',
+    );
+  }
+  if (cdOffset + cdSize > eocdOffset) {
+    throw new BadRequestException(
+      'Invalid DOCX archive: central directory extends beyond archive bounds.',
+    );
+  }
+
+  let offset = cdOffset;
+  let totalUncompressed = 0;
+  let totalCompressed = 0;
+  let hasContentTypes = false;
+  let hasWordDocument = false;
+
+  for (let i = 0; i < totalEntries; i += 1) {
+    if (offset + 46 > eocdOffset) {
+      throw new BadRequestException(
+        'Invalid DOCX archive: truncated central directory entry.',
+      );
+    }
+    const sig = buffer.readUInt32LE(offset);
+    if (sig !== 0x02014b50) {
+      throw new BadRequestException(
+        'Invalid DOCX archive: malformed central directory header.',
+      );
+    }
+
+    const flags = buffer.readUInt16LE(offset + 8);
+    if ((flags & 0x01) !== 0) {
+      throw new BadRequestException(
+        'Unsupported DOCX archive: encrypted entries are rejected.',
+      );
+    }
+
+    const compressedSize = buffer.readUInt32LE(offset + 20);
+    const uncompressedSize = buffer.readUInt32LE(offset + 24);
+    const fileNameLen = buffer.readUInt16LE(offset + 28);
+    const extraLen = buffer.readUInt16LE(offset + 30);
+    const commentLen = buffer.readUInt16LE(offset + 32);
+
+    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff) {
+      throw new BadRequestException(
+        'Unsupported DOCX archive: ZIP64 entry sizes are rejected.',
+      );
+    }
+
+    const nameStart = offset + 46;
+    const nameEnd = nameStart + fileNameLen;
+    if (nameEnd > eocdOffset) {
+      throw new BadRequestException(
+        'Invalid DOCX archive: entry filename exceeds archive bounds.',
+      );
+    }
+
+    const entryName = buffer.toString('utf8', nameStart, nameEnd);
+    if (
+      entryName.includes('\0') ||
+      entryName.startsWith('/') ||
+      entryName.startsWith('\\') ||
+      entryName.includes('\\') ||
+      entryName.split('/').includes('..')
+    ) {
+      throw new BadRequestException(
+        'Invalid DOCX archive: unsafe entry path detected.',
+      );
+    }
+
+    if (entryName === '[Content_Types].xml') {
+      hasContentTypes = true;
+    } else if (entryName === 'word/document.xml') {
+      hasWordDocument = true;
+    }
+
+    if (uncompressedSize > 0 && compressedSize === 0) {
+      throw new PayloadTooLargeException(
+        'Rejected suspicious DOCX archive: invalid zero compressed size.',
+      );
+    }
+    if (
+      uncompressedSize > 1024 * 1024 &&
+      uncompressedSize / Math.max(1, compressedSize) > MAX_DOCX_COMPRESSION_RATIO
+    ) {
+      throw new PayloadTooLargeException(
+        `Rejected DOCX archive: entry exceeds ${MAX_DOCX_COMPRESSION_RATIO}:1 decompression ratio limit.`,
+      );
+    }
+
+    totalCompressed += compressedSize;
+    totalUncompressed += uncompressedSize;
+    if (totalUncompressed > MAX_DOCX_UNCOMPRESSED_BYTES) {
+      throw new PayloadTooLargeException(
+        `DOCX archive exceeds maximum allowed uncompressed size (${MAX_DOCX_UNCOMPRESSED_BYTES} bytes).`,
+      );
+    }
+
+    offset = nameEnd + extraLen + commentLen;
+  }
+
+  if (
+    totalUncompressed > 1024 * 1024 &&
+    totalUncompressed / Math.max(1, totalCompressed) > MAX_DOCX_COMPRESSION_RATIO
+  ) {
+    throw new PayloadTooLargeException(
+      `Rejected DOCX archive: total archive exceeds ${MAX_DOCX_COMPRESSION_RATIO}:1 decompression ratio limit.`,
+    );
+  }
+
+  if (!hasContentTypes && !hasWordDocument) {
+    throw new BadRequestException(
+      'Invalid DOCX archive: missing required OOXML document entries.',
+    );
+  }
+}
+
 export interface TesseractWorkerOptionsLike {
   langPath?: string;
   cachePath?: string;
@@ -200,7 +396,12 @@ export interface TesseractModuleLike {
 export type PdfExecFileFn = (
   file: string,
   args: readonly string[],
-  options?: { timeout?: number },
+  options?: {
+    timeout?: number;
+    maxBuffer?: number;
+    shell?: boolean;
+    env?: NodeJS.ProcessEnv;
+  },
 ) => Promise<{ stdout: string | Buffer; stderr: string | Buffer }>;
 
 // ESM-safe dynamic import so CommonJS TypeScript compiles cleanly without downgrading to require().
@@ -399,9 +600,12 @@ export class ZeroCostParserOcrService implements OnModuleDestroy {
     pdfBuffer: Buffer,
     maxPages: number = LOCAL_CV_PARSER_CONFIG.maxPdfRasterPages,
   ): Promise<Buffer[]> {
+    const safeMaxPages = Number.isFinite(maxPages)
+      ? maxPages
+      : LOCAL_CV_PARSER_CONFIG.maxPdfRasterPages;
     const boundedPages = Math.max(
       1,
-      Math.min(LOCAL_CV_PARSER_CONFIG.maxPdfRasterPages, Math.floor(maxPages)),
+      Math.min(LOCAL_CV_PARSER_CONFIG.maxPdfRasterPages, Math.floor(safeMaxPages)),
     );
     const tempDir = await mkdtemp(join(os.tmpdir(), 'nexhr-pdf-ocr-'));
     const inputPdfPath = join(tempDir, 'input.pdf');
@@ -422,7 +626,12 @@ export class ZeroCostParserOcrService implements OnModuleDestroy {
           inputPdfPath,
           outputPrefix,
         ],
-        { timeout: 30_000 },
+        {
+          timeout: 30_000,
+          maxBuffer: 4 * 1024 * 1024,
+          shell: false,
+          env: buildSanitizedExecEnv(),
+        },
       );
 
       const files = (await readdir(tempDir))
@@ -432,7 +641,15 @@ export class ZeroCostParserOcrService implements OnModuleDestroy {
 
       const pageBuffers: Buffer[] = [];
       for (const file of files) {
-        pageBuffers.push(await readFile(join(tempDir, file)));
+        const pagePath = join(tempDir, file);
+        const info = await stat(pagePath);
+        if (info.size > MAX_RASTER_PAGE_BYTES) {
+          this.logger.warn(
+            `Skipped oversized rasterized PDF page "${file}" (${info.size} bytes > ${MAX_RASTER_PAGE_BYTES}).`,
+          );
+          continue;
+        }
+        pageBuffers.push(await readFile(pagePath));
       }
       return pageBuffers;
     } catch (err) {
@@ -721,6 +938,7 @@ export class ZeroCostParserOcrService implements OnModuleDestroy {
       mimeType ===
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
     ) {
+      inspectDocxZipSafety(buffer);
       try {
         const result = await mammoth.extractRawText({ buffer });
         extractedText = result.value ?? '';
@@ -732,6 +950,10 @@ export class ZeroCostParserOcrService implements OnModuleDestroy {
     } else {
       extractedText = STRICT_UTF8_DECODER.decode(buffer);
       pageCount = Math.max(1, Math.ceil(extractedText.length / 3000));
+    }
+
+    if (extractedText.length > MAX_EXTRACTED_TEXT_CHARS) {
+      extractedText = extractedText.slice(0, MAX_EXTRACTED_TEXT_CHARS);
     }
 
     const ocrDecision = this.shouldTriggerLocalOcr(
@@ -760,10 +982,15 @@ export class ZeroCostParserOcrService implements OnModuleDestroy {
     extractedCharCount: number,
     pageCount: number,
   ): OcrFallbackDecision {
-    const safePages = Math.max(1, Math.floor(pageCount));
-    const charsPerPage = Number(
-      (Math.max(0, extractedCharCount) / safePages).toFixed(2),
-    );
+    const safePages =
+      Number.isFinite(pageCount) && pageCount > 0
+        ? Math.max(1, Math.floor(pageCount))
+        : 1;
+    const safeChars =
+      Number.isFinite(extractedCharCount) && extractedCharCount > 0
+        ? extractedCharCount
+        : 0;
+    const charsPerPage = Number((safeChars / safePages).toFixed(2));
     const trigger = charsPerPage < LOCAL_CV_PARSER_CONFIG.ocrThresholdCharsPerPage;
 
     return {
@@ -827,7 +1054,10 @@ export class ZeroCostParserOcrService implements OnModuleDestroy {
           reason: 'No binary header supplied; treated as extracted UTF-8 text.',
         };
 
-    const pageCount = Math.max(1, input.pageCount ?? 1);
+    const pageCount =
+      typeof input.pageCount === 'number' && Number.isFinite(input.pageCount)
+        ? Math.max(1, Math.floor(input.pageCount))
+        : 1;
     const ocrDecision = this.shouldTriggerLocalOcr(
       input.extractedText.trim().length,
       pageCount,

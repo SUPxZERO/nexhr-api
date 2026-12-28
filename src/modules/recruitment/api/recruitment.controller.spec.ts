@@ -297,4 +297,61 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
     expect(converted.jobAutoClosed).toBe(true);
     expect(service.convertCandidateToEmployee).toHaveBeenCalledTimes(1);
   });
+
+  it('rejects whitespace-only tenant/actor context and clamps list/semantic limits to safe bounds', async () => {
+    const service = {
+      listJobs: vi.fn(async () => []),
+      semanticQueryByText: vi.fn(async () => []),
+      findSemanticTopK: vi.fn(async () => []),
+    } as unknown as RecruitmentService;
+
+    const controller = new RecruitmentController(service);
+
+    await expect(controller.listJobs('   ', {})).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    await expect(
+      controller.createJob(
+        'tenant-jl-001',
+        { userId: '   ', tenantId: 'tenant-jl-001' } as never,
+        {} as RecruitmentDtos.CreateJobDto,
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+
+    await controller.listJobs('tenant-jl-001', { limit: 9999 });
+    expect(service.listJobs).toHaveBeenCalledWith('tenant-jl-001', {
+      limit: 200,
+    });
+
+    await controller.listJobs('tenant-jl-001', { limit: 0 });
+    expect(service.listJobs).toHaveBeenCalledWith('tenant-jl-001', {
+      limit: 1,
+    });
+
+    await controller.semanticQuery('tenant-jl-001', {
+      textQuery: 'Payroll',
+      limit: 500,
+    });
+    expect(service.semanticQueryByText).toHaveBeenCalledWith(
+      'tenant-jl-001',
+      'Payroll',
+      undefined,
+      100,
+    );
+
+    await controller.semanticSearch(
+      'tenant-jl-001',
+      '11111111-1111-1111-1111-111111111111',
+      {
+        queryEmbedding: new Array(384).fill(0),
+        topK: 500,
+      },
+    );
+    expect(service.findSemanticTopK).toHaveBeenCalledWith(
+      '11111111-1111-1111-1111-111111111111',
+      expect.any(Array),
+      100,
+      'tenant-jl-001',
+    );
+  });
 });

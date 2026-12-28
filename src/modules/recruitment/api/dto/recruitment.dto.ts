@@ -13,6 +13,7 @@ import {
   IsString,
   IsUUID,
   Max,
+  MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -70,65 +71,74 @@ export const PAY_BASIS_VALUES = [
 export type PayBasisDto = (typeof PAY_BASIS_VALUES)[number];
 
 export class RecencyMultipliersDto {
-  @ApiProperty({ type: Number, example: 1.2 })
+  @ApiProperty({ type: Number, example: 1.2, minimum: 0, maximum: 10 })
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
+  @Max(10)
   current!: number;
 
-  @ApiProperty({ type: Number, example: 1.0 })
+  @ApiProperty({ type: Number, example: 1.0, minimum: 0, maximum: 10 })
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
+  @Max(10)
   recent!: number;
 
-  @ApiProperty({ type: Number, example: 0.8 })
+  @ApiProperty({ type: Number, example: 0.8, minimum: 0, maximum: 10 })
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
+  @Max(10)
   older!: number;
 }
 
 export class NestedRubricWeightsDto {
-  @ApiPropertyOptional({ type: Number, example: 0.45 })
+  @ApiPropertyOptional({ type: Number, example: 0.45, minimum: 0, maximum: 100 })
   @IsOptional()
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
+  @Max(100)
   det?: number;
 
-  @ApiPropertyOptional({ type: Number, example: 0.3 })
+  @ApiPropertyOptional({ type: Number, example: 0.3, minimum: 0, maximum: 100 })
   @IsOptional()
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
+  @Max(100)
   bm25?: number;
 
-  @ApiPropertyOptional({ type: Number, example: 0.25 })
+  @ApiPropertyOptional({ type: Number, example: 0.25, minimum: 0, maximum: 100 })
   @IsOptional()
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
+  @Max(100)
   sem?: number;
 }
 
 export class RubricWeightsDto {
-  @ApiProperty({ type: Number, example: 0.45 })
+  @ApiProperty({ type: Number, example: 0.45, minimum: 0, maximum: 100 })
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
+  @Max(100)
   detWeight!: number;
 
-  @ApiProperty({ type: Number, example: 0.3 })
+  @ApiProperty({ type: Number, example: 0.3, minimum: 0, maximum: 100 })
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
+  @Max(100)
   bm25Weight!: number;
 
-  @ApiProperty({ type: Number, example: 0.25 })
+  @ApiProperty({ type: Number, example: 0.25, minimum: 0, maximum: 100 })
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
+  @Max(100)
   semanticWeight!: number;
 
   @ApiPropertyOptional({
@@ -143,7 +153,9 @@ export class RubricWeightsDto {
   @ApiPropertyOptional({ type: [String], example: ['NSSF', 'Cambodia Labor Law'] })
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(100)
   @IsString({ each: true })
+  @MaxLength(128, { each: true })
   knockoutSkills?: string[];
 
   @ApiPropertyOptional({
@@ -171,9 +183,10 @@ export class CreateJobDto {
   @IsUUID()
   snapshotId!: string;
 
-  @ApiProperty({ type: String, example: 'HR & Payroll Officer' })
+  @ApiProperty({ type: String, example: 'HR & Payroll Officer', maxLength: 200 })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(200)
   jobTitle!: string;
 
   @ApiProperty({
@@ -181,7 +194,9 @@ export class CreateJobDto {
     example: ['Cambodia Labor Law', 'NSSF', 'GDT Tax on Salary'],
   })
   @IsArray()
+  @ArrayMaxSize(200)
   @IsString({ each: true })
+  @MaxLength(128, { each: true })
   requiredSkills!: string[];
 
   @ApiProperty({ type: () => RubricWeightsDto })
@@ -189,10 +204,11 @@ export class CreateJobDto {
   @Type(() => RubricWeightsDto)
   rubricWeights!: RubricWeightsDto;
 
-  @ApiProperty({ type: Number, example: 1, minimum: 1 })
+  @ApiProperty({ type: Number, example: 1, minimum: 1, maximum: 10000 })
   @Type(() => Number)
   @IsInt()
   @Min(1)
+  @Max(10_000)
   headcount!: number;
 
   @ApiPropertyOptional({ type: String, enum: JOB_STATUSES, example: 'OPEN' })
@@ -202,10 +218,15 @@ export class CreateJobDto {
 }
 
 export class UpdateJobDto {
-  @ApiPropertyOptional({ type: String, example: 'Senior HR & Payroll Officer' })
+  @ApiPropertyOptional({
+    type: String,
+    example: 'Senior HR & Payroll Officer',
+    maxLength: 200,
+  })
   @IsOptional()
   @IsString()
   @IsNotEmpty()
+  @MaxLength(200)
   jobTitle?: string;
 
   @ApiPropertyOptional({
@@ -214,7 +235,9 @@ export class UpdateJobDto {
   })
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(200)
   @IsString({ each: true })
+  @MaxLength(128, { each: true })
   requiredSkills?: string[];
 
   @ApiPropertyOptional({ type: () => RubricWeightsDto })
@@ -223,11 +246,12 @@ export class UpdateJobDto {
   @Type(() => RubricWeightsDto)
   rubricWeights?: RubricWeightsDto;
 
-  @ApiPropertyOptional({ type: Number, example: 2, minimum: 1 })
+  @ApiPropertyOptional({ type: Number, example: 2, minimum: 1, maximum: 10000 })
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
+  @Max(10_000)
   headcount?: number;
 
   @ApiPropertyOptional({ type: String, enum: JOB_STATUSES, example: 'OPEN' })
@@ -266,9 +290,11 @@ export class ListJobsQueryDto {
     type: String,
     description: 'Bilingual search query matched against job title.',
     example: 'HR',
+    maxLength: 200,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   q?: string;
 
   @ApiPropertyOptional({
@@ -276,9 +302,11 @@ export class ListJobsQueryDto {
     description:
       'Allowlisted sort field (createdAt, updatedAt, jobTitle, status, headcount).',
     example: 'createdAt',
+    maxLength: 64,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   sortBy?: string;
 
   @ApiPropertyOptional({
@@ -338,10 +366,12 @@ export class ListCandidatesQueryDto extends ListQueryDto {
     description:
       'Filter candidates by source channel (case-insensitive, e.g. TELEGRAM, LINKEDIN, DIRECT).',
     example: 'TELEGRAM',
+    maxLength: 64,
   })
   @Transform(({ value }) => normalizeUpperString(value))
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   channel?: string;
 }
 
@@ -350,9 +380,11 @@ export class JobFacetsQueryDto {
     type: String,
     description: 'Optional bilingual search query to scope live job status facets.',
     example: 'HR',
+    maxLength: 200,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   q?: string;
 }
 
@@ -377,9 +409,11 @@ export class UploadCandidateBase64Dto {
     type: String,
     example: 'candidate-cv.pdf',
     description: 'Required for base64 JSON uploads',
+    maxLength: 255,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(255)
   fileName?: string;
 
   @ApiPropertyOptional({
@@ -387,62 +421,76 @@ export class UploadCandidateBase64Dto {
     example: 'application/pdf',
     description:
       'Allowed: application/pdf, application/vnd.openxmlformats-officedocument.wordprocessingml.document, image/png, image/jpeg, image/webp, text/plain, text/markdown',
+    maxLength: 128,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(128)
   mimeType?: string;
 
   @ApiPropertyOptional({
     type: String,
     description:
       'Base64-encoded CV file content (max 10 MB decoded). Omit when using multipart/form-data.',
+    maxLength: 14_000_000,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(14_000_000)
   fileBase64?: string;
 
   @ApiPropertyOptional({
     type: String,
     description: 'Candidate full name (encrypted at rest; scrubbed in blind mode)',
+    maxLength: 200,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   candidateName?: string;
 
   @ApiPropertyOptional({
     type: String,
     description: 'Candidate email address (encrypted at rest; scrubbed in blind mode)',
+    maxLength: 254,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(254)
   candidateEmail?: string;
 
   @ApiPropertyOptional({
     type: String,
     description: 'Candidate phone number (encrypted at rest; scrubbed in blind mode)',
+    maxLength: 50,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(50)
   candidatePhone?: string;
 
-  @ApiPropertyOptional({ type: String, example: 'TELEGRAM' })
+  @ApiPropertyOptional({ type: String, example: 'TELEGRAM', maxLength: 64 })
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   sourceChannel?: string;
 
   @ApiPropertyOptional({
     type: String,
     description: 'Optional job description text for BM25+ / semantic scoring',
+    maxLength: 100_000,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(100_000)
   jobDescriptionText?: string;
 
-  @ApiPropertyOptional({ type: Number, example: 1 })
+  @ApiPropertyOptional({ type: Number, example: 1, minimum: 0, maximum: 80 })
   @IsOptional()
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
+  @Max(80)
   yearsSinceRelevantExperience?: number;
 
   @ApiPropertyOptional({
@@ -463,77 +511,98 @@ export class EvaluateCandidateDto {
   @ApiPropertyOptional({
     type: String,
     description: 'Optional candidate name to scrub for BR-22 blind review',
+    maxLength: 200,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   candidateName?: string;
 
   @ApiPropertyOptional({
     type: String,
     description: 'Optional candidate email (encrypted at rest)',
+    maxLength: 254,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(254)
   candidateEmail?: string;
 
   @ApiPropertyOptional({
     type: String,
     description: 'Optional candidate phone (encrypted at rest)',
+    maxLength: 50,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(50)
   candidatePhone?: string;
 
   @ApiPropertyOptional({
     type: String,
     description: 'Optional envelope-encrypted candidate PII payload',
+    maxLength: 32_768,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(32_768)
   candidatePiiEnc?: string;
 
-  @ApiPropertyOptional({ type: String, example: 'DIRECT' })
+  @ApiPropertyOptional({ type: String, example: 'DIRECT', maxLength: 64 })
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   sourceChannel?: string;
 
   @ApiProperty({
     type: String,
     example: 'tenants/11111111-1111-1111-1111-111111111111/cvs/app-001.pdf',
+    maxLength: 512,
   })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(512)
   cvObjectKey!: string;
 
-  @ApiProperty({ type: String, example: 'candidate-cv.pdf' })
+  @ApiProperty({ type: String, example: 'candidate-cv.pdf', maxLength: 255 })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(255)
   fileName!: string;
 
-  @ApiProperty({ type: String, description: 'Locally extracted CV text content' })
+  @ApiProperty({
+    type: String,
+    description: 'Locally extracted CV text content',
+    maxLength: 500_000,
+  })
   @IsString()
+  @MaxLength(500_000)
   extractedText!: string;
 
-  @ApiPropertyOptional({ type: Number, example: 2 })
+  @ApiPropertyOptional({ type: Number, example: 2, minimum: 1, maximum: 500 })
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
+  @Max(500)
   pageCount?: number;
 
   @ApiPropertyOptional({
     type: String,
     description: 'Optional job description text for BM25+ / semantic scoring',
+    maxLength: 100_000,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(100_000)
   jobDescriptionText?: string;
 
-  @ApiPropertyOptional({ type: Number, example: 1 })
+  @ApiPropertyOptional({ type: Number, example: 1, minimum: 0, maximum: 80 })
   @IsOptional()
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
+  @Max(80)
   yearsSinceRelevantExperience?: number;
 
   @ApiPropertyOptional({
@@ -547,13 +616,23 @@ export class EvaluateCandidateDto {
 }
 
 export class BlindScreenPreviewDto {
-  @ApiProperty({ type: String, description: 'Raw CV text to scrub for PII (BR-22)' })
+  @ApiProperty({
+    type: String,
+    description: 'Raw CV text to scrub for PII (BR-22)',
+    maxLength: 200_000,
+  })
   @IsString()
+  @MaxLength(200_000)
   rawText!: string;
 
-  @ApiPropertyOptional({ type: String, description: 'Optional candidate name to redact' })
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional candidate name to redact',
+    maxLength: 200,
+  })
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   candidateName?: string;
 }
 
@@ -577,9 +656,11 @@ export class StageTransitionDto {
   @ApiPropertyOptional({
     type: String,
     description: 'Optional reason recorded in WORM audit log',
+    maxLength: 1000,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(1000)
   reason?: string;
 }
 
@@ -591,7 +672,7 @@ export class SemanticSearchDto {
   @IsArray()
   @ArrayMinSize(384)
   @ArrayMaxSize(384)
-  @IsNumber({}, { each: true })
+  @IsNumber({ allowNaN: false, allowInfinity: false }, { each: true })
   queryEmbedding!: number[];
 
   @ApiPropertyOptional({ type: Number, example: 10, minimum: 1, maximum: 100 })
@@ -608,9 +689,11 @@ export class SemanticTextQueryDto {
     type: String,
     example: 'Cambodia Labor Law NSSF ពន្ធលើប្រាក់បៀវត្ស',
     description: 'Bilingual EN/KM text query embedded server-side into 384 dimensions',
+    maxLength: 10_000,
   })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(10_000)
   textQuery!: string;
 
   @ApiPropertyOptional({
@@ -632,19 +715,22 @@ export class SemanticTextQueryDto {
 }
 
 export class ConvertCandidateToEmployeeDto {
-  @ApiProperty({ type: String, example: 'JL-031' })
+  @ApiProperty({ type: String, example: 'JL-031', maxLength: 64 })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(64)
   employeeCode!: string;
 
-  @ApiProperty({ type: String, example: 'Chan Dara' })
+  @ApiProperty({ type: String, example: 'Chan Dara', maxLength: 200 })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(200)
   fullNameEn!: string;
 
-  @ApiProperty({ type: String, example: 'ចាន់ ដារ៉ា' })
+  @ApiProperty({ type: String, example: 'ចាន់ ដារ៉ា', maxLength: 200 })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(200)
   fullNameKh!: string;
 
   @ApiProperty({ type: String, format: 'uuid' })
@@ -660,9 +746,10 @@ export class ConvertCandidateToEmployeeDto {
   @IsUUID()
   departmentId?: string;
 
-  @ApiProperty({ type: String, format: 'date', example: '2026-12-01' })
+  @ApiProperty({ type: String, format: 'date', example: '2026-12-01', maxLength: 32 })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(32)
   hireDate!: string;
 
   @ApiPropertyOptional({
@@ -670,9 +757,11 @@ export class ConvertCandidateToEmployeeDto {
     nullable: true,
     example: '+855 12 999 888',
     description: 'Encrypted at rest via AES-256-GCM',
+    maxLength: 50,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(50)
   phone?: string | null;
 
   @ApiPropertyOptional({
@@ -680,27 +769,33 @@ export class ConvertCandidateToEmployeeDto {
     nullable: true,
     example: 'chan.dara@example.kh',
     description: 'Encrypted at rest via AES-256-GCM',
+    maxLength: 254,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(254)
   email?: string | null;
 
   @ApiPropertyOptional({
     type: String,
     nullable: true,
     description: 'Optional plaintext national ID (encrypted server-side via AES-256-GCM)',
+    maxLength: 128,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(128)
   nationalId?: string | null;
 
   @ApiPropertyOptional({
     type: String,
     nullable: true,
     description: 'Optional pre-encrypted or plaintext national ID alias',
+    maxLength: 1024,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(1024)
   nationalIdEnc?: string | null;
 
   @ApiProperty({ type: String, enum: CONTRACT_TYPES, example: 'FDC' })
@@ -716,15 +811,17 @@ export class ConvertCandidateToEmployeeDto {
   @IsIn(PAY_BASIS_VALUES)
   payBasis?: PayBasisDto;
 
-  @ApiProperty({ type: Number, example: 650, minimum: 0.01 })
+  @ApiProperty({ type: Number, example: 650, minimum: 0.01, maximum: 10000000 })
   @Type(() => Number)
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0.01)
+  @Max(10_000_000)
   baseSalary!: number;
 
-  @ApiPropertyOptional({ type: String, example: 'USD', default: 'USD' })
+  @ApiPropertyOptional({ type: String, example: 'USD', default: 'USD', maxLength: 8 })
   @IsOptional()
   @IsString()
+  @MaxLength(8)
   salaryCurrency?: string;
 
   @ApiPropertyOptional({
@@ -733,9 +830,11 @@ export class ConvertCandidateToEmployeeDto {
     nullable: true,
     example: '2027-11-30',
     description: 'Required when contractType is FDC (<= 24 months statutory cap)',
+    maxLength: 32,
   })
   @IsOptional()
   @IsString()
+  @MaxLength(32)
   validTo?: string | null;
 
   @ApiPropertyOptional({ type: Number, example: 3, minimum: 0, maximum: 12 })

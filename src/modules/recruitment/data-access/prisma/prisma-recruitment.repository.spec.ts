@@ -1,4 +1,4 @@
-import { ConflictException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
 import type { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import { PrismaRecruitmentRepository } from './prisma-recruitment.repository';
@@ -267,6 +267,121 @@ describe('PrismaRecruitmentRepository Transactional Hardening', () => {
       },
       orderBy: { jobTitle: 'asc' },
       take: 10,
+    });
+  });
+
+  it('rejects non-384d embeddings and guards NaN topK in querySemanticTopK', async () => {
+    const queryRaw = vi.fn(async () => []);
+    const executeRaw = vi.fn(async () => 0);
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async <T>(fn: (tx: unknown) => Promise<T>) => fn({ $executeRaw: executeRaw, $queryRaw: queryRaw }),
+      ),
+    } as unknown as TenantPrismaService;
+
+    const repo = new PrismaRecruitmentRepository(tenantPrisma);
+
+    await expect(
+      repo.querySemanticTopK(undefined, [0.1, 0.2], 5, '22222222-2222-2222-2222-222222222222'),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    await expect(
+      repo.upsertCvVectorPgvector(
+        'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+        [0.1],
+        '22222222-2222-2222-2222-222222222222',
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    const vec = new Array<number>(384).fill(0);
+    vec[0] = 1;
+    await repo.querySemanticTopK(
+      undefined,
+      vec,
+      Number.NaN,
+      '22222222-2222-2222-2222-222222222222',
+    );
+    expect(queryRaw).toHaveBeenCalledTimes(1);
+    const callArgs = queryRaw.mock.calls[0] as unknown[];
+    // LIMIT parameter is the last interpolated value and should default to 10 (never NaN)
+    expect(callArgs[callArgs.length - 1]).toBe(10);
+  });
+
+  it('scopes updateJob and saveEvaluationTrace aggregate strictly by tenantId', async () => {
+    const jobUpdate = vi.fn(async () => ({
+      jobId: '11111111-1111-1111-1111-111111111111',
+      tenantId: '22222222-2222-2222-2222-222222222222',
+      departmentId: '33333333-3333-3333-3333-333333333333',
+      snapshotId: '44444444-4444-4444-4444-444444444444',
+      jobTitle: 'Updated HR',
+      requiredSkills: ['NSSF'],
+      rubricWeights: { detWeight: 999, bm25Weight: -5, semanticWeight: Number.NaN },
+      headcount: 2,
+      status: 'OPEN',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }));
+    const traceAggregate = vi.fn(async () => ({ _max: { traceSeq: 3 } }));
+    const traceCreate = vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({
+      snapshotId: String(data.snapshotId),
+      traceSeq: Number(data.traceSeq),
+      tenantId: String(data.tenantId),
+      targetRecordId: String(data.targetRecordId),
+      filterVerdict: String(data.filterVerdict),
+      rankPosition: null,
+      executedAt: new Date(),
+    }));
+
+    const mockTx = {
+      jobRequisition: {
+        findFirst: vi.fn(async () => ({ jobId: '11111111-1111-1111-1111-111111111111' })),
+        update: jobUpdate,
+      },
+      ruleExecutionTrace: {
+        aggregate: traceAggregate,
+        create: traceCreate,
+      },
+      $executeRaw: vi.fn(async () => 0),
+    };
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async <T>(fn: (tx: unknown) => Promise<T>) => fn(mockTx),
+      ),
+    } as unknown as TenantPrismaService;
+
+    const repo = new PrismaRecruitmentRepository(tenantPrisma);
+
+    const updated = await repo.updateJob(
+      '11111111-1111-1111-1111-111111111111',
+      { jobTitle: 'Updated HR' },
+      '22222222-2222-2222-2222-222222222222',
+    );
+    expect(jobUpdate).toHaveBeenCalledWith({
+      where: {
+        jobId: '11111111-1111-1111-1111-111111111111',
+        tenantId: '22222222-2222-2222-2222-222222222222',
+      },
+      data: { jobTitle: 'Updated HR' },
+    });
+    expect(updated?.rubricWeights.detWeight).toBe(100);
+    expect(updated?.rubricWeights.bm25Weight).toBe(0);
+    expect(updated?.rubricWeights.semanticWeight).toBe(0.25);
+
+    const trace = await repo.saveEvaluationTrace({
+      snapshotId: '44444444-4444-4444-4444-444444444444',
+      tenantId: '22222222-2222-2222-2222-222222222222',
+      targetRecordId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+      factsSummary: {},
+      filterVerdict: 'PASS',
+      explainJson: {},
+    });
+    expect(trace.traceSeq).toBe(4);
+    expect(traceAggregate).toHaveBeenCalledWith({
+      where: {
+        snapshotId: '44444444-4444-4444-4444-444444444444',
+        tenantId: '22222222-2222-2222-2222-222222222222',
+      },
+      _max: { traceSeq: true },
     });
   });
 });

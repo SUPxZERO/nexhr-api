@@ -191,7 +191,7 @@ interface RecruitmentTxClient {
       };
     }) => Promise<PrismaJobRow>;
     update: (args: {
-      where: { jobId: string };
+      where: { jobId: string; tenantId: string };
       data: Partial<{
         jobTitle: string;
         requiredSkills: string[];
@@ -236,7 +236,7 @@ interface RecruitmentTxClient {
   };
   ruleExecutionTrace: {
     aggregate: (args: {
-      where: { snapshotId: string };
+      where: { snapshotId: string; tenantId: string };
       _max: { traceSeq: true };
     }) => Promise<{ _max: { traceSeq: number | null } }>;
     create: (args: {
@@ -305,13 +305,25 @@ function toNullableNumber(
   return null;
 }
 
+const EMBEDDING_DIM = 384;
+const DANGEROUS_PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeOwnKey(obj: object, key: string): boolean {
+  return (
+    !DANGEROUS_PROTOTYPE_KEYS.has(key) &&
+    Object.prototype.hasOwnProperty.call(obj, key)
+  );
+}
+
 function toRubricWeights(raw: unknown): RubricWeightsRecord {
   if (!raw || typeof raw !== 'object') {
     return DEFAULT_RUBRIC_WEIGHTS;
   }
   const obj = raw as Record<string, unknown>;
   const nested =
-    obj.weights && typeof obj.weights === 'object'
+    isSafeOwnKey(obj, 'weights') &&
+    obj.weights &&
+    typeof obj.weights === 'object'
       ? (obj.weights as Record<string, unknown>)
       : undefined;
 
@@ -320,18 +332,24 @@ function toRubricWeights(raw: unknown): RubricWeightsRecord {
     nestedKey: 'det' | 'bm25' | 'sem',
     fallback: number,
   ): number => {
-    const flatVal = obj[flatKey];
-    if (typeof flatVal === 'number' && Number.isFinite(flatVal)) {
-      return Math.max(0, flatVal);
+    if (isSafeOwnKey(obj, flatKey)) {
+      const flatVal = obj[flatKey];
+      if (typeof flatVal === 'number' && Number.isFinite(flatVal)) {
+        return Math.min(100, Math.max(0, flatVal));
+      }
     }
-    const nestedVal = nested?.[nestedKey];
-    if (typeof nestedVal === 'number' && Number.isFinite(nestedVal)) {
-      return Math.max(0, nestedVal);
+    if (nested && isSafeOwnKey(nested, nestedKey)) {
+      const nestedVal = nested[nestedKey];
+      if (typeof nestedVal === 'number' && Number.isFinite(nestedVal)) {
+        return Math.min(100, Math.max(0, nestedVal));
+      }
     }
-    return Math.max(0, fallback);
+    return Math.min(100, Math.max(0, fallback));
   };
 
-  const preferredRaw = obj.preferredEducationTier;
+  const preferredRaw = isSafeOwnKey(obj, 'preferredEducationTier')
+    ? obj.preferredEducationTier
+    : undefined;
   const preferredEducationTier: RubricWeightsRecord['preferredEducationTier'] =
     preferredRaw === 'HIGH_SCHOOL' ||
     preferredRaw === 'ASSOCIATE' ||
@@ -341,6 +359,24 @@ function toRubricWeights(raw: unknown): RubricWeightsRecord {
       ? preferredRaw
       : 'BACHELOR';
 
+  const recencyRaw =
+    isSafeOwnKey(obj, 'recencyMultipliers') &&
+    obj.recencyMultipliers &&
+    typeof obj.recencyMultipliers === 'object'
+      ? (obj.recencyMultipliers as Record<string, unknown>)
+      : undefined;
+  const defaultRecency = DEFAULT_RUBRIC_WEIGHTS.recencyMultipliers as {
+    current: number;
+    recent: number;
+    older: number;
+  };
+  const pickRecency = (key: 'current' | 'recent' | 'older'): number => {
+    const val = recencyRaw && isSafeOwnKey(recencyRaw, key) ? recencyRaw[key] : undefined;
+    return typeof val === 'number' && Number.isFinite(val)
+      ? Math.min(10, Math.max(0, val))
+      : defaultRecency[key];
+  };
+
   return {
     detWeight: pickWeight('detWeight', 'det', DEFAULT_RUBRIC_WEIGHTS.detWeight),
     bm25Weight: pickWeight('bm25Weight', 'bm25', DEFAULT_RUBRIC_WEIGHTS.bm25Weight),
@@ -349,19 +385,30 @@ function toRubricWeights(raw: unknown): RubricWeightsRecord {
       'sem',
       DEFAULT_RUBRIC_WEIGHTS.semanticWeight,
     ),
-    knockoutSkills: Array.isArray(obj.knockoutSkills)
-      ? obj.knockoutSkills.filter((s): s is string => typeof s === 'string')
-      : [],
+    knockoutSkills:
+      isSafeOwnKey(obj, 'knockoutSkills') && Array.isArray(obj.knockoutSkills)
+        ? obj.knockoutSkills
+            .filter((s): s is string => typeof s === 'string')
+            .slice(0, 100)
+        : [],
     preferredEducationTier,
-    recencyMultipliers:
-      obj.recencyMultipliers && typeof obj.recencyMultipliers === 'object'
-        ? (obj.recencyMultipliers as RubricWeightsRecord['recencyMultipliers'])
-        : DEFAULT_RUBRIC_WEIGHTS.recencyMultipliers,
+    recencyMultipliers: {
+      current: pickRecency('current'),
+      recent: pickRecency('recent'),
+      older: pickRecency('older'),
+    },
   };
 }
 
 function formatPgVector(embedding: number[]): string {
-  const sanitized = embedding.map((v) => (Number.isFinite(v) ? v : 0));
+  if (!Array.isArray(embedding) || embedding.length !== EMBEDDING_DIM) {
+    throw new BadRequestException(
+      `Embedding vector must contain exactly ${EMBEDDING_DIM} numeric dimensions.`,
+    );
+  }
+  const sanitized = embedding.map((v) =>
+    typeof v === 'number' && Number.isFinite(v) ? v : 0,
+  );
   return `[${sanitized.join(',')}]`;
 }
 
@@ -537,7 +584,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
       if (input.status !== undefined) data.status = input.status;
 
       const updated = await tx.jobRequisition.update({
-        where: { jobId },
+        where: { jobId, tenantId },
         data,
       });
       return mapJobRow(updated);
@@ -795,7 +842,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
       let jobAutoClosed = false;
       if (hiredCount >= job.headcount && finalJobStatus !== 'CLOSED') {
         await tx.jobRequisition.update({
-          where: { jobId: job.jobId },
+          where: { jobId: job.jobId, tenantId: input.tenantId },
           data: { status: 'CLOSED' },
         });
         finalJobStatus = 'CLOSED';
@@ -903,7 +950,9 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     topK: number,
     tenantId: string,
   ): Promise<SemanticCandidateMatch[]> {
-    const safeTopK = Math.max(1, Math.min(100, Math.floor(topK)));
+    const safeTopK = Number.isFinite(topK)
+      ? Math.max(1, Math.min(100, Math.floor(topK)))
+      : 10;
     const vectorLiteral = formatPgVector(queryEmbedding);
 
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
@@ -966,7 +1015,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
       const tx = rawTx as RecruitmentTxClient;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${trace.snapshotId}))`;
       const agg = await tx.ruleExecutionTrace.aggregate({
-        where: { snapshotId: trace.snapshotId },
+        where: { snapshotId: trace.snapshotId, tenantId: trace.tenantId },
         _max: { traceSeq: true },
       });
       const nextSeq = (agg._max.traceSeq ?? 0) + 1;

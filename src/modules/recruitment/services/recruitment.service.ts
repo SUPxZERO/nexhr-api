@@ -348,19 +348,38 @@ function validateTenantObjectKey(cvObjectKey: string, tenantId: string): string 
   return trimmed;
 }
 
+function clampBoundedLimit(
+  raw: number | undefined,
+  fallback: number,
+  max: number,
+): number {
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return fallback;
+  }
+  return Math.max(1, Math.min(max, Math.trunc(raw)));
+}
+
+const VALID_ATS_STAGES: readonly AtsStage[] = [
+  'APPLIED',
+  'SCREENING',
+  'SCREENED',
+  'SHORTLISTED',
+  'INTERVIEW',
+  'OFFER',
+  'HIRED',
+  'REJECTED',
+  'WITHDRAWN',
+];
+
+function parseStageStrict(raw: string): AtsStage {
+  if (VALID_ATS_STAGES.includes(raw as AtsStage)) {
+    return raw as AtsStage;
+  }
+  throw new BadRequestException(`Unrecognized persisted ATS stage "${raw}".`);
+}
+
 function parseStage(raw: string): AtsStage {
-  const valid: AtsStage[] = [
-    'APPLIED',
-    'SCREENING',
-    'SCREENED',
-    'SHORTLISTED',
-    'INTERVIEW',
-    'OFFER',
-    'HIRED',
-    'REJECTED',
-    'WITHDRAWN',
-  ];
-  if (valid.includes(raw as AtsStage)) {
+  if (VALID_ATS_STAGES.includes(raw as AtsStage)) {
     return raw as AtsStage;
   }
   return 'APPLIED';
@@ -442,7 +461,11 @@ export class RecruitmentService {
     tenantId: string,
     filter?: RecruitmentJobStatus | ListJobsFilter,
   ): Promise<JobWithRubricRecord[]> {
-    return this.recruitmentRepo.listJobs(tenantId, filter);
+    const normalizedFilter =
+      filter && typeof filter === 'object' && filter.limit !== undefined
+        ? { ...filter, limit: clampBoundedLimit(filter.limit, 25, 200) }
+        : filter;
+    return this.recruitmentRepo.listJobs(tenantId, normalizedFilter);
   }
 
   async getJobFacets(
@@ -607,7 +630,7 @@ export class RecruitmentService {
         ? SortDirection.ASC
         : SortDirection.DESC;
     const dirMultiplier: 1 | -1 = sortDir === SortDirection.ASC ? 1 : -1;
-    const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 25)));
+    const limit = clampBoundedLimit(options.limit, 25, 200);
     const includeFacets = Boolean(options.includeFacets);
 
     // Ensure job exists in tenant before listing candidates
@@ -654,15 +677,17 @@ export class RecruitmentService {
             item.sourceChannel,
             item.stage,
             item.rankTier ?? '',
-            item.cvObjectKey,
           ];
-          if (!blindMode && item.candidate) {
-            haystackParts.push(
-              item.candidate.name ?? '',
-              item.candidate.email ?? '',
-              item.candidate.phone ?? '',
-              item.candidate.fileName ?? '',
-            );
+          if (!blindMode) {
+            haystackParts.push(item.cvObjectKey);
+            if (item.candidate) {
+              haystackParts.push(
+                item.candidate.name ?? '',
+                item.candidate.email ?? '',
+                item.candidate.phone ?? '',
+                item.candidate.fileName ?? '',
+              );
+            }
           }
           return haystackParts.join(' ').toLowerCase().includes(q);
         })
@@ -973,7 +998,7 @@ export class RecruitmentService {
 
     const evaluation = pipelineResult.ranked;
 
-    const candidate = await this.recruitmentRepo.saveCandidateAndParsedCv(
+    const savedCandidate = await this.recruitmentRepo.saveCandidateAndParsedCv(
       {
         tenantId: params.tenantId,
         jobId: job.jobId,
@@ -990,6 +1015,23 @@ export class RecruitmentService {
       },
       params.tenantId,
     );
+    const candidate: SavedCandidateRecord = {
+      applicationId: savedCandidate.applicationId,
+      tenantId: savedCandidate.tenantId,
+      jobId: savedCandidate.jobId,
+      sourceChannel: savedCandidate.sourceChannel,
+      cvObjectKey: savedCandidate.cvObjectKey,
+      detScore: savedCandidate.detScore,
+      bm25Score: savedCandidate.bm25Score,
+      semanticScore: savedCandidate.semanticScore,
+      compositeScore: savedCandidate.compositeScore,
+      rankTier: savedCandidate.rankTier,
+      knockoutPassed: savedCandidate.knockoutPassed,
+      stage: savedCandidate.stage,
+      convertedEmployeeId: savedCandidate.convertedEmployeeId,
+      createdAt: savedCandidate.createdAt,
+      updatedAt: savedCandidate.updatedAt,
+    };
 
     await this.recruitmentRepo.upsertCvVectorPgvector(
       candidate.applicationId,
@@ -1104,7 +1146,7 @@ export class RecruitmentService {
       throw new NotFoundException(`Candidate application ${applicationId} not found.`);
     }
 
-    const currentStage = parseStage(existing.stage);
+    const currentStage = parseStageStrict(existing.stage);
     if (fromStageOverride && fromStageOverride !== currentStage) {
       throw new ConflictException(
         `Stage mismatch: expected current stage "${fromStageOverride}" but found "${currentStage}".`,
@@ -1287,8 +1329,14 @@ export class RecruitmentService {
         `queryEmbedding must be an array of ${OFFLINE_MINILM_CONFIG.dimensions} finite numbers.`,
       );
     }
+    const boundedTopK = clampBoundedLimit(topK, 10, 100);
     await this.getJobWithRubric(jobId, tenantId);
-    return this.recruitmentRepo.querySemanticTopK(jobId, queryEmbedding, topK, tenantId);
+    return this.recruitmentRepo.querySemanticTopK(
+      jobId,
+      queryEmbedding,
+      boundedTopK,
+      tenantId,
+    );
   }
 
   async semanticQueryByText(
@@ -1304,14 +1352,23 @@ export class RecruitmentService {
     if (jobId) {
       await this.getJobWithRubric(jobId, tenantId);
     }
+    const boundedLimit = clampBoundedLimit(limit, 10, 100);
     const queryEmbedding = this.hybridScoringService.computeLocalHashEmbedding384(trimmed);
-    return this.recruitmentRepo.querySemanticTopK(jobId, queryEmbedding, limit, tenantId);
+    return this.recruitmentRepo.querySemanticTopK(
+      jobId,
+      queryEmbedding,
+      boundedLimit,
+      tenantId,
+    );
   }
 
   async getChannelAnalytics(
     tenantId: string,
     jobId?: string,
   ): Promise<ChannelAnalyticsResponse> {
+    if (jobId) {
+      await this.getJobWithRubric(jobId, tenantId);
+    }
     const [rows, jobStatusCounts] = await Promise.all([
       this.recruitmentRepo.listChannelEntries(tenantId, jobId),
       this.recruitmentRepo.getJobStatusCounts(tenantId),

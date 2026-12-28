@@ -1264,4 +1264,99 @@ describe('RecruitmentModule', () => {
       evalResult.explainLines.some((l) => l.includes('k1=1.8, b=0.6, delta=0.5')),
     ).toBe(true);
   });
+
+  it('scrubs gender, address, photo, and Khmer PII fields, prevents blind cvObjectKey search oracle, and omits candidatePiiEnc from evaluation output', async () => {
+    const { service, defaultJob } = createHarness();
+    const raw =
+      'Photo: https://example.kh/headshot.png Gender: Female ភេទ: ស្រី Address: #12 St 271, Phnom Penh អាសយដ្ឋាន: ភ្នំពេញ អត្តសញ្ញាណប័ណ្ណ: KH88776655 ថ្ងៃខែឆ្នាំកំណើត: 1995-05-12';
+    const scrubbed = service.scrubCvForBlindReview(raw);
+    expect(scrubbed.scrubbedText).not.toContain('headshot.png');
+    expect(scrubbed.scrubbedText).not.toContain('Female');
+    expect(scrubbed.scrubbedText).not.toContain('ភេទ: ស្រី');
+    expect(scrubbed.scrubbedText).not.toContain('St 271');
+    expect(scrubbed.scrubbedText).not.toContain('KH88776655');
+    expect(scrubbed.scrubbedText).not.toContain('1995-05-12');
+    expect(scrubbed.redactedCounts.photos).toBe(1);
+    expect(scrubbed.redactedCounts.genders).toBe(2);
+    expect(scrubbed.redactedCounts.addresses).toBeGreaterThanOrEqual(1);
+    expect(scrubbed.redactedCounts.nationalIds).toBe(1);
+    expect(scrubbed.redactedCounts.ageHints).toBe(1);
+
+    const outcome = await service.evaluateAndSaveCandidate({
+      tenantId: defaultJob.tenantId,
+      actorUserId: 'user-hr-001',
+      jobId: defaultJob.jobId,
+      candidateName: 'Sokha Secret',
+      cvObjectKey: `tenants/${defaultJob.tenantId}/cvs/sokha-secret-cv.pdf`,
+      fileName: 'sokha-secret-cv.pdf',
+      extractedText: 'Cambodia Labor Law, NSSF, Payroll',
+    });
+    expect('candidatePiiEnc' in outcome.candidate).toBe(false);
+
+    // Blind mode search MUST NOT leak filename PII from cvObjectKey
+    const blindMatch = await service.listCandidatesForJob(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: true, q: 'sokha-secret' },
+    );
+    expect(blindMatch.items).toHaveLength(0);
+
+    // Non-blind mode may still search cvObjectKey
+    const unblindMatch = await service.listCandidatesForJob(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: false, q: 'sokha-secret' },
+    );
+    expect(unblindMatch.items).toHaveLength(1);
+  });
+
+  it('enforces strict ATS FSM transitions, rejects unknown persisted stages, and verifies tenant job existence in channel analytics', async () => {
+    const { service, savedCandidates, defaultJob } = createHarness();
+
+    expect(service.validateStageTransition('APPLIED', 'HIRED').allowed).toBe(false);
+    expect(service.validateStageTransition('SCREENING', 'OFFER').allowed).toBe(false);
+    expect(service.validateStageTransition('HIRED', 'OFFER').allowed).toBe(false);
+    expect(service.validateStageTransition('HIRED', 'HIRED').allowed).toBe(false);
+    expect(service.validateStageTransition('REJECTED', 'SCREENING').allowed).toBe(false);
+    expect(service.validateStageTransition('WITHDRAWN', 'APPLIED').allowed).toBe(false);
+    expect(
+      service.validateStageTransition('toString' as never, 'HIRED').allowed,
+    ).toBe(false);
+
+    savedCandidates.push({
+      applicationId: 'app-corrupt-stage',
+      tenantId: defaultJob.tenantId,
+      jobId: defaultJob.jobId,
+      candidatePiiEnc: 'v1:a:b:c',
+      sourceChannel: 'DIRECT',
+      cvObjectKey: `tenants/${defaultJob.tenantId}/cvs/corrupt.pdf`,
+      detScore: 50,
+      bm25Score: 50,
+      semanticScore: 50,
+      compositeScore: 50,
+      rankTier: 'B',
+      knockoutPassed: true,
+      stage: 'CORRUPTED_STAGE',
+      convertedEmployeeId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    await expect(
+      service.transitionCandidateStage(
+        'app-corrupt-stage',
+        defaultJob.tenantId,
+        'user-hr-001',
+        'SCREENING',
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    // Cross-tenant / nonexistent jobId in getChannelAnalytics throws 404 NotFoundException
+    await expect(
+      service.getChannelAnalytics(
+        defaultJob.tenantId,
+        '99999999-9999-9999-9999-999999999999',
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
 });

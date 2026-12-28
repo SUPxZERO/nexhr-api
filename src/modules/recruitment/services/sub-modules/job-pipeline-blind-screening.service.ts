@@ -27,6 +27,9 @@ export interface BlindScreenResult {
     names: number;
     honorifics: number;
     ageHints: number;
+    genders?: number;
+    addresses?: number;
+    photos?: number;
   };
   policyTag: 'BR-22';
 }
@@ -68,9 +71,17 @@ const VALID_STAGE_TRANSITIONS: Record<AtsStage, readonly AtsStage[]> = {
 
 const EMAIL_PATTERN = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
 const PHONE_PATTERN = /(?:\+855|\+?\d{1,3})?[\s.-]?\(?\d{2,3}\)?[\s.-]?\d{3}[\s.-]?\d{3,4}/g;
-const NATIONAL_ID_PATTERN = /\b(?:ID|NID|PASSPORT)\s*[:#-]?\s*[A-Z0-9]{6,15}\b/gi;
+const NATIONAL_ID_PATTERN =
+  /\b(?:NATIONAL\s+ID|NID|PASSPORT|ID(?:\s+NO\.?)?)\s*[:#-]?\s*[A-Z0-9-]{6,18}\b|អត្តសញ្ញាណប័ណ្ណ\s*[:៖-]?\s*[A-Z0-9-]{6,18}/gi;
 const HONORIFIC_PATTERN = /(?:\b(?:Mr|Mrs|Ms|Miss|Dr|Prof)\.?|(?:លោកស្រី|លោក|កញ្ញា))/gi;
-const AGE_HINT_PATTERN = /\b(?:age|dob|date of birth|born)\s*[:#-]?\s*[\d/\-.]{2,12}\b/gi;
+const AGE_HINT_PATTERN =
+  /\b(?:age|dob|date of birth|born)\s*[:#-]?\s*(?:\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|[\d/\-.]{2,12})\b|ថ្ងៃខែឆ្នាំកំណើត\s*[:៖-]?\s*[^\n\r,]{2,30}/gi;
+const GENDER_PATTERN =
+  /\b(?:gender|sex)\s*[:#-]?\s*(?:male|female|non-binary|other|m|f)\b|ភេទ\s*[:៖-]?\s*(?:ប្រុស|ស្រី)/gi;
+const ADDRESS_PATTERN =
+  /\b(?:address|addr)\s*[:#-]?\s*[^\n\r]{4,120}|អាសយដ្ឋាន\s*[:៖-]?\s*[^\n\r]{4,120}/gi;
+const PHOTO_PATTERN =
+  /(?:data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+|\b(?:photo|avatar|headshot)\s*[:#-]?\s*(?:https?:\/\/\S+|[^\s,\n]+\.(?:png|jpe?g|webp|gif))\b)/gi;
 
 function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -79,7 +90,12 @@ function escapeRegExp(literal: string): string {
 @Injectable()
 export class JobPipelineBlindScreeningService {
   validateStageTransition(fromStage: AtsStage, toStage: AtsStage): StageTransitionResult {
-    const allowedTargets = VALID_STAGE_TRANSITIONS[fromStage] ?? [];
+    const allowedTargets = Object.prototype.hasOwnProperty.call(
+      VALID_STAGE_TRANSITIONS,
+      fromStage,
+    )
+      ? VALID_STAGE_TRANSITIONS[fromStage]
+      : [];
     const allowed = allowedTargets.includes(toStage);
     return {
       allowed,
@@ -93,6 +109,9 @@ export class JobPipelineBlindScreeningService {
 
   scrubCandidatePii(rawText: string, candidateName?: string): BlindScreenResult {
     let scrubbed = rawText;
+
+    const photoMatches = scrubbed.match(PHOTO_PATTERN) ?? [];
+    scrubbed = scrubbed.replace(PHOTO_PATTERN, '[REDACTED_PHOTO]');
 
     const emailMatches = scrubbed.match(EMAIL_PATTERN) ?? [];
     scrubbed = scrubbed.replace(EMAIL_PATTERN, '[REDACTED_EMAIL]');
@@ -108,6 +127,12 @@ export class JobPipelineBlindScreeningService {
 
     const ageMatches = scrubbed.match(AGE_HINT_PATTERN) ?? [];
     scrubbed = scrubbed.replace(AGE_HINT_PATTERN, '[REDACTED_AGE]');
+
+    const genderMatches = scrubbed.match(GENDER_PATTERN) ?? [];
+    scrubbed = scrubbed.replace(GENDER_PATTERN, '[REDACTED_GENDER]');
+
+    const addressMatches = scrubbed.match(ADDRESS_PATTERN) ?? [];
+    scrubbed = scrubbed.replace(ADDRESS_PATTERN, '[REDACTED_ADDRESS]');
 
     let nameCount = 0;
     if (candidateName && candidateName.trim().length > 1) {
@@ -135,6 +160,9 @@ export class JobPipelineBlindScreeningService {
         names: nameCount,
         honorifics: honorificMatches.length,
         ageHints: ageMatches.length,
+        ...(genderMatches.length > 0 ? { genders: genderMatches.length } : {}),
+        ...(addressMatches.length > 0 ? { addresses: addressMatches.length } : {}),
+        ...(photoMatches.length > 0 ? { photos: photoMatches.length } : {}),
       },
       policyTag: 'BR-22',
     };
