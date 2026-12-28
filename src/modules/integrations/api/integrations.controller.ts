@@ -4,6 +4,7 @@ import {
   Get,
   NotFoundException,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Put,
@@ -62,10 +63,11 @@ import {
 } from './dto/integrations.dto';
 
 function requireTenantId(tenantId: string | null): string {
-  if (!tenantId || !tenantId.trim()) {
+  const trimmed = tenantId?.trim();
+  if (!trimmed) {
     throw new UnauthorizedException('Active tenant context is required');
   }
-  return tenantId;
+  return trimmed;
 }
 
 @ApiTags('integrations')
@@ -173,7 +175,7 @@ export class IntegrationsController {
   ) {
     const device = await this.integrationsService.findDeviceBySerial(
       serialNumber,
-      tenantId ?? undefined,
+      requireTenantId(tenantId),
     );
     if (!device) {
       throw new NotFoundException(
@@ -203,7 +205,7 @@ export class IntegrationsController {
   })
   updateDevice(
     @CurrentTenant() tenantId: string | null,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateBiometricDeviceDto,
   ) {
     return this.integrationsService.updateDevice(
@@ -234,13 +236,15 @@ export class IntegrationsController {
   })
   approveDevice(
     @CurrentTenant() tenantId: string | null,
-    @Param('id') id: string,
+    @CurrentUser('userId') actorUserId: string | undefined,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto?: ApproveBiometricDeviceDto,
   ) {
     return this.integrationsService.approveDevice(
       requireTenantId(tenantId),
       id,
       dto,
+      actorUserId,
     );
   }
 
@@ -261,13 +265,15 @@ export class IntegrationsController {
   })
   quarantineDevice(
     @CurrentTenant() tenantId: string | null,
-    @Param('id') id: string,
+    @CurrentUser('userId') actorUserId: string | undefined,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto?: QuarantineBiometricDeviceDto,
   ) {
     return this.integrationsService.quarantineDevice(
       requireTenantId(tenantId),
       id,
       dto?.reason,
+      actorUserId,
     );
   }
 
@@ -291,7 +297,7 @@ export class IntegrationsController {
   })
   createDeviceEnrollment(
     @CurrentTenant() tenantId: string | null,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: CreateDeviceEnrollmentDto,
   ) {
     return this.integrationsService.createDeviceEnrollment(
@@ -322,7 +328,7 @@ export class IntegrationsController {
   })
   queueSyncCommand(
     @CurrentTenant() tenantId: string | null,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: QueueDeviceSyncCommandDto,
   ) {
     return this.integrationsService.queueDeviceSyncCommand(
@@ -350,7 +356,7 @@ export class IntegrationsController {
   })
   listDeviceRawLogs(
     @CurrentTenant() tenantId: string | null,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Query() query?: ListDeviceRawLogsQueryDto,
   ) {
     const raw = (query ?? {}) as unknown as Record<string, unknown>;
@@ -513,6 +519,7 @@ export class IntegrationsController {
   })
   upsertNbcRate(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser('userId') actorUserId: string | undefined,
     @Body() dto: UpsertNbcFxRateDto,
   ) {
     return this.integrationsService.upsertNbcRate(
@@ -520,6 +527,7 @@ export class IntegrationsController {
       dto.effectiveDate,
       dto.usdToKhr,
       dto.source ?? 'MANUAL_PUBLISH',
+      actorUserId,
     );
   }
 

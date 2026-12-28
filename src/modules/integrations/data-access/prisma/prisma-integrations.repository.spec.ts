@@ -62,7 +62,7 @@ describe('PrismaIntegrationsRepository (Layer 4)', () => {
     expect(updates).toHaveLength(1);
     // Historical valueJson MUST NOT be mutated; only validTo is closed to 2026-12-24T00:00:00Z
     expect(updates[0]).toEqual({
-      where: { paramId: 'param-dec-20' },
+      where: { paramId: 'param-dec-20', tenantId: TENANT_ID },
       data: { validTo: new Date('2026-12-24T00:00:00.000Z') },
     });
     expect(creates).toHaveLength(1);
@@ -132,7 +132,7 @@ describe('PrismaIntegrationsRepository (Layer 4)', () => {
     await repo.upsertNbcRate(TENANT_ID, '2026-12-24', '4080', 'NBC_DAILY_FX');
 
     expect(updates[0]).toEqual({
-      where: { paramId: 'param-dec-24-v1' },
+      where: { paramId: 'param-dec-24-v1', tenantId: TENANT_ID },
       data: {
         status: 'SUPERSEDED',
         validTo: new Date('2026-12-24T00:00:00.000Z'),
@@ -303,6 +303,123 @@ describe('PrismaIntegrationsRepository (Layer 4)', () => {
         }),
         orderBy: [{ serialNumber: 'asc' }, { deviceId: 'asc' }],
         take: 5,
+      }),
+    );
+  });
+
+  it('includes explicit tenantId in updateDevice where clause', async () => {
+    const existing = {
+      deviceId: 'dev-1',
+      tenantId: TENANT_ID,
+      branchId: 'branch-1',
+      serialNumber: 'TM-AI06F-0001',
+      modelName: 'TM-AI06F',
+      protocol: 'TIMMY_AIFACE_WS',
+      deviceStatus: 'PENDING_APPROVAL',
+      syncMode: 'MANUAL_ON_DEMAND',
+      fieldMapProfile: 'TIMMY_V1',
+      hwFingerprint: null,
+      allowedCidrs: [],
+      firmwareVersion: null,
+      lastSeenIp: null,
+      isActive: true,
+    };
+    const update = vi.fn().mockResolvedValue({ ...existing, deviceStatus: 'ACTIVE' });
+    const prismaMock = {
+      runInTenantTransaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+        fn({
+          biometricDevice: {
+            findFirst: vi.fn().mockResolvedValue(existing),
+            update,
+          },
+        }),
+    };
+
+    const repo = new PrismaIntegrationsRepository(prismaMock as never);
+    await repo.updateDevice(TENANT_ID, 'dev-1', { deviceStatus: 'ACTIVE' });
+
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { deviceId: 'dev-1', tenantId: TENANT_ID },
+      }),
+    );
+  });
+
+  it('rejects impossible calendar dates and non-positive FX rates at repo boundary', async () => {
+    const findFirst = vi.fn();
+    const prismaMock = {
+      runInTenantTransaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+        fn({ statutoryParameterTable: { findFirst } }),
+    };
+    const repo = new PrismaIntegrationsRepository(prismaMock as never);
+
+    expect(await repo.getCachedNbcRate(TENANT_ID, '2026-02-31')).toBeNull();
+    expect(findFirst).not.toHaveBeenCalled();
+
+    await expect(
+      repo.upsertNbcRate(TENANT_ID, '2026-02-31', '4085', 'NBC_DAILY_FX'),
+    ).rejects.toThrow(/effectiveDate/);
+    await expect(
+      repo.upsertNbcRate(TENANT_ID, '2026-12-24', '0', 'NBC_DAILY_FX'),
+    ).rejects.toThrow(/usdToKhr/);
+    await expect(
+      repo.upsertNbcRate(TENANT_ID, '2026-12-24', 'NaN', 'NBC_DAILY_FX'),
+    ).rejects.toThrow(/usdToKhr/);
+    await expect(
+      repo.upsertNbcRate(TENANT_ID, '2026-12-24', '4085.1234567', 'NBC_DAILY_FX'),
+    ).rejects.toThrow(/usdToKhr/);
+  });
+
+  it('clamps retryCount and lastError length in logDeliveryAttempt', async () => {
+    const upsert = vi.fn(async (args: { create: Record<string, unknown> }) => ({
+      outboxId: 'out-99',
+      tenantId: TENANT_ID,
+      chatId: '-100123456',
+      status: 'FAILED',
+      retryCount: args.create.retryCount,
+      lastError: args.create.lastError,
+      updatedAt: new Date('2026-12-24T04:00:00.000Z'),
+    }));
+    const prismaMock = {
+      runInTenantTransaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+        fn({ telegramOutbox: { upsert } }),
+    };
+    const repo = new PrismaIntegrationsRepository(prismaMock as never);
+
+    const record = await repo.logDeliveryAttempt({
+      tenantId: TENANT_ID,
+      channel: 'TELEGRAM',
+      recipient: '-100123456',
+      messageType: 'TEST',
+      dedupeKey: 'dk-1',
+      payload: { text: 'test' },
+      status: 'FAILED',
+      retryCount: 9999,
+      lastError: 'x'.repeat(2500),
+    });
+
+    expect(record.retryCount).toBe(100);
+    expect(record.lastError?.length).toBe(1000);
+  });
+
+  it('ignores oversized cursors and invalid calendar date bounds on listDeviceRawLogs', async () => {
+    const findMany = vi.fn().mockResolvedValue([]);
+    const prismaMock = {
+      runInTenantTransaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+        fn({ biometricRawLog: { findMany } }),
+    };
+    const repo = new PrismaIntegrationsRepository(prismaMock as never);
+
+    await repo.listDeviceRawLogs(TENANT_ID, 'dev-1', {
+      dateFrom: '2026-02-31',
+      dateTo: '2026-13-01',
+      cursor: 'a'.repeat(600),
+      limit: 10,
+    });
+
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { tenantId: TENANT_ID, deviceId: 'dev-1' },
       }),
     );
   });

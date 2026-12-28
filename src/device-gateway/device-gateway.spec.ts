@@ -5,8 +5,15 @@ import {
   createDeviceGatewayServer,
   extractClientIp,
   ipMatchesCidr,
+  loadGatewayConfig,
   type DeviceGatewayHandle,
 } from './device-gateway.server';
+import {
+  parseBooleanResult,
+  parseIntOrUndefined,
+  parseSafeDeviceTimestamp,
+  Tm20Adapter,
+} from './protocol';
 import { PrismaDeviceGatewayStore } from './device-gateway.store';
 import * as tcpRelayEntry from '../tcp-relay.main';
 import type {
@@ -567,5 +574,232 @@ describe('Timmy TM-AI06F Dual WS/TCP Device Gateway Simulator', () => {
         },
       ),
     ).toBe('2001:db8:abcd::55');
+
+    // All hops are trusted proxies -> returns socketIp instead of trusting left-most hop
+    expect(
+      extractClientIp(
+        makeReq('100.64.0.5', '10.0.0.1, 100.64.0.2'),
+        {
+          trustedProxyCidrs: new Set(['100.64.0.0/10', '10.0.0.0/8']),
+        },
+      ),
+    ).toBe('100.64.0.5');
+  });
+
+  it('rejects quarantined, pending, and null-status devices BEFORE accepting logs or issuing commands', async () => {
+    const mem = createInMemoryGatewayStore(
+      {
+        'TM-QUAR': {
+          tenantId: 't-1',
+          deviceId: 'd-q',
+          serialNumber: 'TM-QUAR',
+          fieldMapProfile: 'TIMMY_V1',
+          deviceStatus: 'QUARANTINED',
+        },
+        'TM-PEND': {
+          tenantId: 't-1',
+          deviceId: 'd-p',
+          serialNumber: 'TM-PEND',
+          fieldMapProfile: 'TIMMY_V1',
+          deviceStatus: 'PENDING',
+        },
+        'TM-NULL': {
+          tenantId: 't-1',
+          deviceId: 'd-n',
+          serialNumber: 'TM-NULL',
+          fieldMapProfile: 'TIMMY_V1',
+          deviceStatus: null,
+        },
+      },
+      new Set(),
+      [
+        {
+          commandId: 'cmd-should-not-send',
+          tenantId: 't-1',
+          deviceId: 'd-q',
+          command: { cmd: 'setuserinfo', enrollId: 1, name: 'Blocked' },
+        },
+      ],
+    );
+
+    gateway = await createDeviceGatewayServer({
+      config: {
+        bindHost: '127.0.0.1',
+        port: 0,
+        pinnedDevices: new Set([
+          'TM-QUAR:fp-q',
+          'TM-PEND:fp-p',
+          'TM-NULL:fp-n',
+        ]),
+        allowedIps: new Set(),
+      },
+      store: mem.store,
+    });
+
+    const wsUrl = `ws://127.0.0.1:${gateway.port}/pub/chat`;
+    expect(
+      await expectUpgradeRejected(wsUrl, {
+        'x-device-sn': 'TM-QUAR',
+        'x-device-fingerprint': 'fp-q',
+      }),
+    ).toBe(403);
+    expect(
+      await expectUpgradeRejected(wsUrl, {
+        'x-device-sn': 'TM-PEND',
+        'x-device-fingerprint': 'fp-p',
+      }),
+    ).toBe(403);
+    expect(
+      await expectUpgradeRejected(wsUrl, {
+        'x-device-sn': 'TM-NULL',
+        'x-device-fingerprint': 'fp-n',
+      }),
+    ).toBe(403);
+    expect(gateway.getConnectedDeviceCount()).toBe(0);
+    expect(mem.savedLogs).toHaveLength(0);
+  });
+
+  it('rejects binary frames, spoofed frame serial numbers, and invalid/future timestamps without fabricating punches', async () => {
+    const enqueued: AttendanceIngestEnqueuePayload[] = [];
+    const mem = createInMemoryGatewayStore(
+      {
+        'TM-SAFE': {
+          tenantId: 't-1',
+          deviceId: 'd-s',
+          serialNumber: 'TM-SAFE',
+          fieldMapProfile: 'TIMMY_V1',
+          deviceStatus: 'ACTIVE',
+        },
+      },
+      new Set(['t-1:d-s:101']),
+    );
+
+    gateway = await createDeviceGatewayServer({
+      config: {
+        bindHost: '127.0.0.1',
+        port: 0,
+        pinnedDevices: new Set(['TM-SAFE:fp-s']),
+        allowedIps: new Set(),
+      },
+      store: mem.store,
+      enqueueAttendanceIngest: async (payload) => {
+        enqueued.push(payload);
+      },
+    });
+
+    const wsUrl = `ws://127.0.0.1:${gateway.port}/pub/chat`;
+    const headers = {
+      'x-device-sn': 'TM-SAFE',
+      'x-device-fingerprint': 'fp-s',
+    };
+
+    // 1. Invalid/impossible/future/ancient timestamps are skipped, only valid record persisted
+    const ws1 = new WebSocket(wsUrl, { headers });
+    await new Promise<void>((resolve) => ws1.once('open', () => resolve()));
+    const ackPromise = waitForJsonMessage(ws1);
+    ws1.send(
+      JSON.stringify({
+        cmd: 'sendlog',
+        sn: 'TM-SAFE',
+        record: [
+          { enrollid: 101, time: 'not-a-date', mode: 1, inout: 0 },
+          { enrollid: 101, time: '2026-02-31T08:00:00Z', mode: 1, inout: 0 },
+          { enrollid: 101, time: '2099-01-01T00:00:00Z', mode: 1, inout: 0 },
+          { enrollid: 101, time: '2019-12-31T23:59:59Z', mode: 1, inout: 0 },
+          { enrollid: 101, time: '2026-12-23T08:00:00Z', mode: 1, inout: 0 },
+        ],
+      }),
+    );
+    const ack = await ackPromise;
+    expect(ack.ret).toBe('sendlog');
+    expect(ack.count).toBe(1);
+    expect(mem.savedLogs).toHaveLength(1);
+    expect(mem.savedLogs[0].deviceTime.toISOString()).toBe(
+      '2026-12-23T08:00:00.000Z',
+    );
+    expect(enqueued).toHaveLength(1);
+
+    // 2. Spoofed serial number inside frame closes socket with 1008
+    const spoofCloseCode = await new Promise<number>((resolve) => {
+      ws1.once('close', (code) => resolve(code));
+      ws1.send(JSON.stringify({ cmd: 'reg', sn: 'TM-OTHER' }));
+    });
+    expect(spoofCloseCode).toBe(1008);
+
+    // 3. Binary frame rejected with close code 1003
+    const ws2 = new WebSocket(wsUrl, { headers });
+    await new Promise<void>((resolve) => ws2.once('open', () => resolve()));
+    const binaryCloseCode = await new Promise<number>((resolve) => {
+      ws2.once('close', (code) => resolve(code));
+      ws2.send(Buffer.from([0xde, 0xad, 0xbe, 0xef]), { binary: true });
+    });
+    expect(binaryCloseCode).toBe(1003);
+  });
+
+  it('hardens protocol helpers, TM20 enrollId bounds, Prisma store P2002 race, and config port parsing', async () => {
+    const fixedNow = new Date('2026-12-28T09:00:00Z');
+    expect(parseSafeDeviceTimestamp('2026-02-31T08:00:00Z', fixedNow)).toBeNull();
+    expect(parseSafeDeviceTimestamp('2099-01-01T00:00:00Z', fixedNow)).toBeNull();
+    expect(parseSafeDeviceTimestamp('2019-12-31T23:59:59Z', fixedNow)).toBeNull();
+    expect(parseSafeDeviceTimestamp('2026-12-28 08:30:00', fixedNow)?.toISOString()).toBe(
+      '2026-12-28T08:30:00.000Z',
+    );
+
+    expect(parseBooleanResult('false')).toBe(false);
+    expect(parseBooleanResult('true')).toBe(true);
+    expect(parseBooleanResult(0)).toBe(false);
+    expect(parseBooleanResult(1)).toBe(true);
+    expect(parseIntOrUndefined('12abc')).toBeUndefined();
+    expect(parseIntOrUndefined(1.5)).toBeUndefined();
+    expect(parseIntOrUndefined('42')).toBe(42);
+
+    const tm20 = new Tm20Adapter();
+    const parsed = tm20.parseInbound({
+      cmd: 'sendlog',
+      sn: 'TM20-01',
+      record: [
+        { enrollid: 123456789, time: '2026-12-28 08:00:00' }, // 9 digits exceeds TM20 cap (8)
+        { enrollid: 12345678, time: '2026-12-28 08:00:00' },
+      ],
+    });
+    expect(parsed.kind).toBe('sendlog');
+    if (parsed.kind === 'sendlog') {
+      expect(parsed.records.map((r) => r.enrollId)).toEqual([12345678]);
+    }
+
+    const findFirst = vi
+      .fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ rawLogId: 'raw-race', mapStatus: 'MAPPED' });
+    const create = vi.fn().mockRejectedValueOnce({ code: 'P2002' });
+    const prismaStore = new PrismaDeviceGatewayStore({
+      runInTenantTransaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+        fn({ biometricRawLog: { findFirst, create } }),
+    } as never);
+    const raceResult = await prismaStore.saveRawLog({
+      tenantId: 't-1',
+      deviceId: 'd-1',
+      deviceSn: 'TM-001',
+      enrollId: 101,
+      deviceTime: fixedNow,
+      logIndex: 1.5, // non-integer must NOT throw BigInt RangeError
+      dedupKey: 'dup-key',
+      rawPayload: {},
+      mapStatus: 'PENDING',
+    });
+    expect(raceResult).toEqual({
+      rawLogId: 'raw-race',
+      duplicate: true,
+      mapStatus: 'MAPPED',
+    });
+
+    const prevPort = process.env.PORT;
+    try {
+      process.env.PORT = 'not-a-number';
+      expect(loadGatewayConfig().port).toBe(7788);
+    } finally {
+      if (prevPort === undefined) delete process.env.PORT;
+      else process.env.PORT = prevPort;
+    }
   });
 });

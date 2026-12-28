@@ -1,6 +1,10 @@
+import { UnauthorizedException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
-import { PATH_METADATA } from '@nestjs/common/constants';
+import {
+  PATH_METADATA,
+  ROUTE_ARGS_METADATA,
+} from '@nestjs/common/constants';
 import { describe, expect, it, vi } from 'vitest';
 import {
   REQUIRE_PERMISSION_KEY,
@@ -177,5 +181,46 @@ describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
     expect(TelegramOutboxListEnvelopeDto.name).toBe(
       'TelegramOutboxListEnvelopeDto',
     );
+  });
+
+  it('fails closed on getDeviceBySerial when tenantId is missing or whitespace', async () => {
+    const serviceMock = {
+      findDeviceBySerial: vi.fn(),
+    };
+    const controller = new IntegrationsController(serviceMock as never);
+
+    await expect(
+      controller.getDeviceBySerial(null, 'TM20-001'),
+    ).rejects.toThrow(UnauthorizedException);
+    await expect(
+      controller.getDeviceBySerial('   ', 'TM20-001'),
+    ).rejects.toThrow(UnauthorizedException);
+    expect(serviceMock.findDeviceBySerial).not.toHaveBeenCalled();
+  });
+
+  it('enforces ParseUUIDPipe on all :id route parameters', () => {
+    const targetMethods: Array<keyof IntegrationsController> = [
+      'updateDevice',
+      'approveDevice',
+      'quarantineDevice',
+      'createDeviceEnrollment',
+      'queueSyncCommand',
+      'listDeviceRawLogs',
+    ];
+    for (const methodName of targetMethods) {
+      const argsMeta = Reflect.getMetadata(
+        ROUTE_ARGS_METADATA,
+        IntegrationsController,
+        methodName,
+      ) as Record<string, { data?: unknown; pipes?: Array<{ name?: string }> }>;
+      const idParamEntry = Object.values(argsMeta ?? {}).find(
+        (entry) => entry?.data === 'id',
+      );
+      expect(idParamEntry, `Missing @Param('id') on ${methodName}`).toBeDefined();
+      const hasUuidPipe = (idParamEntry?.pipes ?? []).some(
+        (p) => p?.name === 'ParseUUIDPipe' || p?.constructor?.name === 'ParseUUIDPipe',
+      );
+      expect(hasUuidPipe, `Missing ParseUUIDPipe on ${methodName}`).toBe(true);
+    }
   });
 });

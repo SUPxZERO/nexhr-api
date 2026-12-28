@@ -1,10 +1,13 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { isIP } from 'node:net';
+import { Logger } from '@nestjs/common';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
   assertOutboundCommandAllowed,
   getDeviceProtocolAdapter,
+  isValidEnrollId,
+  parseSafeDeviceTimestamp,
   type IDeviceProtocolAdapter,
   type OutboundDeviceCommand,
 } from './protocol';
@@ -25,9 +28,16 @@ const COMMAND_FLUSH_INTERVAL_MS = 15_000;
 export const STALE_IN_FLIGHT_MS = 60_000;
 const UPGRADE_RATE_WINDOW_MS = 60_000;
 const UPGRADE_RATE_MAX_PER_IP = 30;
+const UPGRADE_RATE_MAX_TRACKED_IPS = 10_000;
+const WS_MSG_RATE_WINDOW_MS = 10_000;
+const WS_MSG_RATE_MAX_PER_CONN = 100;
+const MAX_DEVICE_HEADER_LENGTH = 128;
+const MAX_FINGERPRINT_HEADER_LENGTH = 256;
 const HTTP_HEADERS_TIMEOUT_MS = 15_000;
 const HTTP_REQUEST_TIMEOUT_MS = 30_000;
 const HEALTH_PROBE_TIMEOUT_MS = 3_000;
+
+const gatewayLogger = new Logger('DeviceGatewayServer');
 
 const DEFAULT_PRIVATE_L7_PROXY_CIDRS = Object.freeze([
   '10.0.0.0/8',
@@ -73,9 +83,19 @@ export function loadGatewayConfig(): DeviceGatewayConfig {
         : [],
   );
 
+  const rawPort = process.env.PORT ?? process.env.DEVICE_GATEWAY_PORT;
+  const parsedPort =
+    rawPort !== undefined && /^\d+$/.test(rawPort.trim())
+      ? Number.parseInt(rawPort.trim(), 10)
+      : 7788;
+  const port =
+    Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535
+      ? parsedPort
+      : 7788;
+
   return {
     bindHost: '0.0.0.0',
-    port: Number(process.env.PORT ?? process.env.DEVICE_GATEWAY_PORT ?? 7788),
+    port,
     pinnedDevices,
     allowedIps,
     trustedProxyCidrs,
@@ -340,7 +360,7 @@ export function extractClientIp(
     }
   }
 
-  return hops[0];
+  return socketIp;
 }
 
 async function runProbeWithTimeout(
@@ -379,6 +399,7 @@ interface ActiveDeviceConnection {
   isAlive: boolean;
   lastActivityAt: number;
   malformedJsonCount: number;
+  messageTimestamps: number[];
   inFlightCommands: Map<string, InFlightCommandEntry>; // key: `${cmd}:${enrollId}`
 }
 
@@ -412,10 +433,32 @@ export async function createDeviceGatewayServer(
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: MAX_WS_PAYLOAD_BYTES,
+    perMessageDeflate: false,
   });
+
+  function pruneUpgradeRateMap(now: number): void {
+    const cutoff = now - UPGRADE_RATE_WINDOW_MS;
+    for (const [key, timestamps] of upgradeHitsByIp.entries()) {
+      const recent = timestamps.filter((ts) => ts > cutoff);
+      if (recent.length === 0) {
+        upgradeHitsByIp.delete(key);
+      } else {
+        upgradeHitsByIp.set(key, recent);
+      }
+    }
+  }
 
   function allowUpgradeRate(ip: string): boolean {
     const now = Date.now();
+    if (upgradeHitsByIp.size >= UPGRADE_RATE_MAX_TRACKED_IPS) {
+      pruneUpgradeRateMap(now);
+      if (upgradeHitsByIp.size >= UPGRADE_RATE_MAX_TRACKED_IPS) {
+        const oldestKey = upgradeHitsByIp.keys().next().value;
+        if (oldestKey !== undefined) {
+          upgradeHitsByIp.delete(oldestKey);
+        }
+      }
+    }
     const cutoff = now - UPGRADE_RATE_WINDOW_MS;
     const prev = upgradeHitsByIp.get(ip) ?? [];
     const recent = prev.filter((ts) => ts > cutoff);
@@ -425,6 +468,19 @@ export async function createDeviceGatewayServer(
     }
     recent.push(now);
     upgradeHitsByIp.set(ip, recent);
+    return true;
+  }
+
+  function allowMessageRate(conn: ActiveDeviceConnection): boolean {
+    const now = Date.now();
+    const cutoff = now - WS_MSG_RATE_WINDOW_MS;
+    const recent = conn.messageTimestamps.filter((ts) => ts > cutoff);
+    if (recent.length >= WS_MSG_RATE_MAX_PER_CONN) {
+      conn.messageTimestamps = recent;
+      return false;
+    }
+    recent.push(now);
+    conn.messageTimestamps = recent;
     return true;
   }
 
@@ -536,6 +592,14 @@ export async function createDeviceGatewayServer(
     conn.lastActivityAt = Date.now();
     conn.isAlive = true;
 
+    if (!allowMessageRate(conn)) {
+      gatewayLogger.warn(
+        `Rate limit exceeded for device sn=${conn.device.serialNumber}; closing socket`,
+      );
+      conn.ws.close(1008, 'rate_limit_exceeded');
+      return;
+    }
+
     let payload: Record<string, unknown>;
     try {
       const parsed = JSON.parse(rawData) as unknown;
@@ -553,6 +617,18 @@ export async function createDeviceGatewayServer(
     }
 
     const frame = conn.adapter.parseInbound(payload);
+
+    if (
+      frame.kind !== 'unknown' &&
+      frame.serialNumber &&
+      frame.serialNumber !== conn.device.serialNumber
+    ) {
+      gatewayLogger.warn(
+        `Serial number mismatch on authenticated socket (auth=${conn.device.serialNumber}, frame=${frame.serialNumber})`,
+      );
+      conn.ws.close(1008, 'serial_number_mismatch');
+      return;
+    }
 
     if (frame.kind === 'reg') {
       if (store.recordHeartbeat) {
@@ -577,12 +653,25 @@ export async function createDeviceGatewayServer(
         return;
       }
 
-      // DURABLE ACK: Persist EVERY raw log BEFORE sending ret:'sendlog', result:true
+      const now = new Date();
+      let persistedCount = 0;
+      // DURABLE ACK: Persist EVERY valid raw log BEFORE sending ret:'sendlog', result:true
       for (const rec of frame.records) {
-        const parsedTime = new Date(rec.deviceTime);
-        const deviceTime = Number.isNaN(parsedTime.getTime())
-          ? new Date()
-          : parsedTime;
+        if (
+          !isValidEnrollId(rec.enrollId, conn.adapter.capabilities.maxEnrollDigits)
+        ) {
+          gatewayLogger.warn(
+            `Skipping sendlog record with invalid enrollId=${rec.enrollId} (sn=${conn.device.serialNumber})`,
+          );
+          continue;
+        }
+        const deviceTime = parseSafeDeviceTimestamp(rec.deviceTime, now);
+        if (!deviceTime) {
+          gatewayLogger.warn(
+            `Skipping sendlog record with invalid/out-of-range timestamp="${rec.deviceTime}" (sn=${conn.device.serialNumber})`,
+          );
+          continue;
+        }
         const deviceTimeIso = deviceTime.toISOString();
         const dedupKey = computeRawLogDedupKey(
           conn.device.serialNumber,
@@ -614,6 +703,7 @@ export async function createDeviceGatewayServer(
           rawPayload: rec.raw,
           mapStatus: initialMapStatus,
         });
+        persistedCount += 1;
 
         const effectiveMapStatus = saved.mapStatus ?? initialMapStatus;
         const shouldEnqueue =
@@ -636,7 +726,7 @@ export async function createDeviceGatewayServer(
 
       conn.ws.send(
         JSON.stringify(
-          conn.adapter.buildSendLogAck(frame.records.length, frame.logIndex),
+          conn.adapter.buildSendLogAck(persistedCount, frame.logIndex),
         ),
       );
       await flushPendingCommands(conn);
@@ -669,6 +759,7 @@ export async function createDeviceGatewayServer(
 
   const heartbeatTimer = setInterval(() => {
     const now = Date.now();
+    pruneUpgradeRateMap(now);
     for (const [sn, conn] of activeDevices.entries()) {
       if (!conn.isAlive || now - conn.lastActivityAt > IDLE_TIMEOUT_MS) {
         conn.ws.terminate();
@@ -684,9 +775,8 @@ export async function createDeviceGatewayServer(
   const commandFlushTimer = setInterval(() => {
     for (const conn of activeDevices.values()) {
       void flushPendingCommands(conn).catch((err) => {
-        console.error(
-          `[device-gateway] periodic command flush error (sn=${conn.device.serialNumber}):`,
-          err instanceof Error ? err.message : String(err),
+        gatewayLogger.error(
+          `Periodic command flush error (sn=${conn.device.serialNumber}): ${err instanceof Error ? err.message : String(err)}`,
         );
       });
     }
@@ -694,52 +784,70 @@ export async function createDeviceGatewayServer(
   commandFlushTimer.unref?.();
 
   server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => {
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    });
+
+    const rejectUpgrade = (statusLine: string) => {
+      if (!socket.destroyed && socket.writable) {
+        socket.write(`${statusLine}\r\nConnection: close\r\n\r\n`);
+      }
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    };
+
     const clientIp = extractClientIp(req, config);
     const rateKey = clientIp ?? 'unknown';
 
     if (!allowUpgradeRate(rateKey)) {
-      socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+      rejectUpgrade('HTTP/1.1 429 Too Many Requests');
       return;
     }
 
     if (!isAllowedClientIp(config, clientIp)) {
-      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+      rejectUpgrade('HTTP/1.1 403 Forbidden');
       return;
     }
 
     const serialNumber = extractHeader(req, 'x-device-sn');
     const hwFingerprint = extractHeader(req, 'x-device-fingerprint');
-    if (!serialNumber || !hwFingerprint) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+    if (
+      !serialNumber ||
+      !hwFingerprint ||
+      serialNumber.length > MAX_DEVICE_HEADER_LENGTH ||
+      hwFingerprint.length > MAX_FINGERPRINT_HEADER_LENGTH ||
+      /[\s\r\n\0]/.test(serialNumber) ||
+      /[\r\n\0]/.test(hwFingerprint)
+    ) {
+      rejectUpgrade('HTTP/1.1 401 Unauthorized');
       return;
     }
 
     const hasEnvPinAllowlist = config.pinnedDevices.size > 0;
     if (hasEnvPinAllowlist && !isPinnedDevice(config, serialNumber, hwFingerprint)) {
-      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+      rejectUpgrade('HTTP/1.1 403 Forbidden');
       return;
     }
 
     void store
       .resolveBiometricDeviceTenant(serialNumber)
       .then((resolved) => {
+        if (socket.destroyed || !socket.writable) {
+          return;
+        }
         if (!resolved) {
-          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-          socket.destroy();
+          rejectUpgrade('HTTP/1.1 403 Forbidden');
           return;
         }
 
         if (
           resolved.deviceStatus !== undefined &&
-          resolved.deviceStatus !== null &&
           resolved.deviceStatus !== 'ACTIVE'
         ) {
-          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-          socket.destroy();
+          rejectUpgrade('HTTP/1.1 403 Forbidden');
           return;
         }
 
@@ -747,19 +855,16 @@ export async function createDeviceGatewayServer(
         if (!hasEnvPinAllowlist) {
           // When DEVICE_ALLOWED_PINS env is blank, strictly authenticate against DB hwFingerprint
           if (!dbFingerprint || !safeTimingEqual(dbFingerprint, hwFingerprint)) {
-            socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-            socket.destroy();
+            rejectUpgrade('HTTP/1.1 403 Forbidden');
             return;
           }
         } else if (dbFingerprint && !safeTimingEqual(dbFingerprint, hwFingerprint)) {
-          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-          socket.destroy();
+          rejectUpgrade('HTTP/1.1 403 Forbidden');
           return;
         }
 
         if (!isIpInDeviceAllowedCidrs(resolved.allowedCidrs, clientIp)) {
-          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-          socket.destroy();
+          rejectUpgrade('HTTP/1.1 403 Forbidden');
           return;
         }
 
@@ -780,22 +885,38 @@ export async function createDeviceGatewayServer(
             isAlive: true,
             lastActivityAt: Date.now(),
             malformedJsonCount: 0,
+            messageTimestamps: [],
             inFlightCommands: new Map(),
           };
           activeDevices.set(resolved.serialNumber, conn);
+
+          ws.on('error', (err) => {
+            gatewayLogger.warn(
+              `WebSocket error (sn=${resolved.serialNumber}): ${err.message}`,
+            );
+            if (activeDevices.get(resolved.serialNumber)?.ws === ws) {
+              activeDevices.delete(resolved.serialNumber);
+            }
+          });
 
           ws.on('pong', () => {
             conn.isAlive = true;
             conn.lastActivityAt = Date.now();
           });
 
-          ws.on('message', (data) => {
+          ws.on('message', (data, isBinary) => {
+            if (isBinary) {
+              gatewayLogger.warn(
+                `Rejecting binary frame from device sn=${resolved.serialNumber}`,
+              );
+              ws.close(1003, 'binary_frames_not_supported');
+              return;
+            }
             const text =
               typeof data === 'string' ? data : data.toString('utf8');
             void handleDeviceMessage(conn, text).catch((err) => {
-              console.error(
-                `[device-gateway] frame error (sn=${resolved.serialNumber}):`,
-                err instanceof Error ? err.message : String(err),
+              gatewayLogger.error(
+                `Frame error (sn=${resolved.serialNumber}): ${err instanceof Error ? err.message : String(err)}`,
               );
             });
           });
@@ -809,11 +930,11 @@ export async function createDeviceGatewayServer(
           wss.emit('connection', ws, req);
         });
       })
-      .catch(() => {
-        socket.write(
-          'HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n',
+      .catch((err) => {
+        gatewayLogger.error(
+          `Upgrade lookup error (sn=${serialNumber}): ${err instanceof Error ? err.message : String(err)}`,
         );
-        socket.destroy();
+        rejectUpgrade('HTTP/1.1 500 Internal Server Error');
       });
   });
 
@@ -851,9 +972,10 @@ export async function createDeviceGatewayServer(
       clearInterval(heartbeatTimer);
       clearInterval(commandFlushTimer);
       for (const conn of activeDevices.values()) {
-        conn.ws.close();
+        conn.ws.close(1001, 'server_shutting_down');
       }
       activeDevices.clear();
+      upgradeHitsByIp.clear();
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },

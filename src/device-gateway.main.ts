@@ -53,9 +53,15 @@ export async function bootstrapDeviceGateway(): Promise<DeviceGatewayHandle> {
   const ingestOpts = getQueueDefaultJobOptions(
     CORE_QUEUE_NAMES.ATTENDANCE_INGEST,
   );
+  const logger = new Logger('DeviceGateway');
   const ingestQueue = new Queue(CORE_QUEUE_NAMES.ATTENDANCE_INGEST, {
     connection,
     defaultJobOptions: { ...ingestOpts },
+  });
+  ingestQueue.on('error', (err) => {
+    logger.error(
+      `Attendance ingest queue error: ${err instanceof Error ? err.message : String(err)}`,
+    );
   });
 
   const handle = await createDeviceGatewayServer({
@@ -79,24 +85,33 @@ export async function bootstrapDeviceGateway(): Promise<DeviceGatewayHandle> {
     },
   });
 
-  new Logger('DeviceGateway').log(
+  logger.log(
     `nexhr-device-gateway listening on http://${cfg.bindHost}:${handle.port} (Railway WSS :443 + TCP Proxy ws://, ${cfg.pinnedDevices.size} pinned devices, ${cfg.allowedIps.size} allowed IPs)`,
   );
 
-  const shutdown = async () => {
-    await handle.close();
-    await ingestQueue.close();
-    await app.close();
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (signal: string) => {
+    if (!shutdownPromise) {
+      logger.log(`Received ${signal}; shutting down device gateway gracefully`);
+      shutdownPromise = (async () => {
+        await handle.close();
+        await ingestQueue.close();
+        await app.close();
+      })();
+    }
+    return shutdownPromise;
   };
-  process.on('SIGINT', () => void shutdown().finally(() => process.exit(0)));
-  process.on('SIGTERM', () => void shutdown().finally(() => process.exit(0)));
+  process.on('SIGINT', () => void shutdown('SIGINT').finally(() => process.exit(0)));
+  process.on('SIGTERM', () => void shutdown('SIGTERM').finally(() => process.exit(0)));
 
   return handle;
 }
 
 if (require.main === module) {
   bootstrapDeviceGateway().catch((err) => {
-    console.error('Device gateway bootstrap failed:', err);
+    new Logger('DeviceGateway').error(
+      `Device gateway bootstrap failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
     process.exit(1);
   });
 }

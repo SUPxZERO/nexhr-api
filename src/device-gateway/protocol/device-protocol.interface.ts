@@ -117,15 +117,102 @@ export interface IDeviceProtocolAdapter {
 }
 
 export function formatDeviceClock(date: Date = new Date()): string {
+  const safeDate = Number.isNaN(date.getTime()) ? new Date() : date;
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())} ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
+  return `${safeDate.getUTCFullYear()}-${pad(safeDate.getUTCMonth() + 1)}-${pad(safeDate.getUTCDate())} ${pad(safeDate.getUTCHours())}:${pad(safeDate.getUTCMinutes())}:${pad(safeDate.getUTCSeconds())}`;
+}
+
+export const MAX_SENDLOG_PARSE_LIMIT = 201;
+const MIN_DEVICE_EPOCH_MS = Date.UTC(2020, 0, 1, 0, 0, 0);
+const MAX_FUTURE_SKEW_MS = 24 * 60 * 60 * 1000;
+const STRICT_DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})?)?$/;
+
+/**
+ * Strictly parses a device timestamp string, rejecting impossible calendar dates
+ * (e.g. 2026-02-31), NaN, pre-2020 timestamps, and dates >24h in the future.
+ */
+export function parseSafeDeviceTimestamp(
+  raw: string,
+  now: Date = new Date(),
+): Date | null {
+  const trimmed = raw.trim();
+  const match = STRICT_DATETIME_RE.exec(trimmed);
+  if (!match) return null;
+
+  const year = Number.parseInt(match[1], 10);
+  const month = Number.parseInt(match[2], 10);
+  const day = Number.parseInt(match[3], 10);
+  const hour = match[4] !== undefined ? Number.parseInt(match[4], 10) : 0;
+  const minute = match[5] !== undefined ? Number.parseInt(match[5], 10) : 0;
+  const second = match[6] !== undefined ? Number.parseInt(match[6], 10) : 0;
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return null;
+  }
+
+  // Verify calendar date does not roll over (e.g. Feb 31 -> Mar 3)
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  const normalizedIso = match[4]
+    ? match[7]
+      ? trimmed.replace(' ', 'T')
+      : `${trimmed.replace(' ', 'T')}Z`
+    : `${trimmed}T00:00:00Z`;
+  const parsed = new Date(normalizedIso);
+  const ms = parsed.getTime();
+  if (Number.isNaN(ms)) return null;
+  if (ms < MIN_DEVICE_EPOCH_MS) return null;
+  if (ms > now.getTime() + MAX_FUTURE_SKEW_MS) return null;
+  return parsed;
+}
+
+export function isValidEnrollId(
+  enrollId: number | undefined,
+  maxDigits = 9,
+): enrollId is number {
+  if (enrollId === undefined || !Number.isInteger(enrollId) || enrollId <= 0) {
+    return false;
+  }
+  const maxVal = 10 ** maxDigits - 1;
+  return enrollId <= maxVal;
+}
+
+export function parseBooleanResult(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value === 1;
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    return lower === 'true' || lower === '1' || lower === 'ok';
+  }
+  return false;
 }
 
 export function parseIntOrUndefined(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = Number.parseInt(value.trim(), 10);
-    if (Number.isFinite(parsed)) return parsed;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Number.isInteger(value) ? value : undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^-?\d+$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      if (Number.isSafeInteger(parsed)) return parsed;
+    }
   }
   return undefined;
 }
@@ -135,6 +222,7 @@ export function readStringCaseInsensitive(
   keys: readonly string[],
 ): string | undefined {
   for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
     const val = obj[key];
     if (typeof val === 'string' && val.trim().length > 0) return val.trim();
   }

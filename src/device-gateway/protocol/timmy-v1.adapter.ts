@@ -1,6 +1,9 @@
 import {
   assertOutboundCommandAllowed,
   formatDeviceClock,
+  isValidEnrollId,
+  MAX_SENDLOG_PARSE_LIMIT,
+  parseBooleanResult,
   parseIntOrUndefined,
   readStringCaseInsensitive,
   type AdapterCapabilities,
@@ -23,6 +26,9 @@ export class TimmyV1Adapter implements IDeviceProtocolAdapter {
   });
 
   parseInbound(payload: Record<string, unknown>): NormalizedInboundFrame {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { kind: 'unknown', raw: {} };
+    }
     const cmd = readStringCaseInsensitive(payload, ['cmd'])?.toLowerCase();
     const ret = readStringCaseInsensitive(payload, ['ret'])?.toLowerCase();
     const sn = readStringCaseInsensitive(payload, ['sn']) ?? '';
@@ -52,12 +58,19 @@ export class TimmyV1Adapter implements IDeviceProtocolAdapter {
           ? [payload.record]
           : [];
       const records: NormalizedPunchRecord[] = [];
-      for (const item of rawRecords) {
-        if (!item || typeof item !== 'object') continue;
+      const limit = Math.min(rawRecords.length, MAX_SENDLOG_PARSE_LIMIT);
+      for (let i = 0; i < limit; i += 1) {
+        const item = rawRecords[i];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
         const rec = item as Record<string, unknown>;
         const enrollId = parseIntOrUndefined(rec.enrollid);
         const deviceTime = readStringCaseInsensitive(rec, ['time']);
-        if (enrollId === undefined || !deviceTime) continue;
+        if (
+          !isValidEnrollId(enrollId, this.capabilities.maxEnrollDigits) ||
+          !deviceTime
+        ) {
+          continue;
+        }
         records.push({
           enrollId,
           deviceTime,
@@ -82,7 +95,7 @@ export class TimmyV1Adapter implements IDeviceProtocolAdapter {
         kind: 'command_ack',
         cmd: ret,
         serialNumber: sn || undefined,
-        result: Boolean(payload.result),
+        result: parseBooleanResult(payload.result),
         enrollId: parseIntOrUndefined(payload.enrollid),
         reason: readStringCaseInsensitive(payload, ['reason']),
         raw: payload,

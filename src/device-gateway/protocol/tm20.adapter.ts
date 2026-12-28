@@ -1,9 +1,10 @@
 import { TimmyV1Adapter } from './timmy-v1.adapter';
-import type {
-  AdapterCapabilities,
-  IDeviceProtocolAdapter,
-  NormalizedInboundFrame,
-  OutboundDeviceCommand,
+import {
+  isValidEnrollId,
+  type AdapterCapabilities,
+  type IDeviceProtocolAdapter,
+  type NormalizedInboundFrame,
+  type OutboundDeviceCommand,
 } from './device-protocol.interface';
 
 /**
@@ -22,7 +23,16 @@ export class Tm20Adapter implements IDeviceProtocolAdapter {
   });
 
   parseInbound(payload: Record<string, unknown>): NormalizedInboundFrame {
-    return this.delegate.parseInbound(payload);
+    const parsed = this.delegate.parseInbound(payload);
+    if (parsed.kind === 'sendlog') {
+      return {
+        ...parsed,
+        records: parsed.records.filter((rec) =>
+          isValidEnrollId(rec.enrollId, this.capabilities.maxEnrollDigits),
+        ),
+      };
+    }
+    return parsed;
   }
 
   buildRegAck(serialNumber: string, now: Date = new Date()): Record<string, unknown> {

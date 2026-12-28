@@ -33,7 +33,9 @@ function mapPrismaCmdToOutbound(
   payloadRefJson: unknown,
 ): OutboundDeviceCommand {
   const ref =
-    payloadRefJson && typeof payloadRefJson === 'object'
+    payloadRefJson &&
+    typeof payloadRefJson === 'object' &&
+    !Array.isArray(payloadRefJson)
       ? (payloadRefJson as Record<string, unknown>)
       : {};
   const normalized = cmd.trim().toLowerCase();
@@ -178,30 +180,56 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
           mapStatus: String(existing.mapStatus),
         };
       }
-      const created = await tx.biometricRawLog.create({
-        data: {
-          tenantId: input.tenantId,
-          deviceId: input.deviceId,
-          deviceSn: input.deviceSn,
-          enrollId: input.enrollId,
-          deviceTime: input.deviceTime,
-          verifyMode: input.verifyMode ?? null,
-          inoutFlag: input.inoutFlag ?? null,
-          logIndex:
-            input.logIndex !== undefined && input.logIndex !== null
-              ? BigInt(input.logIndex)
-              : null,
-          dedupKey: input.dedupKey,
-          rawPayload: input.rawPayload as Prisma.InputJsonValue,
-          mapStatus: input.mapStatus,
-        },
-        select: { rawLogId: true, mapStatus: true },
-      });
-      return {
-        rawLogId: created.rawLogId,
-        duplicate: false,
-        mapStatus: String(created.mapStatus),
-      };
+      try {
+        const created = await tx.biometricRawLog.create({
+          data: {
+            tenantId: input.tenantId,
+            deviceId: input.deviceId,
+            deviceSn: input.deviceSn,
+            enrollId: input.enrollId,
+            deviceTime: input.deviceTime,
+            verifyMode: input.verifyMode ?? null,
+            inoutFlag: input.inoutFlag ?? null,
+            logIndex:
+              input.logIndex !== undefined &&
+              input.logIndex !== null &&
+              Number.isSafeInteger(input.logIndex)
+                ? BigInt(input.logIndex)
+                : null,
+            dedupKey: input.dedupKey,
+            rawPayload: input.rawPayload as Prisma.InputJsonValue,
+            mapStatus: input.mapStatus,
+          },
+          select: { rawLogId: true, mapStatus: true },
+        });
+        return {
+          rawLogId: created.rawLogId,
+          duplicate: false,
+          mapStatus: String(created.mapStatus),
+        };
+      } catch (err) {
+        const code =
+          err && typeof err === 'object' && 'code' in err
+            ? (err as { code?: unknown }).code
+            : undefined;
+        if (code === 'P2002') {
+          const dup = await tx.biometricRawLog.findFirst({
+            where: {
+              tenantId: input.tenantId,
+              dedupKey: input.dedupKey,
+            },
+            select: { rawLogId: true, mapStatus: true },
+          });
+          if (dup) {
+            return {
+              rawLogId: dup.rawLogId,
+              duplicate: true,
+              mapStatus: String(dup.mapStatus),
+            };
+          }
+        }
+        throw err;
+      }
     }, input.tenantId);
   }
 
@@ -245,6 +273,8 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
       if (rows.length > 0) {
         await tx.deviceCommandQueue.updateMany({
           where: {
+            tenantId,
+            deviceId,
             commandId: { in: rows.map((r) => r.commandId) },
             status: 'PENDING',
           },
@@ -275,8 +305,11 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
   }): Promise<void> {
     await this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
-      await tx.deviceCommandQueue.update({
-        where: { commandId: input.commandId },
+      await tx.deviceCommandQueue.updateMany({
+        where: {
+          commandId: input.commandId,
+          tenantId: input.tenantId,
+        },
         data: {
           status: input.success ? 'ACKED' : 'FAILED',
           ackedAt: input.ackedAt,
@@ -295,8 +328,11 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
   }): Promise<void> {
     await this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
-      await tx.biometricDevice.update({
-        where: { deviceId: input.deviceId },
+      await tx.biometricDevice.updateMany({
+        where: {
+          deviceId: input.deviceId,
+          tenantId: input.tenantId,
+        },
         data: {
           lastHeartbeatAt: new Date(),
           ...(input.remoteIp ? { lastSeenIp: input.remoteIp } : {}),

@@ -1,4 +1,8 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+} from '@nestjs/common';
 import type { DeviceCommandTypeValue } from '../../data-access/interfaces/integrations.repository.interface';
 
 export type TimmyFieldMapProfileName = 'TIMMY_V1' | 'TIMMY_ALT' | 'TM20';
@@ -179,6 +183,20 @@ export class BiometricProtocolAdapterService {
         reason: `Command "${normalized}" is permanently blocked by factory-wipe safety policy`,
       };
     }
+    if (/(wipe|reset|init|clean|format|reboot)/i.test(normalized)) {
+      return {
+        command: normalized,
+        allowed: false,
+        reason: `Command "${normalized}" matches destructive factory-wipe safety blocklist`,
+      };
+    }
+    if (!SAFE_COMMAND_TO_ENUM[normalized]) {
+      return {
+        command: normalized,
+        allowed: false,
+        reason: `Command "${normalized}" is not in the whitelisted biometric command allowlist`,
+      };
+    }
     return {
       command: normalized,
       allowed: true,
@@ -210,8 +228,21 @@ export class BiometricProtocolAdapterService {
     envelope: TimmyCommandEnvelope,
   ): TimmyCommandEnvelope {
     this.assertCommandAllowed(envelope.cmd);
+    const sn = (envelope.sn ?? '').trim();
+    if (!sn || sn.length > 64 || !/^[A-Za-z0-9._:-]+$/.test(sn)) {
+      throw new BadRequestException(
+        'Device serial number (sn) must be 1-64 alphanumeric/._:- characters',
+      );
+    }
+    if (
+      envelope.enrollid !== undefined &&
+      (!Number.isInteger(envelope.enrollid) || envelope.enrollid <= 0)
+    ) {
+      throw new BadRequestException('enrollid must be a positive integer');
+    }
     return {
       ...envelope,
+      sn,
       cmd: envelope.cmd.trim().toLowerCase(),
     };
   }

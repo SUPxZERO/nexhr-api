@@ -135,7 +135,10 @@ function createMockRepository(): IIntegrationsRepository {
   };
 }
 
-function createHarness(notificationsQueue?: NotificationsDispatchQueue) {
+function createHarness(
+  notificationsQueue?: NotificationsDispatchQueue,
+  knowledgePrep?: { appendWormRecord: ReturnType<typeof vi.fn> },
+) {
   const repository = createMockRepository();
   const biometricAdapter = new BiometricProtocolAdapterService();
   const telegramReporting = new TelegramBotReportingService();
@@ -153,6 +156,7 @@ function createHarness(notificationsQueue?: NotificationsDispatchQueue) {
     egressFirewall,
     fieldEncryption,
     notificationsQueue,
+    knowledgePrep as never,
   );
   return {
     service,
@@ -200,9 +204,9 @@ describe('IntegrationsService', () => {
       'rejects malformed or non-existent calendar effectiveDate "%s"',
       async (badDate) => {
         const { service } = createHarness();
-        expect(() => service.upsertNbcRate(TENANT_ID, badDate, '4085')).toThrow(
-          UnprocessableEntityException,
-        );
+        await expect(
+          service.upsertNbcRate(TENANT_ID, badDate, '4085'),
+        ).rejects.toThrow(UnprocessableEntityException);
         await expect(
           service.getEffectiveNbcRate(TENANT_ID, badDate),
         ).rejects.toThrow(UnprocessableEntityException);
@@ -226,17 +230,17 @@ describe('IntegrationsService', () => {
       });
     });
 
-    it('rejects non-positive or implausible rates (< 3000 or > 6000) on upsertNbcRate', () => {
+    it('rejects non-positive or implausible rates (< 3000 or > 6000) on upsertNbcRate', async () => {
       const { service } = createHarness();
-      expect(() =>
+      await expect(
         service.upsertNbcRate(TENANT_ID, '2026-12-23', '0'),
-      ).toThrow(UnprocessableEntityException);
-      expect(() =>
+      ).rejects.toThrow(UnprocessableEntityException);
+      await expect(
         service.upsertNbcRate(TENANT_ID, '2026-12-23', '2500'),
-      ).toThrow(UnprocessableEntityException);
-      expect(() =>
+      ).rejects.toThrow(UnprocessableEntityException);
+      await expect(
         service.upsertNbcRate(TENANT_ID, '2026-12-23', '6500'),
-      ).toThrow(UnprocessableEntityException);
+      ).rejects.toThrow(UnprocessableEntityException);
     });
   });
 
@@ -263,10 +267,67 @@ describe('IntegrationsService', () => {
       'https://postgres/db',
       'https://api.internal/health',
       'https://service.railway.internal/rpc',
+      'https://localhost./secret',
+      'https://metadata.google.internal./computeMetadata/v1/',
+      'https://metadata.azure.internal/metadata/instance',
+      'https://service.railway.internal./rpc',
+      'https://printer.local./status',
+      'https://user:pass@public.example.com/hook',
+      'https://[::127.0.0.1]/ipv4-compat',
+      'https://[::7f00:1]/ipv4-compat-hex',
+      'https://[2002:7f00:0001::]/6to4',
+      'https://[2001::1]/teredo',
+      'https://[100::1]/discard',
+      'https://[fec0::1]/site-local',
+      'https://192.0.0.1/ietf',
+      'https://198.18.0.1/benchmark',
     ])('blocks forbidden outbound URL %s', (url) => {
       const { service } = createHarness();
       const result = service.validateWebhookTarget(url);
       expect(result.allowed).toBe(false);
+    });
+
+    it('blocks malformed DNS records, SSRF redirects, and clamps circuit breaker options', async () => {
+      const { egressFirewall } = createHarness();
+
+      const badDns = await egressFirewall.validateOutboundUrlWithDns(
+        'https://weird.example.com/hook',
+        async () => [{ address: 'not-an-ip', family: 4 }],
+      );
+      expect(badDns.allowed).toBe(false);
+
+      const blockedRedirect = await egressFirewall.validateRedirectTarget(
+        'https://public.example.com/hook',
+        'https://127.0.0.1/admin',
+        0,
+        async () => [{ address: '93.184.216.34', family: 4 }],
+      );
+      expect(blockedRedirect.allowed).toBe(false);
+
+      const tooManyHops = await egressFirewall.validateRedirectTarget(
+        'https://public.example.com/hook',
+        'https://public.example.com/next',
+        5,
+        async () => [{ address: '93.184.216.34', family: 4 }],
+      );
+      expect(tooManyHops.allowed).toBe(false);
+
+      const clampedBreaker = egressFirewall.createCircuitBreaker(
+        async () => 'ok',
+        { timeout: 0, resetTimeout: 999_999, errorThresholdPercentage: 250 },
+      );
+      const opts = (
+        clampedBreaker as unknown as {
+          options: {
+            timeout: number;
+            resetTimeout: number;
+            errorThresholdPercentage: number;
+          };
+        }
+      ).options;
+      expect(opts.timeout).toBe(500);
+      expect(opts.resetTimeout).toBe(120_000);
+      expect(opts.errorThresholdPercentage).toBe(100);
     });
 
     it('blocks DNS rebinding resolving to reserved IPv4/IPv6 ranges (SEC-18)', async () => {
@@ -401,6 +462,105 @@ describe('IntegrationsService', () => {
       expect(repository.queueDeviceCommand).toHaveBeenCalledWith(
         TENANT_ID,
         expect.objectContaining({ deviceId: DEVICE_ID, cmd: 'GET_NEW_LOG' }),
+      );
+    });
+
+    it('rejects non-allowlisted / destructive variants, invalid envelopes, and commands to quarantined/inactive devices', async () => {
+      const { service, repository, biometricAdapter } = createHarness();
+
+      for (const cmd of ['factoryreset', 'wipeall', 'clearlog', 'unknowncmd']) {
+        expect(service.checkBiometricCommandSafety(cmd).allowed).toBe(false);
+      }
+
+      expect(() =>
+        biometricAdapter.buildSafeCommandEnvelope({
+          cmd: 'getnewlog',
+          sn: 'bad sn with spaces',
+        }),
+      ).toThrow(BadRequestException);
+      expect(() =>
+        biometricAdapter.buildSafeCommandEnvelope({
+          cmd: 'getnewlog',
+          sn: 'TM20-001',
+          enrollid: -1,
+        }),
+      ).toThrow(BadRequestException);
+
+      vi.mocked(repository.findDeviceById).mockResolvedValueOnce({
+        deviceId: DEVICE_ID,
+        tenantId: TENANT_ID,
+        branchId: '44444444-4444-4444-8444-444444444444',
+        serialNumber: 'TM-AI06F-0001',
+        modelName: 'TM-AI06F',
+        protocol: 'TIMMY_AIFACE_WS',
+        deviceStatus: 'QUARANTINED',
+        syncMode: 'MANUAL_ON_DEMAND',
+        fieldMapProfile: 'TIMMY_V1',
+        hwFingerprint: null,
+        allowedCidrs: [],
+        firmwareVersion: null,
+        lastSeenIp: null,
+        isActive: false,
+      });
+
+      await expect(
+        service.queueDeviceSyncCommand(TENANT_ID, DEVICE_ID, {
+          command: 'getnewlog',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(repository.queueDeviceCommand).not.toHaveBeenCalled();
+    });
+
+    it('records WORM audit logs for device approve, quarantine, and FX rate update', async () => {
+      const knowledgePrepMock = {
+        appendWormRecord: vi.fn().mockResolvedValue({ entryHash: 'abc' }),
+      };
+      const { service } = createHarness(undefined, knowledgePrepMock);
+      const actorId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+      await service.approveDevice(TENANT_ID, DEVICE_ID, {}, actorId);
+      await service.quarantineDevice(TENANT_ID, DEVICE_ID, 'Tamper', actorId);
+      await service.upsertNbcRate(
+        TENANT_ID,
+        '2026-12-23',
+        '4085',
+        'MANUAL_PUBLISH',
+        actorId,
+      );
+
+      expect(knowledgePrepMock.appendWormRecord).toHaveBeenCalledTimes(3);
+      expect(knowledgePrepMock.appendWormRecord).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          tenantId: TENANT_ID,
+          moduleKey: 'integrations',
+          action: 'BIOMETRIC_DEVICE_APPROVED',
+          actorId,
+          actorKind: 'HUMAN',
+          entityId: DEVICE_ID,
+        }),
+      );
+      expect(knowledgePrepMock.appendWormRecord).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          tenantId: TENANT_ID,
+          moduleKey: 'integrations',
+          action: 'BIOMETRIC_DEVICE_QUARANTINED',
+          actorId,
+          actorKind: 'HUMAN',
+          entityId: DEVICE_ID,
+        }),
+      );
+      expect(knowledgePrepMock.appendWormRecord).toHaveBeenNthCalledWith(
+        3,
+        expect.objectContaining({
+          tenantId: TENANT_ID,
+          moduleKey: 'integrations',
+          action: 'NBC_FX_RATE_UPDATED',
+          actorId,
+          actorKind: 'HUMAN',
+          entityId: null,
+        }),
       );
     });
   });
@@ -592,6 +752,15 @@ describe('IntegrationsService', () => {
         status: 'PENDING',
         limit: 15,
         includeFacets: true,
+      });
+
+      await service.listDevices(TENANT_ID, { limit: 5000 });
+      expect(repository.listDevices).toHaveBeenLastCalledWith(TENANT_ID, {
+        limit: 200,
+      });
+      await service.listDevices(TENANT_ID);
+      expect(repository.listDevices).toHaveBeenLastCalledWith(TENANT_ID, {
+        limit: 100,
       });
     });
   });

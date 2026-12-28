@@ -1,6 +1,9 @@
 import {
   assertOutboundCommandAllowed,
   formatDeviceClock,
+  isValidEnrollId,
+  MAX_SENDLOG_PARSE_LIMIT,
+  parseBooleanResult,
   parseIntOrUndefined,
   readStringCaseInsensitive,
   type AdapterCapabilities,
@@ -27,6 +30,9 @@ export class TimmyAltAdapter implements IDeviceProtocolAdapter {
   });
 
   parseInbound(payload: Record<string, unknown>): NormalizedInboundFrame {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { kind: 'unknown', raw: {} };
+    }
     const cmd = readStringCaseInsensitive(payload, ['cmd', 'Cmd', 'command'])?.toLowerCase();
     const ret = readStringCaseInsensitive(payload, ['ret', 'Ret', 'response'])?.toLowerCase();
     const sn =
@@ -51,9 +57,11 @@ export class TimmyAltAdapter implements IDeviceProtocolAdapter {
           ? [candidate]
           : [];
       const records: NormalizedPunchRecord[] = [];
+      const limit = Math.min(rawRecords.length, MAX_SENDLOG_PARSE_LIMIT);
 
-      for (const item of rawRecords) {
-        if (!item || typeof item !== 'object') continue;
+      for (let i = 0; i < limit; i += 1) {
+        const item = rawRecords[i];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
         const rec = item as Record<string, unknown>;
         const enrollId = parseIntOrUndefined(
           rec.enroll_id ?? rec.enrollId ?? rec.enrollid ?? rec.EnrollId,
@@ -64,7 +72,12 @@ export class TimmyAltAdapter implements IDeviceProtocolAdapter {
           'Timestamp',
           'Time',
         ]);
-        if (enrollId === undefined || !deviceTime) continue;
+        if (
+          !isValidEnrollId(enrollId, this.capabilities.maxEnrollDigits) ||
+          !deviceTime
+        ) {
+          continue;
+        }
         records.push({
           enrollId,
           deviceTime,
@@ -92,7 +105,9 @@ export class TimmyAltAdapter implements IDeviceProtocolAdapter {
         kind: 'command_ack',
         cmd: ret,
         serialNumber: sn || undefined,
-        result: Boolean(payload.result ?? payload.Result ?? payload.ok),
+        result: parseBooleanResult(
+          payload.result ?? payload.Result ?? payload.ok,
+        ),
         enrollId: parseIntOrUndefined(payload.enroll_id ?? payload.enrollid),
         reason: readStringCaseInsensitive(payload, ['reason', 'error', 'message']),
         raw: payload,

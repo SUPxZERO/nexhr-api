@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Inject,
   Injectable,
   Logger,
@@ -11,6 +12,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import type { ListEnvelope } from '../../../common/dto/list-query.dto';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
+import { KnowledgePrepService } from '../../../core/knowledge-prep/knowledge-prep.service';
 import { NOTIFICATIONS_QUEUE } from '../../../core/queues/queues.tokens';
 import {
   INTEGRATIONS_REPOSITORY,
@@ -116,6 +118,19 @@ function validateAllowedCidrsList(cidrs?: string[]): string[] | undefined {
   return cleaned;
 }
 
+const MAX_LIST_LIMIT = 200;
+const DEFAULT_DEVICE_LIST_LIMIT = 100;
+const SYSTEM_ACTOR_UUID = '00000000-0000-0000-0000-000000000000';
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function clampListLimit(limit: number | undefined, fallback: number): number {
+  if (limit === undefined || !Number.isFinite(limit)) {
+    return fallback;
+  }
+  return Math.min(Math.max(Math.trunc(limit), 1), MAX_LIST_LIMIT);
+}
+
 @Injectable()
 export class IntegrationsService {
   private readonly logger = new Logger(IntegrationsService.name);
@@ -131,6 +146,8 @@ export class IntegrationsService {
     @Optional()
     @Inject(NOTIFICATIONS_QUEUE)
     private readonly notificationsQueue?: NotificationsDispatchQueue,
+    @Optional()
+    private readonly knowledgePrep?: KnowledgePrepService,
   ) {}
 
   getModuleStatus(): {
@@ -156,7 +173,11 @@ export class IntegrationsService {
     tenantId: string,
     query?: ListDevicesQuery,
   ): Promise<BiometricDeviceRecord[]> {
-    return this.integrationsRepository.listDevices(tenantId, query);
+    const boundedQuery: ListDevicesQuery = {
+      ...query,
+      limit: clampListLimit(query?.limit, DEFAULT_DEVICE_LIST_LIMIT),
+    };
+    return this.integrationsRepository.listDevices(tenantId, boundedQuery);
   }
 
   createDevice(
@@ -194,6 +215,7 @@ export class IntegrationsService {
     tenantId: string,
     deviceId: string,
     input?: { hwFingerprint?: string | null; allowedCidrs?: string[] },
+    actorUserId?: string,
   ): Promise<BiometricDeviceRecord> {
     const allowedCidrs = validateAllowedCidrsList(input?.allowedCidrs);
     const patch: UpdateBiometricDeviceInput = {
@@ -213,6 +235,22 @@ export class IntegrationsService {
     if (!updated) {
       throw new NotFoundException(`Biometric device "${deviceId}" not found`);
     }
+    await this.recordWormAuditSafe({
+      tenantId,
+      action: 'BIOMETRIC_DEVICE_APPROVED',
+      actorUserId,
+      entityId: deviceId,
+      summaryEn: `Approved biometric device ${updated.serialNumber}`,
+      beforeState: null,
+      afterState: {
+        deviceId: updated.deviceId,
+        serialNumber: updated.serialNumber,
+        deviceStatus: updated.deviceStatus,
+        isActive: updated.isActive,
+        hwFingerprint: updated.hwFingerprint,
+        allowedCidrs: updated.allowedCidrs ?? [],
+      },
+    });
     return updated;
   }
 
@@ -220,6 +258,7 @@ export class IntegrationsService {
     tenantId: string,
     deviceId: string,
     reason?: string | null,
+    actorUserId?: string,
   ): Promise<BiometricDeviceRecord> {
     const updated = await this.integrationsRepository.updateDevice(
       tenantId,
@@ -232,11 +271,27 @@ export class IntegrationsService {
     if (!updated) {
       throw new NotFoundException(`Biometric device "${deviceId}" not found`);
     }
-    if (reason?.trim()) {
+    const cleanReason = reason?.trim() || null;
+    if (cleanReason) {
       this.logger.warn(
-        `Biometric device ${deviceId} quarantined (tenant=${tenantId}): ${reason.trim()}`,
+        `Biometric device ${deviceId} quarantined (tenant=${tenantId}): ${cleanReason}`,
       );
     }
+    await this.recordWormAuditSafe({
+      tenantId,
+      action: 'BIOMETRIC_DEVICE_QUARANTINED',
+      actorUserId,
+      entityId: deviceId,
+      summaryEn: `Quarantined biometric device ${updated.serialNumber}${cleanReason ? `: ${cleanReason}` : ''}`,
+      beforeState: null,
+      afterState: {
+        deviceId: updated.deviceId,
+        serialNumber: updated.serialNumber,
+        deviceStatus: updated.deviceStatus,
+        isActive: updated.isActive,
+        reason: cleanReason,
+      },
+    });
     return updated;
   }
 
@@ -268,6 +323,15 @@ export class IntegrationsService {
     );
     if (!device) {
       throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+    if (
+      device.deviceStatus === 'QUARANTINED' ||
+      device.deviceStatus === 'DECOMMISSIONED' ||
+      !device.isActive
+    ) {
+      throw new ForbiddenException(
+        `Cannot dispatch command to biometric device "${deviceId}" with status "${device.deviceStatus}" (isActive=${String(device.isActive)})`,
+      );
     }
     const dedupeKey = this.toHexDedupeKey(
       input.dedupeKey ??
@@ -316,10 +380,14 @@ export class IntegrationsService {
     if (!device) {
       throw new NotFoundException(`Biometric device "${deviceId}" not found`);
     }
+    const boundedQuery =
+      query?.limit !== undefined
+        ? { ...query, limit: clampListLimit(query.limit, 25) }
+        : query;
     return this.integrationsRepository.listDeviceRawLogs(
       tenantId,
       deviceId,
-      query,
+      boundedQuery,
     );
   }
 
@@ -441,7 +509,14 @@ export class IntegrationsService {
     tenantId: string,
     query?: ListTelegramOutboxQuery,
   ): Promise<ListEnvelope<TelegramOutboxRecord>> {
-    return this.integrationsRepository.listTelegramOutbox(tenantId, query);
+    const boundedQuery =
+      query?.limit !== undefined
+        ? { ...query, limit: clampListLimit(query.limit, 25) }
+        : query;
+    return this.integrationsRepository.listTelegramOutbox(
+      tenantId,
+      boundedQuery,
+    );
   }
 
   async queueTelegramTestMessage(
@@ -517,22 +592,37 @@ export class IntegrationsService {
     );
   }
 
-  upsertNbcRate(
+  async upsertNbcRate(
     tenantId: string,
     effectiveDate: string,
     usdToKhr: string | number,
     source = 'MANUAL_PUBLISH',
+    actorUserId?: string,
   ): Promise<CachedNbcRateRecord> {
     const validDate =
       this.smsEmailWebhookAdapter.validateEffectiveDate(effectiveDate);
     const validatedRate =
       this.smsEmailWebhookAdapter.validatePlausibleNbcRate(usdToKhr);
-    return this.integrationsRepository.upsertNbcRate(
+    const saved = await this.integrationsRepository.upsertNbcRate(
       tenantId,
       validDate,
       validatedRate,
       source,
     );
+    await this.recordWormAuditSafe({
+      tenantId,
+      action: 'NBC_FX_RATE_UPDATED',
+      actorUserId,
+      entityId: null,
+      summaryEn: `Published NBC USD/KHR rate ${validatedRate} effective ${validDate} (${source})`,
+      beforeState: null,
+      afterState: {
+        effectiveDate: validDate,
+        usdToKhr: validatedRate,
+        source,
+      },
+    });
+    return saved;
   }
 
   validateWebhookTarget(url: string): EgressValidationResult {
@@ -593,6 +683,41 @@ export class IntegrationsService {
       return '****';
     }
     return `${value.slice(0, 4)}...${value.slice(-4)}`;
+  }
+
+  private async recordWormAuditSafe(input: {
+    tenantId: string;
+    action: string;
+    actorUserId?: string;
+    entityId: string | null;
+    summaryEn: string;
+    beforeState: Record<string, unknown> | null;
+    afterState: Record<string, unknown> | null;
+  }): Promise<void> {
+    if (!this.knowledgePrep) {
+      return;
+    }
+    const isHumanActor =
+      !!input.actorUserId && UUID_REGEX.test(input.actorUserId);
+    const actorId = isHumanActor ? input.actorUserId! : SYSTEM_ACTOR_UUID;
+    try {
+      await this.knowledgePrep.appendWormRecord({
+        tenantId: input.tenantId,
+        moduleKey: 'integrations',
+        snapshotId: '',
+        action: input.action,
+        actorId,
+        actorKind: isHumanActor ? 'HUMAN' : 'SYSTEM',
+        entityId: input.entityId,
+        summaryEn: input.summaryEn,
+        beforeState: input.beforeState,
+        afterState: input.afterState,
+      });
+    } catch (err) {
+      this.logger.warn(
+        `WORM audit append failed for ${input.action} (tenant=${input.tenantId}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private toHexDedupeKey(seed: string): string {

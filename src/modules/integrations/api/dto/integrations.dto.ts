@@ -5,6 +5,7 @@ import {
   IsArray,
   IsBoolean,
   IsEnum,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsObject,
@@ -15,7 +16,9 @@ import {
   Max,
   MaxLength,
   Min,
+  registerDecorator,
   ValidateNested,
+  type ValidationOptions,
 } from 'class-validator';
 import {
   createListEnvelopeDto,
@@ -28,6 +31,148 @@ import {
 } from '../../../../common/dto/problem-details.dto';
 
 export { ProblemDetailsDto, ProblemDetailsErrorDto };
+
+// ---------------------------------------------------------------------------
+// Custom Validation Decorators (Strict Calendar Date, FX Rate, Prototype Keys)
+// ---------------------------------------------------------------------------
+
+const CALENDAR_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const POSITIVE_DECIMAL_RATE_RE = /^\d+(?:\.\d{1,6})?$/;
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasForbiddenPrototypeKey(
+  value: unknown,
+  seen = new Set<object>(),
+  depth = 0,
+): boolean {
+  if (depth > 8 || value === null || typeof value !== 'object') {
+    return false;
+  }
+  if (seen.has(value)) {
+    return false;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => hasForbiddenPrototypeKey(item, seen, depth + 1));
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key)) {
+      return true;
+    }
+    if (
+      hasForbiddenPrototypeKey(
+        (value as Record<string, unknown>)[key],
+        seen,
+        depth + 1,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function IsValidCalendarDate(options?: ValidationOptions) {
+  return (object: object, propertyName: string) => {
+    registerDecorator({
+      name: 'isValidCalendarDate',
+      target: object.constructor,
+      propertyName,
+      options: {
+        message: `${propertyName} must be a real calendar date in YYYY-MM-DD format`,
+        ...options,
+      },
+      validator: {
+        validate(value: unknown): boolean {
+          if (typeof value !== 'string') return false;
+          const match = CALENDAR_DATE_RE.exec(value);
+          if (!match) return false;
+          const year = Number.parseInt(match[1], 10);
+          const month = Number.parseInt(match[2], 10);
+          const day = Number.parseInt(match[3], 10);
+          const utc = new Date(Date.UTC(year, month - 1, day));
+          return (
+            utc.getUTCFullYear() === year &&
+            utc.getUTCMonth() === month - 1 &&
+            utc.getUTCDate() === day
+          );
+        },
+      },
+    });
+  };
+}
+
+function IsPositiveNbcRate(options?: ValidationOptions) {
+  return (object: object, propertyName: string) => {
+    registerDecorator({
+      name: 'isPositiveNbcRate',
+      target: object.constructor,
+      propertyName,
+      options: {
+        message: `${propertyName} must be a positive finite decimal between 3000 and 6000 (up to 6 decimal places)`,
+        ...options,
+      },
+      validator: {
+        validate(value: unknown): boolean {
+          if (typeof value !== 'string') return false;
+          const trimmed = value.trim();
+          if (!POSITIVE_DECIMAL_RATE_RE.test(trimmed)) return false;
+          const numeric = Number(trimmed);
+          return Number.isFinite(numeric) && numeric >= 3000 && numeric <= 6000;
+        },
+      },
+    });
+  };
+}
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function NoControlChars(options?: ValidationOptions) {
+  return (object: object, propertyName: string) => {
+    registerDecorator({
+      name: 'noControlChars',
+      target: object.constructor,
+      propertyName,
+      options: {
+        message: `${propertyName} must not contain control characters`,
+        ...options,
+      },
+      validator: {
+        validate(value: unknown): boolean {
+          return typeof value === 'string' && !hasControlChars(value);
+        },
+      },
+    });
+  };
+}
+
+function NoPrototypeKeys(options?: ValidationOptions) {
+  return (object: object, propertyName: string) => {
+    registerDecorator({
+      name: 'noPrototypeKeys',
+      target: object.constructor,
+      propertyName,
+      options: {
+        message: `${propertyName} must not contain __proto__, constructor, or prototype keys`,
+        ...options,
+      },
+      validator: {
+        validate(value: unknown): boolean {
+          if (value === null || value === undefined) return true;
+          return !hasForbiddenPrototypeKey(value);
+        },
+      },
+    });
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Canonical Layer-2 Enums (Zero @prisma/client imports in Layer 2)
@@ -101,6 +246,7 @@ export class DeviceCommandPayloadRefDto {
   @IsOptional()
   @IsInt()
   @Min(1)
+  @Max(2147483647)
   enrollId?: number;
 
   @ApiPropertyOptional({
@@ -121,6 +267,7 @@ export class DeviceCommandPayloadRefDto {
   @IsOptional()
   @IsInt()
   @Min(0)
+  @Max(999)
   backupNum?: number;
 
   @ApiPropertyOptional({
@@ -131,6 +278,7 @@ export class DeviceCommandPayloadRefDto {
   @IsOptional()
   @IsInt()
   @Min(0)
+  @Max(99)
   admin?: number;
 
   @ApiPropertyOptional({
@@ -208,6 +356,9 @@ export class CreateBiometricDeviceDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(64)
+  @Matches(/^[A-Za-z0-9._:-]+$/, {
+    message: 'serialNumber may only contain alphanumeric characters, dots, underscores, colons, or hyphens',
+  })
   serialNumber!: string;
 
   @ApiPropertyOptional({
@@ -275,6 +426,7 @@ export class CreateBiometricDeviceDto {
   @IsArray()
   @ArrayMaxSize(64)
   @IsString({ each: true })
+  @MaxLength(64, { each: true })
   allowedCidrs?: string[];
 
   @ApiPropertyOptional({
@@ -364,6 +516,7 @@ export class UpdateBiometricDeviceDto {
   @IsArray()
   @ArrayMaxSize(64)
   @IsString({ each: true })
+  @MaxLength(64, { each: true })
   allowedCidrs?: string[];
 
   @ApiPropertyOptional({
@@ -401,6 +554,7 @@ export class ApproveBiometricDeviceDto {
   @IsArray()
   @ArrayMaxSize(64)
   @IsString({ each: true })
+  @MaxLength(64, { each: true })
   allowedCidrs?: string[];
 }
 
@@ -434,6 +588,7 @@ export class QueueDeviceSyncCommandDto {
   })
   @IsOptional()
   @IsObject()
+  @NoPrototypeKeys()
   @ValidateNested()
   @Type(() => DeviceCommandPayloadRefDto)
   payloadRefJson?: DeviceCommandPayloadRefDto | null;
@@ -464,6 +619,7 @@ export class CreateDeviceEnrollmentDto {
   })
   @IsInt()
   @Min(1)
+  @Max(2147483647)
   enrollId!: number;
 
   @ApiPropertyOptional({
@@ -497,6 +653,9 @@ export class UpsertTelegramGroupConfigDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(64)
+  @Matches(/^[A-Za-z0-9_]+$/, {
+    message: 'botUsername may only contain letters, numbers, and underscores',
+  })
   botUsername!: string;
 
   @ApiPropertyOptional({
@@ -507,6 +666,9 @@ export class UpsertTelegramGroupConfigDto {
   @IsOptional()
   @IsString()
   @MaxLength(64)
+  @Matches(/^(?:|-?\d{1,20}|@[A-Za-z0-9_]{5,32})$/, {
+    message: 'hrGroupChatId must be a numeric Telegram chat ID or @channel_username',
+  })
   hrGroupChatId?: string | null;
 
   @ApiPropertyOptional({ type: Boolean, default: true })
@@ -524,6 +686,9 @@ export class SendTelegramTestMessageDto {
   @IsOptional()
   @IsString()
   @MaxLength(64)
+  @Matches(/^(?:|-?\d{1,20}|@[A-Za-z0-9_]{5,32})$/, {
+    message: 'chatId must be a numeric Telegram chat ID or @channel_username',
+  })
   chatId?: string | null;
 
   @ApiPropertyOptional({
@@ -547,6 +712,7 @@ export class UpsertNbcFxRateDto {
   @Matches(/^\d{4}-\d{2}-\d{2}$/, {
     message: 'effectiveDate must match YYYY-MM-DD format',
   })
+  @IsValidCalendarDate()
   effectiveDate!: string;
 
   @ApiProperty({
@@ -556,6 +722,8 @@ export class UpsertNbcFxRateDto {
   })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(32)
+  @IsPositiveNbcRate()
   usdToKhr!: string;
 
   @ApiPropertyOptional({
@@ -591,6 +759,7 @@ export class ValidateWebhookTargetDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(2048)
+  @NoControlChars({ message: 'url must not contain control characters' })
   url!: string;
 }
 
@@ -963,6 +1132,7 @@ export class ListDevicesQueryDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   q?: string;
 
   @ApiPropertyOptional({
@@ -981,6 +1151,7 @@ export class ListDevicesQueryDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   sortBy?: string;
 
   @ApiPropertyOptional({
@@ -1014,6 +1185,7 @@ export class ListDeviceRawLogsQueryDto extends ListQueryDto {
   })
   @IsOptional()
   @IsString()
+  @IsIn(['PENDING', 'MAPPED', 'UNMAPPED_ENROLL_ID', 'POST_TERMINATION', 'DUPLICATE'])
   status?: string;
 }
 
@@ -1025,6 +1197,7 @@ export class ListTelegramOutboxQueryDto extends ListQueryDto {
   })
   @IsOptional()
   @IsString()
+  @IsIn(['PENDING', 'SENDING', 'SENT', 'FAILED', 'DEAD_LETTER'])
   status?: string;
 }
 

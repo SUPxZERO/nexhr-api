@@ -37,10 +37,22 @@ const BLOCKED_HOSTNAMES = new Set<string>([
   'localhost.localdomain',
   'metadata.google.internal',
   'metadata.aws.internal',
+  'metadata.azure.internal',
   'postgres',
   'redis',
   'r2',
 ]);
+
+const MIN_CIRCUIT_TIMEOUT_MS = 500;
+const MAX_CIRCUIT_TIMEOUT_MS = 30_000;
+const MIN_RESET_TIMEOUT_MS = 1_000;
+const MAX_RESET_TIMEOUT_MS = 120_000;
+const MAX_REDIRECT_HOPS = 5;
+
+function clampNumber(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(Math.max(value, min), max);
+}
 
 @Injectable()
 export class ResilienceEgressFirewallService {
@@ -63,14 +75,30 @@ export class ResilienceEgressFirewallService {
     if (parsed.protocol !== 'https:') {
       return {
         allowed: false,
-        hostname: parsed.hostname.toLowerCase() || undefined,
+        hostname: this.normalizeHostname(parsed.hostname) || undefined,
         reason: `HTTPS is required for external egress (got ${parsed.protocol})`,
       };
     }
 
-    const hostname = this.stripIpv6Brackets(parsed.hostname.toLowerCase());
+    if (parsed.username || parsed.password) {
+      return {
+        allowed: false,
+        hostname: this.normalizeHostname(parsed.hostname) || undefined,
+        reason: 'Embedded URL credentials are forbidden for external egress',
+      };
+    }
+
+    const hostname = this.normalizeHostname(parsed.hostname);
     if (!hostname) {
       return { allowed: false, reason: 'URL hostname must not be empty' };
+    }
+
+    if (hostname.includes('%')) {
+      return {
+        allowed: false,
+        hostname,
+        reason: `Blocked IPv6 zone identifier in hostname: ${hostname}`,
+      };
     }
 
     if (
@@ -145,9 +173,25 @@ export class ResilienceEgressFirewallService {
 
     const resolvedAddresses: string[] = [];
     for (const record of records) {
-      const addr = this.stripIpv6Brackets(record.address.trim().toLowerCase());
+      const addr = this.normalizeHostname(record.address);
       resolvedAddresses.push(addr);
-      const version = isIP(addr) || (record.family === 6 ? 6 : 4);
+      if (!addr || addr.includes('%')) {
+        return {
+          allowed: false,
+          hostname,
+          resolvedAddresses,
+          reason: `DNS rebinding protection blocked malformed or zoned address "${record.address}" for ${hostname}`,
+        };
+      }
+      const version = isIP(addr);
+      if (version === 0) {
+        return {
+          allowed: false,
+          hostname,
+          resolvedAddresses,
+          reason: `DNS rebinding protection blocked invalid IP address "${addr}" for ${hostname}`,
+        };
+      }
       if (version === 4 && this.isBlockedIpv4(addr)) {
         return {
           allowed: false,
@@ -202,21 +246,71 @@ export class ResilienceEgressFirewallService {
   }
 
   /**
+   * Re-validates a redirect target URL (relative to the current URL) against
+   * static and DNS SSRF checks to prevent redirect-based SSRF bypasses.
+   */
+  async validateRedirectTarget(
+    currentUrl: string,
+    locationHeader: string,
+    hopCount: number,
+    lookupFn?: DnsLookupFn,
+  ): Promise<EgressValidationResult & { resolvedUrl?: string }> {
+    if (hopCount >= MAX_REDIRECT_HOPS) {
+      return {
+        allowed: false,
+        reason: `Exceeded maximum outbound redirect hops (${MAX_REDIRECT_HOPS})`,
+      };
+    }
+    let nextUrl: string;
+    try {
+      nextUrl = new URL(locationHeader, currentUrl).toString();
+    } catch {
+      return {
+        allowed: false,
+        reason: `Invalid redirect Location URL: ${locationHeader}`,
+      };
+    }
+    const check = await this.validateOutboundUrlWithDns(nextUrl, lookupFn);
+    if (!check.allowed) {
+      return check;
+    }
+    return { ...check, resolvedUrl: nextUrl };
+  }
+
+  /**
    * Wraps an async outbound integration call in an `opossum` circuit breaker
-   * configured with NEXHR's Rule 8 failure policy.
+   * configured with NEXHR's Rule 8 failure policy and bounded timeout/threshold limits.
    */
   createCircuitBreaker<TArgs extends unknown[], TResult>(
     action: (...args: TArgs) => Promise<TResult>,
     options?: Partial<CircuitBreaker.Options<TArgs>>,
   ): CircuitBreaker<TArgs, TResult> {
     const policy = DEFAULT_CIRCUIT_BREAKER_POLICY;
+    const timeout = clampNumber(
+      typeof options?.timeout === 'number' ? options.timeout : policy.windowMs,
+      MIN_CIRCUIT_TIMEOUT_MS,
+      MAX_CIRCUIT_TIMEOUT_MS,
+    );
+    const errorThresholdPercentage = clampNumber(
+      options?.errorThresholdPercentage ?? policy.failureThresholdPercent,
+      1,
+      100,
+    );
+    const resetTimeout = clampNumber(
+      options?.resetTimeout ?? policy.windowMs,
+      MIN_RESET_TIMEOUT_MS,
+      MAX_RESET_TIMEOUT_MS,
+    );
     return new CircuitBreaker<TArgs, TResult>(action, {
-      timeout: options?.timeout ?? policy.windowMs,
-      errorThresholdPercentage:
-        options?.errorThresholdPercentage ?? policy.failureThresholdPercent,
-      resetTimeout: options?.resetTimeout ?? policy.windowMs,
       ...options,
+      timeout,
+      errorThresholdPercentage,
+      resetTimeout,
     });
+  }
+
+  private normalizeHostname(raw: string): string {
+    return this.stripIpv6Brackets(raw.trim().toLowerCase()).replace(/\.+$/, '');
   }
 
   private stripIpv6Brackets(hostname: string): string {
@@ -231,12 +325,14 @@ export class ResilienceEgressFirewallService {
     if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
       return true;
     }
-    const [a, b] = octets;
+    const [a, b, c] = octets;
     if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
     if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
     if (a === 169 && b === 254) return true; // link-local / cloud metadata 169.254.0.0/16
     if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918 172.16.0.0/12
+    if (a === 192 && b === 0 && c === 0) return true; // IETF protocol assignments 192.0.0.0/24
     if (a === 192 && b === 168) return true; // RFC 1918 192.168.0.0/16
+    if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking 198.18.0.0/15
     if (a >= 224) return true; // multicast & reserved
     return false;
   }
@@ -289,12 +385,12 @@ export class ResilienceEgressFirewallService {
     if (!hextets) {
       return true;
     }
-    const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets;
+    const [h0, h1, h2, h3, h4, h5] = hextets;
     const isAllZeroPrefix =
       h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0;
 
-    // ::/128 (unspecified) and ::1/128 (loopback)
-    if (isAllZeroPrefix && h5 === 0 && h6 === 0 && (h7 === 0 || h7 === 1)) {
+    // ::/96 (deprecated IPv4-compatible IPv6 including ::, ::1, and ::127.0.0.1)
+    if (isAllZeroPrefix && h5 === 0) {
       return true;
     }
     // ::ffff:0:0/96 (IPv4-mapped IPv6)
@@ -312,12 +408,28 @@ export class ResilienceEgressFirewallService {
     ) {
       return true;
     }
+    // 100::/64 (Discard-Only Address Block)
+    if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) {
+      return true;
+    }
+    // 2001::/32 (Teredo tunneling — can encapsulate private IPv4)
+    if (h0 === 0x2001 && h1 === 0x0000) {
+      return true;
+    }
+    // 2002::/16 (6to4 tunneling — embeds arbitrary IPv4 in h1:h2)
+    if (h0 === 0x2002) {
+      return true;
+    }
     // fc00::/7 (Unique Local Address: fc00:: - fdff::)
     if ((h0 & 0xfe00) === 0xfc00) {
       return true;
     }
     // fe80::/10 (Link-Local: fe80:: - febf::)
     if ((h0 & 0xffc0) === 0xfe80) {
+      return true;
+    }
+    // fec0::/10 (Deprecated Site-Local: fec0:: - feff::)
+    if ((h0 & 0xffc0) === 0xfec0) {
       return true;
     }
     // ff00::/8 (Multicast)

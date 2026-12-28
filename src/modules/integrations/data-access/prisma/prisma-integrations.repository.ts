@@ -83,7 +83,42 @@ const OUTBOX_SORT_ALLOWLIST: Record<
 
 const OUTBOX_STATUS_VALUES = new Set<string>(Object.values(OutboxStatus));
 
-const ISO_DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const ISO_DATE_ONLY_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+const STRICT_POSITIVE_DECIMAL_REGEX = /^\d+(?:\.\d{1,6})?$/;
+const SAFE_CURSOR_ID_REGEX = /^[A-Za-z0-9._-]+$/;
+const MAX_CURSOR_RAW_LENGTH = 512;
+const MAX_CURSOR_ID_LENGTH = 128;
+const MAX_OUTBOX_RETRY_COUNT = 100;
+const MAX_LAST_ERROR_LENGTH = 1000;
+
+function isValidCalendarDateStr(raw: string): boolean {
+  const match = ISO_DATE_ONLY_REGEX.exec(raw);
+  if (!match) return false;
+  const year = Number.parseInt(match[1], 10);
+  const month = Number.parseInt(match[2], 10);
+  const day = Number.parseInt(match[3], 10);
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  return (
+    utc.getUTCFullYear() === year &&
+    utc.getUTCMonth() === month - 1 &&
+    utc.getUTCDate() === day
+  );
+}
+
+function isValidCursorId(id: unknown): id is string {
+  return (
+    typeof id === 'string' &&
+    id.length > 0 &&
+    id.length <= MAX_CURSOR_ID_LENGTH &&
+    SAFE_CURSOR_ID_REGEX.test(id)
+  );
+}
+
+function isValidPositiveDecimalRate(raw: string): boolean {
+  if (!STRICT_POSITIVE_DECIMAL_REGEX.test(raw)) return false;
+  const numeric = Number(raw);
+  return Number.isFinite(numeric) && numeric > 0;
+}
 
 function parseDateBound(
   raw: string | undefined,
@@ -92,10 +127,13 @@ function parseDateBound(
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  const iso = ISO_DATE_ONLY_REGEX.test(trimmed)
-    ? `${trimmed}T${bound === 'start' ? '00:00:00.000' : '23:59:59.999'}Z`
-    : trimmed;
-  const parsed = new Date(iso);
+  if (ISO_DATE_ONLY_REGEX.test(trimmed)) {
+    if (!isValidCalendarDateStr(trimmed)) return undefined;
+    const iso = `${trimmed}T${bound === 'start' ? '00:00:00.000' : '23:59:59.999'}Z`;
+    const parsed = new Date(iso);
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+  }
+  const parsed = new Date(trimmed);
   return Number.isNaN(parsed.getTime()) ? undefined : parsed;
 }
 
@@ -341,7 +379,7 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
       if (input.isActive !== undefined) data.isActive = input.isActive;
 
       const updated = await tx.biometricDevice.update({
-        where: { deviceId },
+        where: { deviceId, tenantId },
         data,
       });
       return mapDevice(updated);
@@ -440,13 +478,17 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     };
 
     const andConditions: Prisma.BiometricRawLogWhereInput[] = [filterWhere];
+    const safeCursor =
+      typeof query?.cursor === 'string' &&
+      query.cursor.length <= MAX_CURSOR_RAW_LENGTH
+        ? query.cursor
+        : undefined;
     const decoded = decodeCursor<{ id?: string; v?: string | number; s?: string }>(
-      query?.cursor,
+      safeCursor,
     );
     if (
       decoded &&
-      typeof decoded.id === 'string' &&
-      decoded.id.length > 0 &&
+      isValidCursorId(decoded.id) &&
       (!decoded.s || decoded.s === sortField)
     ) {
       const kind =
@@ -692,13 +734,17 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     };
 
     const andConditions: Prisma.TelegramOutboxWhereInput[] = [filterWhere];
+    const safeCursor =
+      typeof query?.cursor === 'string' &&
+      query.cursor.length <= MAX_CURSOR_RAW_LENGTH
+        ? query.cursor
+        : undefined;
     const decoded = decodeCursor<{ id?: string; v?: string | number; s?: string }>(
-      query?.cursor,
+      safeCursor,
     );
     if (
       decoded &&
-      typeof decoded.id === 'string' &&
-      decoded.id.length > 0 &&
+      isValidCursorId(decoded.id) &&
       (!decoded.s || decoded.s === sortField)
     ) {
       const kind =
@@ -793,8 +839,14 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
   ): Promise<DeliveryAttemptRecord> {
     return this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
-      const retryCount = input.retryCount ?? 0;
-      const lastError = input.lastError ?? null;
+      const retryCount = Math.min(
+        Math.max(Math.trunc(input.retryCount ?? 0), 0),
+        MAX_OUTBOX_RETRY_COUNT,
+      );
+      const lastError =
+        input.lastError !== undefined && input.lastError !== null
+          ? String(input.lastError).slice(0, MAX_LAST_ERROR_LENGTH)
+          : null;
       const statusEnum = input.status as OutboxStatus;
       const record = await tx.telegramOutbox.upsert({
         where: {
@@ -839,9 +891,13 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     tenantId: string,
     effectiveDate: string,
   ): Promise<CachedNbcRateRecord | null> {
+    const trimmedDate = String(effectiveDate ?? '').trim();
+    if (!isValidCalendarDateStr(trimmedDate)) {
+      return null;
+    }
     return this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
-      const targetDate = new Date(`${effectiveDate}T00:00:00.000Z`);
+      const targetDate = new Date(`${trimmedDate}T00:00:00.000Z`);
       const row = await tx.statutoryParameterTable.findFirst({
         where: {
           tenantId,
@@ -863,15 +919,15 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
           : {};
       const usdToKhr =
         typeof value.usdToKhr === 'string' || typeof value.usdToKhr === 'number'
-          ? String(value.usdToKhr)
+          ? String(value.usdToKhr).trim()
           : '';
-      if (!usdToKhr) {
+      if (!usdToKhr || !isValidPositiveDecimalRate(usdToKhr)) {
         return null;
       }
       const source =
         typeof value.source === 'string' ? value.source : 'NBC_DAILY_FX';
       return {
-        effectiveDate,
+        effectiveDate: trimmedDate,
         usdToKhr,
         source,
         fetchedAt: row.createdAt,
@@ -889,9 +945,21 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     usdToKhr: string,
     source: string,
   ): Promise<CachedNbcRateRecord> {
+    const trimmedDate = String(effectiveDate ?? '').trim();
+    if (!isValidCalendarDateStr(trimmedDate)) {
+      throw new Error(
+        `Invalid NBC FX effectiveDate "${trimmedDate}". Expected a real YYYY-MM-DD calendar date.`,
+      );
+    }
+    const trimmedRate = String(usdToKhr ?? '').trim();
+    if (!isValidPositiveDecimalRate(trimmedRate)) {
+      throw new Error(
+        `Invalid NBC FX usdToKhr "${trimmedRate}". Expected a positive finite decimal (up to 6 decimal places).`,
+      );
+    }
     return this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
-      const startOfDay = new Date(`${effectiveDate}T00:00:00.000Z`);
+      const startOfDay = new Date(`${trimmedDate}T00:00:00.000Z`);
 
       const [coveringRow, nextFutureRow] = await Promise.all([
         tx.statutoryParameterTable.findFirst({
@@ -928,7 +996,7 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
         if (coveringRow.validFrom.getTime() === startOfDay.getTime()) {
           // Same effectiveDate re-published: retire prior row as SUPERSEDED without mutating valueJson
           await tx.statutoryParameterTable.update({
-            where: { paramId: coveringRow.paramId },
+            where: { paramId: coveringRow.paramId, tenantId },
             data: {
               status: 'SUPERSEDED',
               validTo: startOfDay,
@@ -937,7 +1005,7 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
         } else {
           // Earlier open-ended (or overlapping) row: close its [validFrom, startOfDay) window, preserving historical valueJson
           await tx.statutoryParameterTable.update({
-            where: { paramId: coveringRow.paramId },
+            where: { paramId: coveringRow.paramId, tenantId },
             data: {
               validTo: startOfDay,
             },
@@ -946,9 +1014,9 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
       }
 
       const payload: Prisma.InputJsonObject = {
-        usdToKhr,
+        usdToKhr: trimmedRate,
         source,
-        effectiveDate,
+        effectiveDate: trimmedDate,
       };
 
       const created = await tx.statutoryParameterTable.create({
@@ -965,8 +1033,8 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
       });
 
       return {
-        effectiveDate,
-        usdToKhr,
+        effectiveDate: trimmedDate,
+        usdToKhr: trimmedRate,
         source,
         fetchedAt: created.createdAt,
       };
