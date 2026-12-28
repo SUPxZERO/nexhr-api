@@ -473,6 +473,7 @@ model Department {
   policyOverrides PolicyOverride[]
   jobRequisitions JobRequisition[]
 
+  @@unique([tenantId, departmentId])
   @@index([tenantId])
   @@index([tenantId, branchId])
   @@index([tenantId, parentDeptId])
@@ -610,6 +611,7 @@ model Employee {
   staffAdvances            StaffAdvance[]
   convertedFromApplication CandidateApplication? @relation("CandidateConvertedEmployee")
 
+  @@unique([tenantId, employeeId])
   @@unique([tenantId, employeeCode])
   @@index([userId])
   @@index([tenantId, branchId])
@@ -684,6 +686,7 @@ model ShiftSchedule {
   savedDailySchedules SavedDailySchedule[]
   attendancePunches   AttendancePunch[]
 
+  @@unique([tenantId, shiftId])
   @@index([tenantId, branchId])
   @@map("shift_schedules")
 }
@@ -711,6 +714,7 @@ model SavedDailySchedule {
   employee          Employee          @relation(fields: [employeeId], references: [employeeId], onDelete: Cascade)
   attendancePunches AttendancePunch[]
 
+  @@unique([tenantId, dailySchedId])
   @@unique([tenantId, employeeId, workDate])
   @@index([tenantId, workDate])
   @@map("saved_daily_schedules")
@@ -732,6 +736,7 @@ model HolidayCalendar {
   tenant              Tenant               @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
   savedDailySchedules SavedDailySchedule[]
 
+  @@unique([tenantId, holidayId])
   @@index([tenantId, year])
   @@index([tenantId, observedDate])
   @@map("holiday_calendars")
@@ -904,6 +909,7 @@ model PayrollCycle {
   payslips              Payslip[]
   advanceDeductions     StaffAdvanceDeduction[]
 
+  @@unique([tenantId, cycleId])
   @@unique([tenantId, periodMonth, cycleCode])
   @@index([tenantId, snapshotId])
   @@index([tenantId, cycleStatus])
@@ -942,6 +948,7 @@ model Payslip {
   lineItems    PayslipLineItem[]
 
   @@id([cycleId, payslipSeq])
+  @@unique([tenantId, cycleId, payslipSeq])
   @@unique([tenantId, cycleId, employeeId])
   @@index([tenantId, employeeId])
   @@map("payslips")
@@ -970,6 +977,7 @@ model JobRequisition {
   knowledgeRuleSnapshot KnowledgeRuleSnapshot  @relation(fields: [snapshotId], references: [snapshotId], onDelete: Restrict)
   candidateApplications CandidateApplication[]
 
+  @@unique([tenantId, jobId])
   @@index([tenantId, snapshotId])
   @@index([tenantId, status])
   @@index([tenantId, departmentId])
@@ -1039,6 +1047,7 @@ model KnowledgeRuleSnapshot {
   ruleExecutionTraces       RuleExecutionTrace[]
   wormAuditLogs             WormAuditLog[]
 
+  @@unique([tenantId, snapshotId])
   @@unique([tenantId, moduleKey, versionTag])
   @@index([tenantId, moduleKey, validFrom, validTo])
   @@map("knowledge_rule_snapshots")
@@ -1119,6 +1128,7 @@ model TenantMembership {
   user      UserAccount @relation(fields: [userId], references: [userId], onDelete: Cascade)
   userRoles UserRole[]
 
+  @@unique([tenantId, membershipId])
   @@unique([tenantId, userId])
   @@index([userId])
   @@map("tenant_memberships")
@@ -1227,6 +1237,7 @@ model BiometricDevice {
   enrollments EmployeeDeviceEnrollment[]
   inventory   DeviceUserInventory[]
 
+  @@unique([tenantId, deviceId])
   @@index([tenantId, branchId])
   @@map("biometric_devices")
 }
@@ -1248,6 +1259,7 @@ model LeaveType {
   leaveBalances LeaveBalance[]
   leaveRequests LeaveRequest[]
 
+  @@unique([tenantId, leaveTypeId])
   @@unique([tenantId, code])
   @@map("leave_types")
 }
@@ -1291,6 +1303,7 @@ model StaffAdvance {
   employee   Employee                @relation(fields: [employeeId], references: [employeeId], onDelete: Restrict)
   deductions StaffAdvanceDeduction[]
 
+  @@unique([tenantId, advanceId])
   @@index([tenantId, employeeId, status, issuedDate])
   @@map("staff_advances")
 }

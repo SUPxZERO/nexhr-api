@@ -6,33 +6,38 @@ services:
       context: ./docker
       dockerfile: Dockerfile.postgres
     container_name: nexhr-dev-postgres
+    restart: unless-stopped
     environment:
-      POSTGRES_DB: nexhr_dev
-      POSTGRES_USER: nexhr
-      POSTGRES_PASSWORD: nexhr_dev_password
-      POSTGRES_APP_PASSWORD: nexhr_dev_password
+      POSTGRES_DB: ${POSTGRES_DB:-nexhr_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-nexhr}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexhr_dev_password}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-nexhr_dev_password}
+      POSTGRES_MIGRATOR_PASSWORD: ${POSTGRES_MIGRATOR_PASSWORD:-}
       PGDATA: /var/lib/postgresql/data/pgdata
     ports:
-      - '5432:5432'
+      - '127.0.0.1:5432:5432'
     volumes:
       - nexhr_dev_pgdata:/var/lib/postgresql/data/pgdata
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U nexhr -d nexhr_dev']
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-nexhr} -d ${POSTGRES_DB:-nexhr_dev}']
       interval: 5s
       timeout: 5s
+      start_period: 10s
       retries: 10
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4-alpine
     container_name: nexhr-dev-redis
+    restart: unless-stopped
     ports:
-      - '6379:6379'
+      - '127.0.0.1:6379:6379'
     volumes:
       - nexhr_dev_redisdata:/data
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
       interval: 5s
       timeout: 3s
+      start_period: 5s
       retries: 10
 
 volumes:

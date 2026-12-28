@@ -120,5 +120,12 @@ USER node
 
 EXPOSE 4000 7788
 
+LABEL org.opencontainers.image.source="https://github.com/nexhr/nexhr-api"
+LABEL org.opencontainers.image.description="NEXHR Enterprise Multi-Tenant HRIS API (1-Image / 3-Process)"
+
 # Default entrypoint (override in Railway per service for worker / device-gateway)
+# Note: tesseract.js runs WASM offline using /app/tessdata (no native tesseract-ocr CLI bloat needed).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD node -e "const http = require('node:http'); const port = process.env.PORT || 4000; const req = http.get({ host: '127.0.0.1', port, path: '/api/v1/health', timeout: 4000 }, (res) => { res.resume(); process.exit(res.statusCode === 200 ? 0 : 1); }); req.on('error', () => process.exit(1)); req.on('timeout', () => { req.destroy(); process.exit(1); });"
+
 CMD ["node", "dist/main.js"]

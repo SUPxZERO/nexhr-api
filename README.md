@@ -88,9 +88,9 @@ See [`.env.example`](./.env.example) for the complete list of variables.
 
 `nexhr-api` uses a **1-Image / 3-Process** architecture on Railway:
 
-- **API service**: configured via [`railway.toml`](./railway.toml) (`pnpm start:prod`)
-- **Worker service**: configured via [`railway.worker.toml`](./railway.worker.toml) (`pnpm start:worker`)
-- **Device Gateway service**: configured via [`railway.gateway.toml`](./railway.gateway.toml) (`pnpm start:device-gateway`)
+- **API service**: configured via [`railway.toml`](./railway.toml) (`node dist/main.js`, healthcheck `/api/v1/health`)
+- **Worker service**: configured via [`railway.worker.toml`](./railway.worker.toml) (`node --max-old-space-size=768 dist/worker.main.js`, no HTTP healthcheck)
+- **Device Gateway service**: configured via [`railway.gateway.toml`](./railway.gateway.toml) (`node dist/device-gateway.main.js`, healthcheck `/health`)
 
 Production infrastructure requirements:
 

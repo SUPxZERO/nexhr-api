@@ -22,14 +22,23 @@ node_modules/
 dist/
 *.tsbuildinfo
 .local-r2/
+.nexhr-storage/
 coverage/
 tmp/
 logs/
 *.log
 
-# Documentation & tests
+# Documentation, local infra & tests
 *.md
 docs/
+infra/
+compose.yaml
+docker-compose*.yml
+railway*.toml
+vitest*.config.ts
+eslint.config.*
+.prettierrc*
+.eslintrc*
 **/*.spec.ts
 **/*.test.ts
 test/
