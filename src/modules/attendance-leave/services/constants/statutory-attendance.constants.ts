@@ -21,6 +21,12 @@ export const STATUTORY_NIGHT_WORK_WINDOW = {
   END_MINUTE_OF_DAY: 5 * 60,
   /** Total duration of the statutory night window in minutes (7 hours = 420m). */
   WINDOW_DURATION_MINUTES: 7 * 60,
+  /** Statutory reference timezone (no DST observed). */
+  TIMEZONE: 'Asia/Phnom_Penh',
+  /** Fixed UTC+7 offset in minutes (420). */
+  TIMEZONE_OFFSET_MINUTES: 420,
+  /** Cambodia does not observe Daylight Saving Time. */
+  OBSERVES_DST: false,
   /** Statutory reference citation. */
   LEGAL_REFERENCE: 'Cambodia Labor Law Art. 144 (22:00-05:00)',
 } as const;
@@ -61,8 +67,10 @@ export const ATTENDANCE_INGEST_DEFAULTS = {
   OFFLINE_SYNC_MAX_AGE_HOURS: 72,
   /** ATT-06 iBeacon proximity check is deferred out of R1. */
   IBEACON_ATT06_ENABLED_IN_R1: false,
-  /** Default Asia/Phnom_Penh UTC offset in minutes (+7h). */
+  /** Default Asia/Phnom_Penh UTC offset in minutes (+7h, no DST). */
+  TIMEZONE: 'Asia/Phnom_Penh',
   TIMEZONE_OFFSET_MINUTES: 420,
+  OBSERVES_DST: false,
 } as const;
 
 export const N_SCAN_PRESENCE_DEFAULTS = {

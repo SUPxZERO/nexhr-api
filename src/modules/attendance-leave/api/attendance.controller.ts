@@ -292,19 +292,27 @@ export class AttendanceController {
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
-    if (!branchId) {
-      throw new BadRequestException('branchId query parameter is required.');
+    const trimmedBranchId = typeof branchId === 'string' ? branchId.trim() : '';
+    if (
+      !trimmedBranchId ||
+      trimmedBranchId.length > 128 ||
+      trimmedBranchId.includes(':') ||
+      trimmedBranchId.includes('\0')
+    ) {
+      throw new BadRequestException(
+        'branchId query parameter is required and must be a valid identifier.',
+      );
     }
     await enforceBranchScope(
       this.attendanceService,
       resolvedTenantId,
       user,
-      branchId,
+      trimmedBranchId,
       req,
     );
     return this.attendanceService.generateBranchQrToken(
       resolvedTenantId,
-      branchId,
+      trimmedBranchId,
     );
   }
 
@@ -320,7 +328,13 @@ export class AttendanceController {
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
-  previewSplitOt(@Body() rawDto: SplitOtPreviewDto) {
+  previewSplitOt(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Body() rawDto: SplitOtPreviewDto,
+  ) {
+    requireTenant(tenantId);
+    requireActor(user);
     const dto = parseAttendanceDto(splitOtPreviewSchema, rawDto);
     return this.attendanceService.calculateNightAndSplitOt({
       shiftStartAt: new Date(dto.shiftStartAt),

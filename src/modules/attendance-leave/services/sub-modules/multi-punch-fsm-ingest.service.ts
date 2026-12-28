@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable } from '@nestjs/common';
 import {
   ATTENDANCE_REPOSITORY,
   type AppendPunchInput,
@@ -48,6 +48,18 @@ export class MultiPunchFsmIngestService {
     serverReceivedAt: Date = new Date(),
     options: EvaluateTransitionOptions = {},
   ): PunchTransitionResult {
+    if (
+      !Number.isFinite(currentPunchedAt.getTime()) ||
+      !Number.isFinite(serverReceivedAt.getTime())
+    ) {
+      throw new BadRequestException(
+        'currentPunchedAt and serverReceivedAt must be valid timestamps.',
+      );
+    }
+    if (previousPunchedAt && !Number.isFinite(previousPunchedAt.getTime())) {
+      throw new BadRequestException('previousPunchedAt must be a valid timestamp.');
+    }
+
     const deltaSeconds = previousPunchedAt
       ? Math.abs(
           Math.round(
@@ -82,11 +94,11 @@ export class MultiPunchFsmIngestService {
       const futureSkewSeconds = Math.round(
         (currentPunchedAt.getTime() - serverReceivedAt.getTime()) / 1000,
       );
-      const reportedSkewSeconds = Math.abs(
-        options.reportedClockSkewSeconds ?? 0,
-      );
+      const rawReportedSkew = options.reportedClockSkewSeconds ?? 0;
+      const reportedSkewSeconds = Math.abs(rawReportedSkew);
       clockSkewFlagged =
         futureSkewSeconds > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS ||
+        !Number.isFinite(reportedSkewSeconds) ||
         reportedSkewSeconds > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS;
     } else {
       const skewSeconds = Math.abs(
@@ -137,11 +149,18 @@ export class MultiPunchFsmIngestService {
         return 'MEAL_BREAK_IN';
       case 'MEAL_BREAK_IN':
         return 'CHECKED_OUT';
+      default:
+        throw new BadRequestException(
+          `Unsupported previous FSM state: ${String(previousState)}`,
+        );
     }
   }
 
   roundTimestampMinutes(minutesFromMidnight: number, increment: number): number {
-    if (increment <= 1) {
+    if (!Number.isFinite(minutesFromMidnight)) {
+      throw new BadRequestException('minutesFromMidnight must be finite.');
+    }
+    if (!Number.isFinite(increment) || increment <= 1) {
       return minutesFromMidnight;
     }
     return Math.round(minutesFromMidnight / increment) * increment;
@@ -152,6 +171,9 @@ export class MultiPunchFsmIngestService {
   }
 
   async ingestPunch(input: AppendPunchInput): Promise<AppendPunchResult> {
+    if (!input.idempotencyKey?.trim()) {
+      throw new BadRequestException('idempotencyKey is required.');
+    }
     return this.attendanceRepo.appendPunchWithIdempotency(input);
   }
 }

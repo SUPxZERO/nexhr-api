@@ -1,4 +1,13 @@
-import { Body, Controller, Get, Post, Query, Req } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  Post,
+  Query,
+  Req,
+} from '@nestjs/common';
 import {
   ApiBadRequestResponse,
   ApiConflictResponse,
@@ -26,7 +35,9 @@ import {
   parseDateBound,
   parseOptionalLimit,
   parseOptionalSortDir,
+  requireActor,
   requireTenant,
+  resolveEffectiveScope,
   type AttendanceRequestLike,
 } from './attendance-scope.util';
 import {
@@ -37,6 +48,29 @@ import {
   createShiftTemplateSchema,
   upsertDailyScheduleSchema,
 } from './dto/attendance-leave.dto';
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_SCHEDULE_LIST_LIMIT = 200;
+
+function parseOptionalUuid(
+  raw: string | undefined,
+  fieldName: string,
+): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!UUID_REGEX.test(trimmed)) {
+    throw new BadRequestException(`${fieldName} must be a valid UUID.`);
+  }
+  return trimmed;
+}
+
+function parseBoundedLimit(raw: string | undefined): number | undefined {
+  const parsed = parseOptionalLimit(raw);
+  if (parsed === undefined) return undefined;
+  return Math.min(parsed, MAX_SCHEDULE_LIST_LIMIT);
+}
 
 /**
  * Layer 2 REST Controller for Shift Templates & SavedDailySchedules.
@@ -73,23 +107,24 @@ export class SchedulesController {
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
-    if (branchId) {
+    const validatedBranchId = parseOptionalUuid(branchId, 'branchId');
+    if (validatedBranchId) {
       await enforceBranchScope(
         this.attendanceService,
         resolvedTenantId,
         user,
-        branchId,
+        validatedBranchId,
         req,
       );
     }
     return this.attendanceService.listShiftTemplates(
       resolvedTenantId,
-      branchId,
+      validatedBranchId,
       {
         q,
         sortBy,
         sortDir: parseOptionalSortDir(sortDir),
-        limit: parseOptionalLimit(limit),
+        limit: parseBoundedLimit(limit),
       },
     );
   }
@@ -112,7 +147,14 @@ export class SchedulesController {
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    requireActor(user);
     const dto = parseAttendanceDto(createShiftTemplateSchema, rawDto);
+    const effectiveScope = resolveEffectiveScope(user, req);
+    if (!dto.branchId && effectiveScope !== 'TENANT') {
+      throw new ForbiddenException(
+        'BRANCH scope violation: non-tenant actors must specify branchId when creating a shift template.',
+      );
+    }
     if (dto.branchId) {
       await enforceBranchScope(
         this.attendanceService,
@@ -170,23 +212,33 @@ export class SchedulesController {
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const validatedEmployeeId = parseOptionalUuid(employeeId, 'employeeId');
+    const parsedFromDate = parseDateBound(fromDate, false);
+    const parsedToDate = parseDateBound(toDate, true);
+    if (
+      parsedFromDate &&
+      parsedToDate &&
+      parsedToDate.getTime() < parsedFromDate.getTime()
+    ) {
+      throw new BadRequestException('toDate must be on or after fromDate.');
+    }
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
       resolvedTenantId,
       user,
-      employeeId,
+      validatedEmployeeId,
       undefined,
       req,
     );
     return this.attendanceService.listDailySchedules({
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
-      fromDate: parseDateBound(fromDate, false),
-      toDate: parseDateBound(toDate, true),
+      fromDate: parsedFromDate,
+      toDate: parsedToDate,
       q,
       sortBy,
       sortDir: parseOptionalSortDir(sortDir),
-      limit: parseOptionalLimit(limit),
+      limit: parseBoundedLimit(limit),
     });
   }
 
@@ -210,6 +262,7 @@ export class SchedulesController {
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    requireActor(user);
     const dto = parseAttendanceDto(upsertDailyScheduleSchema, rawDto);
     await enforceEmployeeWriteScope(
       this.attendanceService,

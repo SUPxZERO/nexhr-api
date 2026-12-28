@@ -174,7 +174,8 @@ export function hasBranchOrManagerRole(
 export function inferRoleScopeTier(
   user: AuthenticatedUser | undefined,
 ): RequiredScopeTier {
-  if (!user || hasTenantWideRole(user)) return 'TENANT';
+  if (!user) return 'SELF';
+  if (hasTenantWideRole(user)) return 'TENANT';
   if (hasBranchManagerRole(user)) return 'BRANCH';
   if (hasGroupManagerRole(user)) return 'GROUP';
   return 'SELF';
@@ -225,8 +226,9 @@ export async function enforceEmployeeReadScope(
   requestedBranchId?: string,
   req?: AttendanceRequestLike,
 ): Promise<ResolvedReadScopeFilter> {
+  requireActor(user);
   const effectiveScope = resolveEffectiveScope(user, req);
-  if (!user || effectiveScope === 'TENANT') {
+  if (effectiveScope === 'TENANT') {
     return {
       employeeId: requestedEmployeeId,
       branchId: requestedBranchId,
@@ -333,8 +335,9 @@ export async function enforceEmployeeWriteScope(
   targetBranchId?: string,
   req?: AttendanceRequestLike,
 ): Promise<void> {
+  requireActor(user);
   const effectiveScope = resolveEffectiveScope(user, req);
-  if (!user || effectiveScope === 'TENANT') {
+  if (effectiveScope === 'TENANT') {
     return;
   }
 
@@ -355,7 +358,7 @@ export async function enforceEmployeeWriteScope(
       tenantId,
       targetEmployeeId,
     );
-    if (target && target.branchId !== scope.branchId) {
+    if (!target || target.branchId !== scope.branchId) {
       throw new ForbiddenException(
         'BRANCH scope violation: target employee belongs to another branch.',
       );
@@ -383,16 +386,19 @@ export async function enforceEmployeeWriteScope(
         tenantId,
         targetEmployeeId,
       );
-      if (target) {
-        const inSameGroup =
-          (Boolean(scope.departmentId) &&
-            target.departmentId === scope.departmentId) ||
-          target.managerId === scope.employeeId;
-        if (!inSameGroup) {
-          throw new ForbiddenException(
-            'GROUP scope violation: target employee is outside your group.',
-          );
-        }
+      if (!target) {
+        throw new ForbiddenException(
+          'GROUP scope violation: target employee is outside your group.',
+        );
+      }
+      const inSameGroup =
+        (Boolean(scope.departmentId) &&
+          target.departmentId === scope.departmentId) ||
+        target.managerId === scope.employeeId;
+      if (!inSameGroup) {
+        throw new ForbiddenException(
+          'GROUP scope violation: target employee is outside your group.',
+        );
       }
     }
     return;
@@ -417,8 +423,9 @@ export async function enforceBranchScope(
   targetBranchId: string,
   req?: AttendanceRequestLike,
 ): Promise<void> {
+  requireActor(user);
   const effectiveScope = resolveEffectiveScope(user, req);
-  if (!user || effectiveScope === 'TENANT') {
+  if (effectiveScope === 'TENANT') {
     return;
   }
   const scope = await resolveActorEmployeeScope(service, tenantId, user, req);
@@ -439,8 +446,9 @@ export async function enforceLeaveDecisionScope(
   leaveId: string,
   req?: AttendanceRequestLike,
 ): Promise<void> {
+  requireActor(user);
   const effectiveScope = resolveEffectiveScope(user, req);
-  if (!user || effectiveScope === 'TENANT') {
+  if (effectiveScope === 'TENANT') {
     return;
   }
   if (effectiveScope === 'SELF') {
@@ -465,7 +473,8 @@ export async function enforceLeaveDecisionScope(
   if (effectiveScope === 'BRANCH') {
     if (
       !actorScope?.branchId ||
-      (target.branchId && target.branchId !== actorScope.branchId)
+      !target.branchId ||
+      target.branchId !== actorScope.branchId
     ) {
       throw new ForbiddenException(
         'BRANCH scope violation: cannot approve or reject leave for another branch.',
@@ -549,7 +558,8 @@ export async function authorizeLeaveCancelScope(
   if (managementScope === 'BRANCH') {
     if (
       !actorScope?.branchId ||
-      (target.branchId && target.branchId !== actorScope.branchId)
+      !target.branchId ||
+      target.branchId !== actorScope.branchId
     ) {
       throw new ForbiddenException(
         'BRANCH scope violation: cannot cancel leave for another branch.',
@@ -598,8 +608,9 @@ export async function enforceExceptionResolutionScope(
   exceptionId: string,
   req?: AttendanceRequestLike,
 ): Promise<void> {
+  requireActor(user);
   const effectiveScope = resolveEffectiveScope(user, req);
-  if (!user || effectiveScope === 'TENANT') {
+  if (effectiveScope === 'TENANT') {
     return;
   }
   if (effectiveScope === 'SELF') {
@@ -626,7 +637,8 @@ export async function enforceExceptionResolutionScope(
   if (effectiveScope === 'BRANCH') {
     if (
       !actorScope?.branchId ||
-      (target.branchId && target.branchId !== actorScope.branchId)
+      !target.branchId ||
+      target.branchId !== actorScope.branchId
     ) {
       throw new ForbiddenException(
         'BRANCH scope violation: cannot resolve attendance exception for another branch.',
@@ -638,6 +650,15 @@ export async function enforceExceptionResolutionScope(
   if (!actorScope) {
     throw new ForbiddenException(
       'GROUP scope violation: user is not linked to an employee record.',
+    );
+  }
+  if (
+    target.branchId &&
+    actorScope.branchId &&
+    target.branchId !== actorScope.branchId
+  ) {
+    throw new ForbiddenException(
+      'GROUP scope violation: cannot resolve attendance exception for another branch.',
     );
   }
   const inGroup =

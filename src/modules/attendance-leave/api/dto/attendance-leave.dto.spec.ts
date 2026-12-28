@@ -15,14 +15,20 @@ import { SchedulesController } from '../schedules.controller';
 import * as AllAttendanceDtos from './attendance-leave.dto';
 import {
   AttendanceExceptionResponseDto,
+  CreateHolidayDto,
   CreateLeaveRequestDto,
+  CreateShiftTemplateDto,
   DailyAttendanceSummaryResponseDto,
   OfflinePunchSyncBatchDto,
   PUNCH_SOURCES,
   ProblemDetailsDto,
   ResolveAttendanceExceptionDto,
   SplitOtPreviewDto,
+  createHolidaySchema,
   createLeaveRequestSchema,
+  createShiftTemplateSchema,
+  hasPrototypePollutionKey,
+  isValidStrictIsoDate,
   offlinePunchSyncBatchSchema,
   splitOtPreviewSchema,
 } from './attendance-leave.dto';
@@ -436,7 +442,7 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
     // AttendanceController previewSplitOt rejects >48h payloads with 400 BadRequestException
     const attCtrl = new AttendanceController(mockService);
     expect(() =>
-      attCtrl.previewSplitOt({
+      attCtrl.previewSplitOt('tenant-1', branchManagerUser, {
         shiftStartAt: '2026-12-23T00:00:00.000Z',
         shiftEndAt: '2030-12-23T00:00:00.000Z',
         scheduledMinutes: 480,
@@ -459,6 +465,97 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
         dateTo: new Date('2026-12-02T23:59:59.999Z'),
         includeFacets: true,
       }),
+    );
+  });
+
+  it('rejects impossible ISO calendar dates (e.g. 2026-02-31) in both Zod and class-validator', () => {
+    expect(isValidStrictIsoDate('2026-02-31')).toBe(false);
+    expect(isValidStrictIsoDate('2026-02-29')).toBe(false);
+    expect(isValidStrictIsoDate('2024-02-29')).toBe(true);
+    expect(isValidStrictIsoDate('2026-04-31T00:00:00.000Z')).toBe(false);
+    expect(isValidStrictIsoDate('2026-12-25T24:00:00.000Z')).toBe(false);
+    expect(isValidStrictIsoDate('2026-12-25T00:00:00.000Z')).toBe(true);
+
+    const invalidHoliday = plainToInstance(CreateHolidayDto, {
+      officialKhDate: '2026-02-31',
+      holidayNameKh: 'តេស្ត',
+      holidayNameEn: 'Test',
+    });
+    expect(validateSync(invalidHoliday).length).toBeGreaterThan(0);
+    expect(createHolidaySchema.safeParse(invalidHoliday).success).toBe(false);
+
+    const invalidLeave = plainToInstance(CreateLeaveRequestDto, {
+      employeeId: '00000000-0000-4000-8000-000000000001',
+      leaveType: 'AL',
+      startDate: '2026-02-31T00:00:00.000Z',
+      endDate: '2026-03-01T00:00:00.000Z',
+      totalDays: '1.00',
+    });
+    expect(validateSync(invalidLeave).length).toBeGreaterThan(0);
+    expect(createLeaveRequestSchema.safeParse(invalidLeave).success).toBe(false);
+  });
+
+  it('rejects prototype-pollution keys on JSON object DTO fields', () => {
+    const poisoned = JSON.parse('{"__proto__":{"polluted":true}}') as Record<
+      string,
+      unknown
+    >;
+    expect(hasPrototypePollutionKey(poisoned)).toBe(true);
+    expect(hasPrototypePollutionKey({ mon: true, tue: false })).toBe(false);
+
+    const badShift = Object.assign(new CreateShiftTemplateDto(), {
+      shiftName: 'Night',
+      weeklyPatternJson: poisoned,
+    });
+    expect(validateSync(badShift).length).toBeGreaterThan(0);
+    expect(
+      createShiftTemplateSchema.safeParse({
+        shiftName: 'Night',
+        weeklyPatternJson: poisoned,
+      }).success,
+    ).toBe(false);
+  });
+
+  it('validates year, UUID, status, and yearsOfService query parameters in LeaveController', async () => {
+    const mockService = {
+      getHolidayCalendar: vi.fn().mockResolvedValue([]),
+      listLeaveBalances: vi.fn().mockResolvedValue([]),
+      listLeaveRequests: vi.fn().mockResolvedValue({
+        items: [],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 25 },
+      }),
+      estimateAnnualLeaveEntitlement: vi.fn().mockReturnValue({}),
+      resolveUserEmployeeScope: vi.fn(),
+    } as unknown as AttendanceLeaveService;
+    const ctrl = new LeaveController(mockService);
+    const tenantAdmin = {
+      userId: 'admin-1',
+      tenantId: 'tenant-1',
+      email: 'admin@jl.kh',
+      roleKeys: ['HR_ADMIN'],
+      tokenVersion: 1,
+      sessionId: 'sess-1',
+    };
+
+    expect(() => ctrl.getHolidayCalendar('tenant-1', 'abc')).toThrow(
+      BadRequestException,
+    );
+    expect(() => ctrl.getHolidayCalendar('tenant-1', '9999')).toThrow(
+      BadRequestException,
+    );
+    await expect(
+      ctrl.listLeaveBalances('tenant-1', tenantAdmin, 'not-a-uuid'),
+    ).rejects.toThrow(BadRequestException);
+    await expect(
+      ctrl.listLeaveRequests('tenant-1', tenantAdmin, {
+        status: 'BOGUS_STATUS',
+      }),
+    ).rejects.toThrow(BadRequestException);
+    expect(() => ctrl.estimateLeaveEntitlement('-2')).toThrow(
+      BadRequestException,
+    );
+    expect(() => ctrl.estimateLeaveEntitlement('NaN')).toThrow(
+      BadRequestException,
     );
   });
 });

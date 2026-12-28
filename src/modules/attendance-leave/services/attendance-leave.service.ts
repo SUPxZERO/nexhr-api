@@ -69,6 +69,7 @@ import {
 } from './constants/statutory-attendance.constants';
 import {
   AntiSpoofingGeofenceService,
+  isValidCoordinatePair,
   type AntiSpoofingAssessment,
   type GeofenceCheckInput,
   type QrTotpTokenResult,
@@ -328,21 +329,60 @@ export class AttendanceLeaveService {
   private evaluatePunchAntiSpoofing(
     input: IngestPunchCommand,
     geoResult: BranchGeofencePostgisResult | null,
+    latestPunch: AttendancePunchRecord | null = null,
   ): {
     hasCoords: boolean;
     geofenceConfigured: boolean;
     antiSpoof: AntiSpoofingAssessment;
   } {
-    const hasCoords =
-      typeof input.latitude === 'number' &&
-      Number.isFinite(input.latitude) &&
-      typeof input.longitude === 'number' &&
-      Number.isFinite(input.longitude);
+    const hasAnyCoord =
+      (input.latitude !== undefined && input.latitude !== null) ||
+      (input.longitude !== undefined && input.longitude !== null);
+    const hasCoords = isValidCoordinatePair(input.latitude, input.longitude);
+
+    if (hasAnyCoord && !hasCoords) {
+      const signals: string[] = ['INVALID_GPS_COORDINATES'];
+      let riskScore = 60;
+      if (input.mockLocationDetected) {
+        riskScore += 50;
+        signals.push('MOCK_LOCATION_FLAG');
+      }
+      const skew = input.clockSkewSeconds ?? 0;
+      if (
+        !input.isOfflineSync &&
+        (!Number.isFinite(skew) ||
+          Math.abs(skew) > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS)
+      ) {
+        riskScore += 20;
+        signals.push('EXCESSIVE_CLOCK_SKEW');
+      }
+      if (!input.hasSelfie) {
+        riskScore += 10;
+        signals.push('MISSING_SELFIE_ON_ELEVATED_RISK');
+      }
+      return {
+        hasCoords: false,
+        geofenceConfigured: true,
+        antiSpoof: {
+          distanceMeters: 0,
+          geofenceValid: false,
+          riskScore: Math.min(100, riskScore),
+          requiresHumanReview: true,
+          signals,
+        },
+      };
+    }
 
     if (hasCoords) {
       const geofenceConfigured = geoResult
         ? geoResult.geofenceConfigured
         : false;
+      const prevCoords = latestPunch as
+        | (AttendancePunchRecord & {
+            latitude?: number | null;
+            longitude?: number | null;
+          })
+        | null;
       const antiSpoof = this.antiSpoofing.assessCheckIn({
         latitude: input.latitude!,
         longitude: input.longitude!,
@@ -355,6 +395,10 @@ export class AttendanceLeaveService {
         geofenceConfigured,
         precomputedGeofenceValid: geoResult ? geoResult.withinGeofence : false,
         precomputedDistanceMeters: geoResult?.distanceMeters ?? 0,
+        previousLatitude: prevCoords?.latitude ?? null,
+        previousLongitude: prevCoords?.longitude ?? null,
+        previousPunchedAt: latestPunch?.punchedAt ?? null,
+        punchedAt: input.punchedAt,
       });
       return { hasCoords, geofenceConfigured, antiSpoof };
     }
@@ -384,10 +428,11 @@ export class AttendanceLeaveService {
       geofenceValid = false;
       signals.push('MOCK_LOCATION_FLAG');
     }
+    const skew = input.clockSkewSeconds ?? 0;
     if (
       !input.isOfflineSync &&
-      Math.abs(input.clockSkewSeconds ?? 0) >
-        ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
+      (!Number.isFinite(skew) ||
+        Math.abs(skew) > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS)
     ) {
       riskScore += 20;
       signals.push('EXCESSIVE_CLOCK_SKEW');
@@ -414,6 +459,9 @@ export class AttendanceLeaveService {
       throw new BadRequestException(
         'punchedAt must be a valid ISO-8601 timestamp.',
       );
+    }
+    if (!input.idempotencyKey?.trim()) {
+      throw new BadRequestException('idempotencyKey is required.');
     }
 
     // Pre-check idempotency before consuming one-time QR nonces so legitimate HTTP retries succeed
@@ -490,17 +538,14 @@ export class AttendanceLeaveService {
 
     let geoResult: BranchGeofencePostgisResult | null = null;
     if (
-      typeof input.latitude === 'number' &&
-      Number.isFinite(input.latitude) &&
-      typeof input.longitude === 'number' &&
-      Number.isFinite(input.longitude) &&
+      isValidCoordinatePair(input.latitude, input.longitude) &&
       typeof this.attendanceRepo.checkBranchGeofencePostgis === 'function'
     ) {
       geoResult = await this.attendanceRepo.checkBranchGeofencePostgis({
         tenantId: input.tenantId,
         branchId: input.branchId,
-        latitude: input.latitude,
-        longitude: input.longitude,
+        latitude: input.latitude!,
+        longitude: input.longitude!,
       });
     }
 
@@ -573,6 +618,7 @@ export class AttendanceLeaveService {
             const { antiSpoof } = this.evaluatePunchAntiSpoofing(
               facts.input,
               facts.geoResult,
+              facts.latestPunch,
             );
 
             const anomalies: PunchRuleOutcome[] = [];
@@ -582,7 +628,9 @@ export class AttendanceLeaveService {
                 severity:
                   sig === 'MOCK_LOCATION_FLAG' ||
                   sig === 'OUTSIDE_GEOFENCE' ||
-                  sig === 'MISSING_GPS'
+                  sig === 'MISSING_GPS' ||
+                  sig === 'INVALID_GPS_COORDINATES' ||
+                  sig === 'IMPOSSIBLE_TRAVEL'
                     ? 90
                     : sig === 'UNCONFIGURED_GEOFENCE'
                       ? 60
@@ -651,6 +699,7 @@ export class AttendanceLeaveService {
     const { geofenceConfigured, antiSpoof } = this.evaluatePunchAntiSpoofing(
       input,
       geoResult,
+      latestPunch,
     );
 
     // S5-14: High-risk punches requiring human review are quarantined (fsmState=null)
@@ -792,7 +841,9 @@ export class AttendanceLeaveService {
           (code) =>
             code === 'MISSING_GPS' ||
             code === 'OUTSIDE_GEOFENCE' ||
-            code === 'MOCK_LOCATION_FLAG',
+            code === 'MOCK_LOCATION_FLAG' ||
+            code === 'INVALID_GPS_COORDINATES' ||
+            code === 'IMPOSSIBLE_TRAVEL',
         );
         const exceptionCodes = anomalyCodes.filter((code) => {
           if (code === 'DEBOUNCED_DUPLICATE') return false;
@@ -1008,6 +1059,11 @@ export class AttendanceLeaveService {
   checkBranchGeofencePostgis(
     query: BranchGeofencePostgisQuery,
   ): Promise<BranchGeofencePostgisResult | null> {
+    if (!isValidCoordinatePair(query.latitude, query.longitude)) {
+      throw new BadRequestException(
+        'latitude must be in [-90, 90] and longitude must be in [-180, 180].',
+      );
+    }
     return this.attendanceRepo.checkBranchGeofencePostgis(query);
   }
 

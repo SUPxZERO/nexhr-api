@@ -17,6 +17,11 @@ export interface GeofenceCheckInput {
   geofenceConfigured?: boolean;
   precomputedGeofenceValid?: boolean;
   precomputedDistanceMeters?: number;
+  previousLatitude?: number | null;
+  previousLongitude?: number | null;
+  previousPunchedAt?: Date | null;
+  punchedAt?: Date | null;
+  maxTravelSpeedKmh?: number;
 }
 
 export interface MissingGpsCheckInput {
@@ -45,6 +50,34 @@ export interface QrTotpTokenResult {
 
 const MIN_QR_TOTP_SECRET_BYTES = 32;
 const MAX_LOCAL_NONCE_CACHE_SIZE = 10_000;
+export const MAX_GPS_ACCURACY_METERS = 100;
+export const MAX_IMPOSSIBLE_TRAVEL_SPEED_KMH = 500;
+export const MIN_IMPOSSIBLE_TRAVEL_DISTANCE_METERS = 2_000;
+
+export function isValidLatitude(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= -90 &&
+    value <= 90
+  );
+}
+
+export function isValidLongitude(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= -180 &&
+    value <= 180
+  );
+}
+
+export function isValidCoordinatePair(
+  latitude: unknown,
+  longitude: unknown,
+): boolean {
+  return isValidLatitude(latitude) && isValidLongitude(longitude);
+}
 
 /**
  * Anti-Spoofing & Geofence sub-module.
@@ -95,7 +128,7 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
   ): string {
     const secretRoot = this.getQrTotpSecret();
     const derivedKey = createHmac('sha256', secretRoot)
-      .update(`${tenantId}:${branchId}`)
+      .update(JSON.stringify([tenantId, branchId]))
       .digest();
 
     const counterBuf = Buffer.alloc(8);
@@ -112,17 +145,58 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
   }
 
   assessCheckIn(input: GeofenceCheckInput): AntiSpoofingAssessment {
+    const signals: string[] = [];
+    let riskScore = 0;
+
+    const coordsValid =
+      isValidCoordinatePair(input.latitude, input.longitude) &&
+      isValidCoordinatePair(input.branchCenterLat, input.branchCenterLng);
+
+    if (!coordsValid) {
+      riskScore += 60;
+      signals.push('INVALID_GPS_COORDINATES');
+      if (input.mockLocationDetected) {
+        riskScore += 50;
+        signals.push('MOCK_LOCATION_FLAG');
+      }
+      const skew = input.clockSkewSeconds ?? 0;
+      if (
+        !Number.isFinite(skew) ||
+        Math.abs(skew) > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
+      ) {
+        riskScore += 20;
+        signals.push('EXCESSIVE_CLOCK_SKEW');
+      }
+      if (!input.hasSelfie) {
+        riskScore += 10;
+        signals.push('MISSING_SELFIE_ON_ELEVATED_RISK');
+      }
+      return {
+        distanceMeters: 0,
+        geofenceValid: false,
+        riskScore: Math.min(100, riskScore),
+        requiresHumanReview: true,
+        signals,
+      };
+    }
+
     const radius =
-      input.radiusMeters ??
-      ATTENDANCE_INGEST_DEFAULTS.DEFAULT_GEOFENCE_RADIUS_METERS;
+      typeof input.radiusMeters === 'number' &&
+      Number.isFinite(input.radiusMeters) &&
+      input.radiusMeters >= 0
+        ? input.radiusMeters
+        : ATTENDANCE_INGEST_DEFAULTS.DEFAULT_GEOFENCE_RADIUS_METERS;
     const distanceMeters =
-      input.precomputedDistanceMeters ??
-      this.haversineDistanceMeters(
-        input.latitude,
-        input.longitude,
-        input.branchCenterLat,
-        input.branchCenterLng,
-      );
+      typeof input.precomputedDistanceMeters === 'number' &&
+      Number.isFinite(input.precomputedDistanceMeters) &&
+      input.precomputedDistanceMeters >= 0
+        ? input.precomputedDistanceMeters
+        : this.haversineDistanceMeters(
+            input.latitude,
+            input.longitude,
+            input.branchCenterLat,
+            input.branchCenterLng,
+          );
 
     const effectiveBeaconMatch =
       Boolean(input.beaconMatched) &&
@@ -131,8 +205,6 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
       input.precomputedGeofenceValid !== undefined
         ? input.precomputedGeofenceValid || effectiveBeaconMatch
         : distanceMeters <= radius || effectiveBeaconMatch;
-    const signals: string[] = [];
-    let riskScore = 0;
 
     if (input.geofenceConfigured === false) {
       riskScore += 15;
@@ -145,17 +217,64 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
       riskScore += 50;
       signals.push('MOCK_LOCATION_FLAG');
     }
-    if (input.accuracyMeters && input.accuracyMeters > 100) {
-      riskScore += 15;
-      signals.push('LOW_GPS_ACCURACY');
+    if (input.accuracyMeters !== null && input.accuracyMeters !== undefined) {
+      if (
+        !Number.isFinite(input.accuracyMeters) ||
+        input.accuracyMeters < 0 ||
+        input.accuracyMeters > MAX_GPS_ACCURACY_METERS
+      ) {
+        riskScore += 15;
+        signals.push('LOW_GPS_ACCURACY');
+      }
     }
+    const skew = input.clockSkewSeconds ?? 0;
     if (
-      Math.abs(input.clockSkewSeconds ?? 0) >
-      ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
+      !Number.isFinite(skew) ||
+      Math.abs(skew) > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
     ) {
       riskScore += 20;
       signals.push('EXCESSIVE_CLOCK_SKEW');
     }
+
+    // Impossible-travel velocity check when previous punch coordinates & timestamps are provided
+    if (
+      input.previousLatitude !== null &&
+      input.previousLatitude !== undefined &&
+      input.previousLongitude !== null &&
+      input.previousLongitude !== undefined &&
+      input.previousPunchedAt instanceof Date &&
+      input.punchedAt instanceof Date &&
+      isValidCoordinatePair(input.previousLatitude, input.previousLongitude) &&
+      Number.isFinite(input.previousPunchedAt.getTime()) &&
+      Number.isFinite(input.punchedAt.getTime())
+    ) {
+      const travelMeters = this.haversineDistanceMeters(
+        input.previousLatitude,
+        input.previousLongitude,
+        input.latitude,
+        input.longitude,
+      );
+      if (travelMeters > MIN_IMPOSSIBLE_TRAVEL_DISTANCE_METERS) {
+        const deltaSeconds =
+          (input.punchedAt.getTime() - input.previousPunchedAt.getTime()) /
+          1000;
+        const maxSpeedKmh =
+          typeof input.maxTravelSpeedKmh === 'number' &&
+          Number.isFinite(input.maxTravelSpeedKmh) &&
+          input.maxTravelSpeedKmh > 0
+            ? input.maxTravelSpeedKmh
+            : MAX_IMPOSSIBLE_TRAVEL_SPEED_KMH;
+        const speedKmh =
+          deltaSeconds > 0
+            ? travelMeters / 1000 / (deltaSeconds / 3600)
+            : Number.POSITIVE_INFINITY;
+        if (speedKmh > maxSpeedKmh) {
+          riskScore += 50;
+          signals.push('IMPOSSIBLE_TRAVEL');
+        }
+      }
+    }
+
     if (!input.hasSelfie && riskScore > 0) {
       riskScore += 10;
       signals.push('MISSING_SELFIE_ON_ELEVATED_RISK');
@@ -183,10 +302,11 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
       riskScore += 50;
       signals.push('MOCK_LOCATION_FLAG');
     }
+    const skew = input.clockSkewSeconds ?? 0;
     if (
       !input.skipClockSkewCheck &&
-      Math.abs(input.clockSkewSeconds ?? 0) >
-        ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS
+      (!Number.isFinite(skew) ||
+        Math.abs(skew) > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS)
     ) {
       riskScore += 20;
       signals.push('EXCESSIVE_CLOCK_SKEW');
@@ -213,6 +333,12 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
     branchId: string,
     now: Date = new Date(),
   ): QrTotpTokenResult {
+    if (!tenantId?.trim() || !branchId?.trim()) {
+      throw new Error('tenantId and branchId are required to issue QR tokens.');
+    }
+    if (!Number.isFinite(now.getTime())) {
+      throw new Error('Valid timestamp is required to issue QR tokens.');
+    }
     const stepSeconds = this.qrRotationSeconds;
     const nowSec = Math.floor(now.getTime() / 1000);
     const counter = Math.floor(nowSec / stepSeconds);
@@ -242,20 +368,27 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
     serverReceivedAt: Date = new Date(),
     windowSteps = 1,
   ): number | null {
-    if (!/^\d{6}$/.test(token)) {
+    if (!tenantId?.trim() || !branchId?.trim() || !/^\d{6}$/.test(token)) {
       return null;
     }
+    if (!Number.isFinite(serverReceivedAt.getTime())) {
+      return null;
+    }
+    const safeWindowSteps = Math.max(0, Math.min(2, Math.trunc(windowSteps)));
     const nowSec = Math.floor(serverReceivedAt.getTime() / 1000);
     const currentCounter = Math.floor(nowSec / this.qrRotationSeconds);
     const providedBuf = Buffer.from(token, 'utf8');
 
     const deltas: number[] = [0];
-    for (let step = 1; step <= windowSteps; step += 1) {
+    for (let step = 1; step <= safeWindowSteps; step += 1) {
       deltas.push(-step, step);
     }
 
     for (const delta of deltas) {
       const candidateCounter = currentCounter + delta;
+      if (candidateCounter < 0) {
+        continue;
+      }
       const candidate = this.computeTotpForCounter(
         tenantId,
         branchId,
@@ -310,6 +443,12 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
           this.localQrNonces.delete(k);
         }
       }
+      if (this.localQrNonces.size >= MAX_LOCAL_NONCE_CACHE_SIZE) {
+        const oldestKey = this.localQrNonces.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.localQrNonces.delete(oldestKey);
+        }
+      }
     }
     const key = `qr:nonce:${tenantId}:${branchId}:${employeeId}:${stepCounter}`;
     const existingExpiry = this.localQrNonces.get(key);
@@ -336,7 +475,8 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
         Math.cos(toRad(lat2)) *
         Math.sin(dLon / 2) *
         Math.sin(dLon / 2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    const clampedA = Math.min(1, Math.max(0, a));
+    const c = 2 * Math.atan2(Math.sqrt(clampedA), Math.sqrt(1 - clampedA));
     return earthRadiusMeters * c;
   }
 }

@@ -1,10 +1,12 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
   HttpCode,
   HttpStatus,
   Param,
+  ParseUUIDPipe,
   Post,
   Query,
   Req,
@@ -70,6 +72,70 @@ import {
   leaveOverlapCheckSchema,
 } from './dto/attendance-leave.dto';
 
+const VALID_LEAVE_STATUSES = new Set<LeaveStatusKey>([
+  'DRAFT',
+  'PENDING',
+  'APPROVED',
+  'REJECTED',
+  'CANCELLED',
+]);
+
+const QUERY_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function parseOptionalYear(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const num = Number(trimmed);
+  if (!Number.isInteger(num) || num < 1970 || num > 2100) {
+    throw new BadRequestException(
+      'year must be an integer between 1970 and 2100.',
+    );
+  }
+  return num;
+}
+
+function parseOptionalUuid(
+  raw: string | undefined,
+  fieldName: string,
+): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!QUERY_UUID_REGEX.test(trimmed)) {
+    throw new BadRequestException(`${fieldName} must be a valid UUID.`);
+  }
+  return trimmed;
+}
+
+function parseOptionalLeaveStatus(
+  raw: unknown,
+): LeaveStatusKey | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().toUpperCase();
+  if (!trimmed) return undefined;
+  if (!VALID_LEAVE_STATUSES.has(trimmed as LeaveStatusKey)) {
+    throw new BadRequestException(
+      `status must be one of: ${Array.from(VALID_LEAVE_STATUSES).join(', ')}.`,
+    );
+  }
+  return trimmed as LeaveStatusKey;
+}
+
+function parseYearsOfService(raw: string | undefined): number {
+  if (raw === undefined || raw === null) return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0 || num > 100) {
+    throw new BadRequestException(
+      'yearsOfService must be a finite number between 0 and 100.',
+    );
+  }
+  return num;
+}
+
 /**
  * Layer 2 REST Controller for Holidays & Leave Management.
  * Tenant and actor contexts are strictly derived from @CurrentTenant() / @CurrentUser().
@@ -103,9 +169,10 @@ export class LeaveController {
     @Query('limit') limit?: string,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const resolvedYear = parseOptionalYear(year) ?? new Date().getUTCFullYear();
     return this.attendanceService.getHolidayCalendar(
       resolvedTenantId,
-      Number(year) || new Date().getUTCFullYear(),
+      resolvedYear,
       {
         q,
         sortBy,
@@ -209,11 +276,14 @@ export class LeaveController {
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const validatedEmployeeId = parseOptionalUuid(employeeId, 'employeeId');
+    const validatedLeaveTypeId = parseOptionalUuid(leaveTypeId, 'leaveTypeId');
+    const validatedYear = parseOptionalYear(year);
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
       resolvedTenantId,
       user,
-      employeeId,
+      validatedEmployeeId,
       undefined,
       req,
     );
@@ -223,8 +293,8 @@ export class LeaveController {
       branchId: scoped.branchId,
       departmentId: scoped.departmentId,
       managerEmployeeId: scoped.managerEmployeeId,
-      leaveTypeId,
-      year: year ? Number(year) : undefined,
+      leaveTypeId: validatedLeaveTypeId,
+      year: validatedYear,
       q,
       sortBy,
       sortDir: parseOptionalSortDir(sortDir),
@@ -266,17 +336,14 @@ export class LeaveController {
     const resolvedTenantId = requireTenant(tenantId);
     const listQuery = parseListQuery(rawQuery);
     const employeeId =
-      typeof rawQuery.employeeId === 'string' && rawQuery.employeeId.trim()
-        ? rawQuery.employeeId.trim()
+      typeof rawQuery.employeeId === 'string'
+        ? parseOptionalUuid(rawQuery.employeeId, 'employeeId')
         : undefined;
     const branchId =
-      typeof rawQuery.branchId === 'string' && rawQuery.branchId.trim()
-        ? rawQuery.branchId.trim()
+      typeof rawQuery.branchId === 'string'
+        ? parseOptionalUuid(rawQuery.branchId, 'branchId')
         : undefined;
-    const status =
-      typeof rawQuery.status === 'string' && rawQuery.status.trim()
-        ? (rawQuery.status.trim() as LeaveStatusKey)
-        : undefined;
+    const status = parseOptionalLeaveStatus(rawQuery.status);
     const leaveType =
       typeof rawQuery.leaveType === 'string' && rawQuery.leaveType.trim()
         ? rawQuery.leaveType.trim()
@@ -328,6 +395,7 @@ export class LeaveController {
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const actorUserId = requireActor(user);
     const dto = parseAttendanceDto(createLeaveRequestSchema, rawDto);
     await enforceEmployeeWriteScope(
       this.attendanceService,
@@ -340,7 +408,7 @@ export class LeaveController {
     return this.attendanceService.createLeaveRequest({
       tenantId: resolvedTenantId,
       employeeId: dto.employeeId,
-      actorUserId: user?.userId ?? null,
+      actorUserId,
       leaveTypeId: dto.leaveTypeId ?? null,
       leaveType: dto.leaveType,
       startDate: new Date(dto.startDate),
@@ -370,7 +438,7 @@ export class LeaveController {
   async approveLeaveRequest(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') leaveId: string,
+    @Param('id', ParseUUIDPipe) leaveId: string,
     @Body() rawDto: LeaveDecisionDto,
     @Req() req?: AttendanceRequestLike,
   ) {
@@ -411,7 +479,7 @@ export class LeaveController {
   async rejectLeaveRequest(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') leaveId: string,
+    @Param('id', ParseUUIDPipe) leaveId: string,
     @Body() rawDto: LeaveDecisionDto,
     @Req() req?: AttendanceRequestLike,
   ) {
@@ -457,7 +525,7 @@ export class LeaveController {
   async cancelLeaveRequest(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('leaveId') leaveId: string,
+    @Param('leaveId', ParseUUIDPipe) leaveId: string,
     @Body() rawDto?: CancelLeaveRequestDto,
     @Req() req?: AttendanceRequestLike,
   ) {
@@ -531,7 +599,7 @@ export class LeaveController {
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   estimateLeaveEntitlement(@Query('yearsOfService') yearsOfService?: string) {
     return this.attendanceService.estimateAnnualLeaveEntitlement(
-      Number(yearsOfService) || 0,
+      parseYearsOfService(yearsOfService),
     );
   }
 }

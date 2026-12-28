@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Injectable, OnModuleDestroy, Optional } from '@nestjs/common';
+import Decimal from 'decimal.js';
 import Redis from 'ioredis';
 import {
   decodeCursor,
@@ -192,6 +193,10 @@ const QUARANTINE_EXCEPTION_TYPES = new Set([
   'MOCK_LOCATION_FLAG',
   'ELEVATED_SPOOF_RISK',
 ]);
+
+const MAX_CURSOR_LENGTH = 512;
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function normalizeLeaveCode(raw: string): string {
   const upper = raw.trim().toUpperCase();
@@ -502,9 +507,10 @@ export class PrismaAttendanceRepository
           query.tenantId,
           q,
         );
-        if (matchedIds.length > 0) {
-          where.employeeId = { in: matchedIds };
+        if (matchedIds.length === 0) {
+          return [];
         }
+        where.employeeId = { in: matchedIds };
       }
       if (query.fromDate || query.toDate) {
         where.workDate = {
@@ -1277,7 +1283,10 @@ export class PrismaAttendanceRepository
         }
       } else if (typeof tx.attendanceException.update === 'function') {
         await tx.attendanceException.update({
-          where: { exceptionId: input.exceptionId },
+          where: {
+            tenantId: input.tenantId,
+            exceptionId: input.exceptionId,
+          },
           data: {
             status: nextStatus,
             detailsJson: updatedDetails,
@@ -1298,7 +1307,7 @@ export class PrismaAttendanceRepository
         typeof tx.attendancePunch.update === 'function'
       ) {
         await tx.attendancePunch.update({
-          where: { punchId },
+          where: { tenantId: input.tenantId, punchId },
           data: {
             fsmState: suggestedFsmState,
           },
@@ -1870,18 +1879,28 @@ export class PrismaAttendanceRepository
   async deductLeaveBalanceAtomic(
     input: DeductLeaveBalanceInput,
   ): Promise<LeaveBalanceDeductionResult> {
+    let parsedDays: Decimal;
+    try {
+      parsedDays = new Decimal(input.daysToDeduct);
+    } catch {
+      throw new Error(`INVALID_LEAVE_DEDUCTION:${input.daysToDeduct}`);
+    }
+    if (!parsedDays.isFinite() || parsedDays.lte(0) || parsedDays.gt(366)) {
+      throw new Error(`INVALID_LEAVE_DEDUCTION:${input.daysToDeduct}`);
+    }
+    const normalizedDays = parsedDays.toFixed(2);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
       const rows = await tx.$queryRaw<Array<Record<string, unknown>>>`
         UPDATE leave_balances
         SET
-          used_days = used_days + ${input.daysToDeduct}::numeric,
+          used_days = used_days + ${normalizedDays}::numeric,
           updated_at = NOW()
         WHERE tenant_id = ${input.tenantId}::uuid
           AND employee_id = ${input.employeeId}::uuid
           AND leave_type_id = ${input.leaveTypeId}::uuid
           AND year = ${input.year}::int
-          AND (opening_days + accrued_days + carried_days - used_days) >= ${input.daysToDeduct}::numeric
+          AND (opening_days + accrued_days + carried_days - used_days) >= ${normalizedDays}::numeric
         RETURNING
           balance_id,
           employee_id,
@@ -2030,12 +2049,11 @@ export class PrismaAttendanceRepository
       });
 
       return rows.map((row) => {
-        const opening = Number(row.openingDays ?? 0);
-        const accrued = Number(row.accruedDays ?? 0);
-        const carried = Number(row.carriedDays ?? 0);
-        const used = Number(row.usedDays ?? 0);
-        const remaining =
-          Math.round((opening + accrued + carried - used) * 100) / 100;
+        const opening = new Decimal(String(row.openingDays ?? '0'));
+        const accrued = new Decimal(String(row.accruedDays ?? '0'));
+        const carried = new Decimal(String(row.carriedDays ?? '0'));
+        const used = new Decimal(String(row.usedDays ?? '0'));
+        const remaining = opening.plus(accrued).plus(carried).minus(used);
         const leaveType = row.leaveType as Record<string, unknown> | undefined;
         const employee = row.employee as Record<string, unknown> | undefined;
         return {
@@ -2306,7 +2324,12 @@ export class PrismaAttendanceRepository
         },
         select: { totalDays: true },
       });
-      return rows.reduce((sum, row) => sum + Number(row.totalDays ?? 0), 0);
+      return rows
+        .reduce(
+          (sum, row) => sum.plus(new Decimal(String(row.totalDays ?? '0'))),
+          new Decimal(0),
+        )
+        .toNumber();
     }, tenantId);
   }
 
@@ -2361,17 +2384,17 @@ export class PrismaAttendanceRepository
       return rawTotalDays;
     }
 
-    const requested = Number(rawTotalDays);
-    const nonHolidayDays = Math.max(0, calendarSpanDays - holidayCount);
-    const adjusted = Math.min(requested, nonHolidayDays);
-    if (adjusted <= 0) {
+    const requested = new Decimal(rawTotalDays);
+    const nonHolidayDays = Decimal.max(0, calendarSpanDays - holidayCount);
+    const adjusted = Decimal.min(requested, nonHolidayDays);
+    if (adjusted.lte(0)) {
       return '0';
     }
-    if (adjusted === requested) {
+    if (adjusted.eq(requested)) {
       return rawTotalDays;
     }
-    const rounded = Math.round(adjusted * 100) / 100;
-    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
+    const rounded = adjusted.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    return rounded.isInteger() ? rounded.toFixed(0) : rounded.toFixed(2);
   }
 
   /**
@@ -2499,10 +2522,20 @@ export class PrismaAttendanceRepository
 
       let deductedRemainingDays: string | null = null;
       if (leaveTypeId && Number(deductibleDaysStr) > 0) {
-        const leaveType = await tx.leaveType.findUnique({
-          where: { leaveTypeId },
-          select: { isPaid: true },
-        });
+        const leaveType =
+          typeof tx.leaveType?.findFirst === 'function'
+            ? ((await tx.leaveType.findFirst({
+                where: { tenantId: input.tenantId, leaveTypeId },
+                select: { isPaid: true },
+              })) ??
+              (await tx.leaveType.findUnique({
+                where: { leaveTypeId },
+                select: { isPaid: true },
+              })))
+            : await tx.leaveType.findUnique({
+                where: { leaveTypeId },
+                select: { isPaid: true },
+              });
         if (leaveType?.isPaid !== false) {
           const year = startDate.getUTCFullYear();
           const balanceRows = await tx.$queryRaw<
@@ -2539,7 +2572,7 @@ export class PrismaAttendanceRepository
               totalDays: nextStoredTotalDays,
             })
           : await tx.leaveRequest.update({
-              where: { leaveId: input.leaveId },
+              where: { tenantId: input.tenantId, leaveId: input.leaveId },
               data: {
                 status: 'APPROVED',
                 ...(leaveTypeId ? { leaveTypeId } : {}),
@@ -2678,7 +2711,7 @@ export class PrismaAttendanceRepository
               where: { tenantId: input.tenantId, leaveId: input.leaveId },
             })) ?? { ...existing, status: 'REJECTED' })
           : await tx.leaveRequest.update({
-              where: { leaveId: input.leaveId },
+              where: { tenantId: input.tenantId, leaveId: input.leaveId },
               data: { status: 'REJECTED' },
             });
 
@@ -2881,7 +2914,7 @@ export class PrismaAttendanceRepository
               where: { tenantId: input.tenantId, leaveId: input.leaveId },
             })) ?? { ...existing, status: 'CANCELLED' })
           : await tx.leaveRequest.update({
-              where: { leaveId: input.leaveId },
+              where: { tenantId: input.tenantId, leaveId: input.leaveId },
               data: { status: 'CANCELLED' },
             });
 
@@ -2967,6 +3000,9 @@ export class PrismaAttendanceRepository
     year: number,
     options?: Omit<HolidayCalendarListQuery, 'tenantId' | 'year'>,
   ): Promise<HolidayCalendarRecord[]> {
+    if (!Number.isInteger(year) || year < 1970 || year > 2100) {
+      throw new Error(`INVALID_HOLIDAY_YEAR:${year}`);
+    }
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
       if (!tx.holidayCalendar) return [];
@@ -3058,8 +3094,19 @@ export class PrismaAttendanceRepository
     sortDir: SortDirection,
     valueKind: 'date' | 'number' | 'string',
   ): Record<string, unknown> {
+    if (
+      !rawCursor ||
+      typeof rawCursor !== 'string' ||
+      rawCursor.length > MAX_CURSOR_LENGTH
+    ) {
+      return baseWhere;
+    }
     const decoded = decodeCursor<{ id?: unknown; sortVal?: unknown }>(rawCursor);
-    if (!decoded || typeof decoded.id !== 'string' || !decoded.id) {
+    if (
+      !decoded ||
+      typeof decoded.id !== 'string' ||
+      !UUID_REGEX.test(decoded.id)
+    ) {
       return baseWhere;
     }
 
@@ -3071,7 +3118,8 @@ export class PrismaAttendanceRepository
       const n = Number(decoded.sortVal);
       if (Number.isFinite(n)) sortVal = n;
     } else if (decoded.sortVal !== undefined) {
-      sortVal = String(decoded.sortVal);
+      const s = String(decoded.sortVal);
+      if (s.length <= 128) sortVal = s;
     }
 
     const op = sortDir === SortDirection.ASC ? 'gt' : 'lt';

@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable } from '@nestjs/common';
 import {
   ATTENDANCE_REPOSITORY,
   type HolidayCalendarListQuery,
@@ -43,6 +43,11 @@ export class HolidayCalendarClashService {
     year: number,
     options?: Omit<HolidayCalendarListQuery, 'tenantId' | 'year'>,
   ): Promise<HolidayCalendarRecord[]> {
+    if (!Number.isInteger(year) || year < 1970 || year > 2100) {
+      throw new BadRequestException(
+        'year must be an integer between 1970 and 2100.',
+      );
+    }
     return this.attendanceRepo.findHolidayCalendar(tenantId, year, options);
   }
 
@@ -56,7 +61,19 @@ export class HolidayCalendarClashService {
       weekendRestDayIndexes?: number[];
     } = {},
   ): HolidayClashResolution {
-    const restDays = options.weekendRestDayIndexes ?? [0]; // Sunday = 0
+    if (
+      !(originalDate instanceof Date) ||
+      !Number.isFinite(originalDate.getTime())
+    ) {
+      throw new BadRequestException('originalDate must be a valid Date.');
+    }
+    const rawRestDays = options.weekendRestDayIndexes ?? [0]; // Sunday = 0
+    const restDaySet = new Set(
+      rawRestDays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6),
+    );
+    if (restDaySet.size === 0) {
+      restDaySet.add(0);
+    }
     const dayOfWeek = originalDate.getUTCDay();
 
     if (options.isCustomTenantOverride) {
@@ -95,9 +112,14 @@ export class HolidayCalendarClashService {
       };
     }
 
-    if (restDays.includes(dayOfWeek)) {
+    if (restDaySet.has(dayOfWeek)) {
       const next = new Date(originalDate.getTime());
-      next.setUTCDate(next.getUTCDate() + 1);
+      for (let i = 0; i < 7; i += 1) {
+        next.setUTCDate(next.getUTCDate() + 1);
+        if (!restDaySet.has(next.getUTCDay())) {
+          break;
+        }
+      }
       return {
         clashCase: 'SUNDAY_FULL_REST',
         originalDate,

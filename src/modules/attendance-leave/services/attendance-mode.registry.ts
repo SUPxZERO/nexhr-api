@@ -56,6 +56,19 @@ function sortPunches(punches: PunchTimestampSample[]): PunchTimestampSample[] {
   );
 }
 
+const ALLOWED_ATTENDANCE_MODE_SET: ReadonlySet<string> = new Set(
+  ATTENDANCE_MODES,
+);
+
+function resolvePositiveMinutes(
+  value: number | undefined,
+  fallback: number,
+): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : fallback;
+}
+
 /**
  * Registry of all 8 NEXHR flexible attendance evaluation modes (D14-D15).
  * Produces zero-multiplier daily attendance metrics; statutory multipliers
@@ -64,9 +77,11 @@ function sortPunches(punches: PunchTimestampSample[]): PunchTimestampSample[] {
 @Injectable()
 export class AttendanceModeRegistry {
   private readonly handlers = new Map<AttendanceModeKey, IAttendanceModeHandler>();
+  private readonly locked: boolean;
 
   constructor() {
     this.registerDefaults();
+    this.locked = true;
   }
 
   private registerDefaults(): void {
@@ -167,8 +182,10 @@ export class AttendanceModeRegistry {
       description: 'Flexible start/end schedule evaluated against required daily minutes.',
       evaluate: (input) => {
         const sorted = sortPunches(input.punches);
-        const expected =
-          input.expectedMinutes ?? input.shift?.requiredDailyMinutes ?? 480;
+        const expected = resolvePositiveMinutes(
+          input.expectedMinutes ?? input.shift?.requiredDailyMinutes,
+          480,
+        );
         let worked = 0;
         let pairs = 0;
         for (let i = 0; i + 1 < sorted.length; i += 2) {
@@ -198,7 +215,9 @@ export class AttendanceModeRegistry {
         return {
           mode: 'SINGLE_SCAN_PRESENCE',
           presenceCreditDays: hasPunch ? 1 : 0,
-          workedMinutes: hasPunch ? (input.expectedMinutes ?? 480) : 0,
+          workedMinutes: hasPunch
+            ? resolvePositiveMinutes(input.expectedMinutes, 480)
+            : 0,
           matchedShiftId: input.shift?.shiftId ?? null,
           pairedSegments: hasPunch ? 1 : 0,
           isComplete: hasPunch,
@@ -214,8 +233,10 @@ export class AttendanceModeRegistry {
         'Multi-scan presence (min_gap=30m; >=4h span = 1.0d, 30m-4h = 0.5d).',
       evaluate: (input) => {
         const sorted = sortPunches(input.punches);
-        const minGap =
-          input.minGapMinutes ?? N_SCAN_PRESENCE_DEFAULTS.MIN_GAP_MINUTES;
+        const minGap = resolvePositiveMinutes(
+          input.minGapMinutes,
+          N_SCAN_PRESENCE_DEFAULTS.MIN_GAP_MINUTES,
+        );
         if (sorted.length === 0) {
           return {
             mode: 'N_SCAN_PRESENCE',
@@ -323,7 +344,7 @@ export class AttendanceModeRegistry {
       evaluate: (input) => ({
         mode: 'EXEMPT_AUTO_PRESENT',
         presenceCreditDays: 1,
-        workedMinutes: input.expectedMinutes ?? 480,
+        workedMinutes: resolvePositiveMinutes(input.expectedMinutes, 480),
         matchedShiftId: input.shift?.shiftId ?? null,
         pairedSegments: 0,
         isComplete: true,
@@ -332,11 +353,22 @@ export class AttendanceModeRegistry {
     });
   }
 
-  register(handler: IAttendanceModeHandler): void {
-    this.handlers.set(handler.mode, handler);
+  private register(handler: IAttendanceModeHandler): void {
+    if (this.locked) {
+      throw new Error(
+        'AttendanceModeRegistry is immutable after initialization.',
+      );
+    }
+    if (!ALLOWED_ATTENDANCE_MODE_SET.has(handler.mode)) {
+      throw new Error(`Unsupported attendance mode: ${String(handler.mode)}`);
+    }
+    this.handlers.set(handler.mode, Object.freeze({ ...handler }));
   }
 
   getHandler(mode: AttendanceModeKey): IAttendanceModeHandler {
+    if (!ALLOWED_ATTENDANCE_MODE_SET.has(mode)) {
+      throw new Error(`Unsupported attendance mode: ${String(mode)}`);
+    }
     const handler = this.handlers.get(mode);
     if (!handler) {
       throw new Error(`Unsupported attendance mode: ${mode}`);
@@ -344,19 +376,21 @@ export class AttendanceModeRegistry {
     return handler;
   }
 
-  listModes(): Array<{
-    mode: AttendanceModeKey;
-    enabledInR1: boolean;
-    description: string;
+  listModes(): ReadonlyArray<{
+    readonly mode: AttendanceModeKey;
+    readonly enabledInR1: boolean;
+    readonly description: string;
   }> {
-    return ATTENDANCE_MODES.map((mode) => {
-      const h = this.getHandler(mode);
-      return {
-        mode: h.mode,
-        enabledInR1: h.enabledInR1,
-        description: h.description,
-      };
-    });
+    return Object.freeze(
+      ATTENDANCE_MODES.map((mode) => {
+        const h = this.getHandler(mode);
+        return Object.freeze({
+          mode: h.mode,
+          enabledInR1: h.enabledInR1,
+          description: h.description,
+        });
+      }),
+    );
   }
 
   evaluate(input: AttendanceModeEvalInput): AttendanceModeEvalResult {

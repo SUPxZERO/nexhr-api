@@ -110,16 +110,143 @@ const HOLIDAY_COMPENSATION_ACTIONS = [
 
 const POSITIVE_LEAVE_DAYS_REGEX = /^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/;
 
+const STRICT_ISO_DATE_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2})?)?$/;
+
+const DANGEROUS_PROTOTYPE_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+/**
+ * Strictly validates ISO-8601 calendar dates/timestamps and rejects silent
+ * JS Date rollovers such as `2026-02-31`, `2026-02-29`, or `2026-04-31`.
+ */
+export function isValidStrictIsoDate(val: string): boolean {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  const match = STRICT_ISO_DATE_REGEX.exec(trimmed);
+  if (!match) return false;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return false;
+  }
+
+  const calCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calCheck.getUTCFullYear() !== year ||
+    calCheck.getUTCMonth() !== month - 1 ||
+    calCheck.getUTCDate() !== day
+  ) {
+    return false;
+  }
+
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] !== undefined ? Number(match[6]) : 0;
+    if (
+      hour < 0 ||
+      hour > 23 ||
+      minute < 0 ||
+      minute > 59 ||
+      second < 0 ||
+      second > 59
+    ) {
+      return false;
+    }
+  }
+
+  if (match[8] && match[8] !== 'Z') {
+    const tzHour = Number(match[8].slice(1, 3));
+    const tzMin = Number(match[8].slice(4, 6));
+    if (tzHour > 23 || tzMin > 59) return false;
+  }
+
+  return Number.isFinite(Date.parse(trimmed));
+}
+
+export function hasPrototypePollutionKey(value: unknown, depth = 0): boolean {
+  if (depth > 10 || value === null || typeof value !== 'object') {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => hasPrototypePollutionKey(item, depth + 1));
+  }
+  for (const key of Object.getOwnPropertyNames(
+    value as Record<string, unknown>,
+  )) {
+    if (DANGEROUS_PROTOTYPE_KEYS.has(key)) {
+      return true;
+    }
+    if (
+      hasPrototypePollutionKey(
+        (value as Record<string, unknown>)[key],
+        depth + 1,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Custom class-validator constraints (S5-03 DoS & Leave Invariants)
 // ---------------------------------------------------------------------------
 
+@ValidatorConstraint({ name: 'StrictIsoDateConstraint', async: false })
+export class StrictIsoDateConstraint implements ValidatorConstraintInterface {
+  validate(val: unknown): boolean {
+    return typeof val === 'string' && isValidStrictIsoDate(val);
+  }
+
+  defaultMessage(): string {
+    return 'Date must be a valid ISO-8601 calendar date/time (no invalid days such as 2026-02-31).';
+  }
+}
+
+@ValidatorConstraint({ name: 'NoPrototypeKeysConstraint', async: false })
+export class NoPrototypeKeysConstraint implements ValidatorConstraintInterface {
+  validate(val: unknown): boolean {
+    return (
+      val !== null &&
+      typeof val === 'object' &&
+      !Array.isArray(val) &&
+      !hasPrototypePollutionKey(val)
+    );
+  }
+
+  defaultMessage(): string {
+    return 'JSON object must not contain prototype-pollution keys (__proto__, constructor, prototype).';
+  }
+}
+
 @ValidatorConstraint({ name: 'MaxShiftDurationConstraint', async: false })
 export class MaxShiftDurationConstraint implements ValidatorConstraintInterface {
   validate(shiftEndAt: unknown, args: ValidationArguments): boolean {
-    if (typeof shiftEndAt !== 'string') return false;
+    if (typeof shiftEndAt !== 'string' || !isValidStrictIsoDate(shiftEndAt)) {
+      return false;
+    }
     const obj = args.object as { shiftStartAt?: unknown };
-    if (typeof obj.shiftStartAt !== 'string') return false;
+    if (
+      typeof obj.shiftStartAt !== 'string' ||
+      !isValidStrictIsoDate(obj.shiftStartAt)
+    ) {
+      return false;
+    }
     const startMs = Date.parse(obj.shiftStartAt);
     const endMs = Date.parse(shiftEndAt);
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return false;
@@ -138,9 +265,16 @@ export class EndDateAfterStartDateConstraint
   implements ValidatorConstraintInterface
 {
   validate(endDate: unknown, args: ValidationArguments): boolean {
-    if (typeof endDate !== 'string') return false;
+    if (typeof endDate !== 'string' || !isValidStrictIsoDate(endDate)) {
+      return false;
+    }
     const obj = args.object as { startDate?: unknown };
-    if (typeof obj.startDate !== 'string') return false;
+    if (
+      typeof obj.startDate !== 'string' ||
+      !isValidStrictIsoDate(obj.startDate)
+    ) {
+      return false;
+    }
     const startMs = Date.parse(obj.startDate);
     const endMs = Date.parse(endDate);
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return false;
@@ -176,9 +310,23 @@ export class PositiveLeaveDaysConstraint
 const isoTimestampSchema = z
   .string()
   .min(1)
-  .refine((val) => Number.isFinite(Date.parse(val)), {
-    message: 'Invalid ISO-8601 date/time string.',
+  .refine((val) => isValidStrictIsoDate(val), {
+    message:
+      'Invalid ISO-8601 calendar date/time string (e.g. 2026-02-31 is rejected).',
   });
+
+const safeJsonObjectSchema = z
+  .custom<Record<string, unknown>>(
+    (val) =>
+      val !== null &&
+      typeof val === 'object' &&
+      !Array.isArray(val) &&
+      !hasPrototypePollutionKey(val),
+    {
+      message:
+        'JSON object must be a plain object and must not contain prototype-pollution keys (__proto__, constructor, prototype).',
+    },
+  );
 
 export const ingestPunchSchema = z
   .object({
@@ -193,10 +341,10 @@ export const ingestPunchSchema = z
     deviceId: z.string().uuid().optional(),
     clientRequestId: z.string().trim().min(1).max(128).optional(),
     qrToken: z.string().trim().max(64).optional(),
-    latitude: z.number().min(-90).max(90).optional(),
-    longitude: z.number().min(-180).max(180).optional(),
-    accuracyMeters: z.number().min(0).max(100_000).optional(),
-    clockSkewSeconds: z.number().min(-604_800).max(604_800).optional(),
+    latitude: z.number().finite().min(-90).max(90).optional(),
+    longitude: z.number().finite().min(-180).max(180).optional(),
+    accuracyMeters: z.number().finite().min(0).max(100_000).optional(),
+    clockSkewSeconds: z.number().finite().min(-604_800).max(604_800).optional(),
     mockLocationDetected: z.boolean().optional(),
     hasSelfie: z.boolean().optional(),
   })
@@ -214,10 +362,10 @@ export const offlinePunchSyncItemSchema = z
     dailySchedId: z.string().uuid().optional(),
     deviceId: z.string().uuid().optional(),
     qrToken: z.string().trim().max(64).optional(),
-    latitude: z.number().min(-90).max(90).optional(),
-    longitude: z.number().min(-180).max(180).optional(),
-    accuracyMeters: z.number().min(0).max(100_000).optional(),
-    clockSkewSeconds: z.number().min(-604_800).max(604_800).optional(),
+    latitude: z.number().finite().min(-90).max(90).optional(),
+    longitude: z.number().finite().min(-180).max(180).optional(),
+    accuracyMeters: z.number().finite().min(0).max(100_000).optional(),
+    clockSkewSeconds: z.number().finite().min(-604_800).max(604_800).optional(),
   })
   .strict();
 
@@ -283,7 +431,7 @@ export const createShiftTemplateSchema = z
     graceMinutes: z.number().int().min(0).max(120).optional(),
     roundingMinutes: z.number().int().min(1).max(60).optional(),
     priority: z.number().int().min(0).max(10_000).optional(),
-    weeklyPatternJson: z.record(z.unknown()),
+    weeklyPatternJson: safeJsonObjectSchema,
   })
   .strict();
 
@@ -295,7 +443,7 @@ export const upsertDailyScheduleSchema = z
     holidayId: z.string().uuid().optional(),
     dutyInstanceId: z.string().uuid().optional(),
     attendanceMode: z.enum(ATTENDANCE_MODE_LIST),
-    resolvedShiftSnap: z.record(z.unknown()),
+    resolvedShiftSnap: safeJsonObjectSchema,
     isNight2205: z.boolean(),
   })
   .strict();
@@ -453,28 +601,28 @@ export class IngestPunchDto {
 
   @ApiPropertyOptional({ type: Number, example: 11.5564 })
   @IsOptional()
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(-90)
   @Max(90)
   latitude?: number;
 
   @ApiPropertyOptional({ type: Number, example: 104.9282 })
   @IsOptional()
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(-180)
   @Max(180)
   longitude?: number;
 
   @ApiPropertyOptional({ type: Number })
   @IsOptional()
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
   @Max(100_000)
   accuracyMeters?: number;
 
   @ApiPropertyOptional({ type: Number })
   @IsOptional()
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(-604_800)
   @Max(604_800)
   clockSkewSeconds?: number;
@@ -500,7 +648,8 @@ export class OfflinePunchSyncItemDto {
   branchId!: string;
 
   @ApiProperty({ type: String, example: '2026-12-24T01:00:00.000Z' })
-  @IsISO8601()
+  @IsISO8601({ strict: true })
+  @Validate(StrictIsoDateConstraint)
   punchedAt!: string;
 
   @ApiProperty({ type: String, enum: PUNCH_SOURCES })
@@ -544,28 +693,28 @@ export class OfflinePunchSyncItemDto {
 
   @ApiPropertyOptional({ type: Number, example: 11.5564 })
   @IsOptional()
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(-90)
   @Max(90)
   latitude?: number;
 
   @ApiPropertyOptional({ type: Number, example: 104.9282 })
   @IsOptional()
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(-180)
   @Max(180)
   longitude?: number;
 
   @ApiPropertyOptional({ type: Number })
   @IsOptional()
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
   @Max(100_000)
   accuracyMeters?: number;
 
   @ApiPropertyOptional({ type: Number })
   @IsOptional()
-  @IsNumber()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(-604_800)
   @Max(604_800)
   clockSkewSeconds?: number;
@@ -724,6 +873,7 @@ export class CreateShiftTemplateDto {
     },
   })
   @IsObject()
+  @Validate(NoPrototypeKeysConstraint)
   weeklyPatternJson!: Record<string, unknown>;
 }
 
@@ -733,7 +883,8 @@ export class UpsertDailyScheduleDto {
   employeeId!: string;
 
   @ApiProperty({ type: String, example: '2026-12-24' })
-  @IsISO8601()
+  @IsISO8601({ strict: true })
+  @Validate(StrictIsoDateConstraint)
   workDate!: string;
 
   @ApiPropertyOptional({ type: String, format: 'uuid' })
@@ -761,6 +912,7 @@ export class UpsertDailyScheduleDto {
     example: { startTime: '08:00', endTime: '17:00' },
   })
   @IsObject()
+  @Validate(NoPrototypeKeysConstraint)
   resolvedShiftSnap!: Record<string, unknown>;
 
   @ApiProperty({ type: Boolean, default: false })
@@ -770,7 +922,8 @@ export class UpsertDailyScheduleDto {
 
 export class CreateHolidayDto {
   @ApiProperty({ type: String, example: '2026-04-14' })
-  @IsISO8601()
+  @IsISO8601({ strict: true })
+  @Validate(StrictIsoDateConstraint)
   officialKhDate!: string;
 
   @ApiProperty({
@@ -852,11 +1005,13 @@ export class CreateLeaveRequestDto {
   leaveType!: string;
 
   @ApiProperty({ type: String, example: '2026-12-25T00:00:00.000Z' })
-  @IsISO8601()
+  @IsISO8601({ strict: true })
+  @Validate(StrictIsoDateConstraint)
   startDate!: string;
 
   @ApiProperty({ type: String, example: '2026-12-26T23:59:59.000Z' })
-  @IsISO8601()
+  @IsISO8601({ strict: true })
+  @Validate(StrictIsoDateConstraint)
   @Validate(EndDateAfterStartDateConstraint)
   endDate!: string;
 
@@ -923,11 +1078,13 @@ export class LeaveOverlapCheckDto {
   employeeId!: string;
 
   @ApiProperty({ type: String, example: '2026-12-25T00:00:00.000Z' })
-  @IsISO8601()
+  @IsISO8601({ strict: true })
+  @Validate(StrictIsoDateConstraint)
   startDate!: string;
 
   @ApiProperty({ type: String, example: '2026-12-27T00:00:00.000Z' })
-  @IsISO8601()
+  @IsISO8601({ strict: true })
+  @Validate(StrictIsoDateConstraint)
   @Validate(EndDateAfterStartDateConstraint)
   endDate!: string;
 

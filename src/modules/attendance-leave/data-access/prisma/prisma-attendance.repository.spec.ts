@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { HolidayCalendarClashService } from '../../services/sub-modules/holiday-calendar-clash.service';
+import { StatutoryLeaveGistService } from '../../services/sub-modules/statutory-leave-gist.service';
 import {
   PrismaAttendanceRepository,
   type RedisNxClientLike,
@@ -682,5 +684,96 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
 
     expect(res?.geofenceConfigured).toBe(false);
     expect(res?.withinGeofence).toBe(false);
+  });
+
+  it('rejects negative/zero/NaN leave balance deductions and invalid holiday years', async () => {
+    const queryRaw = vi.fn();
+    const { tenantPrisma } = createMockTenantPrisma(queryRaw);
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+
+    await expect(
+      repo.deductLeaveBalanceAtomic({
+        tenantId: '00000000-0000-0000-0000-000000000001',
+        employeeId: '00000000-0000-0000-0000-000000000002',
+        leaveTypeId: '00000000-0000-0000-0000-000000000003',
+        year: 2026,
+        daysToDeduct: '-2',
+      }),
+    ).rejects.toThrow('INVALID_LEAVE_DEDUCTION');
+    expect(queryRaw).not.toHaveBeenCalled();
+
+    await expect(repo.findHolidayCalendar('t-1', Number.NaN)).rejects.toThrow(
+      'INVALID_HOLIDAY_YEAR',
+    );
+  });
+
+  it('ignores malformed/non-UUID cursors safely without throwing', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    tx.attendancePunch.findMany.mockResolvedValue([]);
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+
+    const badCursor = Buffer.from(
+      JSON.stringify({ id: "'; DROP TABLE attendance_punches;--" }),
+    ).toString('base64url');
+    await repo.listPunches({ tenantId: 't-1', cursor: badCursor });
+    const callArg = tx.attendancePunch.findMany.mock.calls[0][0] as {
+      where: Record<string, unknown>;
+    };
+    expect(callArg.where.AND).toBeUndefined();
+  });
+
+  it('rolls Saturday holiday past Sunday rest day to Monday when Sat+Sun are rest days', () => {
+    const clashSvc = new HolidayCalendarClashService({} as never);
+    // 2026-04-11 is Saturday (UTC day 6)
+    const res = clashSvc.resolveClash(new Date('2026-04-11T00:00:00.000Z'), {
+      weekendRestDayIndexes: [6, 0],
+    });
+    expect(res.clashCase).toBe('SUNDAY_FULL_REST');
+    expect(res.observedDate.toISOString().slice(0, 10)).toBe('2026-04-13');
+    expect(res.compensationAction).toBe('ROLL_TO_NEXT_WORKDAY');
+
+    // Default [0]: Sunday 2026-04-12 rolls to Monday 2026-04-13
+    const sunRes = clashSvc.resolveClash(new Date('2026-04-12T00:00:00.000Z'));
+    expect(sunRes.observedDate.toISOString().slice(0, 10)).toBe('2026-04-13');
+  });
+
+  it('enforces Decimal.js precision and finite bounds in StatutoryLeaveGistService', async () => {
+    const mockRepo = {
+      findOverlappingLeaveGiST: vi.fn().mockResolvedValue([]),
+      deductLeaveBalanceAtomic: vi.fn(),
+    };
+    const svc = new StatutoryLeaveGistService(mockRepo as never);
+
+    expect(svc.computeAnnualLeaveEntitlement(6)).toEqual({
+      annualEntitlementDays: 20,
+      seniorityBonusDays: 2,
+      monthlyAccrualDays: 1.5,
+      maternityDays: 90,
+      nursingBreakMinutesPerDay: 60,
+    });
+    expect(() => svc.computeAnnualLeaveEntitlement(Number.NaN)).toThrow();
+    expect(() => svc.getSickLeavePayPercentageByDays(-1)).toThrow();
+    expect(svc.getSickLeavePayPercentageByDays(30)).toBe(100);
+    expect(svc.getSickLeavePayPercentageByDays(31)).toBe(60);
+    expect(svc.getSickLeavePayPercentageByDays(91)).toBe(0);
+
+    await expect(
+      svc.checkOverlaps({
+        tenantId: 't-1',
+        employeeId: 'e-1',
+        startDate: new Date('2026-12-27T00:00:00.000Z'),
+        endDate: new Date('2026-12-25T00:00:00.000Z'),
+      }),
+    ).rejects.toThrow('endDate must be on or after startDate');
+
+    await expect(
+      svc.deductBalanceAtomic({
+        tenantId: 't-1',
+        employeeId: 'e-1',
+        leaveTypeId: 'lt-1',
+        year: 2026,
+        daysToDeduct: '0',
+      }),
+    ).rejects.toThrow();
   });
 });

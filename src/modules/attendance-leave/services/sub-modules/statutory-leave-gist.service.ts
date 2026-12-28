@@ -1,4 +1,5 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import Decimal from 'decimal.js';
 import {
   ATTENDANCE_REPOSITORY,
   type DeductLeaveBalanceInput,
@@ -46,20 +47,35 @@ export class StatutoryLeaveGistService {
     completedYearsOfService: number,
     policy?: Partial<EffectiveLeavePolicy>,
   ): LeaveEntitlementEstimate {
-    const safeYears = Math.max(0, Math.floor(completedYearsOfService));
-    const intervalYears =
-      policy?.seniorityBonusIntervalYears ??
-      STATUTORY_LEAVE_DEFAULTS.SENIORITY_BONUS_INTERVAL_YEARS;
-    const baseAnnualDays =
+    if (
+      typeof completedYearsOfService !== 'number' ||
+      !Number.isFinite(completedYearsOfService)
+    ) {
+      throw new BadRequestException(
+        'completedYearsOfService must be a finite number.',
+      );
+    }
+    const safeYears = Decimal.max(0, new Decimal(completedYearsOfService).floor());
+    const intervalYears = Decimal.max(
+      1,
+      new Decimal(
+        policy?.seniorityBonusIntervalYears ??
+          STATUTORY_LEAVE_DEFAULTS.SENIORITY_BONUS_INTERVAL_YEARS,
+      ),
+    );
+    const baseAnnualDays = new Decimal(
       policy?.annualLeaveDaysPerYear ??
-      STATUTORY_LEAVE_DEFAULTS.ANNUAL_LEAVE_DAYS_PER_YEAR;
-    const seniorityBonusDays = Math.floor(safeYears / Math.max(1, intervalYears));
-    return {
-      annualEntitlementDays: baseAnnualDays + seniorityBonusDays,
-      seniorityBonusDays,
-      monthlyAccrualDays:
-        policy?.monthlyAccrualDays ??
+        STATUTORY_LEAVE_DEFAULTS.ANNUAL_LEAVE_DAYS_PER_YEAR,
+    );
+    const seniorityBonusDays = safeYears.div(intervalYears).floor();
+    const monthlyAccrualDays = new Decimal(
+      policy?.monthlyAccrualDays ??
         STATUTORY_LEAVE_DEFAULTS.ANNUAL_LEAVE_DAYS_PER_MONTH,
+    );
+    return {
+      annualEntitlementDays: baseAnnualDays.plus(seniorityBonusDays).toNumber(),
+      seniorityBonusDays: seniorityBonusDays.toNumber(),
+      monthlyAccrualDays: monthlyAccrualDays.toNumber(),
       maternityDays:
         policy?.maternityDays ?? STATUTORY_LEAVE_DEFAULTS.MATERNITY_LEAVE_DAYS,
       nursingBreakMinutesPerDay:
@@ -105,41 +121,46 @@ export class StatutoryLeaveGistService {
     if (
       typeof p.annualLeaveDaysPerYear === 'number' &&
       Number.isFinite(p.annualLeaveDaysPerYear) &&
-      p.annualLeaveDaysPerYear > 0
+      p.annualLeaveDaysPerYear > 0 &&
+      p.annualLeaveDaysPerYear <= 366
     ) {
-      base.annualLeaveDaysPerYear = p.annualLeaveDaysPerYear;
+      base.annualLeaveDaysPerYear = new Decimal(p.annualLeaveDaysPerYear).toNumber();
       applied = true;
     }
     if (
       typeof p.monthlyAccrualDays === 'number' &&
       Number.isFinite(p.monthlyAccrualDays) &&
-      p.monthlyAccrualDays > 0
+      p.monthlyAccrualDays > 0 &&
+      p.monthlyAccrualDays <= 31
     ) {
-      base.monthlyAccrualDays = p.monthlyAccrualDays;
+      base.monthlyAccrualDays = new Decimal(p.monthlyAccrualDays).toNumber();
       applied = true;
     }
     if (
       typeof p.seniorityBonusIntervalYears === 'number' &&
       Number.isFinite(p.seniorityBonusIntervalYears) &&
-      p.seniorityBonusIntervalYears >= 1
+      p.seniorityBonusIntervalYears >= 1 &&
+      p.seniorityBonusIntervalYears <= 50
     ) {
-      base.seniorityBonusIntervalYears = p.seniorityBonusIntervalYears;
+      base.seniorityBonusIntervalYears = Math.floor(p.seniorityBonusIntervalYears);
       applied = true;
     }
     if (
       typeof p.maternityDays === 'number' &&
       Number.isFinite(p.maternityDays) &&
-      p.maternityDays > 0
+      p.maternityDays > 0 &&
+      p.maternityDays <= 366
     ) {
-      base.maternityDays = p.maternityDays;
+      base.maternityDays = new Decimal(p.maternityDays).toNumber();
       applied = true;
     }
     if (
       typeof p.nursingBreakMinutesPerDay === 'number' &&
       Number.isFinite(p.nursingBreakMinutesPerDay) &&
-      p.nursingBreakMinutesPerDay >= 0
+      p.nursingBreakMinutesPerDay >= 0 &&
+      p.nursingBreakMinutesPerDay <= 480
     ) {
-      base.nursingBreakMinutesPerDay = p.nursingBreakMinutesPerDay;
+      base.nursingBreakMinutesPerDay = Math.floor(p.nursingBreakMinutesPerDay);
       applied = true;
     }
 
@@ -154,6 +175,9 @@ export class StatutoryLeaveGistService {
    * - Tier 3 (Month 4+, 91+d): 0%
    */
   getSickLeavePayPercentage(monthTier: number): number {
+    if (typeof monthTier !== 'number' || !Number.isFinite(monthTier)) {
+      throw new BadRequestException('monthTier must be a finite number.');
+    }
     const scale = STATUTORY_LEAVE_DEFAULTS.SICK_LEAVE_SLIDING_SCALE_PCT;
     if (monthTier <= 1) return scale.MONTH_1;
     if (monthTier === 2 || monthTier === 3) return scale.MONTH_2_TO_3;
@@ -164,6 +188,15 @@ export class StatutoryLeaveGistService {
    * 3-tier MLVT sick leave pay percentage by cumulative sick days.
    */
   getSickLeavePayPercentageByDays(cumulativeDays: number): number {
+    if (
+      typeof cumulativeDays !== 'number' ||
+      !Number.isFinite(cumulativeDays) ||
+      cumulativeDays < 0
+    ) {
+      throw new BadRequestException(
+        'cumulativeDays must be a non-negative finite number.',
+      );
+    }
     const scale = STATUTORY_LEAVE_DEFAULTS.SICK_LEAVE_SLIDING_SCALE_PCT;
     const limits = STATUTORY_LEAVE_DEFAULTS.SICK_LEAVE_TIER_MAX_DAYS;
     if (cumulativeDays <= limits.TIER_1_MAX) return scale.MONTH_1;
@@ -175,6 +208,15 @@ export class StatutoryLeaveGistService {
    * Resolves 3-tier sick leave tier index (1, 2, or 3) from cumulative days.
    */
   getSickLeaveTier(cumulativeDays: number): 1 | 2 | 3 {
+    if (
+      typeof cumulativeDays !== 'number' ||
+      !Number.isFinite(cumulativeDays) ||
+      cumulativeDays < 0
+    ) {
+      throw new BadRequestException(
+        'cumulativeDays must be a non-negative finite number.',
+      );
+    }
     const limits = STATUTORY_LEAVE_DEFAULTS.SICK_LEAVE_TIER_MAX_DAYS;
     if (cumulativeDays <= limits.TIER_1_MAX) return 1;
     if (cumulativeDays <= limits.TIER_2_MAX) return 2;
@@ -184,12 +226,37 @@ export class StatutoryLeaveGistService {
   async checkOverlaps(
     query: LeaveOverlapQuery,
   ): Promise<OverlappingLeaveRecord[]> {
+    const startMs =
+      query.startDate instanceof Date ? query.startDate.getTime() : NaN;
+    const endMs = query.endDate instanceof Date ? query.endDate.getTime() : NaN;
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+      throw new BadRequestException(
+        'startDate and endDate must be valid calendar dates.',
+      );
+    }
+    if (endMs < startMs) {
+      throw new BadRequestException('endDate must be on or after startDate.');
+    }
     return this.attendanceRepo.findOverlappingLeaveGiST(query);
   }
 
   async deductBalanceAtomic(
     input: DeductLeaveBalanceInput,
   ): Promise<LeaveBalanceDeductionResult> {
-    return this.attendanceRepo.deductLeaveBalanceAtomic(input);
+    let parsedDays: Decimal;
+    try {
+      parsedDays = new Decimal(input.daysToDeduct);
+    } catch {
+      throw new BadRequestException('daysToDeduct must be a valid decimal.');
+    }
+    if (!parsedDays.isFinite() || parsedDays.lte(0) || parsedDays.gt(366)) {
+      throw new BadRequestException(
+        'daysToDeduct must be a finite decimal > 0 and <= 366.',
+      );
+    }
+    return this.attendanceRepo.deductLeaveBalanceAtomic({
+      ...input,
+      daysToDeduct: parsedDays.toFixed(2),
+    });
   }
 }
