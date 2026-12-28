@@ -11,6 +11,13 @@ export interface Bm25PlusParams {
   avgDocLength: number;
 }
 
+export interface RecruitmentScoringSnapshotOverrides {
+  bm25Plus?: Partial<Bm25PlusParams>;
+  defaultRubricWeights?: Partial<
+    Pick<RubricConfig, 'detWeight' | 'bm25Weight' | 'semanticWeight'>
+  >;
+}
+
 export interface OfflineMiniLmConfig {
   modelId: 'paraphrase-multilingual-MiniLM-L12-v2';
   quantization: 'INT8';
@@ -57,6 +64,10 @@ export interface HybridEvaluationInput {
   cvEmbedding?: number[];
   jobEmbedding?: number[];
   skillAliases?: Record<string, string[]>;
+  bm25PlusParams?: Partial<Bm25PlusParams>;
+  defaultRubricWeights?: Partial<
+    Pick<RubricConfig, 'detWeight' | 'bm25Weight' | 'semanticWeight'>
+  >;
 }
 
 export interface HybridScoreBreakdown {
@@ -115,15 +126,59 @@ export function normalizeBilingualText(raw: string): string {
   return raw.normalize('NFC').replace(/[\u200B-\u200D\uFEFF]/g, '');
 }
 
+export function resolveBm25PlusParams(
+  overrides?: Partial<Bm25PlusParams>,
+): Bm25PlusParams {
+  if (!overrides || typeof overrides !== 'object') {
+    return { ...BM25_PLUS_DEFAULTS };
+  }
+  const pickNonNegative = (val: unknown, fallback: number): number =>
+    typeof val === 'number' && Number.isFinite(val) ? Math.max(0, val) : fallback;
+
+  return {
+    k1: pickNonNegative(overrides.k1, BM25_PLUS_DEFAULTS.k1),
+    b: Math.min(1, pickNonNegative(overrides.b, BM25_PLUS_DEFAULTS.b)),
+    delta: pickNonNegative(overrides.delta, BM25_PLUS_DEFAULTS.delta),
+    avgDocLength: Math.max(
+      1,
+      pickNonNegative(overrides.avgDocLength, BM25_PLUS_DEFAULTS.avgDocLength),
+    ),
+  };
+}
+
 /**
  * Normalizes rubric weights from either flat keys (`detWeight`/`bm25Weight`/`semanticWeight`)
- * or nested keys (`weights.{det,bm25,sem}`), defaulting to 0.45 / 0.30 / 0.25 and clamping
- * all weights and recency multipliers `>= 0`.
+ * or nested keys (`weights.{det,bm25,sem}`), defaulting to 0.45 / 0.30 / 0.25 (or optional
+ * RECRUITMENT snapshot override defaults) and clamping all weights and recency multipliers `>= 0`.
  */
-export function normalizeRubricConfig(raw: unknown): RubricConfig {
+export function normalizeRubricConfig(
+  raw: unknown,
+  defaultOverrides?: Partial<
+    Pick<RubricConfig, 'detWeight' | 'bm25Weight' | 'semanticWeight'>
+  >,
+): RubricConfig {
+  const defaultDet =
+    typeof defaultOverrides?.detWeight === 'number' &&
+    Number.isFinite(defaultOverrides.detWeight)
+      ? Math.max(0, defaultOverrides.detWeight)
+      : DEFAULT_RUBRIC_WEIGHTS.detWeight;
+  const defaultBm25 =
+    typeof defaultOverrides?.bm25Weight === 'number' &&
+    Number.isFinite(defaultOverrides.bm25Weight)
+      ? Math.max(0, defaultOverrides.bm25Weight)
+      : DEFAULT_RUBRIC_WEIGHTS.bm25Weight;
+  const defaultSem =
+    typeof defaultOverrides?.semanticWeight === 'number' &&
+    Number.isFinite(defaultOverrides.semanticWeight)
+      ? Math.max(0, defaultOverrides.semanticWeight)
+      : DEFAULT_RUBRIC_WEIGHTS.semanticWeight;
+
   if (!raw || typeof raw !== 'object') {
     return {
       ...DEFAULT_RUBRIC_WEIGHTS,
+      detWeight: defaultDet,
+      bm25Weight: defaultBm25,
+      semanticWeight: defaultSem,
       recencyMultipliers: { ...DEFAULT_RECENCY },
     };
   }
@@ -166,9 +221,9 @@ export function normalizeRubricConfig(raw: unknown): RubricConfig {
       : undefined;
 
   return {
-    detWeight: pickWeight('detWeight', 'det', DEFAULT_RUBRIC_WEIGHTS.detWeight),
-    bm25Weight: pickWeight('bm25Weight', 'bm25', DEFAULT_RUBRIC_WEIGHTS.bm25Weight),
-    semanticWeight: pickWeight('semanticWeight', 'sem', DEFAULT_RUBRIC_WEIGHTS.semanticWeight),
+    detWeight: pickWeight('detWeight', 'det', defaultDet),
+    bm25Weight: pickWeight('bm25Weight', 'bm25', defaultBm25),
+    semanticWeight: pickWeight('semanticWeight', 'sem', defaultSem),
     knockoutSkills: Array.isArray(obj.knockoutSkills)
       ? obj.knockoutSkills.filter((s): s is string => typeof s === 'string')
       : [],
@@ -591,7 +646,8 @@ export class HybridScoringTaxonomyService {
 
   evaluateCandidate(input: HybridEvaluationInput): HybridEvaluationResult {
     const startedAt = Date.now();
-    const rubric = normalizeRubricConfig(input.rubric);
+    const rubric = normalizeRubricConfig(input.rubric, input.defaultRubricWeights);
+    const bm25Params = resolveBm25PlusParams(input.bm25PlusParams);
 
     const normalizedRequired = Array.from(
       new Set(
@@ -653,11 +709,7 @@ export class HybridScoringTaxonomyService {
     const detScore = clampScore(rawDet);
 
     const queryText = [input.jobDescriptionText, ...input.requiredSkills].join(' ');
-    const bm25Score = this.computeBm25PlusScore(
-      queryText,
-      input.cvText,
-      BM25_PLUS_DEFAULTS,
-    );
+    const bm25Score = this.computeBm25PlusScore(queryText, input.cvText, bm25Params);
 
     const cvEmbedding =
       input.cvEmbedding && input.cvEmbedding.length === OFFLINE_MINILM_CONFIG.dimensions
@@ -697,7 +749,7 @@ export class HybridScoringTaxonomyService {
     const explainLines = [
       `Aho-Corasick (EN/KM) matched ${skillMatch.matchCount}/${normalizedRequired.length} required skills.`,
       `Deterministic S_det=${detScore} (recency=${recencyMultiplier}x, education=${candidateEdu}).`,
-      `BM25+ (k1=${BM25_PLUS_DEFAULTS.k1}, b=${BM25_PLUS_DEFAULTS.b}, delta=${BM25_PLUS_DEFAULTS.delta}, Intl.Segmenter('km'))=${bm25Score}.`,
+      `BM25+ (k1=${bm25Params.k1}, b=${bm25Params.b}, delta=${bm25Params.delta}, Intl.Segmenter('km'))=${bm25Score}.`,
       `${embeddingLabel} semantic=${semanticScore}.`,
       knockoutPassed
         ? `Knockout filter passed -> Composite=${compositeScore} -> Tier ${rankTier}.`

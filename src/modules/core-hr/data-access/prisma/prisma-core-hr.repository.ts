@@ -14,6 +14,15 @@ import {
   type Tenant,
 } from '@prisma/client';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
+import {
+  decodeCursor,
+  encodeCursor,
+} from '../../../../common/dto/list-query.dto';
+import {
+  buildFacetBuckets,
+  normalizeBilingualQuery,
+  resolveSortField,
+} from '../../../../common/utils/bilingual-search.util';
 import type {
   BranchRecord,
   ContractTypeValue,
@@ -32,6 +41,7 @@ import type {
   ICoreHrRepository,
   ImportEmployeesAtomicResult,
   ImportOpeningBalancesAtomicResult,
+  ListEmployeesPageResult,
   ListEmployeesQuery,
   OffboardingBundleInput,
   OffboardingBundleResult,
@@ -66,6 +76,7 @@ function mapTenant(row: Tenant): TenantRecord {
     status: row.status,
     defaultCurrency: row.defaultCurrency,
     retentionPolicyJson: row.retentionPolicyJson,
+    brandingJson: row.brandingJson ?? null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -225,6 +236,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
           taxId: input.taxId,
           defaultCurrency: input.defaultCurrency,
           retentionPolicyJson: toPrismaNullableJson(input.retentionPolicyJson),
+          brandingJson: toPrismaNullableJson(input.brandingJson),
         },
       });
       return mapTenant(row);
@@ -299,9 +311,11 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
         branchCount,
         departmentCount,
         pendingLeaveRequests,
+        pendingLeaveCount: pendingLeaveRequests,
         latestPayrollPeriod: latestCycle?.periodMonth ?? null,
         latestPayrollNetKhr,
         activeJobsCount,
+        openJobsCount: activeJobsCount,
         activeCandidatesCount,
         recentAuditEntries: recentAudits,
       };
@@ -591,41 +605,250 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     }, tenantId);
   }
 
+  private buildEmployeeWhere(
+    tenantId: string,
+    query: ListEmployeesQuery,
+    options?: {
+      excludeFacet?: 'status' | 'branchId' | 'departmentId' | 'contractType';
+    },
+  ): Prisma.EmployeeWhereInput {
+    const where: Prisma.EmployeeWhereInput = { tenantId };
+    if (query.branchId && options?.excludeFacet !== 'branchId') {
+      where.branchId = query.branchId;
+    }
+    if (query.departmentId && options?.excludeFacet !== 'departmentId') {
+      where.departmentId = query.departmentId;
+    }
+    if (query.employeeId && query.employeeIds !== undefined) {
+      where.employeeId = query.employeeIds.includes(query.employeeId)
+        ? query.employeeId
+        : { in: [] };
+    } else if (query.employeeId) {
+      where.employeeId = query.employeeId;
+    } else if (query.employeeIds !== undefined) {
+      where.employeeId = { in: query.employeeIds };
+    }
+    if (query.userId) {
+      where.userId = query.userId;
+    }
+    if (query.status && options?.excludeFacet !== 'status') {
+      where.status = query.status;
+    }
+    if (query.contractType && options?.excludeFacet !== 'contractType') {
+      where.contracts = {
+        some: {
+          tenantId,
+          status: 'RUNNING',
+          contractType: query.contractType,
+        },
+      };
+    }
+    const term = normalizeBilingualQuery(query.q ?? query.search);
+    if (term) {
+      where.OR = [
+        { employeeCode: { contains: term, mode: 'insensitive' } },
+        { fullNameEn: { contains: term, mode: 'insensitive' } },
+        { fullNameKh: { contains: term, mode: 'insensitive' } },
+        {
+          userAccount: {
+            email: { contains: term, mode: 'insensitive' },
+          },
+        },
+      ];
+    }
+    return where;
+  }
+
   async listEmployees(
     tenantId: string,
     query: ListEmployeesQuery,
   ): Promise<EmployeeRecord[]> {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as Prisma.TransactionClient;
-      const where: Prisma.EmployeeWhereInput = { tenantId };
-      if (query.branchId) {
-        where.branchId = query.branchId;
-      }
-      if (query.departmentId) {
-        where.departmentId = query.departmentId;
-      }
-      if (query.employeeId) {
-        where.employeeId = query.employeeId;
-      }
-      if (query.userId) {
-        where.userId = query.userId;
-      }
-      if (query.status) {
-        where.status = query.status;
-      }
-      if (query.search && query.search.trim().length > 0) {
-        const term = query.search.trim();
-        where.OR = [
-          { employeeCode: { contains: term, mode: 'insensitive' } },
-          { fullNameEn: { contains: term, mode: 'insensitive' } },
-          { fullNameKh: { contains: term, mode: 'insensitive' } },
-        ];
-      }
+      const where = this.buildEmployeeWhere(tenantId, query);
       const rows = await db.employee.findMany({
         where,
         orderBy: [{ employeeCode: 'asc' }],
       });
       return rows.map(mapEmployee);
+    }, tenantId);
+  }
+
+  async listEmployeesPage(
+    tenantId: string,
+    query: ListEmployeesQuery,
+  ): Promise<ListEmployeesPageResult> {
+    const EMPLOYEE_SORT_ALLOWLIST = {
+      employeeCode: 'employeeCode',
+      hireDate: 'hireDate',
+      fullNameEn: 'fullNameEn',
+      fullNameKh: 'fullNameKh',
+      status: 'status',
+      createdAt: 'createdAt',
+    } as const;
+    type EmployeeSortField =
+      (typeof EMPLOYEE_SORT_ALLOWLIST)[keyof typeof EMPLOYEE_SORT_ALLOWLIST];
+
+    const sortField: EmployeeSortField = resolveSortField(
+      query.sortBy,
+      EMPLOYEE_SORT_ALLOWLIST,
+      'employeeCode',
+    );
+    const isDateSortField =
+      sortField === 'hireDate' || sortField === 'createdAt';
+    const sortDir: 'asc' | 'desc' = query.sortDir === 'desc' ? 'desc' : 'asc';
+    const limit = Math.min(200, Math.max(1, query.limit ?? 25));
+
+    const decoded = decodeCursor<{
+      id?: string;
+      sortBy?: string;
+      sortValue?: string;
+    }>(query.cursor);
+
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as Prisma.TransactionClient;
+      const baseWhere = this.buildEmployeeWhere(tenantId, query);
+      const whereWithCursor: Prisma.EmployeeWhereInput = { ...baseWhere };
+
+      if (
+        decoded &&
+        typeof decoded.id === 'string' &&
+        decoded.id.length > 0 &&
+        typeof decoded.sortValue === 'string' &&
+        (!decoded.sortBy || decoded.sortBy === sortField)
+      ) {
+        const op = sortDir === 'asc' ? 'gt' : 'lt';
+        const sortCursorValue = isDateSortField
+          ? new Date(decoded.sortValue)
+          : decoded.sortValue;
+        const isValidSortValue =
+          !isDateSortField ||
+          !Number.isNaN((sortCursorValue as Date).getTime());
+
+        if (isValidSortValue) {
+          const cursorFilter: Prisma.EmployeeWhereInput = {
+            OR: [
+              { [sortField]: { [op]: sortCursorValue } },
+              {
+                [sortField]: sortCursorValue,
+                employeeId: { [op]: decoded.id },
+              },
+            ],
+          };
+          whereWithCursor.AND = Array.isArray(baseWhere.AND)
+            ? [...baseWhere.AND, cursorFilter]
+            : baseWhere.AND
+              ? [baseWhere.AND, cursorFilter]
+              : [cursorFilter];
+        }
+      }
+
+      const [rawRows, total] = await Promise.all([
+        db.employee.findMany({
+          where: whereWithCursor,
+          orderBy: [{ [sortField]: sortDir }, { employeeId: sortDir }],
+          take: limit + 1,
+        }),
+        db.employee.count({ where: baseWhere }),
+      ]);
+
+      const hasNextPage = rawRows.length > limit;
+      const pageRows = hasNextPage ? rawRows.slice(0, limit) : rawRows;
+      const lastRow =
+        hasNextPage && pageRows.length > 0
+          ? pageRows[pageRows.length - 1]
+          : null;
+
+      let nextCursor: string | null = null;
+      if (lastRow) {
+        const rawSortVal = lastRow[sortField];
+        const sortValue =
+          rawSortVal instanceof Date
+            ? rawSortVal.toISOString()
+            : String(rawSortVal ?? '');
+        nextCursor = encodeCursor({
+          id: lastRow.employeeId,
+          sortBy: sortField,
+          sortValue,
+        });
+      }
+
+      let facets: ListEmployeesPageResult['facets'];
+      if (query.includeFacets) {
+        const [statusGroups, branchGroups, deptGroups, contractTypeGroups] =
+          await Promise.all([
+            db.employee.groupBy({
+              by: ['status'],
+              where: this.buildEmployeeWhere(tenantId, query, {
+                excludeFacet: 'status',
+              }),
+              _count: { _all: true },
+            }),
+            db.employee.groupBy({
+              by: ['branchId'],
+              where: this.buildEmployeeWhere(tenantId, query, {
+                excludeFacet: 'branchId',
+              }),
+              _count: { _all: true },
+            }),
+            db.employee.groupBy({
+              by: ['departmentId'],
+              where: this.buildEmployeeWhere(tenantId, query, {
+                excludeFacet: 'departmentId',
+              }),
+              _count: { _all: true },
+            }),
+            db.employmentContract.groupBy({
+              by: ['contractType'],
+              where: {
+                tenantId,
+                status: 'RUNNING',
+                employee: this.buildEmployeeWhere(tenantId, query, {
+                  excludeFacet: 'contractType',
+                }),
+              },
+              _count: { _all: true },
+            }),
+          ]);
+
+        facets = {
+          status: buildFacetBuckets(
+            statusGroups.map((g) => ({
+              value: g.status,
+              count: g._count._all,
+            })),
+          ),
+          branchId: buildFacetBuckets(
+            branchGroups.map((g) => ({
+              value: g.branchId,
+              count: g._count._all,
+            })),
+          ),
+          departmentId: buildFacetBuckets(
+            deptGroups.map((g) => ({
+              value: g.departmentId,
+              count: g._count._all,
+            })),
+          ),
+          contractType: buildFacetBuckets(
+            contractTypeGroups.map((g) => ({
+              value: g.contractType,
+              count: g._count._all,
+            })),
+          ),
+        };
+      }
+
+      return {
+        items: pageRows.map(mapEmployee),
+        pageInfo: {
+          nextCursor,
+          hasNextPage,
+          limit,
+          total,
+        },
+        ...(facets ? { facets } : {}),
+      };
     }, tenantId);
   }
 

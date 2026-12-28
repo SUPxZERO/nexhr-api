@@ -3,7 +3,9 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
+import { validateTenantBranding } from '../../../../common/utils/contrast-guard.util';
 import {
   CORE_HR_REPOSITORY,
   type BranchRecord,
@@ -39,7 +41,27 @@ export class TenantOrgHierarchyService {
     input: UpdateTenantInput,
   ): Promise<TenantRecord> {
     await this.getTenantOrFail(tenantId);
-    return this.repository.updateTenant(tenantId, input);
+
+    let sanitizedInput = input;
+    if (input.brandingJson && typeof input.brandingJson === 'object') {
+      const validation = validateTenantBranding(input.brandingJson);
+      if (!validation.valid) {
+        throw new UnprocessableEntityException(
+          validation.error ?? 'Invalid tenant branding configuration.',
+        );
+      }
+      sanitizedInput = {
+        ...input,
+        brandingJson: {
+          ...input.brandingJson,
+          ...(validation.primaryHex
+            ? { primaryHex: validation.primaryHex }
+            : {}),
+        },
+      };
+    }
+
+    return this.repository.updateTenant(tenantId, sanitizedInput);
   }
 
   async getTenantSummary(tenantId: string): Promise<TenantSummaryRecord> {

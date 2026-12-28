@@ -7,6 +7,7 @@ import {
   GDT_FBT_EMPLOYER_RATE,
   GDT_NON_RESIDENT_TOS_RATE,
   GDT_TOS_BRACKETS_KHR,
+  NET_PAY_ROUNDING_KHR,
   NSSF_HEALTH_EMPLOYER_CAP_KHR,
   NSSF_HEALTH_EMPLOYER_RATE,
   NSSF_PENSION_EMPLOYEE_RATE,
@@ -16,12 +17,15 @@ import {
   NSSF_RISK_EMPLOYER_RATE,
   NSSF_RISK_HEALTH_MAX_KHR,
   NSSF_RISK_HEALTH_MIN_KHR,
+  PAYROLL_VARIANCE_FLAG_RATIO,
   PRAKAS_443_ANNUAL_EXEMPTION_CAP_KHR,
   PRAKAS_443_MID_SEMESTER_DAYS,
   PRAKAS_443_MID_SEMESTER_MIN_DAYS,
   PRAKAS_443_MIN_TENURE_MONTHS,
   PRAKAS_443_SEMESTER_DAYS,
   PRAKAS_443_SEMESTER_DAYS_BASE,
+  PRAKAS_443_UDC_EXIT_MIN_WORKED_DAYS,
+  PRAKAS_443_UDC_EXIT_UNFINISHED_DAYS,
   PRAKAS_443_WORKING_DAYS_DIVISOR,
   STATUTORY_DEFAULT_VERSION,
   type GdtTosBracket,
@@ -52,10 +56,14 @@ export interface EffectiveStatutoryPolicy {
   prakas443MidSemesterDays: Decimal;
   prakas443MinTenureMonths: number;
   prakas443AnnualExemptionCapKhr: Decimal;
+  prakas443UdcExitMinWorkedDays: number;
+  prakas443UdcExitUnfinishedDays: Decimal;
   prakas443TaxExemptAll: boolean;
   fdcSeveranceRate: Decimal;
   payGroupDivisor: Decimal;
   roundNetTo100Khr: boolean;
+  netRoundingQuantumKhr: Decimal;
+  varianceThreshold: Decimal;
 }
 
 export interface FormulaNode {
@@ -367,6 +375,20 @@ export class StatutoryInheritanceFormulaService {
         ],
         PRAKAS_443_ANNUAL_EXEMPTION_CAP_KHR,
       ),
+      prakas443UdcExitMinWorkedDays: readInt(
+        [
+          ['prakas_443', 'udc_exit_min_worked_days'],
+          ['prakas443UdcExitMinWorkedDays'],
+        ],
+        PRAKAS_443_UDC_EXIT_MIN_WORKED_DAYS,
+      ),
+      prakas443UdcExitUnfinishedDays: readDecimal(
+        [
+          ['prakas_443', 'udc_exit_unfinished_days'],
+          ['prakas443UdcExitUnfinishedDays'],
+        ],
+        PRAKAS_443_UDC_EXIT_UNFINISHED_DAYS,
+      ),
       prakas443TaxExemptAll: readBool(
         [['prakas_443', 'tax_exempt_all'], ['prakas443TaxExemptAll']],
         isParitySnapshot,
@@ -382,6 +404,18 @@ export class StatutoryInheritanceFormulaService {
       roundNetTo100Khr: readBool(
         [['round_net_to_100_khr'], ['roundNetTo100Khr']],
         !isParitySnapshot,
+      ),
+      netRoundingQuantumKhr: readDecimal(
+        [
+          ['net_rounding_quantum_khr'],
+          ['cash_rounding_quantum_khr'],
+          ['netRoundingQuantumKhr'],
+        ],
+        NET_PAY_ROUNDING_KHR,
+      ),
+      varianceThreshold: readDecimal(
+        [['variance_threshold'], ['varianceThreshold']],
+        PAYROLL_VARIANCE_FLAG_RATIO,
       ),
     };
   }

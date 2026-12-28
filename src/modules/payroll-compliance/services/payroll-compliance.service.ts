@@ -9,6 +9,18 @@ import {
 } from '@nestjs/common';
 import Decimal from 'decimal.js';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
+import {
+  SortDirection,
+  decodeCursor,
+  encodeCursor,
+  parseListQuery,
+  type ListEnvelope,
+} from '../../../common/dto/list-query.dto';
+import {
+  buildFacetBuckets,
+  normalizeBilingualQuery,
+  resolveSortField,
+} from '../../../common/utils/bilingual-search.util';
 import type { FrozenRuleContext } from '../../../core/rule-engine/rule-engine.interfaces';
 import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
 import type {
@@ -91,6 +103,121 @@ export interface PayslipAccessActor {
   userId: string;
   roleKeys?: string[];
   hasTenantScope?: boolean;
+}
+
+export interface AdditiveListFilter {
+  q?: string;
+  sortBy?: string;
+  sortDir?: SortDirection | 'asc' | 'desc';
+  limit?: number;
+}
+
+export interface CycleListFilter extends AdditiveListFilter {
+  cycleId?: string;
+  branchId?: string;
+  status?: string;
+  period?: string;
+}
+
+export interface CyclePayslipListFilter extends AdditiveListFilter {
+  cycleId?: string;
+  branchId?: string;
+  departmentId?: string;
+  status?: string;
+  period?: string;
+  cursor?: string;
+  includeFacets?: boolean | string;
+}
+
+const PAYSLIP_SORT_ALLOWLIST = {
+  payslipSeq: 'payslipSeq',
+  employeeCode: 'employeeCode',
+  fullNameEn: 'fullNameEn',
+  fullNameKh: 'fullNameKh',
+  branchName: 'branchName',
+  departmentName: 'departmentName',
+  periodMonth: 'periodMonth',
+  grossPayKhr: 'grossPayKhr',
+  netPayRoundedKhr: 'netPayRoundedKhr',
+  status: 'status',
+  createdAt: 'createdAt',
+} as const;
+
+const CYCLE_SORT_ALLOWLIST = {
+  periodMonth: 'periodMonth',
+  cycleCode: 'cycleCode',
+  cycleStatus: 'cycleStatus',
+  totalDisbursement: 'totalDisbursement',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt',
+} as const;
+
+const MY_PAYSLIP_SORT_ALLOWLIST = {
+  createdAt: 'createdAt',
+  periodMonth: 'periodMonth',
+  netPayRoundedKhr: 'netPayRoundedKhr',
+  grossPayKhr: 'grossPayKhr',
+  status: 'status',
+  payslipSeq: 'payslipSeq',
+} as const;
+
+const PAY_GROUP_SORT_ALLOWLIST = {
+  code: 'code',
+  nameEn: 'nameEn',
+  nameKh: 'nameKh',
+  cycleType: 'cycleType',
+  createdAt: 'createdAt',
+} as const;
+
+const COMPONENT_SORT_ALLOWLIST = {
+  priorityOrder: 'priorityOrder',
+  code: 'code',
+  nameEn: 'nameEn',
+  nameKh: 'nameKh',
+  phase: 'phase',
+  calcMode: 'calcMode',
+  createdAt: 'createdAt',
+} as const;
+
+function matchesBilingual(normalizedNeedle: string, values: Array<string | null | undefined>): boolean {
+  const lowerNeedle = normalizedNeedle.toLowerCase();
+  for (const val of values) {
+    const normalized = normalizeBilingualQuery(val ?? undefined);
+    if (normalized && normalized.toLowerCase().includes(lowerNeedle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function compareValues(a: unknown, b: unknown, dir: SortDirection): number {
+  const mult = dir === SortDirection.ASC ? 1 : -1;
+  if (a instanceof Date && b instanceof Date) {
+    return (a.getTime() - b.getTime()) * mult;
+  }
+  if (typeof a === 'number' && typeof b === 'number') {
+    return (a - b) * mult;
+  }
+  const sa = String(a ?? '');
+  const sb = String(b ?? '');
+  return sa.localeCompare(sb) * mult;
+}
+
+function compareDecimalStrings(a: string, b: string, dir: SortDirection): number {
+  const mult = dir === SortDirection.ASC ? 1 : -1;
+  try {
+    return new Decimal(a || '0').comparedTo(new Decimal(b || '0')) * mult;
+  } catch {
+    return a.localeCompare(b) * mult;
+  }
+}
+
+function applyAdditiveLimit<T>(items: T[], limit?: number): T[] {
+  if (limit === undefined || limit === null || !Number.isFinite(limit)) {
+    return items;
+  }
+  const safe = Math.min(200, Math.max(1, Math.trunc(limit)));
+  return items.slice(0, safe);
 }
 
 const TENANT_PAYSLIP_ROLES = new Set([
@@ -698,16 +825,61 @@ export class PayrollComplianceService {
     return this.inheritanceService.validateFormulaAst(ast);
   }
 
-  listPayGroups(tenantId: string): Promise<PayGroupRecord[]> {
-    return this.payrollRepo.listPayGroups(tenantId);
+  async listPayGroups(
+    tenantId: string,
+    query?: AdditiveListFilter,
+  ): Promise<PayGroupRecord[]> {
+    const rows = await this.payrollRepo.listPayGroups(tenantId);
+    if (!query || (!query.q && !query.sortBy && !query.sortDir && !query.limit)) {
+      return rows;
+    }
+    const q = normalizeBilingualQuery(query.q);
+    let filtered = q
+      ? rows.filter((pg) =>
+          matchesBilingual(q, [pg.code, pg.nameEn, pg.nameKh, pg.cycleType, pg.divisorMode]),
+        )
+      : [...rows];
+    if (query.sortBy || query.sortDir) {
+      const sortField = resolveSortField(query.sortBy, PAY_GROUP_SORT_ALLOWLIST, 'createdAt');
+      const dir =
+        query.sortDir === SortDirection.DESC
+          ? SortDirection.DESC
+          : SortDirection.ASC;
+      filtered.sort((a, b) => compareValues(a[sortField], b[sortField], dir));
+    }
+    return applyAdditiveLimit(filtered, query.limit);
   }
 
   createPayGroup(input: CreatePayGroupServiceInput): Promise<PayGroupRecord> {
     return this.payrollRepo.createPayGroup(input);
   }
 
-  listComponents(tenantId: string): Promise<PayrollComponentRecord[]> {
-    return this.payrollRepo.listComponents(tenantId);
+  async listComponents(
+    tenantId: string,
+    query?: AdditiveListFilter,
+  ): Promise<PayrollComponentRecord[]> {
+    const rows = await this.payrollRepo.listComponents(tenantId);
+    if (!query || (!query.q && !query.sortBy && !query.sortDir && !query.limit)) {
+      return rows;
+    }
+    const q = normalizeBilingualQuery(query.q);
+    let filtered = q
+      ? rows.filter((c) =>
+          matchesBilingual(q, [c.code, c.nameEn, c.nameKh, c.phase, c.calcMode]),
+        )
+      : [...rows];
+    if (query.sortBy || query.sortDir) {
+      const sortField = resolveSortField(query.sortBy, COMPONENT_SORT_ALLOWLIST, 'priorityOrder');
+      const dir =
+        query.sortDir === SortDirection.DESC
+          ? SortDirection.DESC
+          : SortDirection.ASC;
+      filtered.sort(
+        (a, b) =>
+          compareValues(a[sortField], b[sortField], dir) || a.code.localeCompare(b.code),
+      );
+    }
+    return applyAdditiveLimit(filtered, query.limit);
   }
 
   async createComponent(input: CreateComponentServiceInput): Promise<PayrollComponentRecord> {
@@ -771,8 +943,67 @@ export class PayrollComplianceService {
     });
   }
 
-  listCycles(tenantId: string): Promise<PayrollCycleSummary[]> {
-    return this.payrollRepo.listCycles(tenantId);
+  async listCycles(
+    tenantId: string,
+    query?: CycleListFilter,
+  ): Promise<PayrollCycleSummary[]> {
+    const rows = await this.payrollRepo.listCycles(tenantId);
+    if (
+      !query ||
+      (!query.q &&
+        !query.cycleId &&
+        !query.branchId &&
+        !query.status &&
+        !query.period &&
+        !query.sortBy &&
+        !query.sortDir &&
+        !query.limit)
+    ) {
+      return rows;
+    }
+    const q = normalizeBilingualQuery(query.q);
+    const cycleIdFilter = query.cycleId?.trim() || undefined;
+    const branchIdFilter = query.branchId?.trim() || undefined;
+    const statusFilter = query.status?.trim().toUpperCase() || undefined;
+    const periodFilter = query.period?.trim() || undefined;
+
+    let filtered = q
+      ? rows.filter((c) =>
+          matchesBilingual(q, [c.periodMonth, c.cycleCode, c.cycleStatus, c.cycleType]),
+        )
+      : [...rows];
+    if (cycleIdFilter) {
+      filtered = filtered.filter((c) => c.cycleId === cycleIdFilter);
+    }
+    if (branchIdFilter) {
+      filtered = filtered.filter((c) => c.branchId === branchIdFilter);
+    }
+    if (statusFilter) {
+      filtered = filtered.filter((c) => c.cycleStatus.toUpperCase() === statusFilter);
+    }
+    if (periodFilter) {
+      filtered = filtered.filter((c) => c.periodMonth === periodFilter);
+    }
+    if (query.sortBy || query.sortDir) {
+      const sortField = resolveSortField(query.sortBy, CYCLE_SORT_ALLOWLIST, 'periodMonth');
+      const dir =
+        query.sortDir === SortDirection.ASC
+          ? SortDirection.ASC
+          : SortDirection.DESC;
+      filtered.sort((a, b) => {
+        if (sortField === 'totalDisbursement') {
+          return (
+            compareDecimalStrings(a.totalDisbursement, b.totalDisbursement, dir) ||
+            a.cycleCode.localeCompare(b.cycleCode)
+          );
+        }
+        return (
+          compareValues(a[sortField], b[sortField], dir) ||
+          a.cycleCode.localeCompare(b.cycleCode)
+        );
+      });
+    }
+    return applyAdditiveLimit(filtered, query.limit);
   }
 
   async getCycleById(tenantId: string, cycleId: string): Promise<PayrollCycleSummary> {
@@ -1575,7 +1806,11 @@ export class PayrollComplianceService {
       input.tenantId,
       input.periodMonth,
     );
-    const variance = this.cycleCommitService.evaluateVariance(totalDisbursementKhr, previousTotals);
+    const variance = this.cycleCommitService.evaluateVariance(
+      totalDisbursementKhr,
+      previousTotals,
+      policy.varianceThreshold,
+    );
 
     await this.payrollRepo.savePayrollRunAndTraces({
       tenantId: input.tenantId,
@@ -1835,7 +2070,7 @@ export class PayrollComplianceService {
     const netSettlementRoundedKhr =
       policy.roundNetTo100Khr === false
         ? ROUND0(netSettlementExactKhr)
-        : roundToNearest100Khr(netSettlementExactKhr);
+        : roundToNearest100Khr(netSettlementExactKhr, policy.netRoundingQuantumKhr);
 
     let persistedSeq: number | null = null;
     if (shouldPersist) {
@@ -2062,6 +2297,7 @@ export class PayrollComplianceService {
     cycle: PayrollCycleSummary,
     payslips: PayslipDetailRecord[],
     minNetPayKhr: Decimal,
+    netRoundingQuantumKhr: Decimal = NET_PAY_ROUNDING_KHR,
   ): string[] {
     const errors: string[] = [];
     if (payslips.length === 0) {
@@ -2118,7 +2354,7 @@ export class PayrollComplianceService {
         );
       }
 
-      const expectedRounded100 = roundToNearest100Khr(netExactKhr);
+      const expectedRounded100 = roundToNearest100Khr(netExactKhr, netRoundingQuantumKhr);
       const expectedUnrounded0 = ROUND0(netExactKhr);
       if (!netRoundedKhr.eq(expectedRounded100) && !netRoundedKhr.eq(expectedUnrounded0)) {
         errors.push(
@@ -2173,10 +2409,19 @@ export class PayrollComplianceService {
     );
     this.cycleCommitService.assertFourEyesSod(cycle.preparerId, approverId);
 
-    const [payslips, payGroups] = await Promise.all([
+    const [payslips, payGroups, snapshot] = await Promise.all([
       this.payrollRepo.listPayslipsForCycle(tenantId, cycleId),
       this.payrollRepo.listPayGroups(tenantId),
+      cycle.snapshotId
+        ? this.payrollRepo.findSnapshotById(tenantId, cycle.snapshotId)
+        : Promise.resolve(null),
     ]);
+    const policy = this.inheritanceService.resolveEffectivePolicy(
+      snapshot?.snapshotId ?? null,
+      snapshot?.versionTag ?? null,
+      snapshot?.isStatutoryOverride ?? false,
+      snapshot?.rulePayload,
+    );
     const activePayGroup = cycle.payGroupId
       ? payGroups.find((pg) => pg.payGroupId === cycle.payGroupId)
       : undefined;
@@ -2186,6 +2431,7 @@ export class PayrollComplianceService {
       cycle,
       payslips,
       minNetPayKhr,
+      policy.netRoundingQuantumKhr,
     );
     const combinedBlockingErrors = [...serverErrors, ...clientBlockingErrors];
     this.cycleCommitService.assertZeroBlockingErrors(combinedBlockingErrors);
@@ -2248,12 +2494,166 @@ export class PayrollComplianceService {
     };
   }
 
-  listCyclePayslips(tenantId: string, cycleId: string): Promise<PayslipDetailRecord[]> {
-    return this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
+  async listCyclePayslips(
+    tenantId: string,
+    cycleId: string,
+    rawQuery?: CyclePayslipListFilter,
+  ): Promise<ListEnvelope<PayslipDetailRecord>> {
+    const parsed = parseListQuery({
+      ...(rawQuery ?? {}),
+      sortDir: rawQuery?.sortDir ?? SortDirection.ASC,
+    });
+    const cycleIdFilter = rawQuery?.cycleId?.trim() || undefined;
+    const branchIdFilter = rawQuery?.branchId?.trim() || undefined;
+    const departmentIdFilter = rawQuery?.departmentId?.trim() || undefined;
+    const statusFilter = rawQuery?.status?.trim().toUpperCase() || undefined;
+    const periodFilter = rawQuery?.period?.trim() || undefined;
+
+    const allPayslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
+
+    const searchFiltered = parsed.q
+      ? allPayslips.filter((p) =>
+          matchesBilingual(parsed.q!, [p.employeeCode, p.fullNameEn, p.fullNameKh]),
+        )
+      : allPayslips;
+
+    const countBy = (selector: (p: PayslipDetailRecord) => string | null | undefined) =>
+      buildFacetBuckets(
+        Array.from(
+          searchFiltered.reduce((map, p) => {
+            const key = selector(p);
+            if (key) {
+              map.set(key, (map.get(key) ?? 0) + 1);
+            }
+            return map;
+          }, new Map<string, number>()),
+        ).map(([value, count]) => ({ value, count })),
+      );
+
+    const facets = parsed.includeFacets
+      ? {
+          status: countBy((p) => p.status),
+          currency: countBy((p) => p.currency),
+          branchId: countBy((p) => p.branchId),
+          departmentId: countBy((p) => p.departmentId),
+        }
+      : undefined;
+
+    const filtered = searchFiltered.filter((p) => {
+      if (cycleIdFilter && p.cycleId !== cycleIdFilter) return false;
+      if (branchIdFilter && p.branchId !== branchIdFilter) return false;
+      if (departmentIdFilter && p.departmentId !== departmentIdFilter) return false;
+      if (statusFilter && p.status.toUpperCase() !== statusFilter) return false;
+      if (periodFilter && p.periodMonth !== periodFilter) return false;
+      return true;
+    });
+
+    const sortField = resolveSortField(
+      parsed.sortBy,
+      PAYSLIP_SORT_ALLOWLIST,
+      'payslipSeq',
+    );
+    const dir = parsed.sortDir;
+
+    filtered.sort((a, b) => {
+      if (sortField === 'grossPayKhr' || sortField === 'netPayRoundedKhr') {
+        return (
+          compareDecimalStrings(a[sortField], b[sortField], dir) ||
+          a.payslipSeq - b.payslipSeq
+        );
+      }
+      return (
+        compareValues(a[sortField], b[sortField], dir) ||
+        a.payslipSeq - b.payslipSeq
+      );
+    });
+
+    let startIndex = 0;
+    if (parsed.cursor) {
+      const decoded = decodeCursor<{ payslipSeq?: number; payslipId?: string }>(
+        parsed.cursor,
+      );
+      if (decoded) {
+        const idx = filtered.findIndex(
+          (p) =>
+            (decoded.payslipId && p.payslipId === decoded.payslipId) ||
+            (typeof decoded.payslipSeq === 'number' && p.payslipSeq === decoded.payslipSeq),
+        );
+        if (idx >= 0) {
+          startIndex = idx + 1;
+        }
+      }
+    }
+
+    const window = filtered.slice(startIndex, startIndex + parsed.limit + 1);
+    const hasNextPage = window.length > parsed.limit;
+    const items = hasNextPage ? window.slice(0, parsed.limit) : window;
+    const lastItem = items[items.length - 1];
+    const nextCursor =
+      hasNextPage && lastItem
+        ? encodeCursor({
+            payslipSeq: lastItem.payslipSeq,
+            payslipId: lastItem.payslipId,
+          })
+        : null;
+
+    return {
+      items,
+      pageInfo: {
+        nextCursor,
+        hasNextPage,
+        limit: parsed.limit,
+        total: filtered.length,
+      },
+      ...(facets !== undefined ? { facets } : {}),
+    };
   }
 
-  listMyPayslips(tenantId: string, userId: string): Promise<PayslipDetailRecord[]> {
-    return this.payrollRepo.listPayslipsForUser(tenantId, userId);
+  async listMyPayslips(
+    tenantId: string,
+    userId: string,
+    query?: AdditiveListFilter,
+  ): Promise<PayslipDetailRecord[]> {
+    const rows = await this.payrollRepo.listPayslipsForUser(tenantId, userId);
+    if (!query || (!query.q && !query.sortBy && !query.sortDir && !query.limit)) {
+      return rows;
+    }
+    const q = normalizeBilingualQuery(query.q);
+    let filtered = q
+      ? rows.filter((p) =>
+          matchesBilingual(q, [
+            p.periodMonth,
+            p.employeeCode,
+            p.fullNameEn,
+            p.fullNameKh,
+            p.status,
+          ]),
+        )
+      : [...rows];
+    if (query.sortBy || query.sortDir) {
+      const sortField = resolveSortField(
+        query.sortBy,
+        MY_PAYSLIP_SORT_ALLOWLIST,
+        'createdAt',
+      );
+      const dir =
+        query.sortDir === SortDirection.ASC
+          ? SortDirection.ASC
+          : SortDirection.DESC;
+      filtered.sort((a, b) => {
+        if (sortField === 'grossPayKhr' || sortField === 'netPayRoundedKhr') {
+          return (
+            compareDecimalStrings(a[sortField], b[sortField], dir) ||
+            a.payslipSeq - b.payslipSeq
+          );
+        }
+        return (
+          compareValues(a[sortField], b[sortField], dir) ||
+          a.payslipSeq - b.payslipSeq
+        );
+      });
+    }
+    return applyAdditiveLimit(filtered, query.limit);
   }
 
   async getPayslipExplain(

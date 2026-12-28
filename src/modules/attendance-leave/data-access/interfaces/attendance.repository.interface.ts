@@ -1,3 +1,7 @@
+import type {
+  ListEnvelope,
+  SortDirection,
+} from '../../../../common/dto/list-query.dto';
 import type { AttendanceModeKey } from '../../services/constants/statutory-attendance.constants';
 
 export const ATTENDANCE_REPOSITORY = Symbol('ATTENDANCE_REPOSITORY');
@@ -45,6 +49,20 @@ export interface PolicyOverrideRecord {
   status: string;
 }
 
+export type RuleModuleScopeKey = 'ATTENDANCE_LEAVE' | 'LEAVE_POLICY';
+
+export interface KnowledgeRuleSnapshotRecord {
+  snapshotId: string;
+  tenantId: string;
+  moduleKey: RuleModuleScopeKey;
+  versionTag: string;
+  rulePayload: Record<string, unknown>;
+  validFrom: Date;
+  validTo: Date | null;
+  isStatutoryOverride: boolean;
+  status: string;
+}
+
 export interface PolicyHierarchyQuery {
   tenantId: string;
   branchId?: string | null;
@@ -84,6 +102,35 @@ export interface DailyScheduleListQuery {
   employeeId?: string;
   fromDate?: Date;
   toDate?: Date;
+  q?: string;
+  sortBy?: string;
+  sortDir?: SortDirection;
+  limit?: number;
+}
+
+export interface ShiftTemplateListQuery {
+  tenantId: string;
+  branchId?: string;
+  q?: string;
+  sortBy?: string;
+  sortDir?: SortDirection;
+  limit?: number;
+}
+
+export interface HolidayCalendarListQuery {
+  tenantId: string;
+  year: number;
+  q?: string;
+  sortBy?: string;
+  sortDir?: SortDirection;
+  limit?: number;
+}
+
+export interface LeaveTypeListQuery {
+  tenantId: string;
+  q?: string;
+  sortBy?: string;
+  sortDir?: SortDirection;
   limit?: number;
 }
 
@@ -170,9 +217,17 @@ export interface PunchListQuery {
   branchId?: string;
   departmentId?: string;
   managerEmployeeId?: string;
+  source?: PunchSourceKey;
+  q?: string;
+  dateFrom?: Date;
+  dateTo?: Date;
   fromDate?: Date;
   toDate?: Date;
+  sortBy?: string;
+  sortDir?: SortDirection;
+  cursor?: string;
   limit?: number;
+  includeFacets?: boolean;
 }
 
 export interface AppendPunchResult {
@@ -288,10 +343,17 @@ export interface SummaryListQuery {
   branchId?: string;
   departmentId?: string;
   managerEmployeeId?: string;
+  q?: string;
+  dateFrom?: Date;
+  dateTo?: Date;
   fromDate?: Date;
   toDate?: Date;
   status?: string;
+  sortBy?: string;
+  sortDir?: SortDirection;
+  cursor?: string;
   limit?: number;
+  includeFacets?: boolean;
 }
 
 export interface AttendanceExceptionRecord {
@@ -315,9 +377,18 @@ export interface ExceptionListQuery {
   branchId?: string;
   departmentId?: string;
   managerEmployeeId?: string;
+  q?: string;
+  dateFrom?: Date;
+  dateTo?: Date;
+  fromDate?: Date;
+  toDate?: Date;
   status?: string;
   exceptionType?: string;
+  sortBy?: string;
+  sortDir?: SortDirection;
+  cursor?: string;
   limit?: number;
+  includeFacets?: boolean;
 }
 
 export interface ResolveAttendanceExceptionInput {
@@ -373,6 +444,10 @@ export interface LeaveBalanceListQuery {
   managerEmployeeId?: string;
   leaveTypeId?: string;
   year?: number;
+  q?: string;
+  sortBy?: string;
+  sortDir?: SortDirection;
+  limit?: number;
 }
 
 export interface LeaveRequestRecord {
@@ -397,7 +472,17 @@ export interface LeaveRequestListQuery {
   departmentId?: string;
   managerEmployeeId?: string;
   status?: LeaveStatusKey;
+  leaveType?: string;
+  q?: string;
+  dateFrom?: Date;
+  dateTo?: Date;
+  fromDate?: Date;
+  toDate?: Date;
+  sortBy?: string;
+  sortDir?: SortDirection;
+  cursor?: string;
   limit?: number;
+  includeFacets?: boolean;
 }
 
 export interface CreateLeaveRequestInput {
@@ -511,6 +596,12 @@ export interface IAttendanceRepository {
     query: PolicyHierarchyQuery,
   ): Promise<PolicyOverrideRecord[]>;
 
+  findActiveKnowledgeRuleSnapshot?(
+    tenantId: string,
+    moduleKey: RuleModuleScopeKey,
+    asOfDate: Date,
+  ): Promise<KnowledgeRuleSnapshotRecord | null>;
+
   upsertSavedDailySchedule(
     input: SavedDailyScheduleInput,
   ): Promise<SavedDailyScheduleRecord>;
@@ -528,6 +619,7 @@ export interface IAttendanceRepository {
   listShiftTemplates(
     tenantId: string,
     branchId?: string,
+    options?: Omit<ShiftTemplateListQuery, 'tenantId' | 'branchId'>,
   ): Promise<ShiftScheduleTemplateRecord[]>;
 
   createShiftTemplate(
@@ -551,7 +643,9 @@ export interface IAttendanceRepository {
     ttlSeconds?: number,
   ): Promise<boolean>;
 
-  listPunches(query: PunchListQuery): Promise<AttendancePunchRecord[]>;
+  listPunches(
+    query: PunchListQuery,
+  ): Promise<ListEnvelope<AttendancePunchRecord>>;
 
   findLatestPunch(
     tenantId: string,
@@ -603,11 +697,11 @@ export interface IAttendanceRepository {
 
   listSummaries(
     query: SummaryListQuery,
-  ): Promise<DailyAttendanceSummaryRecord[]>;
+  ): Promise<ListEnvelope<DailyAttendanceSummaryRecord>>;
 
   listExceptions(
     query: ExceptionListQuery,
-  ): Promise<AttendanceExceptionRecord[]>;
+  ): Promise<ListEnvelope<AttendanceExceptionRecord>>;
 
   findOverlappingLeaveGiST(
     query: LeaveOverlapQuery,
@@ -617,7 +711,10 @@ export interface IAttendanceRepository {
     input: DeductLeaveBalanceInput,
   ): Promise<LeaveBalanceDeductionResult>;
 
-  listLeaveTypes(tenantId: string): Promise<LeaveTypeRecord[]>;
+  listLeaveTypes(
+    tenantId: string,
+    options?: Omit<LeaveTypeListQuery, 'tenantId'>,
+  ): Promise<LeaveTypeRecord[]>;
 
   listLeaveBalances(
     query: LeaveBalanceListQuery,
@@ -625,7 +722,7 @@ export interface IAttendanceRepository {
 
   listLeaveRequests(
     query: LeaveRequestListQuery,
-  ): Promise<LeaveRequestRecord[]>;
+  ): Promise<ListEnvelope<LeaveRequestRecord>>;
 
   createLeaveRequest(
     input: CreateLeaveRequestInput,
@@ -652,6 +749,7 @@ export interface IAttendanceRepository {
   findHolidayCalendar(
     tenantId: string,
     year: number,
+    options?: Omit<HolidayCalendarListQuery, 'tenantId' | 'year'>,
   ): Promise<HolidayCalendarRecord[]>;
 
   createHolidayCalendar(

@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import type { ListEnvelope } from '../../../common/dto/list-query.dto';
 import type {
   BranchRecord,
   CreateBranchInput,
@@ -20,6 +21,7 @@ import type {
 } from '../data-access/interfaces/core-hr.repository.interface';
 import {
   BiTemporalContractFdcService,
+  type CoreHrRuleSnapshot,
   type CreateContractCommand,
   type DecryptedContractView,
   type FdcTenureEvaluation,
@@ -119,11 +121,20 @@ export class CoreHrService {
     return this.employeeLifecycle.listEmployees(tenantId, query, options);
   }
 
+  listEmployeesPage(
+    tenantId: string,
+    query: ListEmployeesQuery,
+    options?: { includeSensitive?: boolean },
+  ): Promise<ListEnvelope<EmployeePublicView>> {
+    return this.employeeLifecycle.listEmployeesPage(tenantId, query, options);
+  }
+
   getOrgTree(
     tenantId: string,
     scope: OrgTreeScopeFilter,
+    q?: string,
   ): Promise<OrgTreeResult> {
-    return this.employeeLifecycle.getOrgTree(tenantId, scope);
+    return this.employeeLifecycle.getOrgTree(tenantId, scope, q);
   }
 
   getEmployeeById(
@@ -180,8 +191,9 @@ export class CoreHrService {
 
   createContract(
     command: CreateContractCommand,
+    ruleSnapshot?: CoreHrRuleSnapshot | null,
   ): Promise<DecryptedContractView> {
-    return this.biTemporalContractFdc.createContract(command);
+    return this.biTemporalContractFdc.createContract(command, ruleSnapshot);
   }
 
   updateContract(
@@ -189,20 +201,27 @@ export class CoreHrService {
     employeeId: string,
     contractId: string,
     command: UpdateContractCommand,
+    ruleSnapshot?: CoreHrRuleSnapshot | null,
   ): Promise<DecryptedContractView> {
     return this.biTemporalContractFdc.updateContract(
       tenantId,
       employeeId,
       contractId,
       command,
+      ruleSnapshot,
     );
   }
 
   evaluateFdcTenure(
     tenantId: string,
     employeeId: string,
+    ruleSnapshot?: CoreHrRuleSnapshot | null,
   ): Promise<FdcTenureEvaluation> {
-    return this.biTemporalContractFdc.evaluateFdcTenure(tenantId, employeeId);
+    return this.biTemporalContractFdc.evaluateFdcTenure(
+      tenantId,
+      employeeId,
+      ruleSnapshot,
+    );
   }
 
   saveOpeningBalances(

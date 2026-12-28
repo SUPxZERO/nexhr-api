@@ -8,6 +8,7 @@ import {
   ApiOperation,
   ApiTags,
   ApiUnauthorizedResponse,
+  ApiUnprocessableEntityResponse,
 } from '@nestjs/swagger';
 import { CurrentTenant, RequirePermission } from '../../../common/decorators';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
@@ -44,6 +45,7 @@ export class TenantsController {
   @ApiBody({ type: UpdateTenantDto })
   @ApiOkResponse({ type: TenantResponseDto })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiUnprocessableEntityResponse({ type: ProblemDetailsDto })
   @ApiNotFoundResponse({ type: ProblemDetailsDto })
   updateCurrentTenant(
     @CurrentTenant() tenantId: string | null,

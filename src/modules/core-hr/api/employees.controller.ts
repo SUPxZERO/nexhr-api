@@ -31,7 +31,12 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import {
+  type ListEnvelope,
+  parseListQuery,
+} from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { normalizeBilingualQuery } from '../../../common/utils/bilingual-search.util';
 import { CoreHrService } from '../services/core-hr.service';
 import type {
   EmployeeDetailView,
@@ -51,12 +56,16 @@ import {
   type CoreHrRequestLike,
 } from './core-hr-context.util';
 import {
+  CONTRACT_TYPES,
   CreateEmployeeDto,
+  EMPLOYEE_SORT_FIELDS,
   EMPLOYEE_STATUSES,
   EmployeeDetailResponseDto,
+  EmployeeListEnvelopeDto,
   EmployeePublicResponseDto,
   ExecuteOffboardingBundleDto,
   ExtendedModuleCapabilityDto,
+  FDC_ALERT_FILTERS,
   FdcTenureEvaluationResponseDto,
   ImportEmployeesCsvDto,
   ImportEmployeesCsvResponseDto,
@@ -121,18 +130,58 @@ export class EmployeesController {
     enum: EMPLOYEE_STATUSES,
     type: String,
   })
-  @ApiQuery({ name: 'search', required: false, type: String })
-  @ApiOkResponse({ type: [EmployeePublicResponseDto] })
+  @ApiQuery({
+    name: 'contractType',
+    required: false,
+    enum: CONTRACT_TYPES,
+    type: String,
+  })
+  @ApiQuery({
+    name: 'fdcAlert',
+    required: false,
+    enum: FDC_ALERT_FILTERS,
+    type: String,
+  })
+  @ApiQuery({
+    name: 'q',
+    required: false,
+    type: String,
+    description:
+      'Bilingual EN/KH search across employeeCode, fullNameEn, fullNameKh, and linked userAccount.email.',
+  })
+  @ApiQuery({
+    name: 'search',
+    required: false,
+    type: String,
+    deprecated: true,
+  })
+  @ApiQuery({
+    name: 'sortBy',
+    required: false,
+    enum: EMPLOYEE_SORT_FIELDS,
+    type: String,
+  })
+  @ApiQuery({
+    name: 'sortDir',
+    required: false,
+    enum: ['asc', 'desc'],
+    type: String,
+  })
+  @ApiQuery({ name: 'cursor', required: false, type: String })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiQuery({ name: 'includeFacets', required: false, type: Boolean })
+  @ApiOkResponse({ type: EmployeeListEnvelopeDto })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   listEmployees(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: CoreHrRequestLike,
     @Query() rawQuery: Record<string, unknown>,
-  ): Promise<EmployeePublicView[]> {
+  ): Promise<ListEnvelope<EmployeePublicView>> {
     const resolvedTenantId = requireTenant(tenantId);
     const rbac = resolveRbacContext(req, user);
     const query = parseBody(listEmployeesQuerySchema, rawQuery);
+    const parsedList = parseListQuery(rawQuery);
     const includeSensitive = canViewSensitiveSalary(rbac, user);
 
     if (
@@ -150,8 +199,22 @@ export class EmployeesController {
       throw new ForbiddenException('Access denied outside GROUP scope.');
     }
 
+    const hasExplicitSortDir =
+      typeof rawQuery.sortDir === 'string' &&
+      rawQuery.sortDir.trim().length > 0;
+
     const scopedQuery = {
-      ...query,
+      ...(query.branchId ? { branchId: query.branchId } : {}),
+      ...(query.departmentId ? { departmentId: query.departmentId } : {}),
+      ...(query.status ? { status: query.status } : {}),
+      ...(query.contractType ? { contractType: query.contractType } : {}),
+      ...(query.fdcAlert ? { fdcAlert: query.fdcAlert } : {}),
+      ...(parsedList.q ? { q: parsedList.q } : {}),
+      ...(query.sortBy ? { sortBy: query.sortBy } : {}),
+      sortDir: hasExplicitSortDir ? parsedList.sortDir : ('asc' as const),
+      ...(parsedList.cursor ? { cursor: parsedList.cursor } : {}),
+      limit: parsedList.limit,
+      includeFacets: parsedList.includeFacets,
       ...(rbac.effectiveScope === 'SELF'
         ? rbac.actorEmployeeId
           ? { employeeId: rbac.actorEmployeeId }
@@ -165,7 +228,7 @@ export class EmployeesController {
         : {}),
     };
 
-    return this.coreHrService.listEmployees(resolvedTenantId, scopedQuery, {
+    return this.coreHrService.listEmployeesPage(resolvedTenantId, scopedQuery, {
       includeSensitive,
     });
   }
@@ -176,15 +239,21 @@ export class EmployeesController {
     summary:
       'Get hierarchical branches -> departments -> manager/direct-report org tree plus tenant status summary counts (PEO-08)',
   })
+  @ApiQuery({ name: 'q', required: false, type: String })
   @ApiOkResponse({ type: OrgTreeResponseDto })
   getOrgTree(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: CoreHrRequestLike,
+    @Query('q') rawQ?: string,
   ): Promise<OrgTreeResult> {
     const resolvedTenantId = requireTenant(tenantId);
     const rbac = resolveRbacContext(req, user);
-    return this.coreHrService.getOrgTree(resolvedTenantId, rbac);
+    return this.coreHrService.getOrgTree(
+      resolvedTenantId,
+      rbac,
+      normalizeBilingualQuery(rawQ),
+    );
   }
 
   @Get('capabilities/extended')
@@ -219,25 +288,6 @@ export class EmployeesController {
       dto,
       actor.userId,
     );
-  }
-
-  @Post('import-opening-balances')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermission('core-hr:employees:write', 'TENANT', 'Sensitive')
-  @ApiOperation({
-    summary:
-      'Atomically batch import Day-1 migration opening balances for employees (by employeeId or employeeCode)',
-  })
-  @ApiBody({ type: ImportOpeningBalancesDto })
-  @ApiOkResponse({ type: ImportOpeningBalancesResponseDto })
-  @ApiBadRequestResponse({ type: ProblemDetailsDto })
-  @ApiNotFoundResponse({ type: ProblemDetailsDto })
-  importOpeningBalances(
-    @CurrentTenant() tenantId: string | null,
-    @CurrentUser() user: AuthenticatedUser | undefined,
-    @Body() body: unknown,
-  ): Promise<ImportOpeningBalancesResult> {
-    return this.runOpeningBalancesBatchImport(tenantId, user, body);
   }
 
   @Post('opening-balances/import')

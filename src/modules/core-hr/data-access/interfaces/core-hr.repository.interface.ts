@@ -24,6 +24,23 @@ export type EmployeeStatusValue = (typeof EMPLOYEE_STATUSES)[number];
 export const RESIDENCY_STATUSES = ['RESIDENT', 'NON_RESIDENT'] as const;
 export type ResidencyStatusValue = (typeof RESIDENCY_STATUSES)[number];
 
+export const FDC_ALERT_FILTERS = [
+  'NONE',
+  'WARN_90D_CAP',
+  'TACIT_UDC_CONVERSION_PENDING',
+] as const;
+export type FdcAlertFilterValue = (typeof FDC_ALERT_FILTERS)[number];
+
+export const EMPLOYEE_SORT_FIELDS = [
+  'employeeCode',
+  'hireDate',
+  'fullNameEn',
+  'fullNameKh',
+  'status',
+  'createdAt',
+] as const;
+export type EmployeeSortFieldValue = (typeof EMPLOYEE_SORT_FIELDS)[number];
+
 export const PAY_BASES = [
   'MONTHLY_FIXED',
   'DAILY_RATE',
@@ -87,6 +104,7 @@ export interface TenantRecord {
   status: string;
   defaultCurrency: string;
   retentionPolicyJson: unknown | null;
+  brandingJson: unknown | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -97,6 +115,7 @@ export interface UpdateTenantInput {
   taxId?: string | null;
   defaultCurrency?: string;
   retentionPolicyJson?: Record<string, unknown> | null;
+  brandingJson?: Record<string, unknown> | null;
 }
 
 export interface AuditEntrySummary {
@@ -117,9 +136,11 @@ export interface TenantSummaryRecord {
   branchCount: number;
   departmentCount: number;
   pendingLeaveRequests: number;
+  pendingLeaveCount: number;
   latestPayrollPeriod: string | null;
   latestPayrollNetKhr: number;
   activeJobsCount: number;
+  openJobsCount: number;
   activeCandidatesCount: number;
   recentAuditEntries: AuditEntrySummary[];
 }
@@ -234,9 +255,40 @@ export interface ListEmployeesQuery {
   branchId?: string;
   departmentId?: string;
   employeeId?: string;
+  employeeIds?: string[];
   userId?: string;
   status?: string;
+  contractType?: ContractTypeValue;
+  fdcAlert?: FdcAlertFilterValue;
+  q?: string;
   search?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  cursor?: string;
+  limit?: number;
+  includeFacets?: boolean;
+}
+
+export interface FacetBucketRecord {
+  value: string;
+  count: number;
+}
+
+export interface ListEmployeesPageResult {
+  items: EmployeeRecord[];
+  pageInfo: {
+    nextCursor: string | null;
+    hasNextPage: boolean;
+    limit: number;
+    total: number;
+  };
+  facets?: {
+    status: FacetBucketRecord[];
+    branchId: FacetBucketRecord[];
+    departmentId: FacetBucketRecord[];
+    contractType?: FacetBucketRecord[];
+    fdcAlert?: FacetBucketRecord[];
+  };
 }
 
 export interface UpsertEmployeeInput {
@@ -466,6 +518,10 @@ export interface ICoreHrRepository {
     tenantId: string,
     query: ListEmployeesQuery,
   ): Promise<EmployeeRecord[]>;
+  listEmployeesPage?(
+    tenantId: string,
+    query: ListEmployeesQuery,
+  ): Promise<ListEmployeesPageResult>;
   findEmployeeById(
     tenantId: string,
     employeeId: string,

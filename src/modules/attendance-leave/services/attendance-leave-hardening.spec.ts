@@ -689,3 +689,124 @@ describe('H3/M1/H6/S5-18/LVH-03: Holiday-Aware Leave Deduction, Balance Check & 
     expect(result.observedDate.toISOString().slice(0, 10)).toBe('2026-03-09');
   });
 });
+
+describe('KnowledgeRuleSnapshot statutory override gating (Art. 144 & leave defaults)', () => {
+  it('preserves 22:00-05:00 when ATTENDANCE_LEAVE snapshot lacks isStatutoryOverride', async () => {
+    const { service } = buildService({
+      resolvePolicyHierarchy: vi.fn().mockResolvedValue([
+        {
+          overrideId: 'ov-1',
+          tenantId: 't1',
+          layerScope: 'COMPANY',
+          branchId: null,
+          departmentId: null,
+          employeeId: null,
+          overrideRulesJson: {
+            graceMinutes: 10,
+            nightWindowStart: '21:00',
+            nightWindowEnd: '06:00',
+          },
+          effectivePolicy: null,
+          validFrom: new Date('2026-01-01T00:00:00.000Z'),
+          validTo: null,
+          status: 'PUBLISHED',
+        },
+      ]),
+      findActiveKnowledgeRuleSnapshot: vi.fn().mockResolvedValue({
+        snapshotId: 'snap-att-1',
+        tenantId: 't1',
+        moduleKey: 'ATTENDANCE_LEAVE',
+        versionTag: 'v1',
+        rulePayload: {
+          debounceSeconds: 90,
+          nightWindowStart: '22:00',
+          nightWindowEnd: '06:00',
+        },
+        validFrom: new Date('2026-01-01T00:00:00.000Z'),
+        validTo: null,
+        isStatutoryOverride: false,
+        status: 'PUBLISHED',
+      }),
+    });
+
+    const policy = await service.resolveEffectivePolicy({
+      tenantId: 't1',
+      asOfDate: new Date('2026-12-24T00:00:00.000Z'),
+    });
+
+    expect(policy.nightWindowStart).toBe('22:00');
+    expect(policy.nightWindowEnd).toBe('05:00');
+    expect(policy.graceMinutes).toBe(10);
+    expect(policy.debounceSeconds).toBe(90);
+    expect(policy.statutoryOverrideApplied).toBe(false);
+    expect(policy.appliedSnapshotId).toBe('snap-att-1');
+  });
+
+  it('applies ATTENDANCE_LEAVE night window override only when isStatutoryOverride is true', async () => {
+    const { service } = buildService({
+      resolvePolicyHierarchy: vi.fn().mockResolvedValue([]),
+      findActiveKnowledgeRuleSnapshot: vi.fn().mockResolvedValue({
+        snapshotId: 'snap-att-ovr',
+        tenantId: 't1',
+        moduleKey: 'ATTENDANCE_LEAVE',
+        versionTag: 'v2-override',
+        rulePayload: {
+          nightWindowStart: '21:30',
+          nightWindowEnd: '05:30',
+        },
+        validFrom: new Date('2026-01-01T00:00:00.000Z'),
+        validTo: null,
+        isStatutoryOverride: true,
+        status: 'PUBLISHED',
+      }),
+    });
+
+    const policy = await service.resolveEffectivePolicy({
+      tenantId: 't1',
+      asOfDate: new Date('2026-12-24T00:00:00.000Z'),
+    });
+
+    expect(policy.nightWindowStart).toBe('21:30');
+    expect(policy.nightWindowEnd).toBe('05:30');
+    expect(policy.statutoryOverrideApplied).toBe(true);
+    expect(policy.appliedSnapshotId).toBe('snap-att-ovr');
+  });
+
+  it('gates LEAVE_POLICY statutory overrides behind isStatutoryOverride flag', async () => {
+    const { service: defaultSvc } = buildService({
+      findActiveKnowledgeRuleSnapshot: vi.fn().mockResolvedValue({
+        snapshotId: 'snap-lv-1',
+        tenantId: 't1',
+        moduleKey: 'LEAVE_POLICY',
+        versionTag: 'v1',
+        rulePayload: { annualLeaveDaysPerYear: 25, maternityDays: 120 },
+        validFrom: new Date('2026-01-01T00:00:00.000Z'),
+        validTo: null,
+        isStatutoryOverride: false,
+        status: 'PUBLISHED',
+      }),
+    });
+    const fallbackPolicy = await defaultSvc.resolveEffectiveLeavePolicy('t1');
+    expect(fallbackPolicy.annualLeaveDaysPerYear).toBe(18);
+    expect(fallbackPolicy.maternityDays).toBe(90);
+    expect(fallbackPolicy.statutoryOverrideApplied).toBe(false);
+
+    const { service: ovrSvc } = buildService({
+      findActiveKnowledgeRuleSnapshot: vi.fn().mockResolvedValue({
+        snapshotId: 'snap-lv-ovr',
+        tenantId: 't1',
+        moduleKey: 'LEAVE_POLICY',
+        versionTag: 'v2-ovr',
+        rulePayload: { annualLeaveDaysPerYear: 22, maternityDays: 120 },
+        validFrom: new Date('2026-01-01T00:00:00.000Z'),
+        validTo: null,
+        isStatutoryOverride: true,
+        status: 'PUBLISHED',
+      }),
+    });
+    const ovrPolicy = await ovrSvc.resolveEffectiveLeavePolicy('t1');
+    expect(ovrPolicy.annualLeaveDaysPerYear).toBe(22);
+    expect(ovrPolicy.maternityDays).toBe(120);
+    expect(ovrPolicy.statutoryOverrideApplied).toBe(true);
+  });
+});

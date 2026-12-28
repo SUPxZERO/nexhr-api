@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { ValidationPipe } from '@nestjs/common';
+import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { SwaggerModule } from '@nestjs/swagger';
@@ -87,7 +87,9 @@ async function bootstrap(): Promise<void> {
 
   const port = Number(process.env.PORT ?? 4000);
   await app.listen(port, '0.0.0.0');
-  console.log(`nexhr-api listening on http://0.0.0.0:${port} (prefix /api/v1)`);
+  new Logger('Bootstrap').log(
+    `nexhr-api listening on http://0.0.0.0:${port} (prefix /api/v1)`,
+  );
 }
 
 if (require.main === module) {

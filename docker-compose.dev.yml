@@ -11,6 +11,7 @@ services:
       POSTGRES_USER: nexhr
       POSTGRES_PASSWORD: nexhr_dev_password
       POSTGRES_APP_PASSWORD: nexhr_dev_password
+      PGDATA: /var/lib/postgresql/data/pgdata
     ports:
       - '5432:5432'
     volumes:

@@ -64,7 +64,10 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
     });
 
     it('narrows listEmployees and blocks cross-department getEmployeeById for GROUP scope', async () => {
-      const listEmployees = vi.fn().mockResolvedValue([]);
+      const listEmployeesPage = vi.fn().mockResolvedValue({
+        items: [],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 25, total: 0 },
+      });
       const getEmployeeById = vi.fn().mockResolvedValue({
         employeeId: EMP_A,
         userId: '99999999-9999-4999-8999-999999999999',
@@ -72,11 +75,11 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
         departmentId: DEPT_B,
       });
       const controller = new EmployeesController({
-        listEmployees,
+        listEmployeesPage,
         getEmployeeById,
       } as unknown as CoreHrService);
 
-      await controller.listEmployees(
+      const envelope = await controller.listEmployees(
         TENANT_ID,
         mockUser,
         {
@@ -86,11 +89,24 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
             actorDepartmentId: DEPT_A,
           },
         },
-        {},
+        { q: 'សុភា', includeFacets: 'true', sortBy: 'fullNameEn' },
       );
-      expect(listEmployees).toHaveBeenCalledWith(
+      expect(envelope.items).toEqual([]);
+      expect(envelope.pageInfo).toEqual({
+        nextCursor: null,
+        hasNextPage: false,
+        limit: 25,
+        total: 0,
+      });
+      expect(listEmployeesPage).toHaveBeenCalledWith(
         TENANT_ID,
-        expect.objectContaining({ departmentId: DEPT_A }),
+        expect.objectContaining({
+          departmentId: DEPT_A,
+          q: 'សុភា',
+          includeFacets: true,
+          sortBy: 'fullNameEn',
+          limit: 25,
+        }),
         { includeSensitive: false },
       );
 
@@ -169,6 +185,15 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
           EMP_A,
         ),
       ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('removes duplicate POST /employees/import-opening-balances alias and keeps opening-balances/import', () => {
+      expect('importOpeningBalances' in EmployeesController.prototype).toBe(
+        false,
+      );
+      expect(
+        typeof EmployeesController.prototype.importOpeningBalancesByCode,
+      ).toBe('function');
     });
 
     it('declares minimum scope SELF on GET /employees, /employees/org-tree, /employees/:id, /employees/:id/fdc-tenure & /contracts', () => {

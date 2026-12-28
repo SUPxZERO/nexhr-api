@@ -45,6 +45,8 @@ export const PRAKAS_443_SEMESTER_DAYS = new Decimal('7.5');
 export const PRAKAS_443_MID_SEMESTER_DAYS = new Decimal('3.75');
 export const PRAKAS_443_ANNUAL_EXEMPTION_CAP_KHR = new Decimal('4000000');
 export const PRAKAS_443_SEMESTER_EXEMPTION_CAP_KHR = new Decimal('2000000');
+export const PRAKAS_443_UDC_EXIT_MIN_WORKED_DAYS = 26;
+export const PRAKAS_443_UDC_EXIT_UNFINISHED_DAYS = new Decimal('7');
 
 /** Cambodia Labor Law Art. 73 FDC Severance rate (5% of cumulative gross wages). */
 export const FDC_SEVERANCE_RATE = new Decimal('0.05');
@@ -117,10 +119,14 @@ export function clampDecimal(value: Decimal, min: Decimal, max: Decimal): Decima
   return value;
 }
 
-/** Helper to round KHR net pay to nearest 100 KHR using Banker's rounding (ROUND_HALF_EVEN). */
-export function roundToNearest100Khr(amountKhr: Decimal): Decimal {
+/** Helper to round KHR net pay to nearest rounding quantum (default 100 KHR) using Banker's rounding (ROUND_HALF_EVEN). */
+export function roundToNearest100Khr(
+  amountKhr: Decimal,
+  quantum: Decimal = NET_PAY_ROUNDING_KHR,
+): Decimal {
+  const safeQuantum = quantum.gt(0) ? quantum : NET_PAY_ROUNDING_KHR;
   return amountKhr
-    .div(NET_PAY_ROUNDING_KHR)
+    .div(safeQuantum)
     .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN)
-    .mul(NET_PAY_ROUNDING_KHR);
+    .mul(safeQuantum);
 }

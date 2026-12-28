@@ -9,6 +9,7 @@ import {
 import { OnEvent } from '@nestjs/event-emitter';
 import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
+import type { ListEnvelope } from '../../../common/dto/list-query.dto';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import { NOTIFICATIONS_QUEUE } from '../../../core/queues/queues.tokens';
 import {
@@ -22,6 +23,9 @@ import {
   type DeviceCommandRecord,
   type EmployeeDeviceEnrollmentRecord,
   type IIntegrationsRepository,
+  type ListDeviceRawLogsQuery,
+  type ListDevicesQuery,
+  type ListTelegramOutboxQuery,
   type LogDeliveryAttemptInput,
   type TelegramGroupConfigRecord,
   type TelegramOutboxRecord,
@@ -148,8 +152,11 @@ export class IntegrationsService {
     };
   }
 
-  listDevices(tenantId: string): Promise<BiometricDeviceRecord[]> {
-    return this.integrationsRepository.listDevices(tenantId);
+  listDevices(
+    tenantId: string,
+    query?: ListDevicesQuery,
+  ): Promise<BiometricDeviceRecord[]> {
+    return this.integrationsRepository.listDevices(tenantId, query);
   }
 
   createDevice(
@@ -300,8 +307,8 @@ export class IntegrationsService {
   async listDeviceRawLogs(
     tenantId: string,
     deviceId: string,
-    limit?: number,
-  ): Promise<BiometricRawLogRecord[]> {
+    query?: ListDeviceRawLogsQuery,
+  ): Promise<ListEnvelope<BiometricRawLogRecord>> {
     const device = await this.integrationsRepository.findDeviceById(
       tenantId,
       deviceId,
@@ -312,7 +319,7 @@ export class IntegrationsService {
     return this.integrationsRepository.listDeviceRawLogs(
       tenantId,
       deviceId,
-      limit,
+      query,
     );
   }
 
@@ -432,9 +439,9 @@ export class IntegrationsService {
 
   listTelegramOutbox(
     tenantId: string,
-    limit?: number,
-  ): Promise<TelegramOutboxRecord[]> {
-    return this.integrationsRepository.listTelegramOutbox(tenantId, limit);
+    query?: ListTelegramOutboxQuery,
+  ): Promise<ListEnvelope<TelegramOutboxRecord>> {
+    return this.integrationsRepository.listTelegramOutbox(tenantId, query);
   }
 
   async queueTelegramTestMessage(

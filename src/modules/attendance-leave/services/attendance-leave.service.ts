@@ -8,6 +8,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import type { ListEnvelope } from '../../../common/dto/list-query.dto';
 import type { FrozenRuleContext } from '../../../core/rule-engine/rule-engine.interfaces';
 import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
 import {
@@ -31,6 +32,7 @@ import {
   type EmployeeScopeTargetRecord,
   type ExceptionListQuery,
   type FsmStateKey,
+  type HolidayCalendarListQuery,
   type HolidayCalendarRecord,
   type IAttendanceRepository,
   type LeaveBalanceDeductionResult,
@@ -40,6 +42,7 @@ import {
   type LeaveRequestListQuery,
   type LeaveRequestRecord,
   type LeaveRequestScopeTargetRecord,
+  type LeaveTypeListQuery,
   type LeaveTypeRecord,
   type OverlappingLeaveRecord,
   type PolicyHierarchyQuery,
@@ -51,6 +54,7 @@ import {
   type SavedDailyScheduleInput,
   type SavedDailyScheduleRecord,
   type ShiftScheduleTemplateRecord,
+  type ShiftTemplateListQuery,
   type SummaryListQuery,
   type UserEmployeeScopeRecord,
 } from '../data-access/interfaces/attendance.repository.interface';
@@ -239,8 +243,9 @@ export class AttendanceLeaveService {
   listShiftTemplates(
     tenantId: string,
     branchId?: string,
+    options?: Omit<ShiftTemplateListQuery, 'tenantId' | 'branchId'>,
   ): Promise<ShiftScheduleTemplateRecord[]> {
-    return this.attendanceRepo.listShiftTemplates(tenantId, branchId);
+    return this.attendanceRepo.listShiftTemplates(tenantId, branchId, options);
   }
 
   createShiftTemplate(
@@ -314,7 +319,9 @@ export class AttendanceLeaveService {
     return null;
   }
 
-  listPunches(query: PunchListQuery): Promise<AttendancePunchRecord[]> {
+  listPunches(
+    query: PunchListQuery,
+  ): Promise<ListEnvelope<AttendancePunchRecord>> {
     return this.attendanceRepo.listPunches(query);
   }
 
@@ -1006,13 +1013,13 @@ export class AttendanceLeaveService {
 
   listSummaries(
     query: SummaryListQuery,
-  ): Promise<DailyAttendanceSummaryRecord[]> {
+  ): Promise<ListEnvelope<DailyAttendanceSummaryRecord>> {
     return this.attendanceRepo.listSummaries(query);
   }
 
   listExceptions(
     query: ExceptionListQuery,
-  ): Promise<AttendanceExceptionRecord[]> {
+  ): Promise<ListEnvelope<AttendanceExceptionRecord>> {
     return this.attendanceRepo.listExceptions(query);
   }
 
@@ -1027,8 +1034,9 @@ export class AttendanceLeaveService {
   getHolidayCalendar(
     tenantId: string,
     year: number,
+    options?: Omit<HolidayCalendarListQuery, 'tenantId' | 'year'>,
   ): Promise<HolidayCalendarRecord[]> {
-    return this.holidayClash.getTenantHolidayCalendar(tenantId, year);
+    return this.holidayClash.getTenantHolidayCalendar(tenantId, year, options);
   }
 
   async createHoliday(
@@ -1067,8 +1075,11 @@ export class AttendanceLeaveService {
     };
   }
 
-  listLeaveTypes(tenantId: string): Promise<LeaveTypeRecord[]> {
-    return this.attendanceRepo.listLeaveTypes(tenantId);
+  listLeaveTypes(
+    tenantId: string,
+    options?: Omit<LeaveTypeListQuery, 'tenantId'>,
+  ): Promise<LeaveTypeRecord[]> {
+    return this.attendanceRepo.listLeaveTypes(tenantId, options);
   }
 
   listLeaveBalances(
@@ -1079,7 +1090,7 @@ export class AttendanceLeaveService {
 
   listLeaveRequests(
     query: LeaveRequestListQuery,
-  ): Promise<LeaveRequestRecord[]> {
+  ): Promise<ListEnvelope<LeaveRequestRecord>> {
     return this.attendanceRepo.listLeaveRequests(query);
   }
 
@@ -1389,6 +1400,10 @@ export class AttendanceLeaveService {
     input: DeductLeaveBalanceInput,
   ): Promise<LeaveBalanceDeductionResult> {
     return this.leaveGist.deductBalanceAtomic(input);
+  }
+
+  resolveEffectiveLeavePolicy(tenantId: string, asOfDate?: Date) {
+    return this.leaveGist.resolveEffectiveLeavePolicy(tenantId, asOfDate);
   }
 
   estimateAnnualLeaveEntitlement(

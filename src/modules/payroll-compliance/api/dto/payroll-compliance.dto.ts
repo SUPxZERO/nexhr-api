@@ -4,6 +4,7 @@ import {
   ArrayMaxSize,
   IsArray,
   IsBoolean,
+  IsEnum,
   IsIn,
   IsInt,
   IsNotEmpty,
@@ -20,6 +21,11 @@ import {
   ProblemDetailsDto,
   ProblemDetailsErrorDto,
 } from '../../../../common/dto/problem-details.dto';
+import {
+  ListQueryDto,
+  SortDirection,
+  createListEnvelopeDto,
+} from '../../../../common/dto/list-query.dto';
 import type { FormulaNode } from '../../services/sub-modules/statutory-inheritance-formula.service';
 
 export {
@@ -1330,6 +1336,15 @@ export class PayslipDetailResponseDto {
   @ApiProperty({ type: String })
   fullNameKh!: string;
 
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  branchId?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  branchName?: string | null;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  departmentId?: string | null;
+
   @ApiProperty({ type: String, nullable: true })
   departmentName!: string | null;
 
@@ -1535,3 +1550,139 @@ export class ExportArtifactResponseDto {
   @ApiProperty({ type: String })
   content!: string;
 }
+
+// ---------------------------------------------------------------------------
+// List Query & Envelope DTOs
+// ---------------------------------------------------------------------------
+
+export class PayslipListQueryDto extends ListQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    description: 'Filter payslips by payroll cycle UUID.',
+  })
+  @IsOptional()
+  @IsUUID()
+  cycleId?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    description: 'Filter payslips by employee branch UUID.',
+  })
+  @IsOptional()
+  @IsUUID()
+  branchId?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    description: 'Filter payslips by employee department UUID.',
+  })
+  @IsOptional()
+  @IsUUID()
+  departmentId?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Filter payslips by status (e.g. CALCULATED, LOCKED, PAID).',
+    example: 'LOCKED',
+  })
+  @IsOptional()
+  @IsString()
+  status?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Filter payslips by payroll period month (YYYY-MM).',
+    example: '2026-12',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(PERIOD_MONTH_RE, { message: 'period must be YYYY-MM' })
+  period?: string;
+}
+
+export class PayrollAdditiveListQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Bilingual search query (Khmer / English).',
+    example: 'MAIN',
+  })
+  @IsOptional()
+  @IsString()
+  q?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Allowlisted sort field key.',
+  })
+  @IsOptional()
+  @IsString()
+  sortBy?: string;
+
+  @ApiPropertyOptional({
+    enum: SortDirection,
+    description: 'Sort direction (asc or desc).',
+  })
+  @IsOptional()
+  @IsEnum(SortDirection)
+  sortDir?: SortDirection;
+
+  @ApiPropertyOptional({
+    type: Number,
+    minimum: 1,
+    maximum: 200,
+    description: 'Optional maximum number of records to return.',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(200)
+  limit?: number;
+}
+
+export class PayrollCycleListQueryDto extends PayrollAdditiveListQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    description: 'Filter payroll cycles by cycle UUID.',
+  })
+  @IsOptional()
+  @IsUUID()
+  cycleId?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    description: 'Filter payroll cycles by branch UUID.',
+  })
+  @IsOptional()
+  @IsUUID()
+  branchId?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Filter payroll cycles by cycle status (e.g. DRAFT, CALCULATED, LOCKED, PAID).',
+    example: 'LOCKED',
+  })
+  @IsOptional()
+  @IsString()
+  status?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Filter payroll cycles by period month (YYYY-MM).',
+    example: '2026-12',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(PERIOD_MONTH_RE, { message: 'period must be YYYY-MM' })
+  period?: string;
+}
+
+export const PayslipListEnvelopeDto = createListEnvelopeDto(
+  PayslipDetailResponseDto,
+  'PayslipListEnvelopeDto',
+);

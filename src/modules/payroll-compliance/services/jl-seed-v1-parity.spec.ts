@@ -787,7 +787,8 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
 
     // UI payslip detail still keeps bankAccountMasked!
     const uiSlips = await service.listCyclePayslips('tenant-1', 'cycle-1');
-    expect(uiSlips[0].bankAccountMasked).toBe('*****1234');
+    expect(uiSlips.items[0].bankAccountMasked).toBe('*****1234');
+    expect(uiSlips.pageInfo.total).toBe(1);
 
     // GL journal export persists journalPayload, includes Seniority, Loan/Advance receivables & +7 KHR rounding variance, and DEBIT === CREDIT
     const gl = await service.exportGlJournal('tenant-1', 'cycle-1', '2026-12', 'approver-2');

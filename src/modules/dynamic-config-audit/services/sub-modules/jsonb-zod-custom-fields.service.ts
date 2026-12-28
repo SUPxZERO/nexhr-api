@@ -12,6 +12,7 @@ import {
   type CustomFieldDefinitionRecord,
   type CustomFieldValidationRules,
   type IDynamicConfigRepository,
+  type ListFilterSortQuery,
   type SaveCustomFieldDefinitionInput,
   type SensitivityTier,
   type UpdateCustomFieldDefinitionInput,
@@ -211,8 +212,13 @@ export class JsonbZodCustomFieldsService {
   listCustomFields(
     tenantId: string,
     entityType?: string,
+    options?: ListFilterSortQuery,
   ): Promise<CustomFieldDefinitionRecord[]> {
-    return this.repository.listCustomFieldDefinitions(tenantId, entityType);
+    return this.repository.listCustomFieldDefinitions(
+      tenantId,
+      entityType,
+      options,
+    );
   }
 
   async registerCustomField(

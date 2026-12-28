@@ -1,7 +1,6 @@
 import {
   BadRequestException,
   Body,
-  ConflictException,
   Controller,
   Get,
   Param,
@@ -28,6 +27,10 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import {
+  parseListQuery,
+  SortDirection,
+} from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { AttendanceLeaveService } from '../services/attendance-leave.service';
 import {
@@ -36,15 +39,16 @@ import {
   enforceEmployeeWriteScope,
   enforceExceptionResolutionScope,
   parseAttendanceDto,
+  parseDateBound,
   requireActor,
   requireTenant,
   type AttendanceRequestLike,
 } from './attendance-scope.util';
 import {
-  AttendanceExceptionResponseDto,
+  AttendanceExceptionListEnvelopeDto,
   AttendanceModeResponseDto,
-  AttendancePunchResponseDto,
-  DailyAttendanceSummaryResponseDto,
+  AttendancePunchListEnvelopeDto,
+  DailyAttendanceSummaryListEnvelopeDto,
   IngestPunchDto,
   IngestPunchResponseDto,
   OfflinePunchSyncBatchDto,
@@ -54,13 +58,13 @@ import {
   ResolveAttendanceExceptionResponseDto,
   SplitOtPreviewDto,
   SplitOtPreviewResponseDto,
+  PUNCH_SOURCES,
+  type RestPunchSourceKey,
   ingestPunchSchema,
   offlinePunchSyncBatchSchema,
   resolveAttendanceExceptionSchema,
   splitOtPreviewSchema,
 } from './dto/attendance-leave.dto';
-
-void ConflictException;
 
 /**
  * Layer 2 REST Controller for Attendance operations.
@@ -90,29 +94,55 @@ export class AttendanceController {
   @RequirePermission('attendance:punches:read', 'SELF')
   @ApiOperation({
     summary:
-      'List attendance punches for the active tenant (SELF/GROUP/BRANCH/TENANT scoped)',
+      'List attendance punches for the active tenant (SELF/GROUP/BRANCH/TENANT scoped) with ListEnvelope pagination, bilingual search, sorting, and optional facets',
   })
   @ApiQuery({ name: 'employeeId', required: false, type: String })
   @ApiQuery({ name: 'branchId', required: false, type: String })
-  @ApiQuery({ name: 'fromDate', required: false, type: String })
-  @ApiQuery({ name: 'toDate', required: false, type: String })
+  @ApiQuery({ name: 'source', required: false, enum: PUNCH_SOURCES })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'dateFrom', required: false, type: String })
+  @ApiQuery({ name: 'dateTo', required: false, type: String })
+  @ApiQuery({ name: 'fromDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'toDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({ name: 'cursor', required: false, type: String })
   @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiQuery({ name: 'includeFacets', required: false, type: Boolean })
   @ApiOkResponse({
-    description: 'List of attendance punches',
-    type: [AttendancePunchResponseDto],
+    description: 'Paginated list envelope of attendance punches',
+    type: AttendancePunchListEnvelopeDto,
   })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   async listPunches(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Query('employeeId') employeeId?: string,
-    @Query('branchId') branchId?: string,
-    @Query('fromDate') fromDate?: string,
-    @Query('toDate') toDate?: string,
-    @Query('limit') limit?: string,
+    @Query() rawQuery: Record<string, unknown> = {},
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const listQuery = parseListQuery(rawQuery);
+    const employeeId =
+      typeof rawQuery.employeeId === 'string' && rawQuery.employeeId.trim()
+        ? rawQuery.employeeId.trim()
+        : undefined;
+    const branchId =
+      typeof rawQuery.branchId === 'string' && rawQuery.branchId.trim()
+        ? rawQuery.branchId.trim()
+        : undefined;
+    const rawSource =
+      typeof rawQuery.source === 'string' && rawQuery.source.trim()
+        ? rawQuery.source.trim().toUpperCase()
+        : undefined;
+    if (
+      rawSource &&
+      !(PUNCH_SOURCES as readonly string[]).includes(rawSource)
+    ) {
+      throw new BadRequestException(
+        `Invalid source filter "${rawSource}". Allowed: ${PUNCH_SOURCES.join(', ')}.`,
+      );
+    }
+    const source = rawSource as RestPunchSourceKey | undefined;
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
       resolvedTenantId,
@@ -127,9 +157,15 @@ export class AttendanceController {
       branchId: scoped.branchId,
       departmentId: scoped.departmentId,
       managerEmployeeId: scoped.managerEmployeeId,
-      fromDate: fromDate ? new Date(fromDate) : undefined,
-      toDate: toDate ? new Date(toDate) : undefined,
-      limit: limit ? Number(limit) : undefined,
+      source,
+      q: listQuery.q,
+      dateFrom: parseDateBound(listQuery.dateFrom, false),
+      dateTo: parseDateBound(listQuery.dateTo, true),
+      sortBy: listQuery.sortBy,
+      sortDir: listQuery.sortDir,
+      cursor: listQuery.cursor,
+      limit: listQuery.limit,
+      includeFacets: listQuery.includeFacets,
     });
   }
 
@@ -300,35 +336,52 @@ export class AttendanceController {
   @RequirePermission('attendance:summaries:read', 'SELF')
   @ApiOperation({
     summary:
-      'List canonical daily attendance summaries enriched with employee names',
+      'List canonical daily attendance summaries enriched with employee names (ListEnvelope pagination, bilingual search, sorting, optional facets)',
   })
   @ApiQuery({ name: 'employeeId', required: false, type: String })
-  @ApiQuery({ name: 'fromDate', required: false, type: String })
-  @ApiQuery({ name: 'toDate', required: false, type: String })
+  @ApiQuery({ name: 'branchId', required: false, type: String })
   @ApiQuery({ name: 'status', required: false, type: String })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'dateFrom', required: false, type: String })
+  @ApiQuery({ name: 'dateTo', required: false, type: String })
+  @ApiQuery({ name: 'fromDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'toDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({ name: 'cursor', required: false, type: String })
   @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiQuery({ name: 'includeFacets', required: false, type: Boolean })
   @ApiOkResponse({
-    description: 'List of daily attendance summaries',
-    type: [DailyAttendanceSummaryResponseDto],
+    description: 'Paginated list envelope of daily attendance summaries',
+    type: DailyAttendanceSummaryListEnvelopeDto,
   })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   async listSummaries(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Query('employeeId') employeeId?: string,
-    @Query('fromDate') fromDate?: string,
-    @Query('toDate') toDate?: string,
-    @Query('status') status?: string,
-    @Query('limit') limit?: string,
+    @Query() rawQuery: Record<string, unknown> = {},
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const listQuery = parseListQuery(rawQuery);
+    const employeeId =
+      typeof rawQuery.employeeId === 'string' && rawQuery.employeeId.trim()
+        ? rawQuery.employeeId.trim()
+        : undefined;
+    const branchId =
+      typeof rawQuery.branchId === 'string' && rawQuery.branchId.trim()
+        ? rawQuery.branchId.trim()
+        : undefined;
+    const status =
+      typeof rawQuery.status === 'string' && rawQuery.status.trim()
+        ? rawQuery.status.trim()
+        : undefined;
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
       resolvedTenantId,
       user,
       employeeId,
-      undefined,
+      branchId,
       req,
     );
     return this.attendanceService.listSummaries({
@@ -337,10 +390,15 @@ export class AttendanceController {
       branchId: scoped.branchId,
       departmentId: scoped.departmentId,
       managerEmployeeId: scoped.managerEmployeeId,
-      fromDate: fromDate ? new Date(fromDate) : undefined,
-      toDate: toDate ? new Date(toDate) : undefined,
+      q: listQuery.q,
+      dateFrom: parseDateBound(listQuery.dateFrom, false),
+      dateTo: parseDateBound(listQuery.dateTo, true),
       status,
-      limit: limit ? Number(limit) : undefined,
+      sortBy: listQuery.sortBy,
+      sortDir: listQuery.sortDir,
+      cursor: listQuery.cursor,
+      limit: listQuery.limit,
+      includeFacets: listQuery.includeFacets,
     });
   }
 
@@ -348,33 +406,57 @@ export class AttendanceController {
   @RequirePermission('attendance:exceptions:read', 'BRANCH')
   @ApiOperation({
     summary:
-      'List unified attendance exception queue enriched with employee names',
+      'List unified attendance exception queue enriched with employee names (ListEnvelope pagination, bilingual search, sorting, optional facets)',
   })
   @ApiQuery({ name: 'employeeId', required: false, type: String })
+  @ApiQuery({ name: 'branchId', required: false, type: String })
   @ApiQuery({ name: 'status', required: false, type: String })
   @ApiQuery({ name: 'exceptionType', required: false, type: String })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'dateFrom', required: false, type: String })
+  @ApiQuery({ name: 'dateTo', required: false, type: String })
+  @ApiQuery({ name: 'fromDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'toDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({ name: 'cursor', required: false, type: String })
   @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiQuery({ name: 'includeFacets', required: false, type: Boolean })
   @ApiOkResponse({
-    description: 'List of attendance exceptions',
-    type: [AttendanceExceptionResponseDto],
+    description: 'Paginated list envelope of attendance exceptions',
+    type: AttendanceExceptionListEnvelopeDto,
   })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   async listExceptions(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Query('employeeId') employeeId?: string,
-    @Query('status') status?: string,
-    @Query('exceptionType') exceptionType?: string,
-    @Query('limit') limit?: string,
+    @Query() rawQuery: Record<string, unknown> = {},
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const listQuery = parseListQuery(rawQuery);
+    const employeeId =
+      typeof rawQuery.employeeId === 'string' && rawQuery.employeeId.trim()
+        ? rawQuery.employeeId.trim()
+        : undefined;
+    const branchId =
+      typeof rawQuery.branchId === 'string' && rawQuery.branchId.trim()
+        ? rawQuery.branchId.trim()
+        : undefined;
+    const status =
+      typeof rawQuery.status === 'string' && rawQuery.status.trim()
+        ? rawQuery.status.trim()
+        : undefined;
+    const exceptionType =
+      typeof rawQuery.exceptionType === 'string' && rawQuery.exceptionType.trim()
+        ? rawQuery.exceptionType.trim()
+        : undefined;
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
       resolvedTenantId,
       user,
       employeeId,
-      undefined,
+      branchId,
       req,
     );
     return this.attendanceService.listExceptions({
@@ -383,9 +465,16 @@ export class AttendanceController {
       branchId: scoped.branchId,
       departmentId: scoped.departmentId,
       managerEmployeeId: scoped.managerEmployeeId,
+      q: listQuery.q,
+      dateFrom: parseDateBound(listQuery.dateFrom, false),
+      dateTo: parseDateBound(listQuery.dateTo, true),
       status,
       exceptionType,
-      limit: limit ? Number(limit) : undefined,
+      sortBy: listQuery.sortBy,
+      sortDir: listQuery.sortDir,
+      cursor: listQuery.cursor,
+      limit: listQuery.limit,
+      includeFacets: listQuery.includeFacets,
     });
   }
 

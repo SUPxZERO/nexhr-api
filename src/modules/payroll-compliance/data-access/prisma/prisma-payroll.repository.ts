@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import Decimal from 'decimal.js';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
@@ -206,6 +207,33 @@ export function computeTenureMonthsUtc(hireDate: Date, referenceEndDate: Date): 
     months -= 1;
   }
   return Math.max(0, months);
+}
+
+export function requireValidFxRate(rawRate: unknown, context: string): Decimal {
+  const normalized =
+    rawRate === null || rawRate === undefined ? '' : String(rawRate).trim();
+  if (!normalized) {
+    throw new UnprocessableEntityException({
+      code: 'MISSING_NBC_FX_RATE',
+      message: `MISSING_NBC_FX_RATE: NBC USD/KHR exchange rate is required for ${context}.`,
+    });
+  }
+  let parsed: Decimal;
+  try {
+    parsed = new Decimal(normalized);
+  } catch {
+    throw new UnprocessableEntityException({
+      code: 'MISSING_NBC_FX_RATE',
+      message: `MISSING_NBC_FX_RATE: Invalid NBC USD/KHR exchange rate "${normalized}" for ${context}.`,
+    });
+  }
+  if (!parsed.isFinite() || parsed.lte(0)) {
+    throw new UnprocessableEntityException({
+      code: 'MISSING_NBC_FX_RATE',
+      message: `MISSING_NBC_FX_RATE: NBC USD/KHR exchange rate must be a finite positive number for ${context} (got "${normalized}").`,
+    });
+  }
+  return parsed;
 }
 
 export function computeMidPeriodProration(params: {
@@ -433,6 +461,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     const tenantId = String(row.tenantId);
     const tenant = (row.tenant as Record<string, unknown> | undefined) ?? {};
     const employee = (row.employee as Record<string, unknown> | undefined) ?? {};
+    const branch = (employee.branch as Record<string, unknown> | undefined) ?? {};
     const department = (employee.department as Record<string, unknown> | undefined) ?? {};
     const contracts = (employee.contracts as Array<Record<string, unknown>> | undefined) ?? [];
     const activeContract =
@@ -458,6 +487,9 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       employeeCode: String(employee.employeeCode ?? ''),
       fullNameEn: String(employee.fullNameEn ?? ''),
       fullNameKh: String(employee.fullNameKh ?? ''),
+      branchId: employee.branchId ? String(employee.branchId) : null,
+      branchName: branch.branchName ? String(branch.branchName) : null,
+      departmentId: employee.departmentId ? String(employee.departmentId) : null,
       departmentName: department.deptName ? String(department.deptName) : null,
       positionTitle: employee.positionTitle ? String(employee.positionTitle) : null,
       contractType: activeContract?.contractType ? String(activeContract.contractType) : null,
@@ -570,10 +602,10 @@ export class PrismaPayrollRepository implements IPayrollRepository {
         : fallbackBounds.end;
       const periodEndEod = toUtcEndOfDay(periodEnd);
 
-      const fxDec = new Decimal(
-        fxRateKhr || String(cycle?.nbcUsdKhrRate ?? '4050'),
+      const safeFx = requireValidFxRate(
+        fxRateKhr?.trim() || cycle?.nbcUsdKhrRate,
+        `loadPayrollFacts(cycleId=${cycleId || 'none'}, periodMonth=${periodMonth})`,
       );
-      const safeFx = fxDec.isFinite() && fxDec.gt(0) ? fxDec : new Decimal('4050');
 
       const payGroups = await db.payGroup.findMany({ where: { tenantId } });
       const payGroupById = new Map<string, PayGroupRecord>();
@@ -1471,7 +1503,10 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           : { count: 0 };
 
       // 3. Allocate FIFO StaffAdvance installments atomically under FOR UPDATE
-      const fxRate = new Decimal(input.nbcUsdKhrRate || '4050');
+      const fxRate = requireValidFxRate(
+        input.nbcUsdKhrRate,
+        `savePayrollRunAndTraces(cycleId=${input.cycleId})`,
+      );
       await this.allocateFifoAdvanceDeductionsInTx(
         db,
         input.tenantId,
@@ -1666,7 +1701,10 @@ export class PrismaPayrollRepository implements IPayrollRepository {
         });
       }
 
-      const fxRate = new Decimal(input.nbcUsdKhrRate || '4050');
+      const fxRate = requireValidFxRate(
+        input.nbcUsdKhrRate,
+        `upsertFinalSettlementPayslip(cycleId=${input.cycleId}, employeeId=${input.employeeId})`,
+      );
       const advanceKhr = new Decimal(input.appliedAdvanceDeductionKhr || '0');
       if (advanceKhr.gt(0)) {
         await this.allocateFifoAdvanceDeductionsInTx(
@@ -2244,12 +2282,15 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           employee: {
             select: {
               userId: true,
+              branchId: true,
+              departmentId: true,
               employeeCode: true,
               fullNameEn: true,
               fullNameKh: true,
               nssfId: true,
               bankCode: true,
               bankAccountEnc: true,
+              branch: { select: { branchName: true } },
               department: { select: { deptName: true } },
               contracts: {
                 where: { status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] } },
@@ -2302,12 +2343,15 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           employee: {
             select: {
               userId: true,
+              branchId: true,
+              departmentId: true,
               employeeCode: true,
               fullNameEn: true,
               fullNameKh: true,
               nssfId: true,
               bankCode: true,
               bankAccountEnc: true,
+              branch: { select: { branchName: true } },
               department: { select: { deptName: true } },
               contracts: {
                 where: { status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] } },
@@ -2364,12 +2408,15 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           employee: {
             select: {
               userId: true,
+              branchId: true,
+              departmentId: true,
               employeeCode: true,
               fullNameEn: true,
               fullNameKh: true,
               nssfId: true,
               bankCode: true,
               bankAccountEnc: true,
+              branch: { select: { branchName: true } },
               department: { select: { deptName: true } },
               contracts: {
                 where: { status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] } },

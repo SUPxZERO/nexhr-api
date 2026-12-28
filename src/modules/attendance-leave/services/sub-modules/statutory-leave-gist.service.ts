@@ -3,6 +3,7 @@ import {
   ATTENDANCE_REPOSITORY,
   type DeductLeaveBalanceInput,
   type IAttendanceRepository,
+  type KnowledgeRuleSnapshotRecord,
   type LeaveBalanceDeductionResult,
   type LeaveOverlapQuery,
   type OverlappingLeaveRecord,
@@ -15,6 +16,16 @@ export interface LeaveEntitlementEstimate {
   monthlyAccrualDays: number;
   maternityDays: number;
   nursingBreakMinutesPerDay: number;
+}
+
+export interface EffectiveLeavePolicy {
+  annualLeaveDaysPerYear: number;
+  monthlyAccrualDays: number;
+  seniorityBonusIntervalYears: number;
+  maternityDays: number;
+  nursingBreakMinutesPerDay: number;
+  appliedSnapshotId: string | null;
+  statutoryOverrideApplied: boolean;
 }
 
 /**
@@ -33,21 +44,107 @@ export class StatutoryLeaveGistService {
 
   computeAnnualLeaveEntitlement(
     completedYearsOfService: number,
+    policy?: Partial<EffectiveLeavePolicy>,
   ): LeaveEntitlementEstimate {
     const safeYears = Math.max(0, Math.floor(completedYearsOfService));
-    const seniorityBonusDays = Math.floor(
-      safeYears / STATUTORY_LEAVE_DEFAULTS.SENIORITY_BONUS_INTERVAL_YEARS,
-    );
+    const intervalYears =
+      policy?.seniorityBonusIntervalYears ??
+      STATUTORY_LEAVE_DEFAULTS.SENIORITY_BONUS_INTERVAL_YEARS;
+    const baseAnnualDays =
+      policy?.annualLeaveDaysPerYear ??
+      STATUTORY_LEAVE_DEFAULTS.ANNUAL_LEAVE_DAYS_PER_YEAR;
+    const seniorityBonusDays = Math.floor(safeYears / Math.max(1, intervalYears));
     return {
-      annualEntitlementDays:
-        STATUTORY_LEAVE_DEFAULTS.ANNUAL_LEAVE_DAYS_PER_YEAR +
-        seniorityBonusDays,
+      annualEntitlementDays: baseAnnualDays + seniorityBonusDays,
       seniorityBonusDays,
+      monthlyAccrualDays:
+        policy?.monthlyAccrualDays ??
+        STATUTORY_LEAVE_DEFAULTS.ANNUAL_LEAVE_DAYS_PER_MONTH,
+      maternityDays:
+        policy?.maternityDays ?? STATUTORY_LEAVE_DEFAULTS.MATERNITY_LEAVE_DAYS,
+      nursingBreakMinutesPerDay:
+        policy?.nursingBreakMinutesPerDay ??
+        STATUTORY_LEAVE_DEFAULTS.NURSING_BREAK_MINUTES_PER_DAY,
+    };
+  }
+
+  async resolveEffectiveLeavePolicy(
+    tenantId: string,
+    asOfDate: Date = new Date(),
+  ): Promise<EffectiveLeavePolicy> {
+    const snapshot: KnowledgeRuleSnapshotRecord | null =
+      typeof this.attendanceRepo.findActiveKnowledgeRuleSnapshot === 'function'
+        ? await this.attendanceRepo
+            .findActiveKnowledgeRuleSnapshot(
+              tenantId,
+              'LEAVE_POLICY',
+              asOfDate,
+            )
+            .catch(() => null)
+        : null;
+
+    const base: EffectiveLeavePolicy = {
+      annualLeaveDaysPerYear:
+        STATUTORY_LEAVE_DEFAULTS.ANNUAL_LEAVE_DAYS_PER_YEAR,
       monthlyAccrualDays: STATUTORY_LEAVE_DEFAULTS.ANNUAL_LEAVE_DAYS_PER_MONTH,
+      seniorityBonusIntervalYears:
+        STATUTORY_LEAVE_DEFAULTS.SENIORITY_BONUS_INTERVAL_YEARS,
       maternityDays: STATUTORY_LEAVE_DEFAULTS.MATERNITY_LEAVE_DAYS,
       nursingBreakMinutesPerDay:
         STATUTORY_LEAVE_DEFAULTS.NURSING_BREAK_MINUTES_PER_DAY,
+      appliedSnapshotId: snapshot?.snapshotId ?? null,
+      statutoryOverrideApplied: false,
     };
+
+    if (!snapshot || !snapshot.isStatutoryOverride || !snapshot.rulePayload) {
+      return base;
+    }
+
+    const p = snapshot.rulePayload;
+    let applied = false;
+    if (
+      typeof p.annualLeaveDaysPerYear === 'number' &&
+      Number.isFinite(p.annualLeaveDaysPerYear) &&
+      p.annualLeaveDaysPerYear > 0
+    ) {
+      base.annualLeaveDaysPerYear = p.annualLeaveDaysPerYear;
+      applied = true;
+    }
+    if (
+      typeof p.monthlyAccrualDays === 'number' &&
+      Number.isFinite(p.monthlyAccrualDays) &&
+      p.monthlyAccrualDays > 0
+    ) {
+      base.monthlyAccrualDays = p.monthlyAccrualDays;
+      applied = true;
+    }
+    if (
+      typeof p.seniorityBonusIntervalYears === 'number' &&
+      Number.isFinite(p.seniorityBonusIntervalYears) &&
+      p.seniorityBonusIntervalYears >= 1
+    ) {
+      base.seniorityBonusIntervalYears = p.seniorityBonusIntervalYears;
+      applied = true;
+    }
+    if (
+      typeof p.maternityDays === 'number' &&
+      Number.isFinite(p.maternityDays) &&
+      p.maternityDays > 0
+    ) {
+      base.maternityDays = p.maternityDays;
+      applied = true;
+    }
+    if (
+      typeof p.nursingBreakMinutesPerDay === 'number' &&
+      Number.isFinite(p.nursingBreakMinutesPerDay) &&
+      p.nursingBreakMinutesPerDay >= 0
+    ) {
+      base.nursingBreakMinutesPerDay = p.nursingBreakMinutesPerDay;
+      applied = true;
+    }
+
+    base.statutoryOverrideApplied = applied;
+    return base;
   }
 
   /**

@@ -8,6 +8,11 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import safeRegex from 'safe-regex2';
 import { z, type ZodTypeAny } from 'zod';
 import { FieldEncryptionService } from '../../../../core/crypto/field-encryption.service';
+import type { ListEnvelope } from '../../../../common/dto/list-query.dto';
+import {
+  buildFacetBuckets,
+  normalizeBilingualQuery,
+} from '../../../../common/utils/bilingual-search.util';
 import {
   CONTRACT_TYPES,
   CORE_HR_REPOSITORY,
@@ -788,6 +793,174 @@ export class EmployeeLifecycleService {
     );
   }
 
+  async listEmployeesPage(
+    tenantId: string,
+    query: ListEmployeesQuery,
+    options?: { includeSensitive?: boolean },
+  ): Promise<ListEnvelope<EmployeePublicView>> {
+    const includeSensitive = options?.includeSensitive ?? false;
+    const limit = Math.min(200, Math.max(1, query.limit ?? 25));
+    const needsFdcEvaluation = Boolean(query.fdcAlert || query.includeFacets);
+
+    let preloadedContractsByEmp: Map<
+      string,
+      ContractWithPriorTenureRecord[]
+    > | null = null;
+    let fdcAlertFacets: Array<{ value: string; count: number }> | undefined;
+    let effectiveQuery: ListEmployeesQuery = { ...query, limit };
+
+    const definitionsPromise = this.repository.listCustomFieldDefinitions(
+      tenantId,
+      'employees',
+    );
+
+    if (needsFdcEvaluation) {
+      const { fdcAlert: _fdcAlert, ...baseQueryWithoutFdc } = query;
+      const baseEmployees = await this.repository.listEmployees(
+        tenantId,
+        baseQueryWithoutFdc,
+      );
+      const candidateIds = baseEmployees.map((r) => r.employeeId);
+      const contracts =
+        candidateIds.length > 0
+          ? await this.repository.listContractsByEmployeeIds(
+              tenantId,
+              candidateIds,
+            )
+          : [];
+
+      const byEmp = new Map<string, ContractWithPriorTenureRecord[]>();
+      for (const contract of contracts) {
+        const list = byEmp.get(contract.employeeId);
+        if (list) {
+          list.push(contract);
+        } else {
+          byEmp.set(contract.employeeId, [contract]);
+        }
+      }
+      preloadedContractsByEmp = byEmp;
+
+      const alertBucketInputs: Array<{ value: string; count: number }> = [];
+      const matchedEmployeeIds: string[] = [];
+
+      for (const emp of baseEmployees) {
+        const summary = buildFdcAlertSummary(byEmp.get(emp.employeeId) ?? []);
+        const alertKey = summary.fdcCapAlert ?? 'NONE';
+        alertBucketInputs.push({ value: alertKey, count: 1 });
+        if (!query.fdcAlert || alertKey === query.fdcAlert) {
+          matchedEmployeeIds.push(emp.employeeId);
+        }
+      }
+
+      if (query.includeFacets) {
+        fdcAlertFacets = buildFacetBuckets(alertBucketInputs);
+      }
+
+      if (query.fdcAlert) {
+        effectiveQuery = {
+          ...effectiveQuery,
+          employeeIds:
+            query.employeeIds !== undefined
+              ? matchedEmployeeIds.filter((id) =>
+                  query.employeeIds!.includes(id),
+                )
+              : matchedEmployeeIds,
+        };
+      }
+    }
+
+    const [page, definitions] = await Promise.all([
+      this.repository.listEmployeesPage
+        ? this.repository.listEmployeesPage(tenantId, effectiveQuery)
+        : this.repository
+            .listEmployees(tenantId, effectiveQuery)
+            .then((allRows) => {
+              const sliced = allRows.slice(0, limit);
+              return {
+                items: sliced,
+                pageInfo: {
+                  nextCursor: null,
+                  hasNextPage: allRows.length > limit,
+                  limit,
+                  total: allRows.length,
+                },
+                ...(query.includeFacets
+                  ? {
+                      facets: {
+                        status: buildFacetBuckets(
+                          allRows.map((r) => ({ value: r.status, count: 1 })),
+                        ),
+                        branchId: buildFacetBuckets(
+                          allRows.map((r) => ({ value: r.branchId, count: 1 })),
+                        ),
+                        departmentId: buildFacetBuckets(
+                          allRows.map((r) => ({
+                            value: r.departmentId,
+                            count: 1,
+                          })),
+                        ),
+                        ...(fdcAlertFacets
+                          ? { fdcAlert: fdcAlertFacets }
+                          : {}),
+                      },
+                    }
+                  : {}),
+              };
+            }),
+      definitionsPromise,
+    ]);
+
+    const mergedFacets =
+      page.facets || fdcAlertFacets
+        ? {
+            ...(page.facets ?? {}),
+            ...(fdcAlertFacets ? { fdcAlert: fdcAlertFacets } : {}),
+          }
+        : undefined;
+
+    if (page.items.length === 0) {
+      return {
+        items: [],
+        pageInfo: page.pageInfo,
+        ...(mergedFacets ? { facets: mergedFacets } : {}),
+      };
+    }
+
+    let contractsByEmp: Map<string, ContractWithPriorTenureRecord[]>;
+    if (preloadedContractsByEmp) {
+      contractsByEmp = preloadedContractsByEmp;
+    } else {
+      const employeeIds = page.items.map((r) => r.employeeId);
+      const allContracts = await this.repository.listContractsByEmployeeIds(
+        tenantId,
+        employeeIds,
+      );
+      contractsByEmp = new Map<string, ContractWithPriorTenureRecord[]>();
+      for (const contract of allContracts) {
+        const list = contractsByEmp.get(contract.employeeId);
+        if (list) {
+          list.push(contract);
+        } else {
+          contractsByEmp.set(contract.employeeId, [contract]);
+        }
+      }
+    }
+
+    return {
+      items: page.items.map((row) =>
+        this.toPublicView(row, {
+          fdcAlert: buildFdcAlertSummary(
+            contractsByEmp.get(row.employeeId) ?? [],
+          ),
+          definitions: definitions ?? [],
+          includeSensitive,
+        }),
+      ),
+      pageInfo: page.pageInfo,
+      ...(mergedFacets ? { facets: mergedFacets } : {}),
+    };
+  }
+
   async getEmployeeById(
     tenantId: string,
     employeeId: string,
@@ -1010,6 +1183,7 @@ export class EmployeeLifecycleService {
   async getOrgTree(
     tenantId: string,
     scope: OrgTreeScopeFilter,
+    q?: string,
   ): Promise<OrgTreeResult> {
     const [allBranches, allDepartments, allEmployees] = await Promise.all([
       this.repository.listBranches(tenantId),
@@ -1085,7 +1259,7 @@ export class EmployeeLifecycleService {
     };
 
     // Scope visible employees, departments, and branches
-    const visibleEmployees = allEmployees.filter((emp) => {
+    const scopedEmployees = allEmployees.filter((emp) => {
       if (scope.effectiveScope === 'TENANT') return true;
       if (scope.effectiveScope === 'BRANCH') {
         return Boolean(scope.actorBranchId) && emp.branchId === scope.actorBranchId;
@@ -1107,15 +1281,50 @@ export class EmployeeLifecycleService {
       return isSelf || isDirectReport;
     });
 
+    const normalizedQ = normalizeBilingualQuery(q)?.toLowerCase();
+    let visibleEmployees = scopedEmployees;
+    if (normalizedQ) {
+      const empById = new Map(
+        scopedEmployees.map((emp) => [emp.employeeId, emp]),
+      );
+      const matchedIds = new Set<string>();
+      for (const emp of scopedEmployees) {
+        const matches =
+          emp.employeeCode.normalize('NFC').toLowerCase().includes(normalizedQ) ||
+          emp.fullNameEn.normalize('NFC').toLowerCase().includes(normalizedQ) ||
+          emp.fullNameKh.normalize('NFC').toLowerCase().includes(normalizedQ);
+        if (matches) {
+          matchedIds.add(emp.employeeId);
+          // Preserve ancestor chain so matched employees remain anchored in the org hierarchy
+          let cursor = emp.managerId;
+          const seen = new Set<string>([emp.employeeId]);
+          while (cursor && !seen.has(cursor)) {
+            seen.add(cursor);
+            const mgr = empById.get(cursor);
+            if (!mgr) break;
+            matchedIds.add(mgr.employeeId);
+            cursor = mgr.managerId;
+          }
+        }
+      }
+      visibleEmployees = scopedEmployees.filter((emp) =>
+        matchedIds.has(emp.employeeId),
+      );
+    }
+
     const visibleBranchIds = new Set<string>(
       visibleEmployees.map((e) => e.branchId),
     );
-    if (scope.effectiveScope === 'BRANCH' && scope.actorBranchId) {
+    if (
+      !normalizedQ &&
+      scope.effectiveScope === 'BRANCH' &&
+      scope.actorBranchId
+    ) {
       visibleBranchIds.add(scope.actorBranchId);
     }
 
     const visibleBranches =
-      scope.effectiveScope === 'TENANT'
+      scope.effectiveScope === 'TENANT' && !normalizedQ
         ? allBranches
         : allBranches.filter((b) => visibleBranchIds.has(b.branchId));
 

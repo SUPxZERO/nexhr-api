@@ -21,6 +21,7 @@ import { HealthModule } from './modules/health/health.module';
 import { IntegrationsModule } from './modules/integrations/integrations.module';
 import { PayrollComplianceModule } from './modules/payroll-compliance/payroll-compliance.module';
 import { RecruitmentModule } from './modules/recruitment/recruitment.module';
+import { SearchModule } from './modules/search/search.module';
 
 @Module({
   imports: [
@@ -46,6 +47,7 @@ import { RecruitmentModule } from './modules/recruitment/recruitment.module';
     RecruitmentModule,
     IntegrationsModule,
     DynamicConfigAuditModule,
+    SearchModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },

@@ -1,5 +1,9 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { z } from 'zod';
+import {
+  FacetBucketDto,
+  PageInfoDto,
+} from '../../../../common/dto/list-query.dto';
 
 export const sensitivityTierSchema = z.enum(['Basic', 'Personal', 'Sensitive']);
 
@@ -212,8 +216,56 @@ export const listWormAuditLogsQuerySchema = z.object({
   entityType: z.string().min(1).max(64).optional(),
   action: z.string().min(1).max(128).optional(),
   actorUserId: z.string().uuid().optional(),
-  page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(500).default(50),
+  actorId: z.string().uuid().optional(),
+  page: z.coerce.number().int().min(1).optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+});
+
+export const listFilterSortQuerySchema = z.object({
+  q: z.string().max(200).optional(),
+  sortBy: z.string().max(64).optional(),
+  sortDir: z.enum(['asc', 'desc']).optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+});
+
+export const layoutSurfaceSchema = z.enum(['sidebar', 'dashboard']);
+
+export const createSavedFilterViewSchema = z.object({
+  entityKey: z.string().min(1).max(64),
+  nameEn: z.string().min(1).max(120),
+  nameKh: z.string().min(1).max(120),
+  queryJson: z.record(z.string(), z.unknown()),
+  columnsJson: z
+    .union([z.record(z.string(), z.unknown()), z.array(z.unknown())])
+    .nullable()
+    .optional(),
+  isShared: z.boolean().optional(),
+  isDefault: z.boolean().optional(),
+});
+
+export const updateSavedFilterViewSchema = z.object({
+  entityKey: z.string().min(1).max(64).optional(),
+  nameEn: z.string().min(1).max(120).optional(),
+  nameKh: z.string().min(1).max(120).optional(),
+  queryJson: z.record(z.string(), z.unknown()).optional(),
+  columnsJson: z
+    .union([z.record(z.string(), z.unknown()), z.array(z.unknown())])
+    .nullable()
+    .optional(),
+  isShared: z.boolean().optional(),
+  isDefault: z.boolean().optional(),
+});
+
+export const upsertFeatureFlagSchema = z.object({
+  branchId: z.string().uuid().nullable().optional(),
+  enabled: z.boolean(),
+  configJson: z.record(z.string(), z.unknown()).nullable().optional(),
+  description: z.string().max(255).nullable().optional(),
+});
+
+export const upsertRoleLayoutPreferenceSchema = z.object({
+  roleId: z.string().uuid().nullable().optional(),
+  layoutJson: z.record(z.string(), z.unknown()),
 });
 
 export const readOnlyReportQuerySchema = z.object({
@@ -912,9 +964,157 @@ export class WormAuditEntryResponseDto {
 export class PaginatedWormAuditLogsResponseDto {
   @ApiProperty({ type: [WormAuditEntryResponseDto] })
   items!: WormAuditEntryResponseDto[];
-  @ApiProperty({ type: Number }) total!: number;
-  @ApiProperty({ type: Number }) page!: number;
-  @ApiProperty({ type: Number }) limit!: number;
+  @ApiProperty({ type: () => PageInfoDto })
+  pageInfo!: PageInfoDto;
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          value: { type: 'string' },
+          count: { type: 'number' },
+        },
+        required: ['value', 'count'],
+      },
+    },
+  })
+  facets?: Record<string, FacetBucketDto[]>;
+}
+
+export class CreateSavedFilterViewDto {
+  @ApiProperty({ type: String, example: 'employees' }) entityKey!: string;
+  @ApiProperty({ type: String, example: 'Active Phnom Penh Staff' })
+  nameEn!: string;
+  @ApiProperty({ type: String, example: 'បុគ្គលិកសកម្មភ្នំពេញ' })
+  nameKh!: string;
+  @ApiProperty({ type: 'object', additionalProperties: true })
+  queryJson!: Record<string, unknown>;
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
+  columnsJson?: Record<string, unknown> | unknown[] | null;
+  @ApiPropertyOptional({ type: Boolean, default: false }) isShared?: boolean;
+  @ApiPropertyOptional({ type: Boolean, default: false }) isDefault?: boolean;
+}
+
+export class UpdateSavedFilterViewDto {
+  @ApiPropertyOptional({ type: String }) entityKey?: string;
+  @ApiPropertyOptional({ type: String }) nameEn?: string;
+  @ApiPropertyOptional({ type: String }) nameKh?: string;
+  @ApiPropertyOptional({ type: 'object', additionalProperties: true })
+  queryJson?: Record<string, unknown>;
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
+  columnsJson?: Record<string, unknown> | unknown[] | null;
+  @ApiPropertyOptional({ type: Boolean }) isShared?: boolean;
+  @ApiPropertyOptional({ type: Boolean }) isDefault?: boolean;
+}
+
+export class SavedFilterViewResponseDto {
+  @ApiProperty({ type: String, format: 'uuid' }) viewId!: string;
+  @ApiProperty({ type: String, format: 'uuid' }) tenantId!: string;
+  @ApiProperty({ type: String, format: 'uuid' }) ownerUserId!: string;
+  @ApiProperty({ type: String, example: 'employees' }) entityKey!: string;
+  @ApiProperty({ type: String }) nameEn!: string;
+  @ApiProperty({ type: String }) nameKh!: string;
+  @ApiProperty({ type: 'object', additionalProperties: true })
+  queryJson!: Record<string, unknown>;
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
+  columnsJson!: Record<string, unknown> | unknown[] | null;
+  @ApiProperty({ type: Boolean }) isShared!: boolean;
+  @ApiProperty({ type: Boolean }) isDefault!: boolean;
+  @ApiProperty({ type: String, format: 'date-time' }) createdAt!: Date;
+  @ApiProperty({ type: String, format: 'date-time' }) updatedAt!: Date;
+}
+
+export class DeleteSavedFilterViewResponseDto {
+  @ApiProperty({ type: Boolean, example: true }) deleted!: boolean;
+  @ApiProperty({ type: String, format: 'uuid' }) viewId!: string;
+}
+
+export class UpsertFeatureFlagDto {
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  branchId?: string | null;
+  @ApiProperty({ type: Boolean, example: true }) enabled!: boolean;
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
+  configJson?: Record<string, unknown> | null;
+  @ApiPropertyOptional({ type: String, nullable: true })
+  description?: string | null;
+}
+
+export class FeatureFlagResponseDto {
+  @ApiProperty({ type: String, format: 'uuid' }) flagId!: string;
+  @ApiProperty({ type: String, format: 'uuid' }) tenantId!: string;
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
+  branchId!: string | null;
+  @ApiProperty({ type: String, example: 'payroll.auto_lock' }) flagKey!: string;
+  @ApiProperty({ type: Boolean }) enabled!: boolean;
+  @ApiProperty({ type: 'object', additionalProperties: true, nullable: true })
+  configJson!: Record<string, unknown> | null;
+  @ApiProperty({ type: String, nullable: true }) description!: string | null;
+  @ApiProperty({ type: String, format: 'date-time' }) updatedAt!: Date;
+}
+
+export class UpsertRoleLayoutPreferenceDto {
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  roleId?: string | null;
+  @ApiProperty({ type: 'object', additionalProperties: true })
+  layoutJson!: Record<string, unknown>;
+}
+
+export class MergedLayoutPreferenceResponseDto {
+  @ApiProperty({ type: String, enum: ['sidebar', 'dashboard'] })
+  surface!: string;
+  @ApiProperty({ type: String, enum: ['user', 'role', 'default'] })
+  source!: string;
+  @ApiProperty({ type: 'object', additionalProperties: true })
+  layoutJson!: Record<string, unknown>;
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
+  roleId!: string | null;
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
+  userId!: string | null;
+  @ApiProperty({ type: String, format: 'date-time', nullable: true })
+  updatedAt!: Date | null;
+}
+
+export class RoleLayoutPreferenceResponseDto {
+  @ApiProperty({ type: String, format: 'uuid' }) layoutId!: string;
+  @ApiProperty({ type: String, format: 'uuid' }) tenantId!: string;
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
+  roleId!: string | null;
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
+  userId!: string | null;
+  @ApiProperty({ type: String, enum: ['sidebar', 'dashboard'] })
+  surface!: string;
+  @ApiProperty({ type: 'object', additionalProperties: true })
+  layoutJson!: Record<string, unknown>;
+  @ApiProperty({ type: String, format: 'date-time' }) updatedAt!: Date;
+}
+
+export class ReportCsvExportResponseDto {
+  @ApiProperty({ type: String, example: 'employees_export_20261225.csv' })
+  filename!: string;
+  @ApiProperty({ type: String, example: 'text/csv; charset=utf-8' })
+  mimeType!: string;
+  @ApiProperty({ type: Number, example: 42 })
+  rowCount!: number;
+  @ApiProperty({ type: String })
+  csv!: string;
 }
 
 export class ChainVerificationResponseDto {

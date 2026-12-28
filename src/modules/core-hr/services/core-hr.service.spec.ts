@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { describe, expect, it, vi } from 'vitest';
@@ -98,6 +99,7 @@ function createMockRepository(): ICoreHrRepository {
       status: 'ACTIVE',
       defaultCurrency: 'USD',
       retentionPolicyJson: null,
+      brandingJson: null,
       createdAt: new Date('2026-01-01T00:00:00.000Z'),
       updatedAt: new Date('2026-01-01T00:00:00.000Z'),
     }),
@@ -1327,6 +1329,172 @@ describe('CoreHrService', () => {
           validTo: '2026-12-31',
         }).success,
       ).toBe(false);
+    });
+  });
+
+  describe('Wave-2 tenant branding guard, org-tree bilingual search, paginated envelope & rule snapshot override', () => {
+    it('rejects low-contrast brandingJson with UnprocessableEntityException including exact contrast ratio', async () => {
+      const { service, repository } = buildService();
+
+      await expect(
+        service.updateTenant(TENANT_ID, {
+          brandingJson: {
+            primaryHex: '#FFFF00',
+            logoObjectKey: 'tenants/jl/logo.png',
+          },
+        }),
+      ).rejects.toThrow(UnprocessableEntityException);
+
+      try {
+        await service.updateTenant(TENANT_ID, {
+          brandingJson: { primaryHex: '#FFFF00' },
+        });
+      } catch (err) {
+        expect(err).toBeInstanceOf(UnprocessableEntityException);
+        expect((err as Error).message).toMatch(/\d+\.\d+:1/);
+      }
+
+      expect(repository.updateTenant).not.toHaveBeenCalled();
+
+      vi.mocked(repository.updateTenant).mockResolvedValue({
+        tenantId: TENANT_ID,
+        companyName: 'JL Enterprise',
+        khmerName: 'សិប្បកម្ម ជេអិល',
+        taxId: null,
+        domainSlug: 'jl-enterprise',
+        status: 'ACTIVE',
+        defaultCurrency: 'USD',
+        retentionPolicyJson: null,
+        brandingJson: {
+          primaryHex: '#1E40AF',
+          logoObjectKey: 'tenants/jl/logo.png',
+        },
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+      });
+
+      const updated = await service.updateTenant(TENANT_ID, {
+        brandingJson: {
+          primaryHex: '#1e40af',
+          logoObjectKey: 'tenants/jl/logo.png',
+        },
+      });
+      expect(repository.updateTenant).toHaveBeenCalledWith(TENANT_ID, {
+        brandingJson: {
+          primaryHex: '#1E40AF',
+          logoObjectKey: 'tenants/jl/logo.png',
+        },
+      });
+      expect(updated.brandingJson).toEqual({
+        primaryHex: '#1E40AF',
+        logoObjectKey: 'tenants/jl/logo.png',
+      });
+    });
+
+    it('filters getOrgTree by bilingual NFC query ?q= while preserving manager ancestors and unfiltered summary', async () => {
+      const { service, repository } = buildService();
+      const ceo = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000101',
+        employeeCode: 'JL-001',
+        fullNameEn: 'Boss Man',
+        fullNameKh: 'ប្រធាន',
+        managerId: null,
+      });
+      const dev = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000102',
+        employeeCode: 'JL-002',
+        fullNameEn: 'Sophea Chan',
+        fullNameKh: 'សុភា ចាន់',
+        managerId: ceo.employeeId,
+      });
+      const other = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000103',
+        employeeCode: 'JL-003',
+        fullNameEn: 'Dara Pich',
+        fullNameKh: 'ដារ៉ា ពេជ្រ',
+        managerId: null,
+      });
+      vi.mocked(repository.listEmployees).mockResolvedValue([ceo, dev, other]);
+
+      const tree = await service.getOrgTree(
+        TENANT_ID,
+        {
+          effectiveScope: 'TENANT',
+          actorUserId: ACTOR_ID,
+          actorEmployeeId: null,
+          actorBranchId: null,
+          actorDepartmentId: null,
+        },
+        'សុភា\u200B',
+      );
+
+      expect(tree.summary.totalCount).toBe(3);
+      expect(tree.nodes).toHaveLength(1);
+      expect(tree.nodes[0].employeeCode).toBe('JL-001');
+      expect(tree.nodes[0].directReports.map((r) => r.employeeCode)).toEqual([
+        'JL-002',
+      ]);
+    });
+
+    it('returns ListEnvelope with pageInfo and facets from listEmployeesPage', async () => {
+      const { service, repository } = buildService();
+      vi.mocked(repository.listEmployees).mockResolvedValue([
+        makeEmployee({
+          employeeId: '40000000-0000-4000-8000-000000000201',
+          employeeCode: 'JL-001',
+          status: 'ACTIVE',
+        }),
+        makeEmployee({
+          employeeId: '40000000-0000-4000-8000-000000000202',
+          employeeCode: 'JL-002',
+          status: 'PROBATION',
+        }),
+      ]);
+
+      const page = await service.listEmployeesPage(TENANT_ID, {
+        limit: 1,
+        includeFacets: true,
+      });
+      expect(page.items).toHaveLength(1);
+      expect(page.pageInfo).toEqual({
+        nextCursor: null,
+        hasNextPage: true,
+        limit: 1,
+        total: 2,
+      });
+      expect(page.facets?.status).toEqual([
+        { value: 'ACTIVE', count: 1 },
+        { value: 'PROBATION', count: 1 },
+      ]);
+    });
+
+    it('keeps 24m FDC cap unless CORE_HR rule snapshot has isStatutoryOverride=true', async () => {
+      const { service, repository, fieldEncryption } = buildService();
+      vi.mocked(repository.findContractsWithPriorTenure).mockResolvedValue([
+        makeContract(
+          { cumulativeFdcMonths: 24, priorCumulativeFdcMonths: 0 },
+          fieldEncryption,
+        ),
+      ]);
+
+      const defaultEval = await service.evaluateFdcTenure(TENANT_ID, EMP_ID, {
+        snapshotId: 'snap-1',
+        moduleKey: 'CORE_HR',
+        isStatutoryOverride: false,
+        rulePayload: { maxCumulativeFdcMonths: 36 },
+      });
+      expect(defaultEval.maxAllowedMonths).toBe(24);
+      expect(defaultEval.tacitUdcConversionPending).toBe(true);
+
+      const overrideEval = await service.evaluateFdcTenure(TENANT_ID, EMP_ID, {
+        snapshotId: 'snap-2',
+        moduleKey: 'CORE_HR',
+        isStatutoryOverride: true,
+        rulePayload: { maxCumulativeFdcMonths: 36, warnMonths: 33 },
+      });
+      expect(overrideEval.maxAllowedMonths).toBe(36);
+      expect(overrideEval.remainingMonths).toBe(12);
+      expect(overrideEval.tacitUdcConversionPending).toBe(false);
     });
   });
 });

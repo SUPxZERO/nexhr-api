@@ -1,18 +1,26 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import type { KnowledgeSnapshot } from '../../../core/knowledge-prep/knowledge-prep.interfaces';
 import type {
   AppendWormAuditEntryInput,
   ApprovalWorkflowInstanceRecord,
+  CreateSavedFilterViewInput,
   CreateWorkflowInstanceInput,
   CustomFieldDefinitionRecord,
+  FeatureFlagRecord,
+  LayoutSurface,
+  ListFilterSortQuery,
   ListWormAuditLogsQuery,
   PaginatedWormAuditLogsResult,
   ReadOnlyReportQueryInput,
   ReadOnlyReportQueryResult,
+  RoleLayoutPreferenceRecord,
   RuleModuleKeyValue,
   RuleSnapshotRecord,
   SaveCustomFieldDefinitionInput,
+  SavedFilterViewRecord,
   UpdateCustomFieldDefinitionInput,
+  UpdateSavedFilterViewInput,
+  UpsertFeatureFlagInput,
   UpsertWorkflowPolicyInput,
   WorkflowDagRecord,
   WormAuditEntryRecord,
@@ -30,6 +38,11 @@ import {
   type CustomFieldValidationResult,
 } from './sub-modules/jsonb-zod-custom-fields.service';
 import {
+  MetaConfigService,
+  type MergedLayoutPreferenceResult,
+  type UpsertLayoutInput,
+} from './sub-modules/meta-config.service';
+import {
   SandboxRollbackGovernanceService,
   type PrepareRollbackInput,
   type RunSandboxDraftInput,
@@ -38,6 +51,7 @@ import {
 import {
   WormAuditReportBuilderService,
   type ChainVerificationResult,
+  type ReportCsvExportResult,
 } from './sub-modules/worm-audit-report-builder.service';
 
 @Injectable()
@@ -47,13 +61,20 @@ export class DynamicConfigAuditService {
     private readonly workflowDagService: ApprovalWorkflowDagService,
     private readonly sandboxService: SandboxRollbackGovernanceService,
     private readonly wormReportService: WormAuditReportBuilderService,
+    @Optional()
+    private readonly metaConfigService?: MetaConfigService,
   ) {}
 
   listCustomFields(
     tenantId: string,
     entityType?: string,
+    options?: ListFilterSortQuery,
   ): Promise<CustomFieldDefinitionRecord[]> {
-    return this.customFieldsService.listCustomFields(tenantId, entityType);
+    return this.customFieldsService.listCustomFields(
+      tenantId,
+      entityType,
+      options,
+    );
   }
 
   registerCustomField(
@@ -95,8 +116,9 @@ export class DynamicConfigAuditService {
 
   listPendingApprovals(
     tenantId: string,
+    options?: ListFilterSortQuery,
   ): Promise<ApprovalWorkflowInstanceRecord[]> {
-    return this.workflowDagService.listPendingApprovals(tenantId);
+    return this.workflowDagService.listPendingApprovals(tenantId, options);
   }
 
   createWorkflowInstance(
@@ -118,8 +140,9 @@ export class DynamicConfigAuditService {
   listSnapshots(
     tenantId: string,
     moduleKey?: RuleModuleKeyValue,
+    options?: ListFilterSortQuery,
   ): Promise<RuleSnapshotRecord[]> {
-    return this.sandboxService.listSnapshots(tenantId, moduleKey);
+    return this.sandboxService.listSnapshots(tenantId, moduleKey, options);
   }
 
   runSandboxAndSaveSnapshot(
@@ -172,5 +195,87 @@ export class DynamicConfigAuditService {
     input: ReadOnlyReportQueryInput,
   ): Promise<ReadOnlyReportQueryResult> {
     return this.wormReportService.runReportQuery(input);
+  }
+
+  exportReportCsv(
+    input: ReadOnlyReportQueryInput,
+  ): Promise<ReportCsvExportResult> {
+    return this.wormReportService.exportReportCsv(input);
+  }
+
+  listSavedViews(
+    tenantId: string,
+    userId: string,
+    entityKey?: string,
+  ): Promise<SavedFilterViewRecord[]> {
+    return this.requireMetaConfig().listSavedViews(tenantId, userId, entityKey);
+  }
+
+  createSavedView(
+    input: CreateSavedFilterViewInput,
+  ): Promise<SavedFilterViewRecord> {
+    return this.requireMetaConfig().createSavedView(input);
+  }
+
+  updateSavedView(
+    input: UpdateSavedFilterViewInput,
+    actorUserId: string,
+    actorRoleKeys: string[] = [],
+  ): Promise<SavedFilterViewRecord> {
+    return this.requireMetaConfig().updateSavedView(
+      input,
+      actorUserId,
+      actorRoleKeys,
+    );
+  }
+
+  deleteSavedView(
+    tenantId: string,
+    viewId: string,
+    actorUserId: string,
+    actorRoleKeys: string[] = [],
+  ): Promise<{ deleted: true; viewId: string }> {
+    return this.requireMetaConfig().deleteSavedView(
+      tenantId,
+      viewId,
+      actorUserId,
+      actorRoleKeys,
+    );
+  }
+
+  listFeatureFlags(
+    tenantId: string,
+    branchId?: string,
+  ): Promise<FeatureFlagRecord[]> {
+    return this.requireMetaConfig().listFeatureFlags(tenantId, branchId);
+  }
+
+  upsertFeatureFlag(input: UpsertFeatureFlagInput): Promise<FeatureFlagRecord> {
+    return this.requireMetaConfig().upsertFeatureFlag(input);
+  }
+
+  getLayoutPreference(
+    tenantId: string,
+    surface: LayoutSurface,
+    userId: string,
+  ): Promise<MergedLayoutPreferenceResult> {
+    return this.requireMetaConfig().getLayoutPreference(
+      tenantId,
+      surface,
+      userId,
+    );
+  }
+
+  upsertLayoutPreference(
+    input: UpsertLayoutInput,
+  ): Promise<RoleLayoutPreferenceRecord> {
+    return this.requireMetaConfig().upsertLayoutPreference(input);
+  }
+
+  private requireMetaConfig(): MetaConfigService {
+    if (!this.metaConfigService) {
+      throw new Error('MetaConfigService is not registered in DI container.');
+    }
+    return this.metaConfigService;
   }
 }

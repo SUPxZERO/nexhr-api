@@ -230,4 +230,43 @@ describe('PrismaRecruitmentRepository Transactional Hardening', () => {
       }),
     ).rejects.toBeInstanceOf(ConflictException);
   });
+
+  it('supports additive listJobs filter/sort/limit and server-computed getJobStatusCounts', async () => {
+    const findMany = vi.fn(async () => [
+      { status: 'OPEN' },
+      { status: 'OPEN' },
+      { status: 'DRAFT' },
+      { status: 'CLOSED' },
+    ]);
+    const mockTx = {
+      jobRequisition: { findMany },
+    };
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async <T>(fn: (tx: unknown) => Promise<T>) => fn(mockTx),
+      ),
+    } as unknown as TenantPrismaService;
+
+    const repo = new PrismaRecruitmentRepository(tenantPrisma);
+
+    const counts = await repo.getJobStatusCounts('tenant-1');
+    expect(counts).toEqual({ DRAFT: 1, OPEN: 2, CLOSED: 1 });
+
+    await repo.listJobs('tenant-1', {
+      status: 'OPEN',
+      q: '  Payroll\u200B ',
+      sortBy: 'jobTitle',
+      sortDir: 'asc',
+      limit: 10,
+    });
+    expect(findMany).toHaveBeenLastCalledWith({
+      where: {
+        tenantId: 'tenant-1',
+        status: 'OPEN',
+        jobTitle: { contains: 'Payroll', mode: 'insensitive' },
+      },
+      orderBy: { jobTitle: 'asc' },
+      take: 10,
+    });
+  });
 });

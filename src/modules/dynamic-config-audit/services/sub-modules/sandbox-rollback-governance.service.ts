@@ -13,6 +13,7 @@ import { KnowledgePrepService } from '../../../../core/knowledge-prep/knowledge-
 import {
   DYNAMIC_CONFIG_REPOSITORY,
   type IDynamicConfigRepository,
+  type ListFilterSortQuery,
   type RuleModuleKeyValue,
   type RuleSnapshotRecord,
   type SaveSnapshotAndDiffResult,
@@ -72,8 +73,9 @@ export class SandboxRollbackGovernanceService {
   listSnapshots(
     tenantId: string,
     moduleKey?: RuleModuleKeyValue,
+    options?: ListFilterSortQuery,
   ): Promise<RuleSnapshotRecord[]> {
-    return this.repository.listSnapshots(tenantId, moduleKey);
+    return this.repository.listSnapshots(tenantId, moduleKey, options);
   }
 
   computeDiff(

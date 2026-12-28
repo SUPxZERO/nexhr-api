@@ -7,7 +7,18 @@ import {
   EnrollmentSyncState,
   OutboxStatus,
   Prisma,
+  RawLogMapStatus,
 } from '@prisma/client';
+import {
+  decodeCursor,
+  encodeCursor,
+  type ListEnvelope,
+} from '../../../../common/dto/list-query.dto';
+import {
+  buildFacetBuckets,
+  normalizeBilingualQuery,
+  resolveSortField,
+} from '../../../../common/utils/bilingual-search.util';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import type {
   ActiveEmployeeDeviceEnrollmentRecord,
@@ -20,6 +31,9 @@ import type {
   DeviceCommandRecord,
   EmployeeDeviceEnrollmentRecord,
   IIntegrationsRepository,
+  ListDeviceRawLogsQuery,
+  ListDevicesQuery,
+  ListTelegramOutboxQuery,
   LogDeliveryAttemptInput,
   PersistTelegramGroupConfigInput,
   QueueDeviceCommandInput,
@@ -27,6 +41,85 @@ import type {
   TelegramOutboxRecord,
   UpdateBiometricDeviceInput,
 } from '../interfaces/integrations.repository.interface';
+
+const DEVICE_SORT_ALLOWLIST: Record<
+  string,
+  'createdAt' | 'serialNumber' | 'modelName' | 'deviceStatus' | 'protocol' | 'isActive'
+> = {
+  createdAt: 'createdAt',
+  serialNumber: 'serialNumber',
+  modelName: 'modelName',
+  deviceStatus: 'deviceStatus',
+  protocol: 'protocol',
+  isActive: 'isActive',
+};
+
+const DEVICE_STATUS_VALUES = new Set<string>(Object.values(DeviceStatus));
+
+const RAW_LOG_SORT_ALLOWLIST: Record<
+  string,
+  'receivedAt' | 'deviceTime' | 'enrollId' | 'mapStatus' | 'deviceSn'
+> = {
+  receivedAt: 'receivedAt',
+  deviceTime: 'deviceTime',
+  enrollId: 'enrollId',
+  mapStatus: 'mapStatus',
+  deviceSn: 'deviceSn',
+};
+
+const RAW_LOG_STATUS_VALUES = new Set<string>(Object.values(RawLogMapStatus));
+
+const OUTBOX_SORT_ALLOWLIST: Record<
+  string,
+  'createdAt' | 'updatedAt' | 'status' | 'messageType' | 'chatId' | 'retryCount'
+> = {
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt',
+  status: 'status',
+  messageType: 'messageType',
+  chatId: 'chatId',
+  retryCount: 'retryCount',
+};
+
+const OUTBOX_STATUS_VALUES = new Set<string>(Object.values(OutboxStatus));
+
+const ISO_DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+function parseDateBound(
+  raw: string | undefined,
+  bound: 'start' | 'end',
+): Date | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const iso = ISO_DATE_ONLY_REGEX.test(trimmed)
+    ? `${trimmed}T${bound === 'start' ? '00:00:00.000' : '23:59:59.999'}Z`
+    : trimmed;
+  const parsed = new Date(iso);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+}
+
+function serializeCursorValue(value: unknown): string | number {
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === 'number' || typeof value === 'string') return value;
+  return String(value ?? '');
+}
+
+function parseCursorValue(
+  raw: unknown,
+  kind: 'date' | 'number' | 'string',
+): Date | number | string | null {
+  if (kind === 'date') {
+    if (typeof raw !== 'string') return null;
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  if (kind === 'number') {
+    const n = typeof raw === 'number' ? raw : Number(raw);
+    return Number.isFinite(n) ? n : null;
+  }
+  return typeof raw === 'string' ? raw : null;
+}
 
 interface ResolveDeviceTenantRow {
   device_id: string;
@@ -84,12 +177,42 @@ function mapDevice(row: {
 export class PrismaIntegrationsRepository implements IIntegrationsRepository {
   constructor(private readonly prisma: TenantPrismaService) {}
 
-  async listDevices(tenantId: string): Promise<BiometricDeviceRecord[]> {
+  async listDevices(
+    tenantId: string,
+    query?: ListDevicesQuery,
+  ): Promise<BiometricDeviceRecord[]> {
+    const q = normalizeBilingualQuery(query?.q);
+    const status = query?.status?.trim().toUpperCase();
+    const sortField = resolveSortField(
+      query?.sortBy,
+      DEVICE_SORT_ALLOWLIST,
+      'createdAt',
+    );
+    const sortDir = query?.sortDir === 'asc' ? 'asc' : 'desc';
+    const safeLimit =
+      query?.limit !== undefined && Number.isFinite(query.limit)
+        ? Math.min(Math.max(Math.trunc(query.limit), 1), 200)
+        : undefined;
+
+    const where: Prisma.BiometricDeviceWhereInput = { tenantId };
+    if (status && DEVICE_STATUS_VALUES.has(status)) {
+      where.deviceStatus = status as DeviceStatus;
+    }
+    if (q) {
+      where.OR = [
+        { serialNumber: { contains: q, mode: 'insensitive' } },
+        { modelName: { contains: q, mode: 'insensitive' } },
+        { firmwareVersion: { contains: q, mode: 'insensitive' } },
+        { lastSeenIp: { contains: q, mode: 'insensitive' } },
+      ];
+    }
+
     return this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
       const rows = await tx.biometricDevice.findMany({
-        where: { tenantId },
-        orderBy: { createdAt: 'desc' },
+        where,
+        orderBy: [{ [sortField]: sortDir }, { deviceId: sortDir }],
+        ...(safeLimit !== undefined ? { take: safeLimit } : {}),
       });
       return rows.map(mapDevice);
     }, tenantId);
@@ -275,29 +398,136 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
   async listDeviceRawLogs(
     tenantId: string,
     deviceId: string,
-    limit = 50,
-  ): Promise<BiometricRawLogRecord[]> {
-    const safeLimit = Math.min(Math.max(limit, 1), 200);
+    query?: ListDeviceRawLogsQuery,
+  ): Promise<ListEnvelope<BiometricRawLogRecord>> {
+    const safeLimit = Math.min(Math.max(Math.trunc(query?.limit ?? 25), 1), 200);
+    const q = normalizeBilingualQuery(query?.q);
+    const status = query?.status?.trim().toUpperCase();
+    const dateFrom = parseDateBound(query?.dateFrom, 'start');
+    const dateTo = parseDateBound(query?.dateTo, 'end');
+    const sortField = resolveSortField(
+      query?.sortBy,
+      RAW_LOG_SORT_ALLOWLIST,
+      'receivedAt',
+    );
+    const sortDir = query?.sortDir === 'asc' ? 'asc' : 'desc';
+
+    const baseWhere: Prisma.BiometricRawLogWhereInput = { tenantId, deviceId };
+    if (dateFrom || dateTo) {
+      baseWhere.receivedAt = {
+        ...(dateFrom ? { gte: dateFrom } : {}),
+        ...(dateTo ? { lte: dateTo } : {}),
+      };
+    }
+    if (q) {
+      const orConditions: Prisma.BiometricRawLogWhereInput[] = [
+        { deviceSn: { contains: q, mode: 'insensitive' } },
+      ];
+      if (/^\d+$/.test(q)) {
+        const parsedEnrollId = Number.parseInt(q, 10);
+        if (Number.isSafeInteger(parsedEnrollId) && parsedEnrollId <= 2147483647) {
+          orConditions.push({ enrollId: parsedEnrollId });
+        }
+      }
+      baseWhere.OR = orConditions;
+    }
+
+    const filterWhere: Prisma.BiometricRawLogWhereInput = {
+      ...baseWhere,
+      ...(status && RAW_LOG_STATUS_VALUES.has(status)
+        ? { mapStatus: status as RawLogMapStatus }
+        : {}),
+    };
+
+    const andConditions: Prisma.BiometricRawLogWhereInput[] = [filterWhere];
+    const decoded = decodeCursor<{ id?: string; v?: string | number; s?: string }>(
+      query?.cursor,
+    );
+    if (
+      decoded &&
+      typeof decoded.id === 'string' &&
+      decoded.id.length > 0 &&
+      (!decoded.s || decoded.s === sortField)
+    ) {
+      const kind =
+        sortField === 'receivedAt' || sortField === 'deviceTime'
+          ? 'date'
+          : sortField === 'enrollId'
+            ? 'number'
+            : 'string';
+      const cursorVal = parseCursorValue(decoded.v, kind);
+      if (cursorVal !== null) {
+        const op = sortDir === 'asc' ? 'gt' : 'lt';
+        andConditions.push({
+          OR: [
+            { [sortField]: { [op]: cursorVal } },
+            { [sortField]: cursorVal, rawLogId: { [op]: decoded.id } },
+          ],
+        });
+      }
+    }
+
+    const where: Prisma.BiometricRawLogWhereInput =
+      andConditions.length === 1 ? filterWhere : { AND: andConditions };
+
     return this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
       const rows = await tx.biometricRawLog.findMany({
-        where: { tenantId, deviceId },
-        orderBy: { receivedAt: 'desc' },
-        take: safeLimit,
+        where,
+        orderBy: [{ [sortField]: sortDir }, { rawLogId: sortDir }],
+        take: safeLimit + 1,
       });
-      return rows.map((row) => ({
-        rawLogId: row.rawLogId,
-        tenantId: row.tenantId,
-        deviceId: row.deviceId,
-        deviceSn: row.deviceSn,
-        enrollId: row.enrollId,
-        deviceTime: row.deviceTime,
-        verifyMode: row.verifyMode,
-        inoutFlag: row.inoutFlag,
-        clockSuspect: row.clockSuspect,
-        mapStatus: String(row.mapStatus),
-        receivedAt: row.receivedAt,
-      }));
+
+      const hasNextPage = rows.length > safeLimit;
+      const pageRows = hasNextPage ? rows.slice(0, safeLimit) : rows;
+      const last = pageRows[pageRows.length - 1];
+      const nextCursor =
+        hasNextPage && last
+          ? encodeCursor({
+              id: last.rawLogId,
+              v: serializeCursorValue(last[sortField]),
+              s: sortField,
+            })
+          : null;
+
+      let facets: ListEnvelope<BiometricRawLogRecord>['facets'];
+      if (query?.includeFacets) {
+        const grouped = await tx.biometricRawLog.groupBy({
+          by: ['mapStatus'],
+          where: baseWhere,
+          _count: { _all: true },
+        });
+        facets = {
+          status: buildFacetBuckets(
+            grouped.map((g) => ({
+              value: String(g.mapStatus),
+              count: g._count._all,
+            })),
+          ),
+        };
+      }
+
+      return {
+        items: pageRows.map((row) => ({
+          rawLogId: row.rawLogId,
+          tenantId: row.tenantId,
+          deviceId: row.deviceId,
+          deviceSn: row.deviceSn,
+          enrollId: row.enrollId,
+          deviceTime: row.deviceTime,
+          verifyMode: row.verifyMode,
+          inoutFlag: row.inoutFlag,
+          clockSuspect: row.clockSuspect,
+          mapStatus: String(row.mapStatus),
+          receivedAt: row.receivedAt,
+        })),
+        pageInfo: {
+          nextCursor,
+          hasNextPage,
+          limit: safeLimit,
+        },
+        ...(facets !== undefined ? { facets } : {}),
+      };
     }, tenantId);
   }
 
@@ -424,34 +654,137 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
 
   async listTelegramOutbox(
     tenantId: string,
-    limit = 50,
-  ): Promise<TelegramOutboxRecord[]> {
-    const safeLimit = Math.min(Math.max(limit, 1), 200);
+    query?: ListTelegramOutboxQuery,
+  ): Promise<ListEnvelope<TelegramOutboxRecord>> {
+    const safeLimit = Math.min(Math.max(Math.trunc(query?.limit ?? 25), 1), 200);
+    const q = normalizeBilingualQuery(query?.q);
+    const status = query?.status?.trim().toUpperCase();
+    const dateFrom = parseDateBound(query?.dateFrom, 'start');
+    const dateTo = parseDateBound(query?.dateTo, 'end');
+    const sortField = resolveSortField(
+      query?.sortBy,
+      OUTBOX_SORT_ALLOWLIST,
+      'createdAt',
+    );
+    const sortDir = query?.sortDir === 'asc' ? 'asc' : 'desc';
+
+    const baseWhere: Prisma.TelegramOutboxWhereInput = { tenantId };
+    if (dateFrom || dateTo) {
+      baseWhere.createdAt = {
+        ...(dateFrom ? { gte: dateFrom } : {}),
+        ...(dateTo ? { lte: dateTo } : {}),
+      };
+    }
+    if (q) {
+      baseWhere.OR = [
+        { chatId: { contains: q, mode: 'insensitive' } },
+        { messageType: { contains: q, mode: 'insensitive' } },
+        { dedupeKey: { contains: q, mode: 'insensitive' } },
+        { lastError: { contains: q, mode: 'insensitive' } },
+      ];
+    }
+
+    const filterWhere: Prisma.TelegramOutboxWhereInput = {
+      ...baseWhere,
+      ...(status && OUTBOX_STATUS_VALUES.has(status)
+        ? { status: status as OutboxStatus }
+        : {}),
+    };
+
+    const andConditions: Prisma.TelegramOutboxWhereInput[] = [filterWhere];
+    const decoded = decodeCursor<{ id?: string; v?: string | number; s?: string }>(
+      query?.cursor,
+    );
+    if (
+      decoded &&
+      typeof decoded.id === 'string' &&
+      decoded.id.length > 0 &&
+      (!decoded.s || decoded.s === sortField)
+    ) {
+      const kind =
+        sortField === 'createdAt' || sortField === 'updatedAt'
+          ? 'date'
+          : sortField === 'retryCount'
+            ? 'number'
+            : 'string';
+      const cursorVal = parseCursorValue(decoded.v, kind);
+      if (cursorVal !== null) {
+        const op = sortDir === 'asc' ? 'gt' : 'lt';
+        andConditions.push({
+          OR: [
+            { [sortField]: { [op]: cursorVal } },
+            { [sortField]: cursorVal, outboxId: { [op]: decoded.id } },
+          ],
+        });
+      }
+    }
+
+    const where: Prisma.TelegramOutboxWhereInput =
+      andConditions.length === 1 ? filterWhere : { AND: andConditions };
+
     return this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
       const rows = await tx.telegramOutbox.findMany({
-        where: { tenantId },
-        orderBy: { createdAt: 'desc' },
-        take: safeLimit,
+        where,
+        orderBy: [{ [sortField]: sortDir }, { outboxId: sortDir }],
+        take: safeLimit + 1,
       });
-      return rows.map((row) => ({
-        outboxId: row.outboxId,
-        tenantId: row.tenantId,
-        chatId: row.chatId,
-        messageType: row.messageType,
-        payloadJson:
-          row.payloadJson &&
-          typeof row.payloadJson === 'object' &&
-          !Array.isArray(row.payloadJson)
-            ? (row.payloadJson as Record<string, unknown>)
-            : {},
-        dedupeKey: row.dedupeKey,
-        status: String(row.status),
-        retryCount: row.retryCount,
-        lastError: row.lastError,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      }));
+
+      const hasNextPage = rows.length > safeLimit;
+      const pageRows = hasNextPage ? rows.slice(0, safeLimit) : rows;
+      const last = pageRows[pageRows.length - 1];
+      const nextCursor =
+        hasNextPage && last
+          ? encodeCursor({
+              id: last.outboxId,
+              v: serializeCursorValue(last[sortField]),
+              s: sortField,
+            })
+          : null;
+
+      let facets: ListEnvelope<TelegramOutboxRecord>['facets'];
+      if (query?.includeFacets) {
+        const grouped = await tx.telegramOutbox.groupBy({
+          by: ['status'],
+          where: baseWhere,
+          _count: { _all: true },
+        });
+        facets = {
+          status: buildFacetBuckets(
+            grouped.map((g) => ({
+              value: String(g.status),
+              count: g._count._all,
+            })),
+          ),
+        };
+      }
+
+      return {
+        items: pageRows.map((row) => ({
+          outboxId: row.outboxId,
+          tenantId: row.tenantId,
+          chatId: row.chatId,
+          messageType: row.messageType,
+          payloadJson:
+            row.payloadJson &&
+            typeof row.payloadJson === 'object' &&
+            !Array.isArray(row.payloadJson)
+              ? (row.payloadJson as Record<string, unknown>)
+              : {},
+          dedupeKey: row.dedupeKey,
+          status: String(row.status),
+          retryCount: row.retryCount,
+          lastError: row.lastError,
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
+        })),
+        pageInfo: {
+          nextCursor,
+          hasNextPage,
+          limit: safeLimit,
+        },
+        ...(facets !== undefined ? { facets } : {}),
+      };
     }, tenantId);
   }
 

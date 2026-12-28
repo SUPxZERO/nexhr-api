@@ -1,4 +1,38 @@
+import type { ListEnvelope } from '../../../../common/dto/list-query.dto';
+
 export const INTEGRATIONS_REPOSITORY = Symbol('INTEGRATIONS_REPOSITORY');
+
+export interface ListDevicesQuery {
+  q?: string;
+  status?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  limit?: number;
+}
+
+export interface ListDeviceRawLogsQuery {
+  q?: string;
+  status?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  cursor?: string;
+  limit?: number;
+  includeFacets?: boolean;
+}
+
+export interface ListTelegramOutboxQuery {
+  q?: string;
+  status?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  cursor?: string;
+  limit?: number;
+  includeFacets?: boolean;
+}
 
 export type IntegrationDeliveryChannel =
   | 'TELEGRAM'
@@ -211,7 +245,10 @@ export interface CachedNbcRateRecord {
 }
 
 export interface IIntegrationsRepository {
-  listDevices(tenantId: string): Promise<BiometricDeviceRecord[]>;
+  listDevices(
+    tenantId: string,
+    query?: ListDevicesQuery,
+  ): Promise<BiometricDeviceRecord[]>;
   findDeviceById(
     tenantId: string,
     deviceId: string,
@@ -236,8 +273,8 @@ export interface IIntegrationsRepository {
   listDeviceRawLogs(
     tenantId: string,
     deviceId: string,
-    limit?: number,
-  ): Promise<BiometricRawLogRecord[]>;
+    query?: ListDeviceRawLogsQuery,
+  ): Promise<ListEnvelope<BiometricRawLogRecord>>;
   listActiveEnrollmentsForEmployee(
     tenantId: string,
     employeeId: string,
@@ -254,8 +291,8 @@ export interface IIntegrationsRepository {
   ): Promise<TelegramGroupConfigWithSecretRecord>;
   listTelegramOutbox(
     tenantId: string,
-    limit?: number,
-  ): Promise<TelegramOutboxRecord[]>;
+    query?: ListTelegramOutboxQuery,
+  ): Promise<ListEnvelope<TelegramOutboxRecord>>;
   logDeliveryAttempt(
     input: LogDeliveryAttemptInput,
   ): Promise<DeliveryAttemptRecord>;

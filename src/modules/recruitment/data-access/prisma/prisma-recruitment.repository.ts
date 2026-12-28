@@ -4,6 +4,10 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import {
+  normalizeBilingualQuery,
+  resolveSortField,
+} from '../../../../common/utils/bilingual-search.util';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import {
   CandidateParsedCvInput,
@@ -15,7 +19,9 @@ import {
   EvaluationTraceInput,
   EvaluationTraceRecord,
   IRecruitmentRepository,
+  JobStatusCountsRecord,
   JobWithRubricRecord,
+  ListJobsFilter,
   RecruitmentContractType,
   RecruitmentJobStatus,
   RecruitmentPayBasis,
@@ -28,6 +34,17 @@ import {
   UpdateJobInput,
   WormAuditInput,
 } from '../interfaces/recruitment.repository.interface';
+
+const JOB_SORT_ALLOWLIST: Record<
+  string,
+  'createdAt' | 'updatedAt' | 'jobTitle' | 'status' | 'headcount'
+> = {
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt',
+  jobTitle: 'jobTitle',
+  status: 'status',
+  headcount: 'headcount',
+};
 
 interface PrismaJobRow {
   jobId: string;
@@ -149,8 +166,14 @@ interface RecruitmentTxClient {
   };
   jobRequisition: {
     findMany: (args: {
-      where: { tenantId: string; status?: RecruitmentJobStatus };
-      orderBy: { createdAt: 'desc' };
+      where: {
+        tenantId: string;
+        status?: RecruitmentJobStatus;
+        jobTitle?: { contains: string; mode: 'insensitive' };
+      };
+      orderBy?: Record<string, 'asc' | 'desc'>;
+      take?: number;
+      select?: { status: true };
     }) => Promise<PrismaJobRow[]>;
     findFirst: (args: {
       where: { jobId: string; tenantId?: string };
@@ -343,8 +366,20 @@ function formatPgVector(embedding: number[]): string {
 }
 
 function toRankTier(value: string | null): RecruitmentRankTier | null {
-  if (value === 'A' || value === 'B' || value === 'C' || value === 'D') {
-    return value;
+  if (!value) {
+    return null;
+  }
+  const normalized = value
+    .trim()
+    .toUpperCase()
+    .replace(/^TIER[\s_-]+/, '');
+  if (
+    normalized === 'A' ||
+    normalized === 'B' ||
+    normalized === 'C' ||
+    normalized === 'D'
+  ) {
+    return normalized;
   }
   return null;
 }
@@ -405,15 +440,53 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
 
   async listJobs(
     tenantId: string,
-    status?: RecruitmentJobStatus,
+    filter?: RecruitmentJobStatus | ListJobsFilter,
   ): Promise<JobWithRubricRecord[]> {
+    const normalizedFilter: ListJobsFilter =
+      typeof filter === 'string' ? { status: filter } : (filter ?? {});
+    const status = normalizedFilter.status;
+    const q = normalizeBilingualQuery(normalizedFilter.q);
+    const sortField = resolveSortField(
+      normalizedFilter.sortBy,
+      JOB_SORT_ALLOWLIST,
+      'createdAt',
+    );
+    const sortDir: 'asc' | 'desc' =
+      normalizedFilter.sortDir === 'asc' ? 'asc' : 'desc';
+    const take =
+      typeof normalizedFilter.limit === 'number' &&
+      Number.isFinite(normalizedFilter.limit)
+        ? Math.max(1, Math.min(200, Math.trunc(normalizedFilter.limit)))
+        : undefined;
+
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       const rows = await tx.jobRequisition.findMany({
-        where: status ? { tenantId, status } : { tenantId },
-        orderBy: { createdAt: 'desc' },
+        where: {
+          tenantId,
+          ...(status ? { status } : {}),
+          ...(q ? { jobTitle: { contains: q, mode: 'insensitive' as const } } : {}),
+        },
+        orderBy: { [sortField]: sortDir },
+        ...(take !== undefined ? { take } : {}),
       });
       return rows.map(mapJobRow);
+    }, tenantId);
+  }
+
+  async getJobStatusCounts(tenantId: string): Promise<JobStatusCountsRecord> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const rows = await tx.jobRequisition.findMany({
+        where: { tenantId },
+        select: { status: true },
+      });
+      const counts: JobStatusCountsRecord = { DRAFT: 0, OPEN: 0, CLOSED: 0 };
+      for (const row of rows) {
+        const status = toJobStatus(row.status);
+        counts[status] += 1;
+      }
+      return counts;
     }, tenantId);
   }
 

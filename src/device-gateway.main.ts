@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { Queue } from 'bullmq';
 import { TenantPrismaService } from './core/prisma/tenant-prisma.service';
@@ -71,7 +72,7 @@ export async function bootstrapDeviceGateway(): Promise<DeviceGatewayHandle> {
     },
   });
 
-  console.log(
+  new Logger('DeviceGateway').log(
     `nexhr-device-gateway listening on http://${cfg.bindHost}:${handle.port} (Railway WSS :443 + TCP Proxy ws://, ${cfg.pinnedDevices.size} pinned devices, ${cfg.allowedIps.size} allowed IPs)`,
   );
 

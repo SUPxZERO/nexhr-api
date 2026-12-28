@@ -6,6 +6,7 @@ import { PrismaDynamicConfigRepository } from './data-access/prisma/prisma-dynam
 import { DynamicConfigAuditService } from './services/dynamic-config-audit.service';
 import { ApprovalWorkflowDagService } from './services/sub-modules/approval-workflow-dag.service';
 import { JsonbZodCustomFieldsService } from './services/sub-modules/jsonb-zod-custom-fields.service';
+import { MetaConfigService } from './services/sub-modules/meta-config.service';
 import { SandboxRollbackGovernanceService } from './services/sub-modules/sandbox-rollback-governance.service';
 import { WormAuditReportBuilderService } from './services/sub-modules/worm-audit-report-builder.service';
 
@@ -20,6 +21,7 @@ import { WormAuditReportBuilderService } from './services/sub-modules/worm-audit
     ApprovalWorkflowDagService,
     SandboxRollbackGovernanceService,
     WormAuditReportBuilderService,
+    MetaConfigService,
     DynamicConfigAuditService,
   ],
   exports: [
@@ -27,6 +29,7 @@ import { WormAuditReportBuilderService } from './services/sub-modules/worm-audit
     DYNAMIC_CONFIG_REPOSITORY,
     JsonbZodCustomFieldsService,
     ApprovalWorkflowDagService,
+    MetaConfigService,
   ],
 })
 export class DynamicConfigAuditModule {}

@@ -4,8 +4,49 @@ import type {
   AuthenticatedUser,
   RequiredScopeTier,
 } from '../../../common/decorators';
+import { SortDirection } from '../../../common/dto/list-query.dto';
 import type { UserEmployeeScopeRecord } from '../data-access/interfaces/attendance.repository.interface';
 import type { AttendanceLeaveService } from '../services/attendance-leave.service';
+
+const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Parses an ISO date or date-only string into a UTC Date bound.
+ * For date-only strings used as upper bounds (`isEnd = true`), extends to 23:59:59.999Z.
+ */
+export function parseDateBound(
+  raw: string | undefined,
+  isEnd = false,
+): Date | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const iso =
+    isEnd && DATE_ONLY_REGEX.test(trimmed)
+      ? `${trimmed}T23:59:59.999Z`
+      : trimmed;
+  const parsed = new Date(iso);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+}
+
+export function parseOptionalSortDir(
+  raw: string | undefined,
+): SortDirection | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (lower === SortDirection.ASC) return SortDirection.ASC;
+  if (lower === SortDirection.DESC) return SortDirection.DESC;
+  return undefined;
+}
+
+export function parseOptionalLimit(
+  raw: string | undefined,
+): number | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return Math.trunc(n);
+}
 
 export interface AttendanceRbacContextLike {
   effectiveScope?: RequiredScopeTier;

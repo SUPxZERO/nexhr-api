@@ -350,6 +350,7 @@ model Tenant {
   status              String   @default("ACTIVE") @map("status") @db.VarChar(32) /// @sensitivity Basic
   defaultCurrency     String   @default("USD") @map("default_currency") @db.VarChar(8) /// @sensitivity Basic
   retentionPolicyJson Json?    @map("retention_policy_json") /// @sensitivity Basic
+  brandingJson        Json?    @map("branding_json") /// @sensitivity Basic
   createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
   updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
 
@@ -417,6 +418,8 @@ model Tenant {
   deviceSyncRules              DeviceSyncRule[]
   deviceSyncJobs               DeviceSyncJob[]
   deviceUserInventories        DeviceUserInventory[]
+  savedFilterViews             SavedFilterView[]
+  roleLayoutPreferences        RoleLayoutPreference[]
 
   @@index([status])
   @@map("tenants")
@@ -443,6 +446,7 @@ model Branch {
   biometricDevices  BiometricDevice[]
   attendancePunches AttendancePunch[]
   payrollCycles     PayrollCycle[]
+  featureFlags      FeatureFlag[]
 
   @@index([tenantId])
   @@index([tenantId, isPilot])
@@ -1377,15 +1381,18 @@ model WebPushSubscription {
 model FeatureFlag {
   flagId      String   @id @default(dbgenerated("uuid_generate_v4()")) @map("flag_id") @db.Uuid /// @sensitivity Basic
   tenantId    String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  branchId    String?  @map("branch_id") @db.Uuid /// @sensitivity Basic
   flagKey     String   @map("flag_key") @db.VarChar(128) /// @sensitivity Basic
   enabled     Boolean  @default(false) @map("enabled") /// @sensitivity Basic
   configJson  Json?    @map("config_json") /// @sensitivity Basic
   description String?  @map("description") @db.VarChar(255) /// @sensitivity Basic
   updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
 
-  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  tenant Tenant  @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+  branch Branch? @relation(fields: [branchId], references: [branchId], onDelete: Cascade)
 
-  @@unique([tenantId, flagKey])
+  @@unique([tenantId, flagKey, branchId])
+  @@index([tenantId, flagKey])
   @@map("feature_flags")
 }
 
@@ -2075,4 +2082,46 @@ model DeviceUserInventory {
 
   @@unique([tenantId, deviceId, enrollId])
   @@map("device_user_inventory")
+}
+
+// ===========================================================================
+// Phase-4 Meta-Config & Saved Views (Op48..Op49)
+// All tenant-scoped with FORCE RLS in 0005_phase2_meta_config_and_views/migration.sql
+// ===========================================================================
+
+/// Op Table 48: SavedFilterView (Tenant-scoped RLS) — Per-user and shared table filter/column views
+model SavedFilterView {
+  viewId      String   @id @default(dbgenerated("uuid_generate_v4()")) @map("view_id") @db.Uuid /// @sensitivity Basic
+  tenantId    String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  ownerUserId String   @map("owner_user_id") @db.Uuid /// @sensitivity Basic
+  entityKey   String   @map("entity_key") @db.VarChar(64) /// @sensitivity Basic
+  nameEn      String   @map("name_en") @db.VarChar(120) /// @sensitivity Basic
+  nameKh      String   @map("name_kh") @db.VarChar(120) /// @sensitivity Basic
+  queryJson   Json     @map("query_json") /// @sensitivity Basic
+  columnsJson Json?    @map("columns_json") /// @sensitivity Basic
+  isShared    Boolean  @default(false) @map("is_shared") /// @sensitivity Basic
+  isDefault   Boolean  @default(false) @map("is_default") /// @sensitivity Basic
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6) /// @sensitivity Basic
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
+  @@index([tenantId, entityKey, ownerUserId])
+  @@map("saved_filter_views")
+}
+
+/// Op Table 49: RoleLayoutPreference (Tenant-scoped RLS) — Role/user surface layout customization
+model RoleLayoutPreference {
+  layoutId   String   @id @default(dbgenerated("uuid_generate_v4()")) @map("layout_id") @db.Uuid /// @sensitivity Basic
+  tenantId   String   @map("tenant_id") @db.Uuid /// @sensitivity Basic
+  roleId     String?  @map("role_id") @db.Uuid /// @sensitivity Basic
+  userId     String?  @map("user_id") @db.Uuid /// @sensitivity Basic
+  surface    String   @map("surface") @db.VarChar(32) /// @sensitivity Basic
+  layoutJson Json     @map("layout_json") /// @sensitivity Basic
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(6) /// @sensitivity Basic
+
+  tenant Tenant @relation(fields: [tenantId], references: [tenantId], onDelete: Cascade)
+
+  @@index([tenantId, surface, roleId, userId])
+  @@map("role_layout_preferences")
 }

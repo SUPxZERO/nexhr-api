@@ -1,4 +1,13 @@
 import { Injectable } from '@nestjs/common';
+import {
+  decodeCursor,
+  encodeCursor,
+} from '../../../../common/dto/list-query.dto';
+import {
+  buildFacetBuckets,
+  normalizeBilingualQuery,
+  resolveSortField,
+} from '../../../../common/utils/bilingual-search.util';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import type {
   ActorApprovalRoles,
@@ -11,11 +20,15 @@ import type {
   ApprovalStageRecord,
   ApprovalWorkflowInstanceRecord,
   ChangeRequestRecord,
+  CreateSavedFilterViewInput,
   CreateWorkflowInstanceInput,
   CustomFieldDataType,
   CustomFieldDefinitionRecord,
   CustomFieldValidationRules,
+  FeatureFlagRecord,
   IDynamicConfigRepository,
+  LayoutSurface,
+  ListFilterSortQuery,
   ListWormAuditLogsQuery,
   LockedApprovalDecisionPort,
   PaginatedWormAuditLogsResult,
@@ -24,15 +37,20 @@ import type {
   RecordWorkflowDecisionInput,
   RecordWorkflowDecisionResult,
   ReportScopeContext,
+  RoleLayoutPreferenceRecord,
   RuleModuleKeyValue,
   RuleSnapshotRecord,
   SaveCustomFieldDefinitionInput,
   SaveSnapshotAndDiffInput,
   SaveSnapshotAndDiffResult,
+  SavedFilterViewRecord,
   SensitivityTier,
   StageModeValue,
   StageVoteSummary,
   UpdateCustomFieldDefinitionInput,
+  UpdateSavedFilterViewInput,
+  UpsertFeatureFlagInput,
+  UpsertRoleLayoutPreferenceInput,
   UpsertWorkflowPolicyInput,
   WorkflowDagRecord,
   WormAuditEntryRecord,
@@ -60,9 +78,12 @@ interface PrismaDelegate {
   ): Promise<Record<string, unknown> | null>;
   create(args: Record<string, unknown>): Promise<Record<string, unknown>>;
   update(args: Record<string, unknown>): Promise<Record<string, unknown>>;
+  updateMany?(args: Record<string, unknown>): Promise<{ count: number }>;
   upsert(args: Record<string, unknown>): Promise<Record<string, unknown>>;
+  delete?(args: Record<string, unknown>): Promise<Record<string, unknown>>;
   deleteMany(args: Record<string, unknown>): Promise<{ count: number }>;
   count(args: Record<string, unknown>): Promise<number>;
+  groupBy?(args: Record<string, unknown>): Promise<Record<string, unknown>[]>;
 }
 
 interface DynamicConfigTxClient {
@@ -81,6 +102,9 @@ interface DynamicConfigTxClient {
   dailyAttendanceSummary: PrismaDelegate;
   leaveRequest: PrismaDelegate;
   payrollCycle: PrismaDelegate;
+  savedFilterView: PrismaDelegate;
+  featureFlag: PrismaDelegate;
+  roleLayoutPreference: PrismaDelegate;
   $queryRaw<T = unknown>(
     query: TemplateStringsArray,
     ...values: unknown[]
@@ -89,7 +113,14 @@ interface DynamicConfigTxClient {
 
 const REPORT_ENTITY_TO_DELEGATE: Record<
   AllowedReportEntity,
-  Exclude<keyof DynamicConfigTxClient, '$queryRaw' | 'tenantMembership'>
+  Exclude<
+    keyof DynamicConfigTxClient,
+    | '$queryRaw'
+    | 'tenantMembership'
+    | 'savedFilterView'
+    | 'featureFlag'
+    | 'roleLayoutPreference'
+  >
 > = {
   employees: 'employee',
   attendance_punches: 'attendancePunch',
@@ -123,6 +154,84 @@ function sanitizeReportValue(value: unknown): unknown {
   return value;
 }
 
+const AUDIT_SORT_ALLOWLIST: Record<
+  string,
+  'tenantSeq' | 'createdAt' | 'action' | 'entityType' | 'actorUserId'
+> = {
+  tenantSeq: 'tenantSeq',
+  createdAt: 'createdAt',
+  action: 'action',
+  entityType: 'entityType',
+  actorUserId: 'actorUserId',
+  actorId: 'actorUserId',
+};
+
+const AUDIT_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const CUSTOM_FIELD_SORT_ALLOWLIST: Record<
+  string,
+  | 'entityType'
+  | 'fieldKey'
+  | 'labelEn'
+  | 'labelKh'
+  | 'dataType'
+  | 'sensitivity'
+  | 'createdAt'
+> = {
+  entityType: 'entityType',
+  fieldKey: 'fieldKey',
+  labelEn: 'labelEn',
+  labelKh: 'labelKh',
+  dataType: 'dataType',
+  sensitivity: 'sensitivity',
+  createdAt: 'createdAt',
+};
+
+const APPROVAL_SORT_ALLOWLIST: Record<
+  string,
+  | 'createdAt'
+  | 'updatedAt'
+  | 'dueAt'
+  | 'targetEntityType'
+  | 'decision'
+  | 'currentStage'
+> = {
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt',
+  dueAt: 'dueAt',
+  targetEntityType: 'targetEntityType',
+  decision: 'decision',
+  currentStage: 'currentStage',
+};
+
+const SNAPSHOT_SORT_ALLOWLIST: Record<
+  string,
+  'createdAt' | 'validFrom' | 'versionTag' | 'moduleKey' | 'status' | 'version'
+> = {
+  createdAt: 'createdAt',
+  validFrom: 'validFrom',
+  versionTag: 'versionTag',
+  moduleKey: 'moduleKey',
+  status: 'status',
+  version: 'version',
+};
+
+function parseDateBound(
+  raw: string | undefined,
+  endOfDay: boolean,
+): Date | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const isoOnly = /^\d{4}-\d{2}-\d{2}$/.test(trimmed);
+  const candidate = isoOnly
+    ? `${trimmed}${endOfDay ? 'T23:59:59.999Z' : 'T00:00:00.000Z'}`
+    : trimmed;
+  const parsed = new Date(candidate);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+}
+
 @Injectable()
 export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
   constructor(private readonly prisma: TenantPrismaService) {}
@@ -130,15 +239,45 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
   async listCustomFieldDefinitions(
     tenantId: string,
     entityType?: string,
+    options?: ListFilterSortQuery,
   ): Promise<CustomFieldDefinitionRecord[]> {
+    const q = normalizeBilingualQuery(options?.q);
+    const sortDir = options?.sortDir === 'desc' ? 'desc' : 'asc';
+    const orderBy = options?.sortBy
+      ? [
+          {
+            [resolveSortField(
+              options.sortBy,
+              CUSTOM_FIELD_SORT_ALLOWLIST,
+              'entityType',
+            )]: sortDir,
+          },
+        ]
+      : [{ entityType: 'asc' }, { fieldKey: 'asc' }];
+    const take =
+      options?.limit !== undefined
+        ? Math.min(Math.max(1, options.limit), 200)
+        : undefined;
+
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
       const rows = await client.customFieldDefinition.findMany({
         where: {
           tenantId,
           ...(entityType ? { entityType } : {}),
+          ...(q
+            ? {
+                OR: [
+                  { fieldKey: { contains: q, mode: 'insensitive' } },
+                  { labelEn: { contains: q, mode: 'insensitive' } },
+                  { labelKh: { contains: q, mode: 'insensitive' } },
+                  { entityType: { contains: q, mode: 'insensitive' } },
+                ],
+              }
+            : {}),
         },
-        orderBy: [{ entityType: 'asc' }, { fieldKey: 'asc' }],
+        orderBy,
+        ...(take !== undefined ? { take } : {}),
       });
       return rows.map((row) => this.mapCustomFieldDefinition(row));
     }, tenantId);
@@ -312,15 +451,38 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
 
   async listPendingApprovals(
     tenantId: string,
+    options?: ListFilterSortQuery,
   ): Promise<ApprovalWorkflowInstanceRecord[]> {
+    const q = normalizeBilingualQuery(options?.q);
+    const sortDir = options?.sortDir === 'asc' ? 'asc' : 'desc';
+    const sortField = resolveSortField(
+      options?.sortBy,
+      APPROVAL_SORT_ALLOWLIST,
+      'createdAt',
+    );
+    const take =
+      options?.limit !== undefined
+        ? Math.min(Math.max(1, options.limit), 200)
+        : undefined;
+
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
       const rows = await client.approvalWorkflowInstance.findMany({
         where: {
           tenantId,
           decision: { in: ['PENDING', 'ESCALATED'] },
+          ...(q
+            ? {
+                OR: [
+                  { targetEntityType: { contains: q, mode: 'insensitive' } },
+                  { targetEntityId: { contains: q, mode: 'insensitive' } },
+                  { comment: { contains: q, mode: 'insensitive' } },
+                ],
+              }
+            : {}),
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy: { [sortField]: sortDir },
+        ...(take !== undefined ? { take } : {}),
       });
       return rows.map((row) => this.mapWorkflowInstance(row));
     }, tenantId);
@@ -509,7 +671,20 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
   async listSnapshots(
     tenantId: string,
     moduleKey?: RuleModuleKeyValue,
+    options?: ListFilterSortQuery,
   ): Promise<RuleSnapshotRecord[]> {
+    const q = normalizeBilingualQuery(options?.q);
+    const sortDir = options?.sortDir === 'asc' ? 'asc' : 'desc';
+    const sortField = resolveSortField(
+      options?.sortBy,
+      SNAPSHOT_SORT_ALLOWLIST,
+      'createdAt',
+    );
+    const take =
+      options?.limit !== undefined
+        ? Math.min(Math.max(1, options.limit), 200)
+        : undefined;
+
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
       const [rows, changeRequests] = await Promise.all([
@@ -517,8 +692,17 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
           where: {
             tenantId,
             ...(moduleKey ? { moduleKey } : {}),
+            ...(q
+              ? {
+                  OR: [
+                    { versionTag: { contains: q, mode: 'insensitive' } },
+                    { status: { contains: q, mode: 'insensitive' } },
+                  ],
+                }
+              : {}),
           },
-          orderBy: { createdAt: 'desc' },
+          orderBy: { [sortField]: sortDir },
+          ...(take !== undefined ? { take } : {}),
         }),
         client.changeRequest.findMany({
           where: { tenantId },
@@ -651,31 +835,158 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
   async listWormAuditLogs(
     query: ListWormAuditLogsQuery,
   ): Promise<PaginatedWormAuditLogsResult> {
-    const where: Record<string, unknown> = {
+    const q = normalizeBilingualQuery(query.q);
+    const fromDate = parseDateBound(query.dateFrom, false);
+    const toDate = parseDateBound(query.dateTo, true);
+    const sortDir = query.sortDir === 'asc' ? 'asc' : 'desc';
+    const sortField = resolveSortField(
+      query.sortBy,
+      AUDIT_SORT_ALLOWLIST,
+      'tenantSeq',
+    );
+    const limit = Math.min(Math.max(1, query.limit), 200);
+
+    const baseWhere: Record<string, unknown> = {
       tenantId: query.tenantId,
       ...(query.entityType ? { entityType: query.entityType } : {}),
       ...(query.action ? { action: query.action } : {}),
       ...(query.actorUserId ? { actorUserId: query.actorUserId } : {}),
+      ...(fromDate || toDate
+        ? {
+            createdAt: {
+              ...(fromDate ? { gte: fromDate } : {}),
+              ...(toDate ? { lte: toDate } : {}),
+            },
+          }
+        : {}),
+      ...(q
+        ? {
+            OR: [
+              { action: { contains: q, mode: 'insensitive' } },
+              { entityType: { contains: q, mode: 'insensitive' } },
+              { summaryEn: { contains: q, mode: 'insensitive' } },
+              { summaryKh: { contains: q, mode: 'insensitive' } },
+              ...(AUDIT_UUID_RE.test(q)
+                ? [{ entityId: { equals: q } }]
+                : []),
+            ],
+          }
+        : {}),
     };
-    const skip = (query.page - 1) * query.limit;
+
+    const decodedCursor = decodeCursor<{
+      tenantSeq?: string;
+      id?: string;
+      sortBy?: string;
+    }>(query.cursor);
+    let cursorClause: Record<string, unknown> | undefined;
+    if (
+      sortField === 'tenantSeq' &&
+      (!decodedCursor?.sortBy || decodedCursor.sortBy === 'tenantSeq') &&
+      decodedCursor?.tenantSeq &&
+      /^\d+$/.test(decodedCursor.tenantSeq)
+    ) {
+      const seqVal = BigInt(decodedCursor.tenantSeq);
+      cursorClause =
+        sortDir === 'asc'
+          ? { tenantSeq: { gt: seqVal } }
+          : { tenantSeq: { lt: seqVal } };
+    }
+
+    const where: Record<string, unknown> = cursorClause
+      ? { AND: [baseWhere, cursorClause] }
+      : baseWhere;
+
+    const legacySkip =
+      !cursorClause && query.page && query.page > 1
+        ? (query.page - 1) * limit
+        : 0;
 
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
       const [rows, total] = await Promise.all([
         client.wormAuditLog.findMany({
           where,
-          orderBy: { tenantSeq: 'desc' },
-          take: query.limit,
-          skip,
+          orderBy:
+            sortField === 'tenantSeq'
+              ? { tenantSeq: sortDir }
+              : [{ [sortField]: sortDir }, { tenantSeq: sortDir }],
+          take: limit + 1,
+          ...(legacySkip > 0 ? { skip: legacySkip } : {}),
         }),
-        client.wormAuditLog.count({ where }),
+        client.wormAuditLog.count({ where: baseWhere }),
       ]);
 
+      const hasNextPage = rows.length > limit;
+      const pageRows = hasNextPage ? rows.slice(0, limit) : rows;
+      const items = pageRows.map((row) => this.mapWormAuditEntry(row));
+      const lastItem = items[items.length - 1];
+      const nextCursor =
+        hasNextPage && lastItem
+          ? encodeCursor({
+              tenantSeq: lastItem.tenantSeq,
+              id: lastItem.auditId,
+              sortBy: sortField,
+            })
+          : null;
+
+      let facets: PaginatedWormAuditLogsResult['facets'];
+      if (query.includeFacets) {
+        const groupBy = client.wormAuditLog.groupBy;
+        if (typeof groupBy === 'function') {
+          const [actionGroups, entityGroups] = await Promise.all([
+            groupBy.call(client.wormAuditLog, {
+              by: ['action'],
+              where: baseWhere,
+              _count: { action: true },
+            }),
+            groupBy.call(client.wormAuditLog, {
+              by: ['entityType'],
+              where: baseWhere,
+              _count: { entityType: true },
+            }),
+          ]);
+          facets = {
+            action: buildFacetBuckets(
+              actionGroups.map((g) => ({
+                value: String(g.action ?? ''),
+                count: Number(
+                  (g._count as Record<string, unknown> | undefined)?.action ??
+                    0,
+                ),
+              })),
+            ),
+            entityType: buildFacetBuckets(
+              entityGroups.map((g) => ({
+                value: String(g.entityType ?? ''),
+                count: Number(
+                  (g._count as Record<string, unknown> | undefined)
+                    ?.entityType ?? 0,
+                ),
+              })),
+            ),
+          };
+        } else {
+          facets = {
+            action: buildFacetBuckets(
+              items.map((item) => ({ value: item.action, count: 1 })),
+            ),
+            entityType: buildFacetBuckets(
+              items.map((item) => ({ value: item.entityType, count: 1 })),
+            ),
+          };
+        }
+      }
+
       return {
-        items: rows.map((row) => this.mapWormAuditEntry(row)),
-        total,
-        page: query.page,
-        limit: query.limit,
+        items,
+        pageInfo: {
+          nextCursor,
+          hasNextPage,
+          limit,
+          total,
+        },
+        ...(facets ? { facets } : {}),
       };
     }, query.tenantId);
   }
@@ -832,6 +1143,261 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         offset: input.offset,
         returnedCount: rows.length,
       };
+    }, input.tenantId);
+  }
+
+  async listSavedFilterViews(
+    tenantId: string,
+    userId: string,
+    entityKey?: string,
+  ): Promise<SavedFilterViewRecord[]> {
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      const rows = await client.savedFilterView.findMany({
+        where: {
+          tenantId,
+          ...(entityKey ? { entityKey } : {}),
+          OR: [{ ownerUserId: userId }, { isShared: true }],
+        },
+        orderBy: [{ isDefault: 'desc' }, { updatedAt: 'desc' }],
+      });
+      return rows.map((row) => this.mapSavedFilterView(row));
+    }, tenantId);
+  }
+
+  async findSavedFilterViewById(
+    tenantId: string,
+    viewId: string,
+  ): Promise<SavedFilterViewRecord | null> {
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      const row = await client.savedFilterView.findFirst({
+        where: { tenantId, viewId },
+      });
+      return row ? this.mapSavedFilterView(row) : null;
+    }, tenantId);
+  }
+
+  async createSavedFilterView(
+    input: CreateSavedFilterViewInput,
+  ): Promise<SavedFilterViewRecord> {
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      if (input.isDefault && typeof client.savedFilterView.updateMany === 'function') {
+        await client.savedFilterView.updateMany({
+          where: {
+            tenantId: input.tenantId,
+            entityKey: input.entityKey,
+            ownerUserId: input.ownerUserId,
+            isDefault: true,
+          },
+          data: { isDefault: false },
+        });
+      }
+      const row = await client.savedFilterView.create({
+        data: {
+          tenantId: input.tenantId,
+          ownerUserId: input.ownerUserId,
+          entityKey: input.entityKey,
+          nameEn: input.nameEn,
+          nameKh: input.nameKh,
+          queryJson: input.queryJson,
+          columnsJson: input.columnsJson ?? null,
+          isShared: input.isShared ?? false,
+          isDefault: input.isDefault ?? false,
+        },
+      });
+      return this.mapSavedFilterView(row);
+    }, input.tenantId);
+  }
+
+  async updateSavedFilterView(
+    input: UpdateSavedFilterViewInput,
+  ): Promise<SavedFilterViewRecord> {
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      if (input.isDefault) {
+        const current = await client.savedFilterView.findFirst({
+          where: { tenantId: input.tenantId, viewId: input.viewId },
+        });
+        if (current && typeof client.savedFilterView.updateMany === 'function') {
+          await client.savedFilterView.updateMany({
+            where: {
+              tenantId: input.tenantId,
+              entityKey: input.entityKey ?? String(current.entityKey),
+              ownerUserId: String(current.ownerUserId),
+              isDefault: true,
+            },
+            data: { isDefault: false },
+          });
+        }
+      }
+
+      const data: Record<string, unknown> = {};
+      if (input.entityKey !== undefined) data.entityKey = input.entityKey;
+      if (input.nameEn !== undefined) data.nameEn = input.nameEn;
+      if (input.nameKh !== undefined) data.nameKh = input.nameKh;
+      if (input.queryJson !== undefined) data.queryJson = input.queryJson;
+      if (input.columnsJson !== undefined) data.columnsJson = input.columnsJson;
+      if (input.isShared !== undefined) data.isShared = input.isShared;
+      if (input.isDefault !== undefined) data.isDefault = input.isDefault;
+
+      const row = await client.savedFilterView.update({
+        where: { viewId: input.viewId },
+        data,
+      });
+      return this.mapSavedFilterView(row);
+    }, input.tenantId);
+  }
+
+  async deleteSavedFilterView(
+    tenantId: string,
+    viewId: string,
+  ): Promise<void> {
+    await this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      await client.savedFilterView.deleteMany({
+        where: { tenantId, viewId },
+      });
+    }, tenantId);
+  }
+
+  async listFeatureFlags(
+    tenantId: string,
+    branchId?: string,
+  ): Promise<FeatureFlagRecord[]> {
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      const rows = await client.featureFlag.findMany({
+        where: {
+          tenantId,
+          ...(branchId
+            ? { OR: [{ branchId: null }, { branchId }] }
+            : {}),
+        },
+        orderBy: [{ flagKey: 'asc' }, { branchId: 'asc' }],
+      });
+      return rows.map((row) => this.mapFeatureFlag(row));
+    }, tenantId);
+  }
+
+  async upsertFeatureFlagWithAudit(
+    input: UpsertFeatureFlagInput,
+  ): Promise<FeatureFlagRecord> {
+    const normalizedBranchId = input.branchId ?? null;
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      const existing = await client.featureFlag.findFirst({
+        where: {
+          tenantId: input.tenantId,
+          flagKey: input.flagKey,
+          branchId: normalizedBranchId,
+        },
+      });
+
+      const savedRow = existing
+        ? await client.featureFlag.update({
+            where: { flagId: String(existing.flagId) },
+            data: {
+              enabled: input.enabled,
+              ...(input.configJson !== undefined
+                ? { configJson: input.configJson }
+                : {}),
+              ...(input.description !== undefined
+                ? { description: input.description }
+                : {}),
+            },
+          })
+        : await client.featureFlag.create({
+            data: {
+              tenantId: input.tenantId,
+              branchId: normalizedBranchId,
+              flagKey: input.flagKey,
+              enabled: input.enabled,
+              configJson: input.configJson ?? null,
+              description: input.description ?? null,
+            },
+          });
+
+      const saved = this.mapFeatureFlag(savedRow);
+      await client.wormAuditLog.create({
+        data: {
+          tenantId: input.tenantId,
+          actorUserId: input.actorUserId,
+          actorKind: 'HUMAN',
+          action: 'FEATURE_FLAG_UPDATED',
+          entityType: 'FEATURE_FLAG',
+          entityId: saved.flagId,
+          isStatutoryOverride: false,
+          summaryEn: `Feature flag "${saved.flagKey}" set to ${saved.enabled ? 'enabled' : 'disabled'}`,
+          summaryKh: `Feature flag "${saved.flagKey}" ${saved.enabled ? 'បើក' : 'បិទ'}`,
+          beforeAfterJson: {
+            before: existing ? this.mapFeatureFlag(existing) : null,
+            after: saved,
+          },
+        },
+      });
+
+      return saved;
+    }, input.tenantId);
+  }
+
+  async findRoleLayoutPreferences(
+    tenantId: string,
+    surface: LayoutSurface,
+    userId: string,
+    roleIds: string[],
+  ): Promise<RoleLayoutPreferenceRecord[]> {
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      const orClauses: Record<string, unknown>[] = [{ userId }];
+      if (roleIds.length > 0) {
+        orClauses.push({ roleId: { in: roleIds }, userId: null });
+      }
+      const rows = await client.roleLayoutPreference.findMany({
+        where: {
+          tenantId,
+          surface,
+          OR: orClauses,
+        },
+        orderBy: { updatedAt: 'asc' },
+      });
+      return rows.map((row) => this.mapRoleLayoutPreference(row));
+    }, tenantId);
+  }
+
+  async upsertRoleLayoutPreference(
+    input: UpsertRoleLayoutPreferenceInput,
+  ): Promise<RoleLayoutPreferenceRecord> {
+    const normalizedRoleId = input.roleId ?? null;
+    const normalizedUserId = input.userId ?? null;
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      const existing = await client.roleLayoutPreference.findFirst({
+        where: {
+          tenantId: input.tenantId,
+          surface: input.surface,
+          roleId: normalizedRoleId,
+          userId: normalizedUserId,
+        },
+      });
+
+      const savedRow = existing
+        ? await client.roleLayoutPreference.update({
+            where: { layoutId: String(existing.layoutId) },
+            data: { layoutJson: input.layoutJson },
+          })
+        : await client.roleLayoutPreference.create({
+            data: {
+              tenantId: input.tenantId,
+              surface: input.surface,
+              roleId: normalizedRoleId,
+              userId: normalizedUserId,
+              layoutJson: input.layoutJson,
+            },
+          });
+
+      return this.mapRoleLayoutPreference(savedRow);
     }, input.tenantId);
   }
 
@@ -1459,6 +2025,65 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         row.createdAt instanceof Date
           ? row.createdAt
           : new Date(String(row.createdAt)),
+    };
+  }
+
+  private mapSavedFilterView(
+    row: Record<string, unknown>,
+  ): SavedFilterViewRecord {
+    return {
+      viewId: String(row.viewId),
+      tenantId: String(row.tenantId),
+      ownerUserId: String(row.ownerUserId),
+      entityKey: String(row.entityKey),
+      nameEn: String(row.nameEn),
+      nameKh: String(row.nameKh),
+      queryJson: (row.queryJson as Record<string, unknown>) ?? {},
+      columnsJson:
+        (row.columnsJson as Record<string, unknown> | unknown[] | null) ?? null,
+      isShared: Boolean(row.isShared),
+      isDefault: Boolean(row.isDefault),
+      createdAt:
+        row.createdAt instanceof Date
+          ? row.createdAt
+          : new Date(String(row.createdAt)),
+      updatedAt:
+        row.updatedAt instanceof Date
+          ? row.updatedAt
+          : new Date(String(row.updatedAt)),
+    };
+  }
+
+  private mapFeatureFlag(row: Record<string, unknown>): FeatureFlagRecord {
+    return {
+      flagId: String(row.flagId),
+      tenantId: String(row.tenantId),
+      branchId: row.branchId == null ? null : String(row.branchId),
+      flagKey: String(row.flagKey),
+      enabled: Boolean(row.enabled),
+      configJson: (row.configJson as Record<string, unknown> | null) ?? null,
+      description: row.description == null ? null : String(row.description),
+      updatedAt:
+        row.updatedAt instanceof Date
+          ? row.updatedAt
+          : new Date(String(row.updatedAt)),
+    };
+  }
+
+  private mapRoleLayoutPreference(
+    row: Record<string, unknown>,
+  ): RoleLayoutPreferenceRecord {
+    return {
+      layoutId: String(row.layoutId),
+      tenantId: String(row.tenantId),
+      roleId: row.roleId == null ? null : String(row.roleId),
+      userId: row.userId == null ? null : String(row.userId),
+      surface: String(row.surface) as LayoutSurface,
+      layoutJson: (row.layoutJson as Record<string, unknown>) ?? {},
+      updatedAt:
+        row.updatedAt instanceof Date
+          ? row.updatedAt
+          : new Date(String(row.updatedAt)),
     };
   }
 }

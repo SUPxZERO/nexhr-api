@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import {
   ATTENDANCE_REPOSITORY,
+  type HolidayCalendarListQuery,
   type HolidayCalendarRecord,
   type IAttendanceRepository,
 } from '../../data-access/interfaces/attendance.repository.interface';
@@ -40,8 +41,9 @@ export class HolidayCalendarClashService {
   async getTenantHolidayCalendar(
     tenantId: string,
     year: number,
+    options?: Omit<HolidayCalendarListQuery, 'tenantId' | 'year'>,
   ): Promise<HolidayCalendarRecord[]> {
-    return this.attendanceRepo.findHolidayCalendar(tenantId, year);
+    return this.attendanceRepo.findHolidayCalendar(tenantId, year, options);
   }
 
   resolveClash(

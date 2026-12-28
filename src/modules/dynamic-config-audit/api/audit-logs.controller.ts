@@ -27,6 +27,7 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { parseListQuery } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { DynamicConfigAuditService } from '../services/dynamic-config-audit.service';
 import {
@@ -88,27 +89,71 @@ export class AuditLogsController {
   @Get()
   @RequirePermission('audit:worm:read', 'TENANT', 'Sensitive')
   @ApiOperation({
-    summary: 'List paginated WORM audit logs for the current tenant',
+    summary:
+      'List WORM audit logs for the current tenant using ListEnvelope keyset pagination',
   })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'dateFrom', required: false, type: String })
+  @ApiQuery({ name: 'dateTo', required: false, type: String })
   @ApiQuery({ name: 'entityType', required: false, type: String })
   @ApiQuery({ name: 'action', required: false, type: String })
   @ApiQuery({ name: 'actorUserId', required: false, type: String })
+  @ApiQuery({
+    name: 'actorId',
+    required: false,
+    type: String,
+    description: 'Alias for actorUserId filter.',
+  })
+  @ApiQuery({
+    name: 'sortBy',
+    required: false,
+    type: String,
+    enum: ['tenantSeq', 'createdAt', 'action', 'entityType', 'actorUserId'],
+  })
+  @ApiQuery({
+    name: 'sortDir',
+    required: false,
+    type: String,
+    enum: ['asc', 'desc'],
+  })
+  @ApiQuery({ name: 'cursor', required: false, type: String })
   @ApiQuery({ name: 'page', required: false, type: Number, example: 1 })
-  @ApiQuery({ name: 'limit', required: false, type: Number, example: 50 })
+  @ApiQuery({ name: 'limit', required: false, type: Number, example: 25 })
+  @ApiQuery({ name: 'includeFacets', required: false, type: Boolean })
   @ApiOkResponse({
     type: PaginatedWormAuditLogsResponseDto,
-    description: 'Paginated WORM audit log entries',
+    description: 'ListEnvelope of WORM audit log entries',
   })
   listAuditLogs(
     @CurrentTenant() tenantId: string | null,
     @Query() query: Record<string, unknown>,
   ) {
-    const parsed = parseOrThrow(listWormAuditLogsQuerySchema, query);
+    const parsedFilters = parseOrThrow(listWormAuditLogsQuerySchema, query);
+    const listQuery = parseListQuery(query);
+    const resolvedActorUserId =
+      parsedFilters.actorUserId ?? parsedFilters.actorId;
     return this.service.listWormAuditLogs({
-      ...parsed,
       tenantId: requireTenant(tenantId),
-      page: parsed.page ?? 1,
-      limit: parsed.limit ?? 50,
+      ...(listQuery.q !== undefined ? { q: listQuery.q } : {}),
+      ...(listQuery.dateFrom !== undefined
+        ? { dateFrom: listQuery.dateFrom }
+        : {}),
+      ...(listQuery.dateTo !== undefined ? { dateTo: listQuery.dateTo } : {}),
+      ...(parsedFilters.entityType !== undefined
+        ? { entityType: parsedFilters.entityType }
+        : {}),
+      ...(parsedFilters.action !== undefined
+        ? { action: parsedFilters.action }
+        : {}),
+      ...(resolvedActorUserId !== undefined
+        ? { actorUserId: resolvedActorUserId }
+        : {}),
+      ...(listQuery.sortBy !== undefined ? { sortBy: listQuery.sortBy } : {}),
+      sortDir: listQuery.sortDir,
+      ...(listQuery.cursor !== undefined ? { cursor: listQuery.cursor } : {}),
+      ...(parsedFilters.page !== undefined ? { page: parsedFilters.page } : {}),
+      limit: listQuery.limit,
+      includeFacets: listQuery.includeFacets,
     });
   }
 

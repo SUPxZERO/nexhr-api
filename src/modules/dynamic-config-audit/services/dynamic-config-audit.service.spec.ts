@@ -26,7 +26,9 @@ import { SandboxRollbackGovernanceService } from './sub-modules/sandbox-rollback
 import {
   REPORT_ENTITY_DOMAIN_PERMISSION,
   WormAuditReportBuilderService,
+  escapeCsvCell,
 } from './sub-modules/worm-audit-report-builder.service';
+import { MetaConfigService } from './sub-modules/meta-config.service';
 
 const TENANT_ID = '11111111-1111-4111-8111-111111111111';
 const REQUESTER_ID = '22222222-2222-4222-8222-222222222222';
@@ -78,6 +80,15 @@ function createMockRepository(
     verifyWormAuditChainDb: vi.fn(),
     appendWormAuditEntry: vi.fn(),
     executeReadOnlyReportQuery: vi.fn(),
+    listSavedFilterViews: vi.fn(),
+    findSavedFilterViewById: vi.fn(),
+    createSavedFilterView: vi.fn(),
+    updateSavedFilterView: vi.fn(),
+    deleteSavedFilterView: vi.fn(),
+    listFeatureFlags: vi.fn(),
+    upsertFeatureFlagWithAudit: vi.fn(),
+    findRoleLayoutPreferences: vi.fn(),
+    upsertRoleLayoutPreference: vi.fn(),
   };
 
   mock.executeLockedApprovalDecision.mockImplementation(
@@ -1326,6 +1337,198 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
           offset: 0,
         }),
       ).rejects.toThrow(/Allowed fields:.*createdAt.*employeeId/);
+    });
+
+    it('exports RFC 4180 CSV with formula-injection neutralization', async () => {
+      repo.executeReadOnlyReportQuery.mockResolvedValue({
+        entity: 'employees',
+        rows: [
+          {
+            employeeId: EMP_A_ID,
+            employeeCode: 'EMP-001',
+            fullNameEn: '=cmd|\' /C calc\'!A0',
+            fullNameKh: 'សុភា, "តេស្ត"',
+            status: '+ACTIVE',
+          },
+          {
+            employeeId: 'dddddddd-1111-4111-8111-111111111111',
+            employeeCode: '-BAD',
+            fullNameEn: '@SUM(A1:A2)',
+            fullNameKh: 'ធម្មតា',
+            status: 'ACTIVE',
+          },
+        ],
+        limit: 50,
+        offset: 0,
+        returnedCount: 2,
+      });
+
+      const exported = await service.exportReportCsv({
+        tenantId: TENANT_ID,
+        entity: 'employees',
+        selectFields: ['employeeCode', 'fullNameEn', 'fullNameKh', 'status'],
+        limit: 50,
+        offset: 0,
+      });
+
+      expect(exported.mimeType).toBe('text/csv; charset=utf-8');
+      expect(exported.rowCount).toBe(2);
+      expect(exported.filename).toMatch(/^employees_export_\d{8}\.csv$/);
+      expect(exported.csv).toContain("'=cmd|' /C calc'!A0");
+      expect(exported.csv).toContain('"+ACTIVE"'.replace(/"/g, '') === '+ACTIVE' ? "'+ACTIVE" : '');
+      expect(exported.csv).toContain("'-BAD");
+      expect(exported.csv).toContain("'@SUM(A1:A2)");
+      expect(exported.csv).toContain('"សុភា, ""តេស្ត"""');
+      expect(escapeCsvCell('=1+1')).toBe("'=1+1");
+      expect(escapeCsvCell('+1')).toBe("'+1");
+      expect(escapeCsvCell('-1')).toBe("'-1");
+      expect(escapeCsvCell('@user')).toBe("'@user");
+    });
+  });
+
+  describe('MetaConfigService (SavedFilterView, FeatureFlag, RoleLayoutPreference)', () => {
+    let metaConfig: MetaConfigService;
+
+    beforeEach(() => {
+      metaConfig = new MetaConfigService(
+        repo as unknown as IDynamicConfigRepository,
+        dynamicRbac as unknown as DynamicRbacEngineService,
+      );
+    });
+
+    it('enforces owner/admin check on SavedFilterView update and delete', async () => {
+      const view = {
+        viewId: '66666666-6666-4666-8666-666666666666',
+        tenantId: TENANT_ID,
+        ownerUserId: REQUESTER_ID,
+        entityKey: 'employees',
+        nameEn: 'My View',
+        nameKh: 'ទិដ្ឋភាពរបស់ខ្ញុំ',
+        queryJson: { status: 'ACTIVE' },
+        columnsJson: null,
+        isShared: false,
+        isDefault: false,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      repo.findSavedFilterViewById.mockResolvedValue(view);
+      repo.getActorApprovalContext.mockResolvedValue({
+        roleNames: ['EMPLOYEE'],
+        roleIds: [],
+      });
+
+      await expect(
+        metaConfig.updateSavedView(
+          { tenantId: TENANT_ID, viewId: view.viewId, nameEn: 'Hacked' },
+          SECOND_APPROVER_ID,
+          ['EMPLOYEE'],
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      repo.updateSavedFilterView.mockResolvedValue({
+        ...view,
+        nameEn: 'Updated',
+      });
+      const updated = await metaConfig.updateSavedView(
+        { tenantId: TENANT_ID, viewId: view.viewId, nameEn: 'Updated' },
+        REQUESTER_ID,
+        ['EMPLOYEE'],
+      );
+      expect(updated.nameEn).toBe('Updated');
+
+      repo.deleteSavedFilterView.mockResolvedValue(undefined);
+      const deleted = await metaConfig.deleteSavedView(
+        TENANT_ID,
+        view.viewId,
+        APPROVER_ID,
+        ['HR_ADMIN'],
+      );
+      expect(deleted).toEqual({ deleted: true, viewId: view.viewId });
+    });
+
+    it('merges RoleLayoutPreference as user > role > default and enforces config:write for roleId templates', async () => {
+      repo.getActorApprovalContext.mockResolvedValue({
+        roleIds: ['role-hr'],
+        roleNames: ['HR_MANAGER'],
+      });
+      repo.findRoleLayoutPreferences.mockResolvedValue([
+        {
+          layoutId: 'l-role',
+          tenantId: TENANT_ID,
+          roleId: 'role-hr',
+          userId: null,
+          surface: 'sidebar',
+          layoutJson: { collapsed: true, pinnedSections: ['payroll'] },
+          updatedAt: new Date('2026-01-01T00:00:00Z'),
+        },
+        {
+          layoutId: 'l-user',
+          tenantId: TENANT_ID,
+          roleId: null,
+          userId: REQUESTER_ID,
+          surface: 'sidebar',
+          layoutJson: { collapsed: false },
+          updatedAt: new Date('2026-01-02T00:00:00Z'),
+        },
+      ]);
+
+      const merged = await metaConfig.getLayoutPreference(
+        TENANT_ID,
+        'sidebar',
+        REQUESTER_ID,
+      );
+      expect(merged.source).toBe('user');
+      expect(merged.layoutJson).toEqual({
+        collapsed: false,
+        pinnedSections: ['payroll'],
+        hiddenItems: [],
+        order: [],
+      });
+
+      dynamicRbac.evaluatePermission.mockResolvedValueOnce({
+        allowed: false,
+        effectiveScope: null,
+        roleVersion: 1,
+        decisionCode: 'DENY_NO_GRANT',
+        matchedAllowGrantIds: [],
+        matchedDenyGrantIds: [],
+        evaluatedRoles: ['EMPLOYEE'],
+      });
+      await expect(
+        metaConfig.upsertLayoutPreference({
+          tenantId: TENANT_ID,
+          surface: 'dashboard',
+          actorUserId: REQUESTER_ID,
+          roleId: 'role-hr',
+          layoutJson: { columns: 2 },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('delegates FeatureFlag upsert with audit to repository', async () => {
+      const flag = {
+        flagId: 'flag-1',
+        tenantId: TENANT_ID,
+        branchId: BRANCH_A_ID,
+        flagKey: 'payroll.auto_lock',
+        enabled: true,
+        configJson: { day: 25 },
+        description: 'Auto lock payroll',
+        updatedAt: new Date(),
+      };
+      repo.upsertFeatureFlagWithAudit.mockResolvedValue(flag);
+
+      const saved = await metaConfig.upsertFeatureFlag({
+        tenantId: TENANT_ID,
+        branchId: BRANCH_A_ID,
+        flagKey: 'payroll.auto_lock',
+        enabled: true,
+        configJson: { day: 25 },
+        description: 'Auto lock payroll',
+        actorUserId: APPROVER_ID,
+      });
+      expect(saved.enabled).toBe(true);
+      expect(repo.upsertFeatureFlagWithAudit).toHaveBeenCalledTimes(1);
     });
   });
 });

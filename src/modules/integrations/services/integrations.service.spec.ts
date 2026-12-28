@@ -75,7 +75,10 @@ function createMockRepository(): IIntegrationsRepository {
       lastError: null,
       createdAt: new Date(),
     })),
-    listDeviceRawLogs: vi.fn().mockResolvedValue([]),
+    listDeviceRawLogs: vi.fn().mockResolvedValue({
+      items: [],
+      pageInfo: { nextCursor: null, hasNextPage: false, limit: 25 },
+    }),
     listActiveEnrollmentsForEmployee: vi.fn().mockResolvedValue([]),
     createDeviceEnrollment: vi
       .fn()
@@ -104,7 +107,10 @@ function createMockRepository(): IIntegrationsRepository {
       isEnabled: input.isEnabled ?? true,
       updatedAt: new Date(),
     })),
-    listTelegramOutbox: vi.fn().mockResolvedValue([]),
+    listTelegramOutbox: vi.fn().mockResolvedValue({
+      items: [],
+      pageInfo: { nextCursor: null, hasNextPage: false, limit: 25 },
+    }),
     logDeliveryAttempt: vi.fn().mockImplementation(async (input) => ({
       attemptId: '77777777-7777-4777-8777-777777777777',
       tenantId: input.tenantId,
@@ -532,6 +538,60 @@ describe('IntegrationsService', () => {
         tenantId: TENANT_ID,
         outboxId: res.attemptId,
         batchSize: 1,
+      });
+    });
+  });
+
+  describe('ListEnvelope forwarding', () => {
+    it('returns ListEnvelope for raw logs and telegram outbox and forwards additive device filters', async () => {
+      const { service, repository } = createHarness();
+
+      await service.listDevices(TENANT_ID, {
+        q: 'TM-AI06F',
+        status: 'ACTIVE',
+        sortBy: 'serialNumber',
+        sortDir: 'asc',
+        limit: 10,
+      });
+      expect(repository.listDevices).toHaveBeenCalledWith(TENANT_ID, {
+        q: 'TM-AI06F',
+        status: 'ACTIVE',
+        sortBy: 'serialNumber',
+        sortDir: 'asc',
+        limit: 10,
+      });
+
+      const rawLogs = await service.listDeviceRawLogs(TENANT_ID, DEVICE_ID, {
+        q: '101',
+        status: 'MAPPED',
+        limit: 20,
+        includeFacets: true,
+      });
+      expect(rawLogs).toEqual({
+        items: [],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 25 },
+      });
+      expect(repository.listDeviceRawLogs).toHaveBeenCalledWith(
+        TENANT_ID,
+        DEVICE_ID,
+        { q: '101', status: 'MAPPED', limit: 20, includeFacets: true },
+      );
+
+      const outbox = await service.listTelegramOutbox(TENANT_ID, {
+        q: 'TEST',
+        status: 'PENDING',
+        limit: 15,
+        includeFacets: true,
+      });
+      expect(outbox).toEqual({
+        items: [],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 25 },
+      });
+      expect(repository.listTelegramOutbox).toHaveBeenCalledWith(TENANT_ID, {
+        q: 'TEST',
+        status: 'PENDING',
+        limit: 15,
+        includeFacets: true,
       });
     });
   });

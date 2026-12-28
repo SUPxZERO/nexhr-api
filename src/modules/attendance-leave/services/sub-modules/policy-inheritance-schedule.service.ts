@@ -2,6 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import {
   ATTENDANCE_REPOSITORY,
   type IAttendanceRepository,
+  type KnowledgeRuleSnapshotRecord,
   type PolicyHierarchyQuery,
   type PolicyLayerScopeKey,
   type PolicyOverrideRecord,
@@ -29,6 +30,8 @@ export interface EffectiveAttendancePolicy {
   nightWindowStart: string;
   nightWindowEnd: string;
   appliedLayers: PolicyLayerScopeKey[];
+  appliedSnapshotId: string | null;
+  statutoryOverrideApplied: boolean;
   raw: Record<string, unknown>;
 }
 
@@ -46,12 +49,24 @@ export class PolicyInheritanceScheduleService {
   async resolveEffectivePolicy(
     query: PolicyHierarchyQuery,
   ): Promise<EffectiveAttendancePolicy> {
-    const records = await this.attendanceRepo.resolvePolicyHierarchy(query);
-    return this.mergePolicyLayers(records);
+    const [records, snapshot] = await Promise.all([
+      this.attendanceRepo.resolvePolicyHierarchy(query),
+      typeof this.attendanceRepo.findActiveKnowledgeRuleSnapshot === 'function'
+        ? this.attendanceRepo
+            .findActiveKnowledgeRuleSnapshot(
+              query.tenantId,
+              'ATTENDANCE_LEAVE',
+              query.asOfDate,
+            )
+            .catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    return this.mergePolicyLayers(records, snapshot);
   }
 
   mergePolicyLayers(
     records: PolicyOverrideRecord[],
+    snapshot: KnowledgeRuleSnapshotRecord | null = null,
   ): EffectiveAttendancePolicy {
     const sorted = [...records].sort(
       (a, b) => LAYER_PRECEDENCE[a.layerScope] - LAYER_PRECEDENCE[b.layerScope],
@@ -66,10 +81,58 @@ export class PolicyInheritanceScheduleService {
       nightWindowEnd: STATUTORY_NIGHT_WORK_WINDOW.END_TIME,
     };
 
+    let statutoryOverrideApplied = false;
+    let appliedSnapshotId: string | null = null;
+
+    if (snapshot && snapshot.rulePayload) {
+      appliedSnapshotId = snapshot.snapshotId;
+      const payload = snapshot.rulePayload;
+      if (typeof payload.attendanceMode === 'string') {
+        merged.attendanceMode = payload.attendanceMode;
+      }
+      if (
+        typeof payload.graceMinutes === 'number' &&
+        Number.isFinite(payload.graceMinutes)
+      ) {
+        merged.graceMinutes = payload.graceMinutes;
+      }
+      if (
+        typeof payload.roundingMinutes === 'number' &&
+        Number.isFinite(payload.roundingMinutes)
+      ) {
+        merged.roundingMinutes = payload.roundingMinutes;
+      }
+      if (
+        typeof payload.debounceSeconds === 'number' &&
+        Number.isFinite(payload.debounceSeconds)
+      ) {
+        merged.debounceSeconds = payload.debounceSeconds;
+      }
+
+      // Art. 144 statutory night window (22:00-05:00) can ONLY be overridden
+      // when KnowledgeRuleSnapshot.isStatutoryOverride === true.
+      if (snapshot.isStatutoryOverride) {
+        if (typeof payload.nightWindowStart === 'string') {
+          merged.nightWindowStart = payload.nightWindowStart;
+          statutoryOverrideApplied = true;
+        }
+        if (typeof payload.nightWindowEnd === 'string') {
+          merged.nightWindowEnd = payload.nightWindowEnd;
+          statutoryOverrideApplied = true;
+        }
+      }
+    }
+
     const appliedLayers: PolicyLayerScopeKey[] = [];
     for (const rec of sorted) {
       appliedLayers.push(rec.layerScope);
-      Object.assign(merged, rec.overrideRulesJson);
+      const safeOverride = { ...rec.overrideRulesJson };
+      // Preserve statutory 22:00-05:00 night window unless snapshot explicitly flagged statutory override
+      if (!statutoryOverrideApplied) {
+        delete safeOverride.nightWindowStart;
+        delete safeOverride.nightWindowEnd;
+      }
+      Object.assign(merged, safeOverride);
     }
 
     return {
@@ -80,6 +143,8 @@ export class PolicyInheritanceScheduleService {
       nightWindowStart: String(merged.nightWindowStart),
       nightWindowEnd: String(merged.nightWindowEnd),
       appliedLayers,
+      appliedSnapshotId,
+      statutoryOverrideApplied,
       raw: merged,
     };
   }

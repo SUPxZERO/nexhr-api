@@ -269,10 +269,11 @@ export class CambodianStatutoryEnginesService {
     pre2019BackPayDays: Decimal = new Decimal('0'),
   ): Prakas443Result {
     const zero = new Decimal('0');
+    const exitMinDays = policy.prakas443UdcExitMinWorkedDays;
     if (
       !enableSeniority ||
       departureReason === 'SERIOUS_MISCONDUCT' ||
-      (workedDaysInSemester < 26 && pre2019BackPayDays.lte(0))
+      (workedDaysInSemester < exitMinDays && pre2019BackPayDays.lte(0))
     ) {
       return {
         averageDailyWageKhr: zero,
@@ -288,8 +289,8 @@ export class CambodianStatutoryEnginesService {
     const currentSemesterDays =
       workedDaysInSemester >= policy.prakas443SemesterDaysBase
         ? policy.prakas443FullSemesterDays
-        : workedDaysInSemester >= 26
-          ? new Decimal('7')
+        : workedDaysInSemester >= exitMinDays
+          ? policy.prakas443UdcExitUnfinishedDays
           : zero;
     const entitledDays = currentSemesterDays.plus(Decimal.max(zero, pre2019BackPayDays));
     const grossIndemnityKhr = averageDailyWageKhr
@@ -380,7 +381,7 @@ export class CambodianStatutoryEnginesService {
     const netPayRoundedKhr =
       shouldRoundTo100 === false
         ? netPayExactKhr.toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN)
-        : roundToNearest100Khr(netPayExactKhr);
+        : roundToNearest100Khr(netPayExactKhr, policy.netRoundingQuantumKhr);
 
     return {
       grossSalaryKhr,

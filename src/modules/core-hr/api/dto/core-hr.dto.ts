@@ -1,16 +1,26 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { z } from 'zod';
 import {
+  FacetBucketDto,
+  PageInfoDto,
+  SortDirection,
+  type ListEnvelope,
+} from '../../../../common/dto/list-query.dto';
+import {
   CONTRACT_STATUSES,
   CONTRACT_TYPES,
   DEPARTURE_REASONS,
+  EMPLOYEE_SORT_FIELDS,
   EMPLOYEE_STATUSES,
+  FDC_ALERT_FILTERS,
   PAY_BASES,
   RESIDENCY_STATUSES,
   type ContractStatusValue,
   type ContractTypeValue,
   type DepartureReasonValue,
+  type EmployeeSortFieldValue,
   type EmployeeStatusValue,
+  type FdcAlertFilterValue,
   type PayBasisValue,
   type ResidencyStatusValue,
 } from '../../data-access/interfaces/core-hr.repository.interface';
@@ -19,7 +29,9 @@ export {
   CONTRACT_STATUSES,
   CONTRACT_TYPES,
   DEPARTURE_REASONS,
+  EMPLOYEE_SORT_FIELDS,
   EMPLOYEE_STATUSES,
+  FDC_ALERT_FILTERS,
   PAY_BASES,
   RESIDENCY_STATUSES,
 };
@@ -81,6 +93,13 @@ export const contractStatusInputSchema = z
 // Tenants
 // ---------------------------------------------------------------------------
 
+export const tenantBrandingSchema = z
+  .object({
+    primaryHex: z.string().nullable().optional(),
+    logoObjectKey: z.string().nullable().optional(),
+  })
+  .strict();
+
 export const updateTenantSchema = z
   .object({
     companyName: z.string().min(1).max(200).optional(),
@@ -88,8 +107,21 @@ export const updateTenantSchema = z
     taxId: z.string().max(64).nullable().optional(),
     defaultCurrency: z.string().min(3).max(8).optional(),
     retentionPolicyJson: z.record(z.unknown()).nullable().optional(),
+    brandingJson: tenantBrandingSchema.nullable().optional(),
   })
   .strict();
+
+export class TenantBrandingDto {
+  @ApiPropertyOptional({ type: String, example: '#1E40AF', nullable: true })
+  primaryHex?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    example: 'tenants/jl-enterprise/logo.png',
+    nullable: true,
+  })
+  logoObjectKey?: string | null;
+}
 
 export class UpdateTenantDto {
   @ApiPropertyOptional({ example: 'JL Enterprise Co., Ltd.' })
@@ -114,6 +146,12 @@ export class UpdateTenantDto {
     nullable: true,
   })
   retentionPolicyJson?: Record<string, unknown> | null;
+
+  @ApiPropertyOptional({
+    type: () => TenantBrandingDto,
+    nullable: true,
+  })
+  brandingJson?: TenantBrandingDto | null;
 }
 
 export class TenantResponseDto {
@@ -144,6 +182,13 @@ export class TenantResponseDto {
     nullable: true,
   })
   retentionPolicyJson!: unknown | null;
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
+  brandingJson!: unknown | null;
 
   @ApiProperty({ type: Date })
   createdAt!: Date;
@@ -197,6 +242,9 @@ export class TenantSummaryResponseDto {
   @ApiProperty()
   pendingLeaveRequests!: number;
 
+  @ApiProperty()
+  pendingLeaveCount!: number;
+
   @ApiPropertyOptional({ type: String, nullable: true, example: '2026-12' })
   latestPayrollPeriod!: string | null;
 
@@ -205,6 +253,9 @@ export class TenantSummaryResponseDto {
 
   @ApiProperty()
   activeJobsCount!: number;
+
+  @ApiProperty()
+  openJobsCount!: number;
 
   @ApiProperty()
   activeCandidatesCount!: number;
@@ -493,7 +544,24 @@ export const listEmployeesQuerySchema = z
     branchId: z.string().uuid().optional(),
     departmentId: z.string().uuid().optional(),
     status: z.enum(EMPLOYEE_STATUSES).optional(),
+    contractType: z.enum(CONTRACT_TYPES).optional(),
+    fdcAlert: z.enum(FDC_ALERT_FILTERS).optional(),
+    q: z.string().max(120).optional(),
     search: z.string().max(120).optional(),
+    sortBy: z.enum(EMPLOYEE_SORT_FIELDS).optional(),
+    sortDir: z.enum(['asc', 'desc']).optional(),
+    cursor: z.string().max(512).optional(),
+    limit: z.preprocess((v) => {
+      if (v === undefined || v === null || v === '') return undefined;
+      const n = typeof v === 'number' ? v : Number(v);
+      return Number.isFinite(n) ? Math.trunc(n) : v;
+    }, z.number().int().min(1).max(200).optional()),
+    includeFacets: z.preprocess((v) => {
+      if (v === undefined || v === null || v === '') return undefined;
+      if (v === true || v === 'true' || v === '1') return true;
+      if (v === false || v === 'false' || v === '0') return false;
+      return v;
+    }, z.boolean().optional()),
   })
   .strict();
 
@@ -507,8 +575,49 @@ export class ListEmployeesQueryDto {
   @ApiPropertyOptional({ enum: EMPLOYEE_STATUSES, example: 'ACTIVE' })
   status?: EmployeeStatusValue;
 
-  @ApiPropertyOptional({ example: 'Sok' })
+  @ApiPropertyOptional({
+    enum: CONTRACT_TYPES,
+    example: 'FDC',
+    description: 'Filter employees by active RUNNING contract type.',
+  })
+  contractType?: ContractTypeValue;
+
+  @ApiPropertyOptional({
+    enum: FDC_ALERT_FILTERS,
+    example: 'WARN_90D_CAP',
+    description:
+      'Filter employees by computed 24-month FDC statutory tenure alert.',
+  })
+  fdcAlert?: FdcAlertFilterValue;
+
+  @ApiPropertyOptional({
+    example: 'សុភា',
+    description:
+      'Bilingual EN/KH search across employeeCode, fullNameEn, fullNameKh, and linked userAccount.email.',
+  })
+  q?: string;
+
+  @ApiPropertyOptional({ example: 'Sok', deprecated: true })
   search?: string;
+
+  @ApiPropertyOptional({
+    enum: EMPLOYEE_SORT_FIELDS,
+    example: 'employeeCode',
+    default: 'employeeCode',
+  })
+  sortBy?: EmployeeSortFieldValue;
+
+  @ApiPropertyOptional({ enum: SortDirection, default: SortDirection.ASC })
+  sortDir?: SortDirection;
+
+  @ApiPropertyOptional({ type: String })
+  cursor?: string;
+
+  @ApiPropertyOptional({ type: Number, default: 25, minimum: 1, maximum: 200 })
+  limit?: number;
+
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  includeFacets?: boolean;
 }
 
 export const createEmployeeSchema = z
@@ -1529,4 +1638,34 @@ export class EmployeeDetailResponseDto extends EmployeePublicResponseDto {
 
   @ApiProperty({ type: () => FdcTenureEvaluationResponseDto })
   fdcTenure!: FdcTenureEvaluationResponseDto;
+}
+
+export class EmployeeListFacetsDto {
+  @ApiProperty({ type: [FacetBucketDto] })
+  status!: FacetBucketDto[];
+
+  @ApiProperty({ type: [FacetBucketDto] })
+  branchId!: FacetBucketDto[];
+
+  @ApiProperty({ type: [FacetBucketDto] })
+  departmentId!: FacetBucketDto[];
+
+  @ApiPropertyOptional({ type: [FacetBucketDto] })
+  contractType?: FacetBucketDto[];
+
+  @ApiPropertyOptional({ type: [FacetBucketDto] })
+  fdcAlert?: FacetBucketDto[];
+}
+
+export class EmployeeListEnvelopeDto
+  implements ListEnvelope<EmployeePublicResponseDto>
+{
+  @ApiProperty({ type: [EmployeePublicResponseDto] })
+  items!: EmployeePublicResponseDto[];
+
+  @ApiProperty({ type: PageInfoDto })
+  pageInfo!: PageInfoDto;
+
+  @ApiPropertyOptional({ type: () => EmployeeListFacetsDto })
+  facets?: EmployeeListFacetsDto & Record<string, FacetBucketDto[]>;
 }

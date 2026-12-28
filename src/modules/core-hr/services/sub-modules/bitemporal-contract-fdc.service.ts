@@ -22,6 +22,64 @@ export const FDC_MAX_CUMULATIVE_MONTHS = 24;
 export const FDC_WARN_90D_MONTHS = 21;
 export const FDC_ALERT_THRESHOLDS_DAYS = [90, 60, 30, 15] as const;
 
+export interface CoreHrRuleSnapshot {
+  snapshotId?: string;
+  moduleKey?: string;
+  isStatutoryOverride?: boolean;
+  rulePayload?: {
+    maxCumulativeFdcMonths?: number;
+    warnMonths?: number;
+    [key: string]: unknown;
+  } | null;
+}
+
+export interface ResolvedFdcPolicyLimits {
+  maxAllowedMonths: number;
+  warnMonths: number;
+  appliedSnapshotId: string | null;
+  isStatutoryOverride: boolean;
+}
+
+/**
+ * Resolves effective FDC cap limits. Keeps the 24-month statutory cap by default;
+ * overrides are permitted ONLY when a frozen `KnowledgeRuleSnapshot` explicitly
+ * sets `isStatutoryOverride: true`.
+ */
+export function resolveFdcPolicyLimits(
+  snapshot?: CoreHrRuleSnapshot | null,
+): ResolvedFdcPolicyLimits {
+  if (!snapshot || snapshot.isStatutoryOverride !== true) {
+    return {
+      maxAllowedMonths: FDC_MAX_CUMULATIVE_MONTHS,
+      warnMonths: FDC_WARN_90D_MONTHS,
+      appliedSnapshotId: null,
+      isStatutoryOverride: false,
+    };
+  }
+
+  const rawMax = snapshot.rulePayload?.maxCumulativeFdcMonths;
+  const maxAllowedMonths =
+    typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax > 0
+      ? rawMax
+      : FDC_MAX_CUMULATIVE_MONTHS;
+
+  const rawWarn = snapshot.rulePayload?.warnMonths;
+  const warnMonths =
+    typeof rawWarn === 'number' &&
+    Number.isFinite(rawWarn) &&
+    rawWarn > 0 &&
+    rawWarn <= maxAllowedMonths
+      ? rawWarn
+      : Math.max(0, maxAllowedMonths - 3);
+
+  return {
+    maxAllowedMonths,
+    warnMonths,
+    appliedSnapshotId: snapshot.snapshotId ?? null,
+    isStatutoryOverride: true,
+  };
+}
+
 export const PROBATION_MONTHS = {
   MANUAL: 1,
   SKILLED: 2,
@@ -216,11 +274,14 @@ export function computeFdcDurationMonths(validFrom: Date, validTo: Date): number
 export function classifyFdcCapAlert(
   totalCumulativeFdcMonths: number,
   tacitFlag: boolean,
+  limits?: Pick<ResolvedFdcPolicyLimits, 'maxAllowedMonths' | 'warnMonths'>,
 ): FdcCapAlertCode {
-  if (totalCumulativeFdcMonths >= FDC_MAX_CUMULATIVE_MONTHS || tacitFlag) {
+  const maxAllowedMonths = limits?.maxAllowedMonths ?? FDC_MAX_CUMULATIVE_MONTHS;
+  const warnMonths = limits?.warnMonths ?? FDC_WARN_90D_MONTHS;
+  if (totalCumulativeFdcMonths >= maxAllowedMonths || tacitFlag) {
     return 'TACIT_UDC_CONVERSION_PENDING';
   }
-  if (totalCumulativeFdcMonths >= FDC_WARN_90D_MONTHS) {
+  if (totalCumulativeFdcMonths >= warnMonths) {
     return 'WARN_90D_CAP';
   }
   return null;
@@ -283,11 +344,13 @@ export function buildFdcAlertSummary(
       validTo?: Date | null;
     }
   >,
+  ruleSnapshot?: CoreHrRuleSnapshot | null,
 ): FdcAlertSummary {
+  const limits = resolveFdcPolicyLimits(ruleSnapshot);
   const totalCumulativeFdcMonths = computeTotalCumulativeFdcMonths(contracts);
   const remainingMonths = Math.max(
     0,
-    Number((FDC_MAX_CUMULATIVE_MONTHS - totalCumulativeFdcMonths).toFixed(2)),
+    Number((limits.maxAllowedMonths - totalCumulativeFdcMonths).toFixed(2)),
   );
   const hasTacitFlag = contracts.some(
     (c) => c.contractType === 'FDC' && c.tacitUdcConversionPending,
@@ -295,6 +358,7 @@ export function buildFdcAlertSummary(
   const fdcCapAlert = classifyFdcCapAlert(
     totalCumulativeFdcMonths,
     hasTacitFlag,
+    limits,
   );
   const tacitUdcConversionPending =
     fdcCapAlert === 'TACIT_UDC_CONVERSION_PENDING';
@@ -413,7 +477,9 @@ export class BiTemporalContractFdcService {
   prepareInitialContractInput(
     tenantId: string,
     command: InitialContractCommand,
+    ruleSnapshot?: CoreHrRuleSnapshot | null,
   ): Omit<CreateContractInput, 'employeeId'> {
+    const limits = resolveFdcPolicyLimits(ruleSnapshot);
     const validTo = command.validTo ?? null;
     assertValidDateRange(command.validFrom, validTo);
     assertValidProbationMonths(command.probationMonths);
@@ -435,10 +501,10 @@ export class BiTemporalContractFdcService {
       command.contractType === 'FDC' &&
       nextStatus !== 'SUPERSEDED' &&
       nextStatus !== 'CANCELLED' &&
-      projectedTotal >= FDC_MAX_CUMULATIVE_MONTHS
+      projectedTotal >= limits.maxAllowedMonths
     ) {
       throw new ConflictException(
-        `FDC cumulative tenure (${projectedTotal} months) meets or exceeds the ${FDC_MAX_CUMULATIVE_MONTHS}-month statutory cap. Convert contract to UDC instead.`,
+        `FDC cumulative tenure (${projectedTotal} months) meets or exceeds the ${limits.maxAllowedMonths}-month statutory cap. Convert contract to UDC instead.`,
       );
     }
 
@@ -476,7 +542,9 @@ export class BiTemporalContractFdcService {
 
   async createContract(
     command: CreateContractCommand,
+    ruleSnapshot?: CoreHrRuleSnapshot | null,
   ): Promise<DecryptedContractView> {
+    const limits = resolveFdcPolicyLimits(ruleSnapshot);
     const validTo = command.validTo ?? null;
     assertValidDateRange(command.validFrom, validTo);
     assertValidProbationMonths(command.probationMonths);
@@ -537,10 +605,10 @@ export class BiTemporalContractFdcService {
       command.contractType === 'FDC' &&
       nextStatus !== 'SUPERSEDED' &&
       nextStatus !== 'CANCELLED' &&
-      projectedTotal >= FDC_MAX_CUMULATIVE_MONTHS
+      projectedTotal >= limits.maxAllowedMonths
     ) {
       throw new ConflictException(
-        `FDC cumulative tenure (${projectedTotal} months) meets or exceeds the ${FDC_MAX_CUMULATIVE_MONTHS}-month statutory cap. Convert contract to UDC instead.`,
+        `FDC cumulative tenure (${projectedTotal} months) meets or exceeds the ${limits.maxAllowedMonths}-month statutory cap. Convert contract to UDC instead.`,
       );
     }
 
@@ -573,7 +641,9 @@ export class BiTemporalContractFdcService {
     employeeId: string,
     contractId: string,
     command: UpdateContractCommand,
+    ruleSnapshot?: CoreHrRuleSnapshot | null,
   ): Promise<DecryptedContractView> {
+    const limits = resolveFdcPolicyLimits(ruleSnapshot);
     const existing = await this.repository.findContractById(
       tenantId,
       employeeId,
@@ -645,10 +715,10 @@ export class BiTemporalContractFdcService {
       nextContractType === 'FDC' &&
       nextStatus !== 'SUPERSEDED' &&
       nextStatus !== 'CANCELLED' &&
-      projectedTotal >= FDC_MAX_CUMULATIVE_MONTHS
+      projectedTotal >= limits.maxAllowedMonths
     ) {
       throw new ConflictException(
-        `FDC cumulative tenure (${projectedTotal} months) meets or exceeds the ${FDC_MAX_CUMULATIVE_MONTHS}-month statutory cap. Convert contract to UDC instead.`,
+        `FDC cumulative tenure (${projectedTotal} months) meets or exceeds the ${limits.maxAllowedMonths}-month statutory cap. Convert contract to UDC instead.`,
       );
     }
 
@@ -684,12 +754,14 @@ export class BiTemporalContractFdcService {
   async evaluateFdcTenure(
     tenantId: string,
     employeeId: string,
+    ruleSnapshot?: CoreHrRuleSnapshot | null,
   ): Promise<FdcTenureEvaluation> {
+    const limits = resolveFdcPolicyLimits(ruleSnapshot);
     const contracts = await this.repository.findContractsWithPriorTenure(
       tenantId,
       employeeId,
     );
-    const summary = buildFdcAlertSummary(contracts);
+    const summary = buildFdcAlertSummary(contracts, ruleSnapshot);
 
     const remainingDaysApprox = summary.remainingMonths * 30;
     const alertThresholdDays =
@@ -699,7 +771,7 @@ export class BiTemporalContractFdcService {
       employeeId,
       tenantId,
       ...summary,
-      maxAllowedMonths: FDC_MAX_CUMULATIVE_MONTHS,
+      maxAllowedMonths: limits.maxAllowedMonths,
       probationCapMonths: PROBATION_MONTHS.SPECIALIZED,
       alertThresholdDays,
       contracts,

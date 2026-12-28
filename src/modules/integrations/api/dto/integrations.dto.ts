@@ -12,10 +12,16 @@ import {
   IsString,
   IsUUID,
   Matches,
+  Max,
   MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
+import {
+  createListEnvelopeDto,
+  ListQueryDto,
+  SortDirection,
+} from '../../../../common/dto/list-query.dto';
 import {
   ProblemDetailsDto,
   ProblemDetailsErrorDto,
@@ -949,6 +955,88 @@ export class NbcFxRateRecordResponseDto extends NbcFxRateResponseDto {
   @ApiProperty({ type: Date })
   fetchedAt!: Date;
 }
+
+export class ListDevicesQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Bilingual search query matching serial, model, firmware, or IP.',
+  })
+  @IsOptional()
+  @IsString()
+  q?: string;
+
+  @ApiPropertyOptional({
+    enum: DeviceStatusDtoEnum,
+    description: 'Filter by biometric device lifecycle status.',
+  })
+  @IsOptional()
+  @IsEnum(DeviceStatusDtoEnum)
+  status?: DeviceStatusDtoEnum;
+
+  @ApiPropertyOptional({
+    type: String,
+    description:
+      'Allowlisted sort field (createdAt, serialNumber, modelName, deviceStatus, protocol, isActive).',
+    example: 'createdAt',
+  })
+  @IsOptional()
+  @IsString()
+  sortBy?: string;
+
+  @ApiPropertyOptional({
+    enum: SortDirection,
+    default: SortDirection.DESC,
+    description: 'Sort direction.',
+  })
+  @IsOptional()
+  @IsEnum(SortDirection)
+  sortDir?: SortDirection;
+
+  @ApiPropertyOptional({
+    type: Number,
+    minimum: 1,
+    maximum: 200,
+    description: 'Optional maximum number of devices to return.',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(200)
+  limit?: number;
+}
+
+export class ListDeviceRawLogsQueryDto extends ListQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['PENDING', 'MAPPED', 'UNMAPPED_ENROLL_ID', 'POST_TERMINATION', 'DUPLICATE'],
+    description: 'Filter raw logs by mapStatus.',
+  })
+  @IsOptional()
+  @IsString()
+  status?: string;
+}
+
+export class ListTelegramOutboxQueryDto extends ListQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['PENDING', 'SENDING', 'SENT', 'FAILED', 'DEAD_LETTER'],
+    description: 'Filter outbox entries by delivery status.',
+  })
+  @IsOptional()
+  @IsString()
+  status?: string;
+}
+
+export class BiometricRawLogListEnvelopeDto extends createListEnvelopeDto(
+  BiometricRawLogResponseDto,
+  'BiometricRawLogListEnvelope',
+) {}
+
+export class TelegramOutboxListEnvelopeDto extends createListEnvelopeDto(
+  TelegramOutboxResponseDto,
+  'TelegramOutboxListEnvelope',
+) {}
 
 export class EgressValidationResponseDto {
   @ApiProperty({ type: Boolean })

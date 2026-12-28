@@ -1,6 +1,6 @@
 import 'reflect-metadata';
+import { Logger, type INestApplicationContext, type Type } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import type { INestApplicationContext, Type } from '@nestjs/common';
 import {
   AttendanceMode,
   FsmState,
@@ -806,8 +806,8 @@ export function buildWorkerProcessorRegistry(
                 `;
               }
 
-              console.log(
-                `[worker:cv-eval-local] persisted application=${result.applicationId} tenant=${result.tenantId} composite=${result.compositeScore} tier=${canonicalTier}`,
+              new Logger('Worker:cv-eval-local').log(
+                `persisted application=${result.applicationId} tenant=${result.tenantId} composite=${result.compositeScore} tier=${canonicalTier}`,
               );
             }, result.tenantId),
         },
@@ -1064,8 +1064,8 @@ export function buildWorkerProcessorRegistry(
               return deleted.count;
             }, tenantId),
           async recordCheckpoint(checkpoint) {
-            console.log(
-              `[worker:maintenance-worm] tenant=${checkpoint.tenantId} valid=${String(checkpoint.valid)} checked=${checkpoint.checkedCount} merkleRoot=${checkpoint.merkleRoot} anchor=${checkpoint.anchorObjectKey ?? 'none'} brokenAt=${checkpoint.brokenAtAuditId ?? 'none'} overdueDeleteUser=${checkpoint.overdueDeleteUserCount ?? 0} prunedDraftSnapshots=${checkpoint.prunedSnapshotCount ?? 0}`,
+            new Logger('Worker:maintenance-worm').log(
+              `tenant=${checkpoint.tenantId} valid=${String(checkpoint.valid)} checked=${checkpoint.checkedCount} merkleRoot=${checkpoint.merkleRoot} anchor=${checkpoint.anchorObjectKey ?? 'none'} brokenAt=${checkpoint.brokenAtAuditId ?? 'none'} overdueDeleteUser=${checkpoint.overdueDeleteUserCount ?? 0} prunedDraftSnapshots=${checkpoint.prunedSnapshotCount ?? 0}`,
             );
           },
         },
@@ -1127,7 +1127,7 @@ export async function bootstrapWorkers(): Promise<{
   process.on('SIGINT', () => void shutdown().finally(() => process.exit(0)));
   process.on('SIGTERM', () => void shutdown().finally(() => process.exit(0)));
 
-  console.log(
+  new Logger('Worker').log(
     `nexhr-worker started ${workers.length} BullMQ queues with Redis liveness key "${WORKER_LIVENESS_KEY}" (EX ${WORKER_LIVENESS_TTL_SECONDS}s) on ${(connection as { host?: string }).host}:${(connection as { port?: number }).port}`,
   );
 

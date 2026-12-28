@@ -991,6 +991,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
+        '422':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
       summary: Update active tenant organization profile
       tags:
         - tenants
@@ -1035,7 +1041,36 @@ paths:
   /api/v1/branches:
     get:
       operationId: BranchesController_listBranches
-      parameters: []
+      parameters:
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            enum:
+              - branchName
+              - createdAt
+              - updatedAt
+              - radiusMeters
+              - isPilot
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
       responses:
         '200':
           description: ''
@@ -1158,7 +1193,35 @@ paths:
   /api/v1/departments:
     get:
       operationId: DepartmentsController_listDepartments
-      parameters: []
+      parameters:
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            enum:
+              - deptName
+              - costCenterCode
+              - createdAt
+              - updatedAt
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
       responses:
         '200':
           description: ''
@@ -1282,10 +1345,69 @@ paths:
     get:
       operationId: EmployeesController_listEmployees
       parameters:
-        - name: search
+        - name: includeFacets
           required: false
           in: query
           schema:
+            type: boolean
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
+        - name: cursor
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            enum:
+              - employeeCode
+              - hireDate
+              - fullNameEn
+              - fullNameKh
+              - status
+              - createdAt
+            type: string
+        - name: search
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          description: Bilingual EN/KH search across employeeCode, fullNameEn, fullNameKh, and linked userAccount.email.
+          schema:
+            type: string
+        - name: fdcAlert
+          required: false
+          in: query
+          schema:
+            enum:
+              - NONE
+              - WARN_90D_CAP
+              - TACIT_UDC_CONVERSION_PENDING
+            type: string
+        - name: contractType
+          required: false
+          in: query
+          schema:
+            enum:
+              - UDC
+              - FDC
             type: string
         - name: status
           required: false
@@ -1314,9 +1436,7 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/EmployeePublicResponseDto'
+                $ref: '#/components/schemas/EmployeeListEnvelopeDto'
         '400':
           description: ''
           content:
@@ -1390,7 +1510,12 @@ paths:
   /api/v1/employees/org-tree:
     get:
       operationId: EmployeesController_getOrgTree
-      parameters: []
+      parameters:
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
       responses:
         '200':
           description: ''
@@ -1491,53 +1616,6 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       summary: Bulk import employees and initial RUNNING contracts from UTF-8 CSV with dryRun preview (PEO-05)
-      tags:
-        - employees
-      security:
-        - cookieAuth: []
-        - bearer: []
-  /api/v1/employees/import-opening-balances:
-    post:
-      operationId: EmployeesController_importOpeningBalances
-      parameters: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ImportOpeningBalancesDto'
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ImportOpeningBalancesResponseDto'
-        '400':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-        '401':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-        '403':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-        '404':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Atomically batch import Day-1 migration opening balances for employees (by employeeId or employeeCode)
       tags:
         - employees
       security:
@@ -1840,6 +1918,36 @@ paths:
           in: path
           schema:
             type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            enum:
+              - validFrom
+              - validTo
+              - contractType
+              - status
+              - createdAt
+              - version
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
       responses:
         '200':
           description: ''
@@ -2016,17 +2124,30 @@ paths:
     get:
       operationId: AttendanceController_listPunches
       parameters:
-        - name: employeeId
+        - name: includeFacets
+          required: false
+          in: query
+          schema:
+            type: boolean
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
+        - name: cursor
           required: false
           in: query
           schema:
             type: string
-        - name: branchId
+        - name: sortDir
           required: false
           in: query
           schema:
+            enum:
+              - asc
+              - desc
             type: string
-        - name: fromDate
+        - name: sortBy
           required: false
           in: query
           schema:
@@ -2034,29 +2155,68 @@ paths:
         - name: toDate
           required: false
           in: query
+          deprecated: true
           schema:
             type: string
-        - name: limit
+        - name: fromDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: dateTo
           required: false
           in: query
           schema:
-            type: number
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: source
+          required: false
+          in: query
+          schema:
+            enum:
+              - DEVICE_WS
+              - TCP
+              - PWA
+              - QR
+              - TELEGRAM
+              - MANUAL_ADJUSTED
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            type: string
       responses:
         '200':
-          description: List of attendance punches
+          description: Paginated list envelope of attendance punches
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/AttendancePunchResponseDto'
+                $ref: '#/components/schemas/AttendancePunchListEnvelopeDto'
         '403':
           description: ''
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: List attendance punches for the active tenant (SELF/GROUP/BRANCH/TENANT scoped)
+      summary: >-
+        List attendance punches for the active tenant (SELF/GROUP/BRANCH/TENANT scoped) with ListEnvelope pagination,
+        bilingual search, sorting, and optional facets
       tags:
         - attendance
       security:
@@ -2212,17 +2372,57 @@ paths:
     get:
       operationId: AttendanceController_listSummaries
       parameters:
-        - name: employeeId
+        - name: includeFacets
+          required: false
+          in: query
+          schema:
+            type: boolean
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
+        - name: cursor
           required: false
           in: query
           schema:
             type: string
-        - name: fromDate
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
           required: false
           in: query
           schema:
             type: string
         - name: toDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: fromDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
           required: false
           in: query
           schema:
@@ -2232,27 +2432,32 @@ paths:
           in: query
           schema:
             type: string
-        - name: limit
+        - name: branchId
           required: false
           in: query
           schema:
-            type: number
+            type: string
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            type: string
       responses:
         '200':
-          description: List of daily attendance summaries
+          description: Paginated list envelope of daily attendance summaries
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/DailyAttendanceSummaryResponseDto'
+                $ref: '#/components/schemas/DailyAttendanceSummaryListEnvelopeDto'
         '403':
           description: ''
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: List canonical daily attendance summaries enriched with employee names
+      summary: >-
+        List canonical daily attendance summaries enriched with employee names (ListEnvelope pagination, bilingual
+        search, sorting, optional facets)
       tags:
         - attendance
       security:
@@ -2262,12 +2467,57 @@ paths:
     get:
       operationId: AttendanceController_listExceptions
       parameters:
-        - name: employeeId
+        - name: includeFacets
+          required: false
+          in: query
+          schema:
+            type: boolean
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
+        - name: cursor
           required: false
           in: query
           schema:
             type: string
-        - name: status
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: toDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: fromDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
           required: false
           in: query
           schema:
@@ -2277,27 +2527,37 @@ paths:
           in: query
           schema:
             type: string
-        - name: limit
+        - name: status
           required: false
           in: query
           schema:
-            type: number
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            type: string
       responses:
         '200':
-          description: List of attendance exceptions
+          description: Paginated list envelope of attendance exceptions
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/AttendanceExceptionResponseDto'
+                $ref: '#/components/schemas/AttendanceExceptionListEnvelopeDto'
         '403':
           description: ''
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: List unified attendance exception queue enriched with employee names
+      summary: >-
+        List unified attendance exception queue enriched with employee names (ListEnvelope pagination, bilingual search,
+        sorting, optional facets)
       tags:
         - attendance
       security:
@@ -2366,6 +2626,29 @@ paths:
           in: query
           schema:
             type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
       responses:
         '200':
           description: List of shift schedule templates
@@ -2439,6 +2722,24 @@ paths:
           required: false
           in: query
           schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
             type: string
         - name: limit
           required: false
@@ -2515,6 +2816,29 @@ paths:
           in: query
           schema:
             type: number
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
       responses:
         '200':
           description: Tenant holiday calendar entries
@@ -2573,7 +2897,30 @@ paths:
   /api/v1/leave/types:
     get:
       operationId: LeaveController_listLeaveTypes
-      parameters: []
+      parameters:
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
       responses:
         '200':
           description: List of leave types
@@ -2614,6 +2961,29 @@ paths:
           in: query
           schema:
             type: number
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
       responses:
         '200':
           description: List of leave balance ledgers
@@ -2639,7 +3009,62 @@ paths:
     get:
       operationId: LeaveController_listLeaveRequests
       parameters:
-        - name: employeeId
+        - name: includeFacets
+          required: false
+          in: query
+          schema:
+            type: boolean
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
+        - name: cursor
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: toDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: fromDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: leaveType
           required: false
           in: query
           schema:
@@ -2649,32 +3074,32 @@ paths:
           in: query
           schema:
             type: string
-        - name: limit
+        - name: branchId
           required: false
           in: query
           schema:
-            type: number
-        - name: branchId
+            type: string
+        - name: employeeId
           required: false
           in: query
           schema:
             type: string
       responses:
         '200':
-          description: List of leave requests
+          description: Paginated list envelope of leave requests
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/LeaveRequestResponseDto'
+                $ref: '#/components/schemas/LeaveRequestListEnvelopeDto'
         '403':
           description: ''
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: List leave requests for the active tenant (SELF/GROUP/BRANCH/TENANT scoped)
+      summary: >-
+        List leave requests for the active tenant (SELF/GROUP/BRANCH/TENANT scoped) with ListEnvelope pagination,
+        bilingual search, sorting, and optional facets
       tags:
         - leave-holidays
       security:
@@ -2983,7 +3408,37 @@ paths:
   /api/v1/payroll/pay-groups:
     get:
       operationId: PayrollComplianceController_listPayGroups
-      parameters: []
+      parameters:
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query (Khmer / English).
+          schema:
+            example: MAIN
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field key.
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction (asc or desc).
+          schema:
+            type: string
+            enum:
+              - asc
+              - desc
+        - name: limit
+          required: false
+          in: query
+          description: Optional maximum number of records to return.
+          schema:
+            minimum: 1
+            maximum: 200
+            type: number
       responses:
         '200':
           description: List of configured pay groups
@@ -3048,7 +3503,37 @@ paths:
   /api/v1/payroll/components:
     get:
       operationId: PayrollComplianceController_listComponents
-      parameters: []
+      parameters:
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query (Khmer / English).
+          schema:
+            example: MAIN
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field key.
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction (asc or desc).
+          schema:
+            type: string
+            enum:
+              - asc
+              - desc
+        - name: limit
+          required: false
+          in: query
+          description: Optional maximum number of records to return.
+          schema:
+            minimum: 1
+            maximum: 200
+            type: number
       responses:
         '200':
           description: List of dynamic payroll components
@@ -3142,7 +3627,65 @@ paths:
   /api/v1/payroll/cycles:
     get:
       operationId: PayrollComplianceController_listCycles
-      parameters: []
+      parameters:
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query (Khmer / English).
+          schema:
+            example: MAIN
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field key.
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction (asc or desc).
+          schema:
+            type: string
+            enum:
+              - asc
+              - desc
+        - name: limit
+          required: false
+          in: query
+          description: Optional maximum number of records to return.
+          schema:
+            minimum: 1
+            maximum: 200
+            type: number
+        - name: cycleId
+          required: false
+          in: query
+          description: Filter payroll cycles by cycle UUID.
+          schema:
+            format: uuid
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          description: Filter payroll cycles by branch UUID.
+          schema:
+            format: uuid
+            type: string
+        - name: status
+          required: false
+          in: query
+          description: Filter payroll cycles by cycle status (e.g. DRAFT, CALCULATED, LOCKED, PAID).
+          schema:
+            example: LOCKED
+            type: string
+        - name: period
+          required: false
+          in: query
+          description: Filter payroll cycles by period month (YYYY-MM).
+          schema:
+            example: 2026-12
+            type: string
       responses:
         '200':
           description: Payroll cycles ordered by periodMonth descending
@@ -3488,15 +4031,108 @@ paths:
           description: Payroll cycle UUID
           schema:
             type: string
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query (Khmer / English).
+          schema:
+            example: សុភា
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          description: Inclusive lower date bound (ISO-8601 date or timestamp).
+          schema:
+            example: '2026-01-01'
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          description: Inclusive upper date bound (ISO-8601 date or timestamp).
+          schema:
+            example: '2026-12-31'
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field key.
+          schema:
+            example: createdAt
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction.
+          schema:
+            default: desc
+            type: string
+            enum:
+              - asc
+              - desc
+        - name: cursor
+          required: false
+          in: query
+          description: Opaque base64url keyset pagination cursor.
+          schema:
+            type: string
+        - name: limit
+          required: false
+          in: query
+          description: Maximum number of records to return.
+          schema:
+            minimum: 1
+            maximum: 200
+            default: 25
+            type: number
+        - name: includeFacets
+          required: false
+          in: query
+          description: When true, returns grouped facet counts alongside items.
+          schema:
+            default: false
+            type: boolean
+        - name: cycleId
+          required: false
+          in: query
+          description: Filter payslips by payroll cycle UUID.
+          schema:
+            format: uuid
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          description: Filter payslips by employee branch UUID.
+          schema:
+            format: uuid
+            type: string
+        - name: departmentId
+          required: false
+          in: query
+          description: Filter payslips by employee department UUID.
+          schema:
+            format: uuid
+            type: string
+        - name: status
+          required: false
+          in: query
+          description: Filter payslips by status (e.g. CALCULATED, LOCKED, PAID).
+          schema:
+            example: LOCKED
+            type: string
+        - name: period
+          required: false
+          in: query
+          description: Filter payslips by payroll period month (YYYY-MM).
+          schema:
+            example: 2026-12
+            type: string
       responses:
         '200':
-          description: Payslips belonging to the specified cycle
+          description: Paginated ListEnvelope of payslips belonging to the specified cycle
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/PayslipDetailResponseDto'
+                $ref: '#/components/schemas/PayslipListEnvelopeDto'
         '403':
           description: ''
           content:
@@ -3506,13 +4142,43 @@ paths:
       security:
         - bearer: []
         - cookieAuth: []
-      summary: List all payslips for a payroll cycle
+      summary: List paginated payslips for a payroll cycle with bilingual search and facets
       tags:
         - payroll-compliance
   /api/v1/payroll/payslips/me:
     get:
       operationId: PayrollComplianceController_listMyPayslips
-      parameters: []
+      parameters:
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query (Khmer / English).
+          schema:
+            example: MAIN
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field key.
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction (asc or desc).
+          schema:
+            type: string
+            enum:
+              - asc
+              - desc
+        - name: limit
+          required: false
+          in: query
+          description: Optional maximum number of records to return.
+          schema:
+            minimum: 1
+            maximum: 200
+            type: number
       responses:
         '200':
           description: Authenticated employee payslips
@@ -3829,6 +4495,37 @@ paths:
               - OPEN
               - CLOSED
             type: string
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query matched against job title.
+          schema:
+            example: HR
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field (createdAt, updatedAt, jobTitle, status, headcount).
+          schema:
+            example: createdAt
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction.
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: limit
+          required: false
+          in: query
+          description: Maximum number of job requisitions to return.
+          schema:
+            minimum: 1
+            maximum: 200
+            type: number
       responses:
         '200':
           description: List of tenant job requisitions.
@@ -3894,6 +4591,42 @@ paths:
         - cookieAuth: []
         - bearer: []
       summary: Create a new job requisition with hybrid scoring rubric
+      tags:
+        - recruitment
+  /api/v1/recruitment/jobs/facets:
+    get:
+      operationId: RecruitmentController_getJobFacets
+      parameters:
+        - name: q
+          required: false
+          in: query
+          description: Optional bilingual search query to scope live job status facets.
+          schema:
+            example: HR
+            type: string
+      responses:
+        '200':
+          description: Live job requisition status facet counts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobRequisitionsFacetsResponseDto'
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient RBAC permission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Get live status facet counts for tenant job requisitions
       tags:
         - recruitment
   /api/v1/recruitment/jobs/{jobId}:
@@ -3999,6 +4732,65 @@ paths:
           schema:
             format: uuid
             type: string
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query (Khmer / English).
+          schema:
+            example: សុភា
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          description: Inclusive lower date bound (ISO-8601 date or timestamp).
+          schema:
+            example: '2026-01-01'
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          description: Inclusive upper date bound (ISO-8601 date or timestamp).
+          schema:
+            example: '2026-12-31'
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field key.
+          schema:
+            example: createdAt
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction.
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: cursor
+          required: false
+          in: query
+          description: Opaque base64url keyset pagination cursor.
+          schema:
+            type: string
+        - name: limit
+          required: false
+          in: query
+          description: Maximum number of records to return.
+          schema:
+            minimum: 1
+            maximum: 200
+            default: 25
+            type: number
+        - name: includeFacets
+          required: false
+          in: query
+          description: When true, returns grouped facet counts alongside items.
+          schema:
+            default: false
+            type: boolean
         - name: blindMode
           required: false
           in: query
@@ -4006,15 +4798,47 @@ paths:
           schema:
             default: true
             type: boolean
+        - name: stage
+          required: false
+          in: query
+          description: Filter candidates by ATS pipeline stage.
+          schema:
+            type: string
+            enum:
+              - APPLIED
+              - SCREENING
+              - SCREENED
+              - SHORTLISTED
+              - INTERVIEW
+              - OFFER
+              - HIRED
+              - REJECTED
+              - WITHDRAWN
+        - name: rankTier
+          required: false
+          in: query
+          description: Filter candidates by hybrid ranking tier (A, B, C, D).
+          schema:
+            enum:
+              - A
+              - B
+              - C
+              - D
+            type: string
+        - name: channel
+          required: false
+          in: query
+          description: Filter candidates by source channel (case-insensitive, e.g. TELEGRAM, LINKEDIN, DIRECT).
+          schema:
+            example: TELEGRAM
+            type: string
       responses:
         '200':
-          description: Scored candidate shortlist.
+          description: Paginated scored candidate shortlist with optional facets.
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/CandidateShortlistItemResponseDto'
+                $ref: '#/components/schemas/CandidateShortlistListEnvelopeDto'
         '401':
           description: Authentication required.
           content:
@@ -4450,13 +5274,11 @@ paths:
             type: string
       responses:
         '200':
-          description: Aggregated channel conversion analytics.
+          description: Aggregated channel conversion analytics and job status counts.
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/ChannelAnalyticsSummaryResponseDto'
+                $ref: '#/components/schemas/ChannelAnalyticsResponseDto'
         '401':
           description: Authentication required.
           content:
@@ -4472,7 +5294,7 @@ paths:
       security:
         - cookieAuth: []
         - bearer: []
-      summary: Compute recruitment source channel analytics from tenant pipeline (RCT-04)
+      summary: Compute recruitment source channel analytics and job status KPI counts from tenant pipeline (RCT-04)
       tags:
         - recruitment
   /api/v1/integrations/status:
@@ -4507,7 +5329,49 @@ paths:
   /api/v1/integrations/devices:
     get:
       operationId: IntegrationsController_listDevices
-      parameters: []
+      parameters:
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query matching serial, model, firmware, or IP.
+          schema:
+            type: string
+        - name: status
+          required: false
+          in: query
+          description: Filter by biometric device lifecycle status.
+          schema:
+            type: string
+            enum:
+              - PENDING_APPROVAL
+              - ACTIVE
+              - QUARANTINED
+              - DECOMMISSIONED
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field (createdAt, serialNumber, modelName, deviceStatus, protocol, isActive).
+          schema:
+            example: createdAt
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction.
+          schema:
+            default: desc
+            type: string
+            enum:
+              - asc
+              - desc
+        - name: limit
+          required: false
+          in: query
+          description: Optional maximum number of devices to return.
+          schema:
+            minimum: 1
+            maximum: 200
+            type: number
       responses:
         '200':
           description: List of tenant biometric devices
@@ -4908,21 +5772,85 @@ paths:
           description: Biometric device UUID
           schema:
             type: string
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query (Khmer / English).
+          schema:
+            example: សុភា
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          description: Inclusive lower date bound (ISO-8601 date or timestamp).
+          schema:
+            example: '2026-01-01'
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          description: Inclusive upper date bound (ISO-8601 date or timestamp).
+          schema:
+            example: '2026-12-31'
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field key.
+          schema:
+            example: createdAt
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction.
+          schema:
+            default: desc
+            type: string
+            enum:
+              - asc
+              - desc
+        - name: cursor
+          required: false
+          in: query
+          description: Opaque base64url keyset pagination cursor.
+          schema:
+            type: string
         - name: limit
           required: false
           in: query
-          description: Max records (1-200)
+          description: Maximum number of records to return.
+          schema:
+            minimum: 1
+            maximum: 200
+            default: 25
+            type: number
+        - name: includeFacets
+          required: false
+          in: query
+          description: When true, returns grouped facet counts alongside items.
+          schema:
+            default: false
+            type: boolean
+        - name: status
+          required: false
+          in: query
+          description: Filter raw logs by mapStatus.
           schema:
             type: string
+            enum:
+              - PENDING
+              - MAPPED
+              - UNMAPPED_ENROLL_ID
+              - POST_TERMINATION
+              - DUPLICATE
       responses:
         '200':
-          description: Raw biometric logs
+          description: Paginated raw biometric logs envelope
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/BiometricRawLogResponseDto'
+                $ref: '#/components/schemas/BiometricRawLogListEnvelopeDto'
         '401':
           description: Authentication or active tenant context required
           content:
@@ -5020,21 +5948,85 @@ paths:
     get:
       operationId: IntegrationsController_listTelegramOutbox
       parameters:
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query (Khmer / English).
+          schema:
+            example: សុភា
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          description: Inclusive lower date bound (ISO-8601 date or timestamp).
+          schema:
+            example: '2026-01-01'
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          description: Inclusive upper date bound (ISO-8601 date or timestamp).
+          schema:
+            example: '2026-12-31'
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field key.
+          schema:
+            example: createdAt
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction.
+          schema:
+            default: desc
+            type: string
+            enum:
+              - asc
+              - desc
+        - name: cursor
+          required: false
+          in: query
+          description: Opaque base64url keyset pagination cursor.
+          schema:
+            type: string
         - name: limit
           required: false
           in: query
-          description: Max records (1-200)
+          description: Maximum number of records to return.
+          schema:
+            minimum: 1
+            maximum: 200
+            default: 25
+            type: number
+        - name: includeFacets
+          required: false
+          in: query
+          description: When true, returns grouped facet counts alongside items.
+          schema:
+            default: false
+            type: boolean
+        - name: status
+          required: false
+          in: query
+          description: Filter outbox entries by delivery status.
           schema:
             type: string
+            enum:
+              - PENDING
+              - SENDING
+              - SENT
+              - FAILED
+              - DEAD_LETTER
       responses:
         '200':
-          description: Telegram outbox entries
+          description: Paginated Telegram outbox envelope
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/TelegramOutboxResponseDto'
+                $ref: '#/components/schemas/TelegramOutboxListEnvelopeDto'
         '401':
           description: Authentication or active tenant context required
           content:
@@ -5215,6 +6207,29 @@ paths:
       operationId: DynamicConfigAuditController_listCustomFields
       parameters:
         - name: entityType
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
           required: false
           in: query
           schema:
@@ -5523,7 +6538,30 @@ paths:
   /api/v1/config/approvals/pending:
     get:
       operationId: DynamicConfigAuditController_listPendingApprovals
-      parameters: []
+      parameters:
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
       responses:
         '200':
           description: Pending approval workflow instances
@@ -5623,6 +6661,29 @@ paths:
       operationId: DynamicConfigAuditController_listSnapshots
       parameters:
         - name: moduleKey
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: limit
+          required: false
+          in: query
+          schema:
+            type: number
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
           required: false
           in: query
           schema:
@@ -5836,15 +6897,422 @@ paths:
       summary: Execute an allowlisted RLS- and RBAC-scoped read-only dynamic report query
       tags:
         - dynamic-config-audit
+  /api/v1/config/reports/export:
+    post:
+      operationId: DynamicConfigAuditController_exportReportCsv
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReadOnlyReportQueryDto'
+      responses:
+        '200':
+          description: RFC 4180 CSV export payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportCsvExportResponseDto'
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Export an allowlisted read-only dynamic report query as RFC 4180 CSV with formula-injection neutralization
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/saved-views:
+    get:
+      operationId: DynamicConfigAuditController_listSavedViews
+      parameters:
+        - name: entityKey
+          required: false
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Saved filter views list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SavedFilterViewResponseDto'
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: List caller-owned and tenant-shared saved filter views
+      tags:
+        - dynamic-config-audit
+    post:
+      operationId: DynamicConfigAuditController_createSavedView
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSavedFilterViewDto'
+      responses:
+        '201':
+          description: Saved filter view created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SavedFilterViewResponseDto'
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Create a saved filter view for the current user
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/saved-views/{viewId}:
+    patch:
+      operationId: DynamicConfigAuditController_updateSavedView
+      parameters:
+        - name: viewId
+          required: true
+          in: path
+          description: Saved filter view UUID
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSavedFilterViewDto'
+      responses:
+        '200':
+          description: Saved filter view updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SavedFilterViewResponseDto'
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: Saved filter view not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Update a saved filter view (owner or admin)
+      tags:
+        - dynamic-config-audit
+    delete:
+      operationId: DynamicConfigAuditController_deleteSavedView
+      parameters:
+        - name: viewId
+          required: true
+          in: path
+          description: Saved filter view UUID
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Saved filter view deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteSavedFilterViewResponseDto'
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: Saved filter view not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Delete a saved filter view (owner or admin)
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/feature-flags:
+    get:
+      operationId: DynamicConfigAuditController_listFeatureFlags
+      parameters:
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Feature flags list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/FeatureFlagResponseDto'
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: List tenant feature flags with optional branch override scope
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/feature-flags/{flagKey}:
+    put:
+      operationId: DynamicConfigAuditController_upsertFeatureFlag
+      parameters:
+        - name: flagKey
+          required: true
+          in: path
+          schema:
+            example: payroll.auto_lock
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertFeatureFlagDto'
+      responses:
+        '200':
+          description: Feature flag upserted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeatureFlagResponseDto'
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Upsert a tenant or branch-override feature flag and write a WORM audit entry
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/layouts/{surface}:
+    get:
+      operationId: DynamicConfigAuditController_getLayoutPreference
+      parameters:
+        - name: surface
+          required: true
+          in: path
+          schema:
+            enum:
+              - sidebar
+              - dashboard
+            type: string
+      responses:
+        '200':
+          description: Merged layout preference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MergedLayoutPreferenceResponseDto'
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Resolve merged layout preference (user > role > default) for sidebar or dashboard
+      tags:
+        - dynamic-config-audit
+    put:
+      operationId: DynamicConfigAuditController_upsertLayoutPreference
+      parameters:
+        - name: surface
+          required: true
+          in: path
+          schema:
+            enum:
+              - sidebar
+              - dashboard
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertRoleLayoutPreferenceDto'
+      responses:
+        '200':
+          description: Layout preference saved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleLayoutPreferenceResponseDto'
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Save own user layout preference, or a role layout template (requires config:write)
+      tags:
+        - dynamic-config-audit
   /api/v1/audit-logs:
     get:
       operationId: AuditLogsController_listAuditLogs
       parameters:
+        - name: includeFacets
+          required: false
+          in: query
+          schema:
+            type: boolean
         - name: limit
           required: false
           in: query
           schema:
-            example: 50
+            example: 25
             type: number
         - name: page
           required: false
@@ -5852,6 +7320,36 @@ paths:
           schema:
             example: 1
             type: number
+        - name: cursor
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            enum:
+              - tenantSeq
+              - createdAt
+              - action
+              - entityType
+              - actorUserId
+            type: string
+        - name: actorId
+          required: false
+          in: query
+          description: Alias for actorUserId filter.
+          schema:
+            type: string
         - name: actorUserId
           required: false
           in: query
@@ -5867,9 +7365,24 @@ paths:
           in: query
           schema:
             type: string
+        - name: dateTo
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
       responses:
         '200':
-          description: Paginated WORM audit log entries
+          description: ListEnvelope of WORM audit log entries
           content:
             application/json:
               schema:
@@ -5895,7 +7408,7 @@ paths:
       security:
         - cookieAuth: []
         - bearer: []
-      summary: List paginated WORM audit logs for the current tenant
+      summary: List WORM audit logs for the current tenant using ListEnvelope keyset pagination
       tags:
         - audit-logs
     post:
@@ -5973,6 +7486,67 @@ paths:
       summary: Verify tenant SHA-256 WORM audit hash chain from genesis to head via PostgreSQL
       tags:
         - audit-logs
+  /api/v1/search:
+    get:
+      operationId: SearchController_search
+      parameters:
+        - name: q
+          required: true
+          in: query
+          description: Bilingual search query (Khmer / English).
+          schema:
+            minLength: 2
+            maxLength: 120
+            example: សុភា
+            type: string
+        - name: types
+          required: false
+          in: query
+          description: 'CSV allowlist: employees,branches,departments,jobs,devices,payroll_cycles,snapshots,audit_logs'
+          schema:
+            example: employees,departments
+            type: string
+        - name: limitPerType
+          required: false
+          in: query
+          description: Default 5, max 10
+          schema:
+            minimum: 1
+            maximum: 10
+            default: 5
+            example: 5
+            type: number
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Global omnibox search across RBAC-authorized tenant entities (Ctrl+K)
+      tags:
+        - search
+      security:
+        - cookieAuth: []
+        - bearer: []
 info:
   title: NEXHR API
   description: Multi-tenant HRIS REST API (OpenAPI 3.1) following the 5-layer modular monolith architecture on Railway.
@@ -7147,6 +8721,11 @@ components:
             - object
             - 'null'
           additionalProperties: true
+        brandingJson:
+          type:
+            - object
+            - 'null'
+          additionalProperties: true
         createdAt:
           format: date-time
           type: string
@@ -7162,6 +8741,19 @@ components:
         - defaultCurrency
         - createdAt
         - updatedAt
+    TenantBrandingDto:
+      type: object
+      properties:
+        primaryHex:
+          type:
+            - string
+            - 'null'
+          example: '#1E40AF'
+        logoObjectKey:
+          type:
+            - string
+            - 'null'
+          example: tenants/jl-enterprise/logo.png
     UpdateTenantDto:
       type: object
       properties:
@@ -7184,6 +8776,10 @@ components:
             - object
             - 'null'
           additionalProperties: true
+        brandingJson:
+          anyOf:
+            - $ref: '#/components/schemas/TenantBrandingDto'
+            - type: 'null'
     AuditEntrySummaryDto:
       type: object
       properties:
@@ -7235,6 +8831,8 @@ components:
           type: number
         pendingLeaveRequests:
           type: number
+        pendingLeaveCount:
+          type: number
         latestPayrollPeriod:
           type:
             - string
@@ -7244,6 +8842,8 @@ components:
           type: number
           example: 42500000
         activeJobsCount:
+          type: number
+        openJobsCount:
           type: number
         activeCandidatesCount:
           type: number
@@ -7258,8 +8858,10 @@ components:
         - branchCount
         - departmentCount
         - pendingLeaveRequests
+        - pendingLeaveCount
         - latestPayrollNetKhr
         - activeJobsCount
+        - openJobsCount
         - activeCandidatesCount
         - recentAuditEntries
     BranchResponseDto:
@@ -7607,6 +9209,80 @@ components:
         - openingWorkedDaysInSemester
         - createdAt
         - updatedAt
+    PageInfoDto:
+      type: object
+      properties:
+        nextCursor:
+          type:
+            - string
+            - 'null'
+          example: eyJpZCI6ImVtcF8xMjMifQ
+        hasNextPage:
+          type: boolean
+          example: true
+        limit:
+          type: number
+          example: 25
+        total:
+          type: number
+          example: 120
+      required:
+        - nextCursor
+        - hasNextPage
+        - limit
+    FacetBucketDto:
+      type: object
+      properties:
+        value:
+          type: string
+          example: ACTIVE
+        count:
+          type: number
+          example: 42
+      required:
+        - value
+        - count
+    EmployeeListFacetsDto:
+      type: object
+      properties:
+        status:
+          type: array
+          items:
+            $ref: '#/components/schemas/FacetBucketDto'
+        branchId:
+          type: array
+          items:
+            $ref: '#/components/schemas/FacetBucketDto'
+        departmentId:
+          type: array
+          items:
+            $ref: '#/components/schemas/FacetBucketDto'
+        contractType:
+          type: array
+          items:
+            $ref: '#/components/schemas/FacetBucketDto'
+        fdcAlert:
+          type: array
+          items:
+            $ref: '#/components/schemas/FacetBucketDto'
+      required:
+        - status
+        - branchId
+        - departmentId
+    EmployeeListEnvelopeDto:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EmployeePublicResponseDto'
+        pageInfo:
+          $ref: '#/components/schemas/PageInfoDto'
+        facets:
+          $ref: '#/components/schemas/EmployeeListFacetsDto'
+      required:
+        - items
+        - pageInfo
     OrgTreeStatusSummaryDto:
       type: object
       properties:
@@ -8912,6 +10588,32 @@ components:
         - riskScore
         - clientRequestId
         - idempotencyKey
+    AttendancePunchListEnvelopeDto:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AttendancePunchResponseDto'
+        pageInfo:
+          $ref: '#/components/schemas/PageInfoDto'
+        facets:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              properties:
+                value:
+                  type: string
+                count:
+                  type: number
+              required:
+                - value
+                - count
+      required:
+        - items
+        - pageInfo
     IngestPunchDto:
       type: object
       properties:
@@ -9291,6 +10993,32 @@ components:
         - nightOt2205Minutes
         - lateMinutes
         - earlyLeaveMinutes
+    DailyAttendanceSummaryListEnvelopeDto:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DailyAttendanceSummaryResponseDto'
+        pageInfo:
+          $ref: '#/components/schemas/PageInfoDto'
+        facets:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              properties:
+                value:
+                  type: string
+                count:
+                  type: number
+              required:
+                - value
+                - count
+      required:
+        - items
+        - pageInfo
     AttendanceExceptionResponseDto:
       type: object
       properties:
@@ -9351,6 +11079,32 @@ components:
         - detailsJson
         - status
         - createdAt
+    AttendanceExceptionListEnvelopeDto:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AttendanceExceptionResponseDto'
+        pageInfo:
+          $ref: '#/components/schemas/PageInfoDto'
+        facets:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              properties:
+                value:
+                  type: string
+                count:
+                  type: number
+              required:
+                - value
+                - count
+      required:
+        - items
+        - pageInfo
     ResolveAttendanceExceptionDto:
       type: object
       properties:
@@ -9912,6 +11666,32 @@ components:
         - status
         - reason
         - createdAt
+    LeaveRequestListEnvelopeDto:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/LeaveRequestResponseDto'
+        pageInfo:
+          $ref: '#/components/schemas/PageInfoDto'
+        facets:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              properties:
+                value:
+                  type: string
+                count:
+                  type: number
+              required:
+                - value
+                - count
+      required:
+        - items
+        - pageInfo
     CreateLeaveRequestDto:
       type: object
       properties:
@@ -11292,6 +13072,20 @@ components:
           type: string
         fullNameKh:
           type: string
+        branchId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+        branchName:
+          type:
+            - string
+            - 'null'
+        departmentId:
+          type:
+            - string
+            - 'null'
+          format: uuid
         departmentName:
           type:
             - string
@@ -11398,6 +13192,32 @@ components:
         - isReversed
         - createdAt
         - lineItems
+    PayslipListEnvelopeDto:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PayslipDetailResponseDto'
+        pageInfo:
+          $ref: '#/components/schemas/PageInfoDto'
+        facets:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              properties:
+                value:
+                  type: string
+                count:
+                  type: number
+              required:
+                - value
+                - count
+      required:
+        - items
+        - pageInfo
     PayrollTraceFactsSummaryDto:
       type: object
       properties:
@@ -11789,6 +13609,35 @@ components:
         - requiredSkills
         - rubricWeights
         - headcount
+    JobFacetBucketDto:
+      type: object
+      properties:
+        value:
+          type: string
+          enum:
+            - DRAFT
+            - OPEN
+            - CLOSED
+          example: OPEN
+        count:
+          type: number
+          example: 4
+      required:
+        - value
+        - count
+    JobRequisitionsFacetsResponseDto:
+      type: object
+      properties:
+        status:
+          type: array
+          items:
+            $ref: '#/components/schemas/JobFacetBucketDto'
+        total:
+          type: number
+          example: 6
+      required:
+        - status
+        - total
     UpdateJobDto:
       type: object
       properties:
@@ -11954,6 +13803,32 @@ components:
         - knockoutPassed
         - createdAt
         - updatedAt
+    CandidateShortlistListEnvelopeDto:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CandidateShortlistItemResponseDto'
+        pageInfo:
+          $ref: '#/components/schemas/PageInfoDto'
+        facets:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              properties:
+                value:
+                  type: string
+                count:
+                  type: number
+              required:
+                - value
+                - count
+      required:
+        - items
+        - pageInfo
     UploadCandidateBase64Dto:
       type: object
       properties:
@@ -12698,6 +14573,38 @@ components:
         - hiredCount
         - rejectedCount
         - conversionRatePct
+    JobStatusCountsResponseDto:
+      type: object
+      properties:
+        DRAFT:
+          type: number
+          example: 1
+        OPEN:
+          type: number
+          example: 3
+        CLOSED:
+          type: number
+          example: 2
+      required:
+        - DRAFT
+        - OPEN
+        - CLOSED
+    ChannelAnalyticsResponseDto:
+      type: object
+      properties:
+        channels:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChannelAnalyticsSummaryResponseDto'
+        openJobsCount:
+          type: number
+          example: 3
+        jobStatusCounts:
+          $ref: '#/components/schemas/JobStatusCountsResponseDto'
+      required:
+        - channels
+        - openJobsCount
+        - jobStatusCounts
     BiometricTransportEndpointDto:
       type: object
       properties:
@@ -13365,6 +15272,32 @@ components:
         - clockSuspect
         - mapStatus
         - receivedAt
+    BiometricRawLogListEnvelopeDto:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BiometricRawLogResponseDto'
+        pageInfo:
+          $ref: '#/components/schemas/PageInfoDto'
+        facets:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              properties:
+                value:
+                  type: string
+                count:
+                  type: number
+              required:
+                - value
+                - count
+      required:
+        - items
+        - pageInfo
     TelegramGroupConfigResponseDto:
       type: object
       properties:
@@ -13487,6 +15420,32 @@ components:
         - lastError
         - createdAt
         - updatedAt
+    TelegramOutboxListEnvelopeDto:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TelegramOutboxResponseDto'
+        pageInfo:
+          $ref: '#/components/schemas/PageInfoDto'
+        facets:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              properties:
+                value:
+                  type: string
+                count:
+                  type: number
+              required:
+                - value
+                - count
+      required:
+        - items
+        - pageInfo
     SendTelegramTestMessageDto:
       type: object
       properties:
@@ -14858,6 +16817,290 @@ components:
         - limit
         - offset
         - returnedCount
+    ReportCsvExportResponseDto:
+      type: object
+      properties:
+        filename:
+          type: string
+          example: employees_export_20261225.csv
+        mimeType:
+          type: string
+          example: text/csv; charset=utf-8
+        rowCount:
+          type: number
+          example: 42
+        csv:
+          type: string
+      required:
+        - filename
+        - mimeType
+        - rowCount
+        - csv
+    SavedFilterViewResponseDto:
+      type: object
+      properties:
+        viewId:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        ownerUserId:
+          type: string
+          format: uuid
+        entityKey:
+          type: string
+          example: employees
+        nameEn:
+          type: string
+        nameKh:
+          type: string
+        queryJson:
+          type: object
+          additionalProperties: true
+        columnsJson:
+          type:
+            - object
+            - 'null'
+          additionalProperties: true
+        isShared:
+          type: boolean
+        isDefault:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+        - viewId
+        - tenantId
+        - ownerUserId
+        - entityKey
+        - nameEn
+        - nameKh
+        - queryJson
+        - isShared
+        - isDefault
+        - createdAt
+        - updatedAt
+    CreateSavedFilterViewDto:
+      type: object
+      properties:
+        entityKey:
+          type: string
+          example: employees
+        nameEn:
+          type: string
+          example: Active Phnom Penh Staff
+        nameKh:
+          type: string
+          example: បុគ្គលិកសកម្មភ្នំពេញ
+        queryJson:
+          type: object
+          additionalProperties: true
+        columnsJson:
+          type:
+            - object
+            - 'null'
+          additionalProperties: true
+        isShared:
+          type: boolean
+          default: false
+        isDefault:
+          type: boolean
+          default: false
+      required:
+        - entityKey
+        - nameEn
+        - nameKh
+        - queryJson
+    UpdateSavedFilterViewDto:
+      type: object
+      properties:
+        entityKey:
+          type: string
+        nameEn:
+          type: string
+        nameKh:
+          type: string
+        queryJson:
+          type: object
+          additionalProperties: true
+        columnsJson:
+          type:
+            - object
+            - 'null'
+          additionalProperties: true
+        isShared:
+          type: boolean
+        isDefault:
+          type: boolean
+    DeleteSavedFilterViewResponseDto:
+      type: object
+      properties:
+        deleted:
+          type: boolean
+          example: true
+        viewId:
+          type: string
+          format: uuid
+      required:
+        - deleted
+        - viewId
+    FeatureFlagResponseDto:
+      type: object
+      properties:
+        flagId:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        branchId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+        flagKey:
+          type: string
+          example: payroll.auto_lock
+        enabled:
+          type: boolean
+        configJson:
+          type:
+            - object
+            - 'null'
+          additionalProperties: true
+        description:
+          type:
+            - string
+            - 'null'
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+        - flagId
+        - tenantId
+        - branchId
+        - flagKey
+        - enabled
+        - configJson
+        - description
+        - updatedAt
+    UpsertFeatureFlagDto:
+      type: object
+      properties:
+        branchId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+        enabled:
+          type: boolean
+          example: true
+        configJson:
+          type:
+            - object
+            - 'null'
+          additionalProperties: true
+        description:
+          type:
+            - string
+            - 'null'
+      required:
+        - enabled
+    MergedLayoutPreferenceResponseDto:
+      type: object
+      properties:
+        surface:
+          type: string
+          enum:
+            - sidebar
+            - dashboard
+        source:
+          type: string
+          enum:
+            - user
+            - role
+            - default
+        layoutJson:
+          type: object
+          additionalProperties: true
+        roleId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+        userId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+        updatedAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+      required:
+        - surface
+        - source
+        - layoutJson
+        - roleId
+        - userId
+        - updatedAt
+    UpsertRoleLayoutPreferenceDto:
+      type: object
+      properties:
+        roleId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+        layoutJson:
+          type: object
+          additionalProperties: true
+      required:
+        - layoutJson
+    RoleLayoutPreferenceResponseDto:
+      type: object
+      properties:
+        layoutId:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        roleId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+        userId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+        surface:
+          type: string
+          enum:
+            - sidebar
+            - dashboard
+        layoutJson:
+          type: object
+          additionalProperties: true
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+        - layoutId
+        - tenantId
+        - roleId
+        - userId
+        - surface
+        - layoutJson
+        - updatedAt
     WormAuditEntryResponseDto:
       type: object
       properties:
@@ -14946,17 +17189,25 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/WormAuditEntryResponseDto'
-        total:
-          type: number
-        page:
-          type: number
-        limit:
-          type: number
+        pageInfo:
+          $ref: '#/components/schemas/PageInfoDto'
+        facets:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              properties:
+                value:
+                  type: string
+                count:
+                  type: number
+              required:
+                - value
+                - count
       required:
         - items
-        - total
-        - page
-        - limit
+        - pageInfo
     ChainVerificationResponseDto:
       type: object
       properties:
@@ -15026,3 +17277,62 @@ components:
         - action
         - entityType
         - beforeAfterJson
+    SearchItemDto:
+      type: object
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        subtitle:
+          type: string
+        href:
+          type: string
+        badge:
+          type: string
+      required:
+        - id
+        - title
+        - href
+    SearchGroupDto:
+      type: object
+      properties:
+        entityType:
+          type: string
+          enum:
+            - employees
+            - branches
+            - departments
+            - jobs
+            - devices
+            - payroll_cycles
+            - snapshots
+            - audit_logs
+        totalEstimate:
+          type: number
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchItemDto'
+      required:
+        - entityType
+        - totalEstimate
+        - items
+    SearchResponseDto:
+      type: object
+      properties:
+        query:
+          type: string
+        normalizedQuery:
+          type: string
+        groups:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchGroupDto'
+        tookMs:
+          type: number
+      required:
+        - query
+        - normalizedQuery
+        - groups
+        - tookMs

@@ -24,6 +24,7 @@ import {
   type ValidatorConstraintInterface,
 } from 'class-validator';
 import { z } from 'zod';
+import { createListEnvelopeDto } from '../../../../common/dto/list-query.dto';
 import {
   ProblemDetailsDto,
   ProblemDetailsErrorDto,
@@ -1530,3 +1531,23 @@ export class LeaveEntitlementResponseDto {
   @ApiProperty({ type: Number })
   nursingBreakMinutesPerDay!: number;
 }
+
+export const AttendancePunchListEnvelopeDto = createListEnvelopeDto(
+  AttendancePunchResponseDto,
+  'AttendancePunchListEnvelopeDto',
+);
+
+export const DailyAttendanceSummaryListEnvelopeDto = createListEnvelopeDto(
+  DailyAttendanceSummaryResponseDto,
+  'DailyAttendanceSummaryListEnvelopeDto',
+);
+
+export const AttendanceExceptionListEnvelopeDto = createListEnvelopeDto(
+  AttendanceExceptionResponseDto,
+  'AttendanceExceptionListEnvelopeDto',
+);
+
+export const LeaveRequestListEnvelopeDto = createListEnvelopeDto(
+  LeaveRequestResponseDto,
+  'LeaveRequestListEnvelopeDto',
+);

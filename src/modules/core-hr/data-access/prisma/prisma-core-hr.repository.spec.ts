@@ -184,4 +184,137 @@ describe('PrismaCoreHrRepository', () => {
       }),
     ).rejects.toThrow(ConflictException);
   });
+
+  it('returns pendingLeaveCount and openJobsCount in getTenantSummary', async () => {
+    const repo = buildRepoWithMockTx({
+      employee: {
+        count: vi.fn().mockResolvedValueOnce(12).mockResolvedValueOnce(10),
+      },
+      branch: { count: vi.fn().mockResolvedValue(2) },
+      department: { count: vi.fn().mockResolvedValue(4) },
+      leaveRequest: { count: vi.fn().mockResolvedValue(3) },
+      payrollCycle: { findFirst: vi.fn().mockResolvedValue(null) },
+      jobRequisition: { count: vi.fn().mockResolvedValue(5) },
+      candidateApplication: { count: vi.fn().mockResolvedValue(7) },
+      wormAuditLog: { findMany: vi.fn().mockResolvedValue([]) },
+    });
+
+    const summary = await repo.getTenantSummary(TENANT_ID);
+    expect(summary.pendingLeaveRequests).toBe(3);
+    expect(summary.pendingLeaveCount).toBe(3);
+    expect(summary.activeJobsCount).toBe(5);
+    expect(summary.openJobsCount).toBe(5);
+  });
+
+  it('returns paginated ListEnvelope with keyset cursor and facets in listEmployeesPage', async () => {
+    const now = new Date('2026-01-01T00:00:00.000Z');
+    const makeEmpRow = (id: string, code: string) => ({
+      employeeId: id,
+      tenantId: TENANT_ID,
+      branchId: '22222222-2222-4222-8222-222222222222',
+      departmentId: '33333333-3333-4333-8333-333333333333',
+      managerId: null,
+      userId: null,
+      employeeCode: code,
+      fullNameEn: `Emp ${code}`,
+      fullNameKh: 'សុខ',
+      nationalIdEnc: null,
+      nssfId: null,
+      bankCode: null,
+      bankAccountEnc: null,
+      dependentsCount: 0,
+      residencyStatus: 'RESIDENT',
+      enableSalaryTax: true,
+      enableSeniority: true,
+      payGroupId: null,
+      devicePin: null,
+      version: 1,
+      hireDate: now,
+      terminationDate: null,
+      departureReason: null,
+      status: 'ACTIVE',
+      opening6mWageHistory: null,
+      openingWorkedDaysInSemester: 0,
+      openingLeaveBalances: null,
+      customFields: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const findMany = vi
+      .fn()
+      .mockResolvedValue([
+        makeEmpRow('40000000-0000-4000-8000-000000000001', 'EMP-01'),
+        makeEmpRow('40000000-0000-4000-8000-000000000002', 'EMP-02'),
+      ]);
+    const groupBy = vi.fn().mockImplementation(async ({ by }: { by: string[] }) => {
+      if (by[0] === 'status') return [{ status: 'ACTIVE', _count: { _all: 2 } }];
+      if (by[0] === 'branchId')
+        return [{ branchId: '22222222-2222-4222-8222-222222222222', _count: { _all: 2 } }];
+      return [{ departmentId: '33333333-3333-4333-8333-333333333333', _count: { _all: 2 } }];
+    });
+
+    const contractGroupBy = vi
+      .fn()
+      .mockResolvedValue([{ contractType: 'FDC', _count: { _all: 2 } }]);
+
+    const repo = buildRepoWithMockTx({
+      employee: {
+        findMany,
+        count: vi.fn().mockResolvedValue(2),
+        groupBy,
+      },
+      employmentContract: {
+        groupBy: contractGroupBy,
+      },
+    });
+
+    const result = await repo.listEmployeesPage(TENANT_ID, {
+      q: 'សុខ\u200B',
+      contractType: 'FDC',
+      limit: 1,
+      sortBy: 'employeeCode',
+      sortDir: 'asc',
+      includeFacets: true,
+    });
+
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0].employeeCode).toBe('EMP-01');
+    expect(result.pageInfo.hasNextPage).toBe(true);
+    expect(result.pageInfo.nextCursor).toBeTruthy();
+    expect(result.pageInfo.total).toBe(2);
+    expect(result.facets?.status).toEqual([{ value: 'ACTIVE', count: 2 }]);
+    expect(result.facets?.contractType).toEqual([{ value: 'FDC', count: 2 }]);
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          contracts: {
+            some: {
+              tenantId: TENANT_ID,
+              status: 'RUNNING',
+              contractType: 'FDC',
+            },
+          },
+          OR: expect.arrayContaining([
+            {
+              userAccount: {
+                email: { contains: 'សុខ', mode: 'insensitive' },
+              },
+            },
+          ]),
+        }),
+        orderBy: [{ employeeCode: 'asc' }, { employeeId: 'asc' }],
+        take: 2,
+      }),
+    );
+    expect(contractGroupBy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        by: ['contractType'],
+        where: expect.objectContaining({
+          tenantId: TENANT_ID,
+          status: 'RUNNING',
+        }),
+      }),
+    );
+  });
 });

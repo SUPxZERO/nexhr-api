@@ -1,0 +1,313 @@
+import {
+  BadRequestException,
+  ForbiddenException,
+  Inject,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
+import { DynamicRbacEngineService } from '../../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
+import {
+  DYNAMIC_CONFIG_REPOSITORY,
+  type CreateSavedFilterViewInput,
+  type FeatureFlagRecord,
+  type IDynamicConfigRepository,
+  type LayoutSurface,
+  type RoleLayoutPreferenceRecord,
+  type SavedFilterViewRecord,
+  type UpdateSavedFilterViewInput,
+  type UpsertFeatureFlagInput,
+} from '../../data-access/interfaces/dynamic-config.repository.interface';
+
+const ADMIN_ROLE_NAMES = new Set(['OWNER', 'HR_ADMIN']);
+
+const DEFAULT_LAYOUTS: Readonly<Record<LayoutSurface, Record<string, unknown>>> = {
+  sidebar: {
+    collapsed: false,
+    pinnedSections: [],
+    hiddenItems: [],
+    order: [],
+  },
+  dashboard: {
+    widgets: [],
+    columns: 3,
+    compactMode: false,
+  },
+};
+
+export interface MergedLayoutPreferenceResult {
+  surface: LayoutSurface;
+  source: 'user' | 'role' | 'default';
+  layoutJson: Record<string, unknown>;
+  roleId: string | null;
+  userId: string | null;
+  updatedAt: Date | null;
+}
+
+export interface UpsertLayoutInput {
+  tenantId: string;
+  surface: LayoutSurface;
+  actorUserId: string;
+  actorRoleKeys?: string[];
+  roleId?: string | null;
+  layoutJson: Record<string, unknown>;
+}
+
+@Injectable()
+export class MetaConfigService {
+  constructor(
+    @Inject(DYNAMIC_CONFIG_REPOSITORY)
+    private readonly repository: IDynamicConfigRepository,
+    @Optional()
+    private readonly dynamicRbac?: DynamicRbacEngineService,
+  ) {}
+
+  listSavedViews(
+    tenantId: string,
+    userId: string,
+    entityKey?: string,
+  ): Promise<SavedFilterViewRecord[]> {
+    if (!this.repository.listSavedFilterViews) {
+      throw new BadRequestException('Saved filter views repository is not configured.');
+    }
+    return this.repository.listSavedFilterViews(tenantId, userId, entityKey);
+  }
+
+  createSavedView(
+    input: CreateSavedFilterViewInput,
+  ): Promise<SavedFilterViewRecord> {
+    if (!this.repository.createSavedFilterView) {
+      throw new BadRequestException('Saved filter views repository is not configured.');
+    }
+    return this.repository.createSavedFilterView(input);
+  }
+
+  async updateSavedView(
+    input: UpdateSavedFilterViewInput,
+    actorUserId: string,
+    actorRoleKeys: string[] = [],
+  ): Promise<SavedFilterViewRecord> {
+    if (
+      !this.repository.findSavedFilterViewById ||
+      !this.repository.updateSavedFilterView
+    ) {
+      throw new BadRequestException('Saved filter views repository is not configured.');
+    }
+
+    const existing = await this.repository.findSavedFilterViewById(
+      input.tenantId,
+      input.viewId,
+    );
+    if (!existing) {
+      throw new NotFoundException(`Saved filter view "${input.viewId}" not found.`);
+    }
+
+    await this.assertViewOwnerOrAdmin(
+      input.tenantId,
+      actorUserId,
+      existing.ownerUserId,
+      actorRoleKeys,
+    );
+
+    return this.repository.updateSavedFilterView(input);
+  }
+
+  async deleteSavedView(
+    tenantId: string,
+    viewId: string,
+    actorUserId: string,
+    actorRoleKeys: string[] = [],
+  ): Promise<{ deleted: true; viewId: string }> {
+    if (
+      !this.repository.findSavedFilterViewById ||
+      !this.repository.deleteSavedFilterView
+    ) {
+      throw new BadRequestException('Saved filter views repository is not configured.');
+    }
+
+    const existing = await this.repository.findSavedFilterViewById(
+      tenantId,
+      viewId,
+    );
+    if (!existing) {
+      throw new NotFoundException(`Saved filter view "${viewId}" not found.`);
+    }
+
+    await this.assertViewOwnerOrAdmin(
+      tenantId,
+      actorUserId,
+      existing.ownerUserId,
+      actorRoleKeys,
+    );
+
+    await this.repository.deleteSavedFilterView(tenantId, viewId);
+    return { deleted: true, viewId };
+  }
+
+  listFeatureFlags(
+    tenantId: string,
+    branchId?: string,
+  ): Promise<FeatureFlagRecord[]> {
+    if (!this.repository.listFeatureFlags) {
+      throw new BadRequestException('Feature flags repository is not configured.');
+    }
+    return this.repository.listFeatureFlags(tenantId, branchId);
+  }
+
+  upsertFeatureFlag(input: UpsertFeatureFlagInput): Promise<FeatureFlagRecord> {
+    if (!this.repository.upsertFeatureFlagWithAudit) {
+      throw new BadRequestException('Feature flags repository is not configured.');
+    }
+    if (!input.flagKey.trim()) {
+      throw new BadRequestException('flagKey must be non-empty.');
+    }
+    return this.repository.upsertFeatureFlagWithAudit(input);
+  }
+
+  async getLayoutPreference(
+    tenantId: string,
+    surface: LayoutSurface,
+    userId: string,
+  ): Promise<MergedLayoutPreferenceResult> {
+    if (!this.repository.findRoleLayoutPreferences) {
+      throw new BadRequestException('Layout preferences repository is not configured.');
+    }
+
+    const actorContext = this.repository.getActorApprovalContext
+      ? await this.repository.getActorApprovalContext(tenantId, userId)
+      : { roleIds: [], roleNames: [] };
+
+    const records = await this.repository.findRoleLayoutPreferences(
+      tenantId,
+      surface,
+      userId,
+      actorContext.roleIds,
+    );
+
+    const rolePref = records.find((r) => r.userId === null && r.roleId !== null);
+    const userPref = records.find((r) => r.userId === userId);
+    const baseDefault = DEFAULT_LAYOUTS[surface];
+
+    const mergedLayout: Record<string, unknown> = {
+      ...baseDefault,
+      ...(rolePref ? rolePref.layoutJson : {}),
+      ...(userPref ? userPref.layoutJson : {}),
+    };
+
+    const source: 'user' | 'role' | 'default' = userPref
+      ? 'user'
+      : rolePref
+        ? 'role'
+        : 'default';
+
+    return {
+      surface,
+      source,
+      layoutJson: mergedLayout,
+      roleId: userPref?.roleId ?? rolePref?.roleId ?? null,
+      userId: userPref?.userId ?? null,
+      updatedAt: userPref?.updatedAt ?? rolePref?.updatedAt ?? null,
+    };
+  }
+
+  async upsertLayoutPreference(
+    input: UpsertLayoutInput,
+  ): Promise<RoleLayoutPreferenceRecord> {
+    if (!this.repository.upsertRoleLayoutPreference) {
+      throw new BadRequestException('Layout preferences repository is not configured.');
+    }
+
+    if (input.roleId) {
+      const canWriteConfig = await this.hasConfigWriteAccess(
+        input.tenantId,
+        input.actorUserId,
+        input.actorRoleKeys ?? [],
+      );
+      if (!canWriteConfig) {
+        throw new ForbiddenException(
+          'config:write permission is required to update a role layout template.',
+        );
+      }
+
+      return this.repository.upsertRoleLayoutPreference({
+        tenantId: input.tenantId,
+        surface: input.surface,
+        roleId: input.roleId,
+        userId: null,
+        layoutJson: input.layoutJson,
+      });
+    }
+
+    return this.repository.upsertRoleLayoutPreference({
+      tenantId: input.tenantId,
+      surface: input.surface,
+      roleId: null,
+      userId: input.actorUserId,
+      layoutJson: input.layoutJson,
+    });
+  }
+
+  private async assertViewOwnerOrAdmin(
+    tenantId: string,
+    actorUserId: string,
+    ownerUserId: string,
+    actorRoleKeys: string[],
+  ): Promise<void> {
+    if (actorUserId === ownerUserId) {
+      return;
+    }
+
+    const hasAdminRoleKey = actorRoleKeys.some((r) =>
+      ADMIN_ROLE_NAMES.has(r.trim().toUpperCase()),
+    );
+    if (hasAdminRoleKey) {
+      return;
+    }
+
+    if (this.repository.getActorApprovalContext) {
+      const ctx = await this.repository.getActorApprovalContext(
+        tenantId,
+        actorUserId,
+      );
+      if (ctx.roleNames.some((r) => ADMIN_ROLE_NAMES.has(r.trim().toUpperCase()))) {
+        return;
+      }
+    }
+
+    throw new ForbiddenException(
+      'Only the view owner or an administrator may modify or delete this saved view.',
+    );
+  }
+
+  private async hasConfigWriteAccess(
+    tenantId: string,
+    actorUserId: string,
+    actorRoleKeys: string[],
+  ): Promise<boolean> {
+    if (this.dynamicRbac) {
+      const decision = await this.dynamicRbac.evaluatePermission({
+        tenantId,
+        userId: actorUserId,
+        permissionTarget: 'config:write',
+        requestedScope: 'TENANT',
+      });
+      return decision.allowed;
+    }
+
+    if (actorRoleKeys.some((r) => ADMIN_ROLE_NAMES.has(r.trim().toUpperCase()))) {
+      return true;
+    }
+
+    if (this.repository.getActorApprovalContext) {
+      const ctx = await this.repository.getActorApprovalContext(
+        tenantId,
+        actorUserId,
+      );
+      return ctx.roleNames.some((r) =>
+        ADMIN_ROLE_NAMES.has(r.trim().toUpperCase()),
+      );
+    }
+
+    return false;
+  }
+}

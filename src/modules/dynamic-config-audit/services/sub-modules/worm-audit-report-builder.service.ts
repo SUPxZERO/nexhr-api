@@ -394,6 +394,60 @@ export interface ChainVerificationResult {
   reason: string;
 }
 
+export interface ReportCsvExportResult {
+  filename: string;
+  mimeType: 'text/csv; charset=utf-8';
+  rowCount: number;
+  csv: string;
+}
+
+const FORMULA_INJECTION_PREFIX_RE = /^[=+\-@]/;
+
+/**
+ * Neutralizes spreadsheet formula injection by prefixing cells that start
+ * with `=`, `+`, `-`, or `@` with a single quote, then formats per RFC 4180.
+ */
+export function escapeCsvCell(value: unknown): string {
+  if (value === null || value === undefined) {
+    return '';
+  }
+
+  let text: string;
+  if (value instanceof Date) {
+    text = value.toISOString();
+  } else if (typeof value === 'object') {
+    text = JSON.stringify(value);
+  } else {
+    text = String(value);
+  }
+
+  if (FORMULA_INJECTION_PREFIX_RE.test(text)) {
+    text = `'${text}`;
+  }
+
+  if (
+    text.includes('"') ||
+    text.includes(',') ||
+    text.includes('\n') ||
+    text.includes('\r')
+  ) {
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+
+  return text;
+}
+
+export function buildRfc4180Csv(
+  columns: readonly string[],
+  rows: readonly Record<string, unknown>[],
+): string {
+  const headerLine = columns.map((col) => escapeCsvCell(col)).join(',');
+  const dataLines = rows.map((row) =>
+    columns.map((col) => escapeCsvCell(row[col])).join(','),
+  );
+  return [headerLine, ...dataLines].join('\r\n');
+}
+
 @Injectable()
 export class WormAuditReportBuilderService {
   constructor(
@@ -408,9 +462,23 @@ export class WormAuditReportBuilderService {
   ): Promise<PaginatedWormAuditLogsResult> {
     return this.repository.listWormAuditLogs({
       ...query,
-      page: Math.max(1, query.page),
+      ...(query.page !== undefined ? { page: Math.max(1, query.page) } : {}),
       limit: Math.min(Math.max(1, query.limit), MAX_REPORT_LIMIT),
     });
+  }
+
+  async exportReportCsv(
+    input: ReadOnlyReportQueryInput,
+  ): Promise<ReportCsvExportResult> {
+    const result = await this.runReportQuery(input);
+    const dateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const csv = buildRfc4180Csv(input.selectFields, result.rows);
+    return {
+      filename: `${result.entity}_export_${dateStamp}.csv`,
+      mimeType: 'text/csv; charset=utf-8',
+      rowCount: result.rows.length,
+      csv,
+    };
   }
 
   async verifyTenantWormChain(

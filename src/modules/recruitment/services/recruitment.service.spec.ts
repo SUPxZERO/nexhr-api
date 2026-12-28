@@ -32,6 +32,7 @@ import {
   DETERMINISTIC_EMBEDDING_LABEL,
   HybridScoringTaxonomyService,
   normalizeRubricConfig,
+  resolveBm25PlusParams,
 } from './sub-modules/hybrid-scoring-taxonomy.service';
 import { JobPipelineBlindScreeningService } from './sub-modules/job-pipeline-blind-screening.service';
 import {
@@ -153,6 +154,11 @@ function createHarness() {
 
   const repo: IRecruitmentRepository = {
     listJobs: vi.fn(async () => [defaultJob]),
+    getJobStatusCounts: vi.fn(async () => ({
+      DRAFT: defaultJob.status === 'DRAFT' ? 1 : 0,
+      OPEN: defaultJob.status === 'OPEN' ? 1 : 0,
+      CLOSED: defaultJob.status === 'CLOSED' ? 1 : 0,
+    })),
     createJob: vi.fn(async (input, tenantId) => ({
       ...defaultJob,
       ...input,
@@ -922,14 +928,49 @@ describe('RecruitmentModule', () => {
     const blindList = await service.listCandidatesForJob(
       defaultJob.jobId,
       defaultJob.tenantId,
-      true,
+      { blindMode: true, includeFacets: true },
     );
     expect(
-      blindList.find((c) => c.applicationId === 'app-tier-d-passed-ko')?.knockoutPassed,
+      blindList.items.find((c) => c.applicationId === 'app-tier-d-passed-ko')
+        ?.knockoutPassed,
     ).toBe(true);
     expect(
-      blindList.find((c) => c.applicationId === 'app-tier-d-failed-ko')?.knockoutPassed,
+      blindList.items.find((c) => c.applicationId === 'app-tier-d-failed-ko')
+        ?.knockoutPassed,
     ).toBe(false);
+    expect(blindList.pageInfo).toMatchObject({
+      hasNextPage: false,
+      nextCursor: null,
+      total: 3,
+    });
+    expect(blindList.facets?.rankTier.length).toBeGreaterThanOrEqual(1);
+    expect(blindList.facets?.stage.length).toBeGreaterThanOrEqual(1);
+
+    // Keyset pagination & filtering by stage/rankTier
+    const page1 = await service.listCandidatesForJob(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: true, limit: 1, includeFacets: true },
+    );
+    expect(page1.items).toHaveLength(1);
+    expect(page1.pageInfo.hasNextPage).toBe(true);
+    expect(page1.pageInfo.nextCursor).toBeTruthy();
+
+    const page2 = await service.listCandidatesForJob(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: true, limit: 1, cursor: page1.pageInfo.nextCursor! },
+    );
+    expect(page2.items).toHaveLength(1);
+    expect(page2.items[0].applicationId).not.toBe(page1.items[0].applicationId);
+
+    const screenedOnly = await service.listCandidatesForJob(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: true, stage: 'SCREENED' },
+    );
+    expect(screenedOnly.items).toHaveLength(1);
+    expect(screenedOnly.items[0].applicationId).toBe('app-tier-d-passed-ko');
 
     // Non-blind mode decrypts typed PII
     const unblindList = await service.listCandidatesForJob(
@@ -937,7 +978,7 @@ describe('RecruitmentModule', () => {
       defaultJob.tenantId,
       false,
     );
-    expect(unblindList[0].candidate).toMatchObject({
+    expect(unblindList.items[0].candidate).toMatchObject({
       name: 'Chan Dara',
       email: 'chan.dara@example.kh',
     });
@@ -1186,7 +1227,41 @@ describe('RecruitmentModule', () => {
     );
 
     const analytics = await queuedService.getChannelAnalytics(h.defaultJob.tenantId);
-    expect(analytics).toHaveLength(1);
-    expect(analytics[0].channel).toBe('TELEGRAM');
+    expect(analytics.channels).toHaveLength(1);
+    expect(analytics.channels[0].channel).toBe('TELEGRAM');
+    expect(analytics.openJobsCount).toBe(1);
+    expect(analytics.jobStatusCounts).toEqual({ DRAFT: 0, OPEN: 1, CLOSED: 0 });
+  });
+
+  it('supports optional RECRUITMENT snapshot override hooks for BM25+ and default rubric weights', () => {
+    const scoring = new HybridScoringTaxonomyService();
+    const resolvedBm25 = resolveBm25PlusParams({ k1: 2.0, b: 1.5, delta: -1 });
+    expect(resolvedBm25).toEqual({
+      k1: 2.0,
+      b: 1,
+      delta: 0,
+      avgDocLength: 350,
+    });
+
+    const overriddenDefaults = normalizeRubricConfig(undefined, {
+      detWeight: 0.6,
+      bm25Weight: 0.25,
+      semanticWeight: 0.15,
+    });
+    expect(overriddenDefaults.detWeight).toBe(0.6);
+    expect(overriddenDefaults.bm25Weight).toBe(0.25);
+    expect(overriddenDefaults.semanticWeight).toBe(0.15);
+
+    const evalResult = scoring.evaluateCandidate({
+      cvText: 'Cambodia Labor Law NSSF Payroll',
+      requiredSkills: ['Cambodia Labor Law', 'NSSF'],
+      jobDescriptionText: 'HR Officer',
+      rubric: {} as never,
+      bm25PlusParams: { k1: 1.8, b: 0.6, delta: 0.5 },
+      defaultRubricWeights: { detWeight: 0.5, bm25Weight: 0.3, semanticWeight: 0.2 },
+    });
+    expect(
+      evalResult.explainLines.some((l) => l.includes('k1=1.8, b=0.6, delta=0.5')),
+    ).toBe(true);
   });
 });

@@ -35,6 +35,10 @@ import {
   CurrentUser,
   RequirePermission,
 } from '../../../common/decorators';
+import {
+  type ListEnvelope,
+  parseListQuery,
+} from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { DynamicRbacEngineService } from '../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import {
@@ -43,27 +47,27 @@ import {
 } from '../data-access/interfaces/recruitment.repository.interface';
 import {
   CandidateShortlistItem,
+  ChannelAnalyticsResponse,
   ConvertCandidateToEmployeeResult,
   EvaluateCandidateOutcome,
   PersistedStageTransitionResult,
   RecruitmentService,
 } from '../services/recruitment.service';
-import {
-  BlindScreenResult,
-  ChannelAnalyticsSummary,
-} from '../services/sub-modules/job-pipeline-blind-screening.service';
+import { BlindScreenResult } from '../services/sub-modules/job-pipeline-blind-screening.service';
 import { LOCAL_CV_PARSER_CONFIG } from '../services/sub-modules/zero-cost-parser-ocr.service';
 import {
   BlindScreenPreviewDto,
   BlindScreenResultResponseDto,
-  CandidateShortlistItemResponseDto,
+  CandidateShortlistListEnvelopeDto,
   ChannelAnalyticsQueryDto,
-  ChannelAnalyticsSummaryResponseDto,
+  ChannelAnalyticsResponseDto,
   ConvertCandidateToEmployeeDto,
   ConvertCandidateToEmployeeResponseDto,
   CreateJobDto,
   EvaluateCandidateDto,
   EvaluateCandidateOutcomeResponseDto,
+  JobFacetsQueryDto,
+  JobRequisitionsFacetsResponseDto,
   JobWithRubricResponseDto,
   ListCandidatesQueryDto,
   ListJobsQueryDto,
@@ -136,6 +140,10 @@ export class RecruitmentController {
   @RequirePermission('recruitment:jobs:read', 'TENANT')
   @ApiOperation({ summary: 'List job requisitions for the active tenant' })
   @ApiQuery({ name: 'status', required: false, enum: ['DRAFT', 'OPEN', 'CLOSED'] })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: ['asc', 'desc'] })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     type: JobWithRubricResponseDto,
     isArray: true,
@@ -145,7 +153,13 @@ export class RecruitmentController {
     @CurrentTenant() tenantId: string | null,
     @Query() query: ListJobsQueryDto,
   ): Promise<JobWithRubricRecord[]> {
-    return this.recruitmentService.listJobs(requireTenant(tenantId), query.status);
+    return this.recruitmentService.listJobs(requireTenant(tenantId), {
+      ...(query.status !== undefined ? { status: query.status } : {}),
+      ...(query.q !== undefined ? { q: query.q } : {}),
+      ...(query.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
+      ...(query.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+    });
   }
 
   @Post('jobs')
@@ -170,6 +184,26 @@ export class RecruitmentController {
       requireActor(user),
       dto,
     );
+  }
+
+  @Get('jobs/facets')
+  @RequirePermission('recruitment:jobs:read', 'TENANT')
+  @ApiOperation({
+    summary: 'Get live status facet counts for tenant job requisitions',
+  })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiOkResponse({
+    type: JobRequisitionsFacetsResponseDto,
+    description: 'Live job requisition status facet counts.',
+  })
+  async getJobFacets(
+    @CurrentTenant() tenantId: string | null,
+    @Query() query: JobFacetsQueryDto,
+  ): Promise<{
+    status: Array<{ value: 'DRAFT' | 'OPEN' | 'CLOSED'; count: number }>;
+    total: number;
+  }> {
+    return this.recruitmentService.getJobFacets(requireTenant(tenantId), query.q);
   }
 
   @Get('jobs/:jobId')
@@ -232,10 +266,18 @@ export class RecruitmentController {
   })
   @ApiParam({ name: 'jobId', format: 'uuid' })
   @ApiQuery({ name: 'blindMode', required: false, type: Boolean })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'stage', required: false, type: String })
+  @ApiQuery({ name: 'rankTier', required: false, enum: ['A', 'B', 'C', 'D'] })
+  @ApiQuery({ name: 'channel', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: ['asc', 'desc'] })
+  @ApiQuery({ name: 'cursor', required: false, type: String })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiQuery({ name: 'includeFacets', required: false, type: Boolean })
   @ApiOkResponse({
-    type: CandidateShortlistItemResponseDto,
-    isArray: true,
-    description: 'Scored candidate shortlist.',
+    type: CandidateShortlistListEnvelopeDto,
+    description: 'Paginated scored candidate shortlist with optional facets.',
   })
   @ApiResponse({
     status: 404,
@@ -247,7 +289,7 @@ export class RecruitmentController {
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Param('jobId', new ParseUUIDPipe()) jobId: string,
     @Query() query: ListCandidatesQueryDto,
-  ): Promise<CandidateShortlistItem[]> {
+  ): Promise<ListEnvelope<CandidateShortlistItem>> {
     const resolvedTenantId = requireTenant(tenantId);
     const blindMode = parseBlindMode(query.blindMode);
 
@@ -272,11 +314,19 @@ export class RecruitmentController {
       }
     }
 
-    return this.recruitmentService.listCandidatesForJob(
-      jobId,
-      resolvedTenantId,
+    const parsed = parseListQuery(query as unknown as Record<string, unknown>);
+    return this.recruitmentService.listCandidatesForJob(jobId, resolvedTenantId, {
       blindMode,
-    );
+      q: parsed.q,
+      stage: query.stage,
+      rankTier: query.rankTier,
+      channel: query.channel,
+      sortBy: parsed.sortBy,
+      sortDir: parsed.sortDir,
+      cursor: parsed.cursor,
+      limit: parsed.limit,
+      includeFacets: parsed.includeFacets,
+    });
   }
 
   @Post('jobs/:jobId/candidates/upload')
@@ -593,18 +643,17 @@ export class RecruitmentController {
   @RequirePermission('recruitment:analytics:read', 'TENANT')
   @ApiOperation({
     summary:
-      'Compute recruitment source channel analytics from tenant pipeline (RCT-04)',
+      'Compute recruitment source channel analytics and job status KPI counts from tenant pipeline (RCT-04)',
   })
   @ApiQuery({ name: 'jobId', required: false, format: 'uuid' })
   @ApiOkResponse({
-    type: ChannelAnalyticsSummaryResponseDto,
-    isArray: true,
-    description: 'Aggregated channel conversion analytics.',
+    type: ChannelAnalyticsResponseDto,
+    description: 'Aggregated channel conversion analytics and job status counts.',
   })
   async channelAnalytics(
     @CurrentTenant() tenantId: string | null,
     @Query() query: ChannelAnalyticsQueryDto,
-  ): Promise<ChannelAnalyticsSummary[]> {
+  ): Promise<ChannelAnalyticsResponse> {
     return this.recruitmentService.getChannelAnalytics(
       requireTenant(tenantId),
       query.jobId,

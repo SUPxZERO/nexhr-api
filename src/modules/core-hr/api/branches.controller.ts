@@ -7,6 +7,7 @@ import {
   Param,
   Patch,
   Post,
+  Query,
   Req,
 } from '@nestjs/common';
 import {
@@ -17,6 +18,7 @@ import {
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiQuery,
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
@@ -27,6 +29,10 @@ import {
   type AuthenticatedUser,
 } from '../../../common/decorators';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import {
+  normalizeBilingualQuery,
+  resolveSortField,
+} from '../../../common/utils/bilingual-search.util';
 import { CoreHrService } from '../services/core-hr.service';
 import {
   parseBody,
@@ -54,24 +60,87 @@ export class BranchesController {
   @ApiOperation({
     summary: 'List branches visible to caller scope in the active tenant',
   })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({
+    name: 'sortBy',
+    required: false,
+    enum: ['branchName', 'createdAt', 'updatedAt', 'radiusMeters', 'isPilot'],
+    type: String,
+  })
+  @ApiQuery({
+    name: 'sortDir',
+    required: false,
+    enum: ['asc', 'desc'],
+    type: String,
+  })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({ type: [BranchResponseDto] })
   async listBranches(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: CoreHrRequestLike,
+    @Query('q') rawQ?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortDir') sortDir?: string,
+    @Query('limit') rawLimit?: string,
   ): Promise<BranchResponseDto[]> {
     const resolvedTenantId = requireTenant(tenantId);
     const rbac = resolveRbacContext(req, user);
     const branches = await this.coreHrService.listBranches(resolvedTenantId);
+    let visible = branches;
     if (rbac.effectiveScope === 'BRANCH') {
-      return branches.filter((b) => b.branchId === rbac.actorBranchId);
-    }
-    if (rbac.effectiveScope === 'GROUP' || rbac.effectiveScope === 'SELF') {
-      return rbac.actorBranchId
+      visible = branches.filter((b) => b.branchId === rbac.actorBranchId);
+    } else if (
+      rbac.effectiveScope === 'GROUP' ||
+      rbac.effectiveScope === 'SELF'
+    ) {
+      visible = rbac.actorBranchId
         ? branches.filter((b) => b.branchId === rbac.actorBranchId)
         : [];
     }
-    return branches;
+
+    const q = normalizeBilingualQuery(rawQ)?.toLowerCase();
+    if (q) {
+      visible = visible.filter((b) =>
+        b.branchName.normalize('NFC').toLowerCase().includes(q),
+      );
+    }
+
+    const sortField = resolveSortField(
+      sortBy,
+      {
+        branchName: 'branchName',
+        createdAt: 'createdAt',
+        updatedAt: 'updatedAt',
+        radiusMeters: 'radiusMeters',
+        isPilot: 'isPilot',
+      } as const,
+      'createdAt',
+    );
+    const dir = sortDir?.trim().toLowerCase() === 'desc' ? -1 : 1;
+    visible = [...visible].sort((a, b) => {
+      const av = a[sortField];
+      const bv = b[sortField];
+      if (av instanceof Date && bv instanceof Date) {
+        return (av.getTime() - bv.getTime()) * dir;
+      }
+      if (typeof av === 'number' && typeof bv === 'number') {
+        return (av - bv) * dir;
+      }
+      if (typeof av === 'boolean' && typeof bv === 'boolean') {
+        return (Number(av) - Number(bv)) * dir;
+      }
+      return String(av).localeCompare(String(bv)) * dir;
+    });
+
+    if (rawLimit !== undefined && rawLimit !== '') {
+      const parsedLimit = Number(rawLimit);
+      if (Number.isFinite(parsedLimit) && parsedLimit >= 1) {
+        visible = visible.slice(0, Math.min(200, Math.trunc(parsedLimit)));
+      }
+    }
+
+    return visible;
   }
 
   @Post()

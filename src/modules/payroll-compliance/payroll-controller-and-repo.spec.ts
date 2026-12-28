@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { UnprocessableEntityException } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
 import Decimal from 'decimal.js';
 import { FieldEncryptionService } from '../../core/crypto/field-encryption.service';
@@ -11,6 +12,7 @@ import {
   PrismaPayrollRepository,
   computeMidPeriodProration,
   computeTenureMonthsUtc,
+  requireValidFxRate,
 } from './data-access/prisma/prisma-payroll.repository';
 import { PayrollComplianceService } from './services/payroll-compliance.service';
 import { CambodianStatutoryEnginesService } from './services/sub-modules/cambodian-statutory-engines.service';
@@ -429,6 +431,114 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
     expect(explain.employeeCode).toBe('JL-009');
   });
 
+  it('fails closed with UnprocessableEntityException (MISSING_NBC_FX_RATE) when NBC FX rate is missing, empty, non-finite, or <= 0', async () => {
+    for (const invalidRate of [undefined, null, '', '   ', '0', '-4050', 'NaN', 'Infinity', 'abc']) {
+      expect(() => requireValidFxRate(invalidRate, 'unit-test')).toThrow(
+        UnprocessableEntityException,
+      );
+      try {
+        requireValidFxRate(invalidRate, 'unit-test');
+      } catch (err) {
+        const res = (err as UnprocessableEntityException).getResponse();
+        expect(JSON.stringify(res)).toContain('MISSING_NBC_FX_RATE');
+      }
+    }
+
+    expect(requireValidFxRate('4050.00', 'unit-test').toFixed(2)).toBe('4050.00');
+
+    const encryption = new FieldEncryptionService({
+      piiKey: TEST_HEX_KEY_32,
+      telegramKey: TEST_TG_KEY_32,
+    });
+    const tenantId = '00000000-0000-0000-0000-000000000001';
+    const cycleId = '00000000-0000-0000-0000-000000000010';
+    const mockTx = {
+      payrollCycle: {
+        findFirst: vi.fn().mockResolvedValue({
+          cycleId,
+          tenantId,
+          periodMonth: '2026-12',
+          serviceStartDate: new Date('2026-12-01T00:00:00Z'),
+          serviceEndDate: new Date('2026-12-31T00:00:00Z'),
+          nbcUsdKhrRate: null,
+        }),
+      },
+      payslip: {
+        createMany: vi.fn().mockResolvedValue({ count: 0 }),
+        deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+        findMany: vi.fn().mockResolvedValue([]),
+        findFirst: vi.fn().mockResolvedValue(null),
+        create: vi.fn().mockResolvedValue({ payslipSeq: 1 }),
+      },
+      payslipLineItem: {
+        createMany: vi.fn().mockResolvedValue({ count: 0 }),
+        deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+      },
+      ruleExecutionTrace: {
+        createMany: vi.fn().mockResolvedValue({ count: 0 }),
+      },
+    };
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(async (cb: (tx: unknown) => Promise<unknown>) =>
+        cb(mockTx),
+      ),
+    } as unknown as TenantPrismaService;
+    const repo = new PrismaPayrollRepository(tenantPrisma, encryption);
+
+    await expect(
+      repo.loadPayrollFacts(tenantId, cycleId, '2026-12'),
+    ).rejects.toThrow(UnprocessableEntityException);
+    await expect(
+      repo.loadPayrollFacts(tenantId, cycleId, '2026-12', '0'),
+    ).rejects.toThrow(UnprocessableEntityException);
+    await expect(
+      repo.savePayrollRunAndTraces({
+        tenantId,
+        cycleId,
+        snapshotId: '00000000-0000-0000-0000-000000000020',
+        nbcUsdKhrRate: '',
+        payslips: [],
+        lineItems: [],
+        traces: [],
+      } as never),
+    ).rejects.toThrow(UnprocessableEntityException);
+    await expect(
+      repo.upsertFinalSettlementPayslip({
+        tenantId,
+        cycleId,
+        snapshotId: '00000000-0000-0000-0000-000000000020',
+        employeeId: '00000000-0000-0000-0000-000000000099',
+        nbcUsdKhrRate: '0',
+        appliedAdvanceDeductionKhr: '0',
+        payslip: {
+          employeeId: '00000000-0000-0000-0000-000000000099',
+          contractId: 'contract-1',
+          grossPayKhr: '0',
+          nssfContributions: {},
+          gdtTosTax: '0',
+          fbtEmployerTax: '0',
+          seniorityIndemnity: '0',
+          fdcSeverance: '0',
+          loanDeduction: '0',
+          advanceDeduction: '0',
+          netPay: '0',
+          netPayEnc: 'enc:0',
+          netPayRoundedKhr: '0',
+          snapshotSetHash: 'a'.repeat(64),
+          status: 'DRAFT',
+        },
+        lineItems: [],
+        trace: {
+          snapshotId: '00000000-0000-0000-0000-000000000020',
+          targetRecordId: '00000000-0000-0000-0000-000000000099',
+          factsSummary: {},
+          firedRules: [],
+          outputSummary: {},
+        },
+      } as never),
+    ).rejects.toThrow(UnprocessableEntityException);
+  });
+
   it('declares explicit non-Object Swagger types across all DTO classes in payroll-compliance.dto.ts', () => {
     const SWAGGER_PROPS_KEY = 'swagger/apiModelPropertiesArray';
     const SWAGGER_PROP_META_KEY = 'swagger/apiModelProperties';
@@ -463,5 +573,611 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
         }
       }
     }
+  });
+
+  it('returns ListEnvelope with bilingual search, status filter, allowlisted sort, keyset cursor, and facets on listCyclePayslips', async () => {
+    const makePayslip = (
+      seq: number,
+      employeeCode: string,
+      fullNameEn: string,
+      fullNameKh: string,
+      status: string,
+      currency: string,
+      netPayRoundedKhr: string,
+    ) => ({
+      payslipId: `cycle-1:${seq}`,
+      cycleId: 'cycle-1',
+      payslipSeq: seq,
+      tenantId: 'tenant-1',
+      companyNameEn: 'JL Enterprise',
+      companyNameKh: 'សិប្បកម្ម ជេអិល',
+      employeeId: `emp-${seq}`,
+      employeeUserId: `user-${seq}`,
+      employeeCode,
+      fullNameEn,
+      fullNameKh,
+      departmentName: 'Production',
+      positionTitle: 'Operator',
+      contractType: 'UDC',
+      nssfId: null,
+      bankCode: 'ABA',
+      bankAccountMasked: '****0001',
+      periodMonth: '2026-12',
+      nbcUsdKhrRate: '4050.00',
+      currency,
+      grossPayKhr: netPayRoundedKhr,
+      nssfContributions: {},
+      gdtTosTax: '0',
+      fbtEmployerTax: '0',
+      seniorityIndemnity: '0',
+      fdcSeverance: '0',
+      loanDeduction: '0',
+      advanceDeduction: '0',
+      netPay: netPayRoundedKhr,
+      netPayRoundedKhr,
+      snapshotSetHash: 'a'.repeat(64),
+      status,
+      pdfObjectKey: null,
+      isReversed: false,
+      createdAt: new Date(`2026-12-0${seq}T00:00:00Z`),
+      lineItems: [],
+    });
+
+    const payslips = [
+      makePayslip(1, 'JL-001', 'Sok Dara', 'សុខ ដារ៉ា', 'LOCKED', 'USD', '3200000'),
+      makePayslip(2, 'JL-002', 'Chan Sophea', 'ចាន់ សុភា', 'CALCULATED', 'KHR', '1800000'),
+      makePayslip(3, 'JL-003', 'Keo Pisey', 'កែវ ពិសី', 'LOCKED', 'KHR', '2500000'),
+    ];
+
+    const repo = createLocalMockRepo({
+      listPayslipsForCycle: vi.fn().mockResolvedValue(payslips),
+    });
+    const controller = new PayrollComplianceController(buildLocalService(repo));
+
+    // Bilingual Khmer search with zero-width space + facets
+    const khResult = await controller.listCyclePayslips('tenant-1', 'cycle-1', {
+      q: 'សុ\u200Bភា',
+      includeFacets: true,
+      limit: 25,
+      sortDir: 'asc' as never,
+    });
+    expect(khResult.items).toHaveLength(1);
+    expect(khResult.items[0].employeeCode).toBe('JL-002');
+    expect(khResult.pageInfo.total).toBe(1);
+    expect(khResult.facets?.status).toEqual([{ value: 'CALCULATED', count: 1 }]);
+    expect(khResult.facets?.currency).toEqual([{ value: 'KHR', count: 1 }]);
+
+    // Full facets + allowlisted sort by netPayRoundedKhr desc + keyset cursor pagination
+    const page1 = await controller.listCyclePayslips('tenant-1', 'cycle-1', {
+      includeFacets: true,
+      sortBy: 'netPayRoundedKhr',
+      sortDir: 'desc' as never,
+      limit: 2,
+    });
+    expect(page1.items.map((p) => p.employeeCode)).toEqual(['JL-001', 'JL-003']);
+    expect(page1.pageInfo.hasNextPage).toBe(true);
+    expect(page1.pageInfo.nextCursor).toBeTruthy();
+    expect(page1.pageInfo.total).toBe(3);
+    expect(page1.facets?.status).toEqual([
+      { value: 'LOCKED', count: 2 },
+      { value: 'CALCULATED', count: 1 },
+    ]);
+    expect(page1.facets?.currency).toEqual([
+      { value: 'KHR', count: 2 },
+      { value: 'USD', count: 1 },
+    ]);
+
+    const page2 = await controller.listCyclePayslips('tenant-1', 'cycle-1', {
+      includeFacets: false,
+      sortBy: 'netPayRoundedKhr',
+      sortDir: 'desc' as never,
+      cursor: page1.pageInfo.nextCursor ?? undefined,
+      limit: 2,
+    });
+    expect(page2.items.map((p) => p.employeeCode)).toEqual(['JL-002']);
+    expect(page2.pageInfo.hasNextPage).toBe(false);
+    expect(page2.pageInfo.nextCursor).toBeNull();
+
+    // Status filter + facets computed on search-filtered set before status filter
+    const lockedOnly = await controller.listCyclePayslips('tenant-1', 'cycle-1', {
+      status: 'LOCKED',
+      includeFacets: true,
+      limit: 25,
+      sortDir: 'asc' as never,
+    });
+    expect(lockedOnly.items.map((p) => p.employeeCode)).toEqual(['JL-001', 'JL-003']);
+    expect(lockedOnly.facets?.status).toEqual([
+      { value: 'LOCKED', count: 2 },
+      { value: 'CALCULATED', count: 1 },
+    ]);
+  });
+
+  it('supports additive q, sortBy, sortDir, limit on Tier-2 payroll routes without changing array response shapes', async () => {
+    const repo = createLocalMockRepo({
+      listCycles: vi.fn().mockResolvedValue([
+        {
+          cycleId: 'c-1',
+          tenantId: 't-1',
+          branchId: null,
+          payGroupId: null,
+          snapshotId: 's-1',
+          periodMonth: '2026-11',
+          cycleCode: 'MAIN',
+          cycleType: 'MONTHLY',
+          payCycleDays: 30,
+          serviceStartDate: new Date('2026-11-01'),
+          serviceEndDate: new Date('2026-11-30'),
+          nbcUsdKhrRate: '4050.00',
+          cycleStatus: 'LOCKED',
+          totalDisbursement: '10000000',
+          preparerId: 'u-1',
+          approverId: 'u-2',
+          glExportBatchId: null,
+          lockedAt: null,
+          createdAt: new Date('2026-11-01'),
+          updatedAt: new Date('2026-11-01'),
+        },
+        {
+          cycleId: 'c-2',
+          tenantId: 't-1',
+          branchId: null,
+          payGroupId: null,
+          snapshotId: 's-1',
+          periodMonth: '2026-12',
+          cycleCode: 'BONUS',
+          cycleType: 'OFF_CYCLE',
+          payCycleDays: 30,
+          serviceStartDate: new Date('2026-12-01'),
+          serviceEndDate: new Date('2026-12-31'),
+          nbcUsdKhrRate: '4050.00',
+          cycleStatus: 'DRAFT',
+          totalDisbursement: '5000000',
+          preparerId: 'u-1',
+          approverId: null,
+          glExportBatchId: null,
+          lockedAt: null,
+          createdAt: new Date('2026-12-01'),
+          updatedAt: new Date('2026-12-01'),
+        },
+      ]),
+      listPayGroups: vi.fn().mockResolvedValue([
+        {
+          payGroupId: 'pg-1',
+          tenantId: 't-1',
+          code: 'HQ-MONTHLY',
+          nameEn: 'HQ Staff',
+          nameKh: 'បុគ្គលិកទីស្នាក់ការ',
+          cycleType: 'MONTHLY',
+          divisorMode: 'FIXED_26',
+          defaultCurrency: 'USD',
+          mtdTaxTrueUp: true,
+          minNetPayKhr: '0',
+          version: 1,
+          createdAt: new Date('2026-01-01'),
+        },
+        {
+          payGroupId: 'pg-2',
+          tenantId: 't-1',
+          code: 'PLANT-BI',
+          nameEn: 'Plant Workers',
+          nameKh: 'កម្មកររោងចក្រ',
+          cycleType: 'BIMONTHLY_15D',
+          divisorMode: 'FIXED_26',
+          defaultCurrency: 'KHR',
+          mtdTaxTrueUp: true,
+          minNetPayKhr: '0',
+          version: 1,
+          createdAt: new Date('2026-01-02'),
+        },
+      ]),
+      listComponents: vi.fn().mockResolvedValue([
+        {
+          componentId: 'cmp-1',
+          tenantId: 't-1',
+          code: 'BASE_SALARY',
+          nameEn: 'Base Salary',
+          nameKh: 'ប្រាក់បៀវត្សមូលដ្ឋាន',
+          phase: 'EARNING',
+          calcMode: 'FIXED',
+          formulaAst: null,
+          dependsOnCodes: [],
+          currency: 'USD',
+          taxTreatment: 'TAXABLE_TOS',
+          nssfIncludable: true,
+          seniorityBaseIncludable: true,
+          shortfallPolicy: 'CARRY_FORWARD',
+          priorityOrder: 10,
+          isSystemLocked: true,
+          isEnabled: true,
+          visibleOnPayslip: true,
+          version: 1,
+          status: 'PUBLISHED',
+          createdAt: new Date('2026-01-01'),
+        },
+        {
+          componentId: 'cmp-2',
+          tenantId: 't-1',
+          code: 'MEAL_ALLOWANCE',
+          nameEn: 'Meal Allowance',
+          nameKh: 'ប្រាក់ឧបត្ថម្ភអាហារ',
+          phase: 'EARNING',
+          calcMode: 'FIXED',
+          formulaAst: null,
+          dependsOnCodes: [],
+          currency: 'KHR',
+          taxTreatment: 'TAX_EXEMPT',
+          nssfIncludable: false,
+          seniorityBaseIncludable: false,
+          shortfallPolicy: 'CARRY_FORWARD',
+          priorityOrder: 20,
+          isSystemLocked: false,
+          isEnabled: true,
+          visibleOnPayslip: true,
+          version: 1,
+          status: 'PUBLISHED',
+          createdAt: new Date('2026-01-02'),
+        },
+      ]),
+      listPayslipsForUser: vi.fn().mockResolvedValue([
+        {
+          payslipId: 'c-1:1',
+          cycleId: 'c-1',
+          payslipSeq: 1,
+          tenantId: 't-1',
+          companyNameEn: 'JL',
+          companyNameKh: 'ជេអិល',
+          employeeId: 'e-1',
+          employeeUserId: 'u-1',
+          employeeCode: 'JL-001',
+          fullNameEn: 'Sok Dara',
+          fullNameKh: 'សុខ ដារ៉ា',
+          departmentName: null,
+          positionTitle: null,
+          contractType: 'UDC',
+          nssfId: null,
+          bankCode: null,
+          bankAccountMasked: null,
+          periodMonth: '2026-11',
+          nbcUsdKhrRate: '4050.00',
+          currency: 'USD',
+          grossPayKhr: '2000000',
+          nssfContributions: {},
+          gdtTosTax: '0',
+          fbtEmployerTax: '0',
+          seniorityIndemnity: '0',
+          fdcSeverance: '0',
+          loanDeduction: '0',
+          advanceDeduction: '0',
+          netPay: '2000000',
+          netPayRoundedKhr: '2000000',
+          snapshotSetHash: null,
+          status: 'LOCKED',
+          pdfObjectKey: null,
+          isReversed: false,
+          createdAt: new Date('2026-11-30'),
+          lineItems: [],
+        },
+        {
+          payslipId: 'c-2:1',
+          cycleId: 'c-2',
+          payslipSeq: 1,
+          tenantId: 't-1',
+          companyNameEn: 'JL',
+          companyNameKh: 'ជេអិល',
+          employeeId: 'e-1',
+          employeeUserId: 'u-1',
+          employeeCode: 'JL-001',
+          fullNameEn: 'Sok Dara',
+          fullNameKh: 'សុខ ដារ៉ា',
+          departmentName: null,
+          positionTitle: null,
+          contractType: 'UDC',
+          nssfId: null,
+          bankCode: null,
+          bankAccountMasked: null,
+          periodMonth: '2026-12',
+          nbcUsdKhrRate: '4050.00',
+          currency: 'KHR',
+          grossPayKhr: '500000',
+          nssfContributions: {},
+          gdtTosTax: '0',
+          fbtEmployerTax: '0',
+          seniorityIndemnity: '0',
+          fdcSeverance: '0',
+          loanDeduction: '0',
+          advanceDeduction: '0',
+          netPay: '500000',
+          netPayRoundedKhr: '500000',
+          snapshotSetHash: null,
+          status: 'DRAFT',
+          pdfObjectKey: null,
+          isReversed: false,
+          createdAt: new Date('2026-12-30'),
+          lineItems: [],
+        },
+      ]),
+    });
+
+    const controller = new PayrollComplianceController(buildLocalService(repo));
+
+    const cycles = await controller.listCycles('t-1', { q: 'BONUS', limit: 1 });
+    expect(Array.isArray(cycles)).toBe(true);
+    expect(cycles).toHaveLength(1);
+    expect(cycles[0].cycleCode).toBe('BONUS');
+
+    const payGroups = await controller.listPayGroups('t-1', { q: 'រោងចក្រ' });
+    expect(Array.isArray(payGroups)).toBe(true);
+    expect(payGroups.map((pg) => pg.code)).toEqual(['PLANT-BI']);
+
+    const components = await controller.listComponents('t-1', {
+      sortBy: 'priorityOrder',
+      sortDir: 'desc' as never,
+      limit: 1,
+    });
+    expect(Array.isArray(components)).toBe(true);
+    expect(components[0].code).toBe('MEAL_ALLOWANCE');
+
+    const mySlips = await controller.listMyPayslips(
+      't-1',
+      {
+        userId: 'u-1',
+        sessionId: 's-1',
+        tenantId: 't-1',
+        email: 'dara@jl.kh',
+        roleKeys: ['EMPLOYEE'],
+        tokenVersion: 1,
+      },
+      { q: '2026-12', limit: 1 },
+    );
+    expect(Array.isArray(mySlips)).toBe(true);
+    expect(mySlips).toHaveLength(1);
+    expect(mySlips[0].periodMonth).toBe('2026-12');
+  });
+
+  it('wires UDC exit thresholds (26, 7), cash rounding quantum (100), and varianceThreshold (0.15) into EffectiveStatutoryPolicy with snapshot overrides', () => {
+    const inheritance = new StatutoryInheritanceFormulaService();
+    const engine = new CambodianStatutoryEnginesService();
+    const commit = new PayrollCycleTwoPhaseCommitService();
+
+    // Defaults preserve exact Cambodian statutory values
+    const defaults = inheritance.resolveEffectivePolicy(null, null, false);
+    expect(defaults.prakas443UdcExitMinWorkedDays).toBe(26);
+    expect(defaults.prakas443UdcExitUnfinishedDays.toNumber()).toBe(7);
+    expect(defaults.netRoundingQuantumKhr.toNumber()).toBe(100);
+    expect(defaults.varianceThreshold.toNumber()).toBe(0.15);
+
+    // Override via PAYROLL KnowledgeRuleSnapshot payload
+    const overridden = inheritance.resolveEffectivePolicy(
+      'snap-ov',
+      'CUSTOM-2026.9',
+      true,
+      {
+        prakas_443: {
+          udc_exit_min_worked_days: 20,
+          udc_exit_unfinished_days: 8,
+        },
+        net_rounding_quantum_khr: 500,
+        variance_threshold: 0.25,
+      },
+    );
+    expect(overridden.prakas443UdcExitMinWorkedDays).toBe(20);
+    expect(overridden.prakas443UdcExitUnfinishedDays.toNumber()).toBe(8);
+    expect(overridden.netRoundingQuantumKhr.toNumber()).toBe(500);
+    expect(overridden.varianceThreshold.toNumber()).toBe(0.25);
+
+    // Verify UDC exit engine honors overridden 20-day threshold & 8-day indemnity
+    const wages6m = Array.from({ length: 6 }, () => new Decimal('1560000'));
+    const defaultExit = engine.calculatePrakas443UdcTerminationSeniority(
+      true,
+      22,
+      wages6m,
+      defaults,
+      'RESIGNATION',
+    );
+    expect(defaultExit.entitledDays.toNumber()).toBe(0);
+
+    const overriddenExit = engine.calculatePrakas443UdcTerminationSeniority(
+      true,
+      22,
+      wages6m,
+      overridden,
+      'RESIGNATION',
+    );
+    expect(overriddenExit.entitledDays.toNumber()).toBe(8);
+
+    // Verify computeEmployeePayroll uses overridden 500 KHR rounding quantum
+    const calc = engine.computeEmployeePayroll(
+      {
+        employeeId: 'e-1',
+        contractType: 'UDC',
+        residencyStatus: 'RESIDENT',
+        dependentsCount: 0,
+        enableSalaryTax: false,
+        enableSeniority: false,
+        baseSalaryKhr: new Decimal('1000260'),
+        allowancesKhr: new Decimal('0'),
+        overtimePayKhr: new Decimal('0'),
+        bonusKhr: new Decimal('0'),
+        fringeBenefitAmountKhr: new Decimal('0'),
+        loanDeductionKhr: new Decimal('0'),
+        advanceDeductionKhr: new Decimal('0'),
+        workedDaysInSemester: 156,
+        opening6mWageHistoryKhr: wages6m,
+        priorFdcGrossWagesTotalKhr: new Decimal('0'),
+        currentFdcGrossWagesTotalKhr: new Decimal('0'),
+        isSeniorityPayoutMonth: false,
+        isFdcFinalSettlement: false,
+      },
+      overridden,
+    );
+    expect(calc.netPayRoundedKhr.mod(500).toNumber()).toBe(0);
+
+    // Verify varianceThreshold override (20% variance flagged under 0.15 default, not under 0.25 override)
+    const prev = {
+      cycleId: 'p-1',
+      periodMonth: '2026-11',
+      cycleCode: 'MAIN',
+      totalDisbursement: '1000000',
+      payslipCount: 1,
+      totalGdtTosTax: '0',
+      totalSeniorityIndemnity: '0',
+      totalFdcSeverance: '0',
+    };
+    expect(
+      commit.evaluateVariance(new Decimal('1200000'), prev, defaults.varianceThreshold)
+        .flaggedAnomaly,
+    ).toBe(true);
+    expect(
+      commit.evaluateVariance(new Decimal('1200000'), prev, overridden.varianceThreshold)
+        .flaggedAnomaly,
+    ).toBe(false);
+  });
+
+  it('supports branchId, departmentId, period, cycleId multi-facet filters and live branchId/departmentId facets', async () => {
+    const branchHq = '00000000-0000-0000-0000-00000000b001';
+    const branchSite = '00000000-0000-0000-0000-00000000b002';
+    const deptProd = '00000000-0000-0000-0000-00000000d001';
+    const deptAdmin = '00000000-0000-0000-0000-00000000d002';
+    const cycleDec = '00000000-0000-0000-0000-00000000c001';
+    const cycleNov = '00000000-0000-0000-0000-00000000c002';
+
+    const makeSlip = (
+      seq: number,
+      employeeCode: string,
+      branchId: string,
+      departmentId: string,
+      status: string,
+      periodMonth: string,
+      cycleId: string,
+    ) => ({
+      payslipId: `${cycleId}:${seq}`,
+      cycleId,
+      payslipSeq: seq,
+      tenantId: 't-1',
+      companyNameEn: 'JL Enterprise',
+      companyNameKh: 'សិប្បកម្ម ជេអិល',
+      employeeId: `emp-${seq}`,
+      employeeUserId: `user-${seq}`,
+      employeeCode,
+      fullNameEn: `Staff ${seq}`,
+      fullNameKh: `បុគ្គលិក ${seq}`,
+      branchId,
+      branchName: branchId === branchHq ? 'HQ' : 'Site B',
+      departmentId,
+      departmentName: departmentId === deptProd ? 'Production' : 'Admin',
+      positionTitle: 'Operator',
+      contractType: 'UDC',
+      nssfId: null,
+      bankCode: 'ABA',
+      bankAccountMasked: '****0001',
+      periodMonth,
+      nbcUsdKhrRate: '4050.00',
+      currency: 'KHR',
+      grossPayKhr: '2000000',
+      nssfContributions: {},
+      gdtTosTax: '0',
+      fbtEmployerTax: '0',
+      seniorityIndemnity: '0',
+      fdcSeverance: '0',
+      loanDeduction: '0',
+      advanceDeduction: '0',
+      netPay: '2000000',
+      netPayRoundedKhr: '2000000',
+      snapshotSetHash: 'a'.repeat(64),
+      status,
+      pdfObjectKey: null,
+      isReversed: false,
+      createdAt: new Date(`2026-12-0${seq}T00:00:00Z`),
+      lineItems: [],
+    });
+
+    const repo = createLocalMockRepo({
+      listPayslipsForCycle: vi.fn().mockResolvedValue([
+        makeSlip(1, 'JL-001', branchHq, deptProd, 'LOCKED', '2026-12', cycleDec),
+        makeSlip(2, 'JL-002', branchHq, deptAdmin, 'CALCULATED', '2026-12', cycleDec),
+        makeSlip(3, 'JL-003', branchSite, deptProd, 'LOCKED', '2026-12', cycleDec),
+      ]),
+      listCycles: vi.fn().mockResolvedValue([
+        {
+          cycleId: cycleDec,
+          tenantId: 't-1',
+          branchId: branchHq,
+          payGroupId: null,
+          snapshotId: 's-1',
+          periodMonth: '2026-12',
+          cycleCode: 'MAIN',
+          cycleType: 'MONTHLY',
+          payCycleDays: 30,
+          serviceStartDate: new Date('2026-12-01'),
+          serviceEndDate: new Date('2026-12-31'),
+          nbcUsdKhrRate: '4050.00',
+          cycleStatus: 'LOCKED',
+          totalDisbursement: '6000000',
+          preparerId: 'u-1',
+          approverId: 'u-2',
+          glExportBatchId: null,
+          lockedAt: null,
+          createdAt: new Date('2026-12-01'),
+          updatedAt: new Date('2026-12-01'),
+        },
+        {
+          cycleId: cycleNov,
+          tenantId: 't-1',
+          branchId: branchSite,
+          payGroupId: null,
+          snapshotId: 's-1',
+          periodMonth: '2026-11',
+          cycleCode: 'MAIN',
+          cycleType: 'MONTHLY',
+          payCycleDays: 30,
+          serviceStartDate: new Date('2026-11-01'),
+          serviceEndDate: new Date('2026-11-30'),
+          nbcUsdKhrRate: '4050.00',
+          cycleStatus: 'DRAFT',
+          totalDisbursement: '2000000',
+          preparerId: 'u-1',
+          approverId: null,
+          glExportBatchId: null,
+          lockedAt: null,
+          createdAt: new Date('2026-11-01'),
+          updatedAt: new Date('2026-11-01'),
+        },
+      ]),
+    });
+
+    const controller = new PayrollComplianceController(buildLocalService(repo));
+
+    const slipRes = await controller.listCyclePayslips('t-1', cycleDec, {
+      branchId: branchHq,
+      departmentId: deptProd,
+      period: '2026-12',
+      cycleId: cycleDec,
+      includeFacets: true,
+      limit: 25,
+      sortDir: 'asc' as never,
+    });
+    expect(slipRes.items.map((p) => p.employeeCode)).toEqual(['JL-001']);
+    expect(slipRes.pageInfo.total).toBe(1);
+    expect(slipRes.facets?.branchId).toEqual([
+      { value: branchHq, count: 2 },
+      { value: branchSite, count: 1 },
+    ]);
+    expect(slipRes.facets?.departmentId).toEqual([
+      { value: deptProd, count: 2 },
+      { value: deptAdmin, count: 1 },
+    ]);
+    expect(slipRes.facets?.status).toEqual([
+      { value: 'LOCKED', count: 2 },
+      { value: 'CALCULATED', count: 1 },
+    ]);
+
+    const cycleRes = await controller.listCycles('t-1', {
+      branchId: branchSite,
+      status: 'DRAFT',
+      period: '2026-11',
+      cycleId: cycleNov,
+    });
+    expect(cycleRes).toHaveLength(1);
+    expect(cycleRes[0].cycleId).toBe(cycleNov);
   });
 });

@@ -383,18 +383,123 @@ export interface WormChainDbVerificationRow {
 
 export interface ListWormAuditLogsQuery {
   tenantId: string;
+  q?: string;
+  dateFrom?: string;
+  dateTo?: string;
   entityType?: string;
   action?: string;
   actorUserId?: string;
-  page: number;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  cursor?: string;
+  page?: number;
   limit: number;
+  includeFacets?: boolean;
+}
+
+export interface ListFacetBucket {
+  value: string;
+  count: number;
+}
+
+export interface ListPageInfo {
+  nextCursor: string | null;
+  hasNextPage: boolean;
+  limit: number;
+  total?: number;
 }
 
 export interface PaginatedWormAuditLogsResult {
   items: WormAuditEntryRecord[];
-  total: number;
-  page: number;
-  limit: number;
+  pageInfo: ListPageInfo;
+  facets?: Record<string, ListFacetBucket[]>;
+}
+
+export interface ListFilterSortQuery {
+  q?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  limit?: number;
+}
+
+export interface SavedFilterViewRecord {
+  viewId: string;
+  tenantId: string;
+  ownerUserId: string;
+  entityKey: string;
+  nameEn: string;
+  nameKh: string;
+  queryJson: Record<string, unknown>;
+  columnsJson: Record<string, unknown> | unknown[] | null;
+  isShared: boolean;
+  isDefault: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface CreateSavedFilterViewInput {
+  tenantId: string;
+  ownerUserId: string;
+  entityKey: string;
+  nameEn: string;
+  nameKh: string;
+  queryJson: Record<string, unknown>;
+  columnsJson?: Record<string, unknown> | unknown[] | null;
+  isShared?: boolean;
+  isDefault?: boolean;
+}
+
+export interface UpdateSavedFilterViewInput {
+  tenantId: string;
+  viewId: string;
+  entityKey?: string;
+  nameEn?: string;
+  nameKh?: string;
+  queryJson?: Record<string, unknown>;
+  columnsJson?: Record<string, unknown> | unknown[] | null;
+  isShared?: boolean;
+  isDefault?: boolean;
+}
+
+export interface FeatureFlagRecord {
+  flagId: string;
+  tenantId: string;
+  branchId: string | null;
+  flagKey: string;
+  enabled: boolean;
+  configJson: Record<string, unknown> | null;
+  description: string | null;
+  updatedAt: Date;
+}
+
+export interface UpsertFeatureFlagInput {
+  tenantId: string;
+  flagKey: string;
+  branchId?: string | null;
+  enabled: boolean;
+  configJson?: Record<string, unknown> | null;
+  description?: string | null;
+  actorUserId: string;
+}
+
+export type LayoutSurface = 'sidebar' | 'dashboard';
+
+export interface RoleLayoutPreferenceRecord {
+  layoutId: string;
+  tenantId: string;
+  roleId: string | null;
+  userId: string | null;
+  surface: LayoutSurface;
+  layoutJson: Record<string, unknown>;
+  updatedAt: Date;
+}
+
+export interface UpsertRoleLayoutPreferenceInput {
+  tenantId: string;
+  surface: LayoutSurface;
+  roleId?: string | null;
+  userId?: string | null;
+  layoutJson: Record<string, unknown>;
 }
 
 export type AllowedReportEntity =
@@ -430,6 +535,7 @@ export interface IDynamicConfigRepository {
   listCustomFieldDefinitions(
     tenantId: string,
     entityType?: string,
+    options?: ListFilterSortQuery,
   ): Promise<CustomFieldDefinitionRecord[]>;
 
   findCustomFieldDefinitionById(
@@ -456,6 +562,7 @@ export interface IDynamicConfigRepository {
 
   listPendingApprovals(
     tenantId: string,
+    options?: ListFilterSortQuery,
   ): Promise<ApprovalWorkflowInstanceRecord[]>;
 
   findWorkflowInstanceById(
@@ -498,6 +605,7 @@ export interface IDynamicConfigRepository {
   listSnapshots(
     tenantId: string,
     moduleKey?: RuleModuleKeyValue,
+    options?: ListFilterSortQuery,
   ): Promise<RuleSnapshotRecord[]>;
 
   findSnapshotById(
@@ -534,4 +642,45 @@ export interface IDynamicConfigRepository {
   executeReadOnlyReportQuery(
     input: ReadOnlyReportQueryInput,
   ): Promise<ReadOnlyReportQueryResult>;
+
+  listSavedFilterViews?(
+    tenantId: string,
+    userId: string,
+    entityKey?: string,
+  ): Promise<SavedFilterViewRecord[]>;
+
+  findSavedFilterViewById?(
+    tenantId: string,
+    viewId: string,
+  ): Promise<SavedFilterViewRecord | null>;
+
+  createSavedFilterView?(
+    input: CreateSavedFilterViewInput,
+  ): Promise<SavedFilterViewRecord>;
+
+  updateSavedFilterView?(
+    input: UpdateSavedFilterViewInput,
+  ): Promise<SavedFilterViewRecord>;
+
+  deleteSavedFilterView?(tenantId: string, viewId: string): Promise<void>;
+
+  listFeatureFlags?(
+    tenantId: string,
+    branchId?: string,
+  ): Promise<FeatureFlagRecord[]>;
+
+  upsertFeatureFlagWithAudit?(
+    input: UpsertFeatureFlagInput,
+  ): Promise<FeatureFlagRecord>;
+
+  findRoleLayoutPreferences?(
+    tenantId: string,
+    surface: LayoutSurface,
+    userId: string,
+    roleIds: string[],
+  ): Promise<RoleLayoutPreferenceRecord[]>;
+
+  upsertRoleLayoutPreference?(
+    input: UpsertRoleLayoutPreferenceInput,
+  ): Promise<RoleLayoutPreferenceRecord>;
 }

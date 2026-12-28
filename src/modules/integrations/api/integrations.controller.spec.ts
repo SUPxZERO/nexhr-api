@@ -1,15 +1,17 @@
 import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
 import { PATH_METADATA } from '@nestjs/common/constants';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   REQUIRE_PERMISSION_KEY,
   type PermissionRequirement,
 } from '../../../common/decorators';
 import { ProblemDetailsDto as CanonicalProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import {
+  BiometricRawLogListEnvelopeDto,
   CreateBiometricDeviceDto,
   ProblemDetailsDto as ReExportedProblemDetailsDto,
+  TelegramOutboxListEnvelopeDto,
 } from './dto/integrations.dto';
 import { IntegrationsController } from './integrations.controller';
 
@@ -93,6 +95,87 @@ describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
     const errors = validateSync(invalidProtocol);
     expect(errors.map((e) => e.property)).toEqual(
       expect.arrayContaining(['protocol', 'fieldMapProfile']),
+    );
+  });
+
+  it('parses ListQueryDto params and forwards them for Tier-1 envelopes and additive device list filters', async () => {
+    const rawLogsEnvelope = {
+      items: [],
+      pageInfo: { nextCursor: null, hasNextPage: false, limit: 10 },
+      facets: { status: [{ value: 'MAPPED', count: 3 }] },
+    };
+    const outboxEnvelope = {
+      items: [],
+      pageInfo: { nextCursor: null, hasNextPage: false, limit: 15 },
+      facets: { status: [{ value: 'SENT', count: 5 }] },
+    };
+
+    const serviceMock = {
+      listDevices: vi.fn().mockResolvedValue([]),
+      listDeviceRawLogs: vi.fn().mockResolvedValue(rawLogsEnvelope),
+      listTelegramOutbox: vi.fn().mockResolvedValue(outboxEnvelope),
+    };
+    const controller = new IntegrationsController(serviceMock as never);
+    const tenantId = '11111111-1111-4111-8111-111111111111';
+    const deviceId = '22222222-2222-4222-8222-222222222222';
+
+    await controller.listDevices(tenantId, {
+      q: 'TM20',
+      sortBy: 'serialNumber',
+      limit: 5,
+    });
+    expect(serviceMock.listDevices).toHaveBeenCalledWith(tenantId, {
+      q: 'TM20',
+      sortBy: 'serialNumber',
+      limit: 5,
+    });
+
+    const rawRes = await controller.listDeviceRawLogs(tenantId, deviceId, {
+      search: ' \u200B101 ',
+      status: 'MAPPED',
+      fromDate: '2026-12-01',
+      toDate: '2026-12-25',
+      sortBy: 'deviceTime',
+      sortDir: 'asc',
+      limit: 10,
+      includeFacets: true,
+    } as never);
+    expect(rawRes).toEqual(rawLogsEnvelope);
+    expect(serviceMock.listDeviceRawLogs).toHaveBeenCalledWith(
+      tenantId,
+      deviceId,
+      {
+        q: '101',
+        status: 'MAPPED',
+        dateFrom: '2026-12-01',
+        dateTo: '2026-12-25',
+        sortBy: 'deviceTime',
+        sortDir: 'asc',
+        limit: 10,
+        includeFacets: true,
+      },
+    );
+
+    const outboxRes = await controller.listTelegramOutbox(tenantId, {
+      q: 'TEST_MESSAGE',
+      status: 'SENT',
+      limit: 15,
+      includeFacets: true,
+    } as never);
+    expect(outboxRes).toEqual(outboxEnvelope);
+    expect(serviceMock.listTelegramOutbox).toHaveBeenCalledWith(tenantId, {
+      q: 'TEST_MESSAGE',
+      status: 'SENT',
+      sortDir: 'desc',
+      limit: 15,
+      includeFacets: true,
+    });
+
+    expect(BiometricRawLogListEnvelopeDto.name).toBe(
+      'BiometricRawLogListEnvelopeDto',
+    );
+    expect(TelegramOutboxListEnvelopeDto.name).toBe(
+      'TelegramOutboxListEnvelopeDto',
     );
   });
 });

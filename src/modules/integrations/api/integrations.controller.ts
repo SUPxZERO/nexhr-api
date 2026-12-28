@@ -28,13 +28,14 @@ import {
   CurrentUser,
   RequirePermission,
 } from '../../../common/decorators';
+import { parseListQuery } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { IntegrationsService } from '../services/integrations.service';
 import {
   ApproveBiometricDeviceDto,
   BiometricDeviceResponseDto,
   BiometricDeviceWithProfileResponseDto,
-  BiometricRawLogResponseDto,
+  BiometricRawLogListEnvelopeDto,
   CheckBiometricCommandDto,
   CommandSafetyCheckResponseDto,
   CreateBiometricDeviceDto,
@@ -43,13 +44,16 @@ import {
   EgressValidationResponseDto,
   EmployeeDeviceEnrollmentResponseDto,
   IntegrationsModuleStatusResponseDto,
+  ListDeviceRawLogsQueryDto,
+  ListDevicesQueryDto,
+  ListTelegramOutboxQueryDto,
   NbcFxRateRecordResponseDto,
   NbcFxRateResponseDto,
   QuarantineBiometricDeviceDto,
   QueueDeviceSyncCommandDto,
   SendTelegramTestMessageDto,
   TelegramGroupConfigResponseDto,
-  TelegramOutboxResponseDto,
+  TelegramOutboxListEnvelopeDto,
   TelegramTestDispatchResponseDto,
   UpdateBiometricDeviceDto,
   UpsertNbcFxRateDto,
@@ -96,8 +100,17 @@ export class IntegrationsController {
     type: BiometricDeviceResponseDto,
     isArray: true,
   })
-  listDevices(@CurrentTenant() tenantId: string | null) {
-    return this.integrationsService.listDevices(requireTenantId(tenantId));
+  listDevices(
+    @CurrentTenant() tenantId: string | null,
+    @Query() query?: ListDevicesQueryDto,
+  ) {
+    return this.integrationsService.listDevices(requireTenantId(tenantId), {
+      ...(query?.q !== undefined ? { q: query.q } : {}),
+      ...(query?.status !== undefined ? { status: query.status } : {}),
+      ...(query?.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
+      ...(query?.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+      ...(query?.limit !== undefined ? { limit: query.limit } : {}),
+    });
   }
 
   @Post('devices')
@@ -327,11 +340,9 @@ export class IntegrationsController {
   @RequirePermission('integrations:devices:read', 'TENANT')
   @ApiOperation({ summary: 'List raw biometric logs for a device' })
   @ApiParam({ name: 'id', description: 'Biometric device UUID' })
-  @ApiQuery({ name: 'limit', required: false, description: 'Max records (1-200)' })
   @ApiOkResponse({
-    description: 'Raw biometric logs',
-    type: BiometricRawLogResponseDto,
-    isArray: true,
+    description: 'Paginated raw biometric logs envelope',
+    type: BiometricRawLogListEnvelopeDto,
   })
   @ApiNotFoundResponse({
     description: 'Biometric device not found',
@@ -340,13 +351,21 @@ export class IntegrationsController {
   listDeviceRawLogs(
     @CurrentTenant() tenantId: string | null,
     @Param('id') id: string,
-    @Query('limit') limit?: string,
+    @Query() query?: ListDeviceRawLogsQueryDto,
   ) {
-    const parsedLimit = limit ? Number.parseInt(limit, 10) : undefined;
+    const raw = (query ?? {}) as unknown as Record<string, unknown>;
+    const parsed = parseListQuery(raw);
+    const status =
+      typeof raw.status === 'string' && raw.status.trim().length > 0
+        ? raw.status.trim()
+        : undefined;
     return this.integrationsService.listDeviceRawLogs(
       requireTenantId(tenantId),
       id,
-      Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      {
+        ...parsed,
+        ...(status !== undefined ? { status } : {}),
+      },
     );
   }
 
@@ -397,20 +416,26 @@ export class IntegrationsController {
   @ApiOperation({
     summary: 'List Telegram outbox delivery records for active tenant',
   })
-  @ApiQuery({ name: 'limit', required: false, description: 'Max records (1-200)' })
   @ApiOkResponse({
-    description: 'Telegram outbox entries',
-    type: TelegramOutboxResponseDto,
-    isArray: true,
+    description: 'Paginated Telegram outbox envelope',
+    type: TelegramOutboxListEnvelopeDto,
   })
   listTelegramOutbox(
     @CurrentTenant() tenantId: string | null,
-    @Query('limit') limit?: string,
+    @Query() query?: ListTelegramOutboxQueryDto,
   ) {
-    const parsedLimit = limit ? Number.parseInt(limit, 10) : undefined;
+    const raw = (query ?? {}) as unknown as Record<string, unknown>;
+    const parsed = parseListQuery(raw);
+    const status =
+      typeof raw.status === 'string' && raw.status.trim().length > 0
+        ? raw.status.trim()
+        : undefined;
     return this.integrationsService.listTelegramOutbox(
       requireTenantId(tenantId),
-      Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      {
+        ...parsed,
+        ...(status !== undefined ? { status } : {}),
+      },
     );
   }
 

@@ -8,6 +8,17 @@ import {
   Optional,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import {
+  decodeCursor,
+  encodeCursor,
+  type ListEnvelope,
+  SortDirection,
+} from '../../../common/dto/list-query.dto';
+import {
+  buildFacetBuckets,
+  normalizeBilingualQuery,
+  resolveSortField,
+} from '../../../common/utils/bilingual-search.util';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import { CV_EVAL_QUEUE } from '../../../core/queues/queues.tokens';
 import type {
@@ -20,7 +31,9 @@ import {
   ConvertCandidateToEmployeeRepoResult,
   CreateJobInput,
   IRecruitmentRepository,
+  JobStatusCountsRecord,
   JobWithRubricRecord,
+  ListJobsFilter,
   RECRUITMENT_REPOSITORY,
   RecruitmentContractType,
   RecruitmentJobStatus,
@@ -151,6 +164,124 @@ export interface CandidateShortlistItem {
   convertedEmployeeId: string | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface ListCandidatesOptions {
+  blindMode?: boolean;
+  q?: string;
+  stage?: AtsStage;
+  rankTier?: RecruitmentRankTier;
+  channel?: string;
+  sortBy?: string;
+  sortDir?: SortDirection;
+  cursor?: string;
+  limit?: number;
+  includeFacets?: boolean;
+}
+
+export interface ChannelAnalyticsResponse {
+  channels: ChannelAnalyticsSummary[];
+  openJobsCount: number;
+  jobStatusCounts: JobStatusCountsRecord;
+}
+
+type CandidateSortKey =
+  | 'compositeScore'
+  | 'detScore'
+  | 'bm25Score'
+  | 'semanticScore'
+  | 'createdAt'
+  | 'updatedAt'
+  | 'stage'
+  | 'rankTier'
+  | 'sourceChannel'
+  | 'applicationId';
+
+const CANDIDATE_SORT_ALLOWLIST: Record<string, CandidateSortKey> = {
+  compositeScore: 'compositeScore',
+  totalScore: 'compositeScore',
+  detScore: 'detScore',
+  bm25Score: 'bm25Score',
+  semanticScore: 'semanticScore',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt',
+  stage: 'stage',
+  rankTier: 'rankTier',
+  tier: 'rankTier',
+  sourceChannel: 'sourceChannel',
+  channel: 'sourceChannel',
+  applicationId: 'applicationId',
+};
+
+const CANONICAL_RANK_TIERS: readonly RecruitmentRankTier[] = ['A', 'B', 'C', 'D'];
+
+function normalizeRankTierValue(raw?: string | null): RecruitmentRankTier | null {
+  if (!raw) {
+    return null;
+  }
+  const normalized = raw
+    .trim()
+    .toUpperCase()
+    .replace(/^TIER[\s_-]+/, '');
+  if (
+    normalized === 'A' ||
+    normalized === 'B' ||
+    normalized === 'C' ||
+    normalized === 'D'
+  ) {
+    return normalized;
+  }
+  return null;
+}
+
+function normalizeFacetKey(raw?: string | null): string {
+  return (raw ?? '').trim().toUpperCase();
+}
+
+function compareNullablePrimitive(
+  a: string | number | null,
+  b: string | number | null,
+  dir: 1 | -1,
+): number {
+  if (a === b) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  if (typeof a === 'number' && typeof b === 'number') {
+    return (a - b) * dir;
+  }
+  return String(a).localeCompare(String(b)) * dir;
+}
+
+function getCandidateSortValue(
+  item: CandidateShortlistItem,
+  sortBy: CandidateSortKey,
+): string | number | null {
+  switch (sortBy) {
+    case 'compositeScore':
+      return item.compositeScore;
+    case 'detScore':
+      return item.detScore;
+    case 'bm25Score':
+      return item.bm25Score;
+    case 'semanticScore':
+      return item.semanticScore;
+    case 'createdAt':
+      return item.createdAt instanceof Date
+        ? item.createdAt.toISOString()
+        : String(item.createdAt);
+    case 'updatedAt':
+      return item.updatedAt instanceof Date
+        ? item.updatedAt.toISOString()
+        : String(item.updatedAt);
+    case 'stage':
+      return item.stage;
+    case 'rankTier':
+      return item.rankTier;
+    case 'sourceChannel':
+      return item.sourceChannel;
+    case 'applicationId':
+      return item.applicationId;
+  }
 }
 
 export interface PersistedStageTransitionResult extends StageTransitionResult {
@@ -309,9 +440,51 @@ export class RecruitmentService {
 
   async listJobs(
     tenantId: string,
-    status?: RecruitmentJobStatus,
+    filter?: RecruitmentJobStatus | ListJobsFilter,
   ): Promise<JobWithRubricRecord[]> {
-    return this.recruitmentRepo.listJobs(tenantId, status);
+    return this.recruitmentRepo.listJobs(tenantId, filter);
+  }
+
+  async getJobFacets(
+    tenantId: string,
+    q?: string,
+  ): Promise<{
+    status: Array<{ value: RecruitmentJobStatus; count: number }>;
+    total: number;
+  }> {
+    const normalizedQ = normalizeBilingualQuery(q);
+    if (!normalizedQ) {
+      const counts = await this.recruitmentRepo.getJobStatusCounts(tenantId);
+      const status: Array<{ value: RecruitmentJobStatus; count: number }> = [
+        { value: 'OPEN', count: counts.OPEN },
+        { value: 'DRAFT', count: counts.DRAFT },
+        { value: 'CLOSED', count: counts.CLOSED },
+      ];
+      return {
+        status,
+        total: counts.OPEN + counts.DRAFT + counts.CLOSED,
+      };
+    }
+
+    const jobs = await this.recruitmentRepo.listJobs(tenantId, {
+      q: normalizedQ,
+    });
+    const counts: Record<RecruitmentJobStatus, number> = {
+      DRAFT: 0,
+      OPEN: 0,
+      CLOSED: 0,
+    };
+    for (const job of jobs) {
+      counts[job.status] = (counts[job.status] ?? 0) + 1;
+    }
+    return {
+      status: [
+        { value: 'OPEN', count: counts.OPEN },
+        { value: 'DRAFT', count: counts.DRAFT },
+        { value: 'CLOSED', count: counts.CLOSED },
+      ],
+      total: jobs.length,
+    };
   }
 
   async createJob(
@@ -416,13 +589,32 @@ export class RecruitmentService {
   async listCandidatesForJob(
     jobId: string,
     tenantId: string,
-    blindMode = true,
-  ): Promise<CandidateShortlistItem[]> {
+    optionsOrBlindMode: boolean | ListCandidatesOptions = true,
+  ): Promise<ListEnvelope<CandidateShortlistItem>> {
+    const options: ListCandidatesOptions =
+      typeof optionsOrBlindMode === 'boolean'
+        ? { blindMode: optionsOrBlindMode }
+        : optionsOrBlindMode;
+    const blindMode = options.blindMode ?? true;
+    const q = normalizeBilingualQuery(options.q)?.toLowerCase();
+    const sortBy = resolveSortField(
+      options.sortBy,
+      CANDIDATE_SORT_ALLOWLIST,
+      'compositeScore',
+    );
+    const sortDir: SortDirection =
+      options.sortDir === SortDirection.ASC
+        ? SortDirection.ASC
+        : SortDirection.DESC;
+    const dirMultiplier: 1 | -1 = sortDir === SortDirection.ASC ? 1 : -1;
+    const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 25)));
+    const includeFacets = Boolean(options.includeFacets);
+
     // Ensure job exists in tenant before listing candidates
     await this.getJobWithRubric(jobId, tenantId);
     const rows = await this.recruitmentRepo.listCandidatesByJob(jobId, tenantId);
 
-    return rows.map((row) => {
+    const mapped: CandidateShortlistItem[] = rows.map((row) => {
       const candidate: UnmaskedCandidatePii | null = blindMode
         ? null
         : this.decryptCandidatePiiObject(row.candidatePiiEnc);
@@ -441,14 +633,147 @@ export class RecruitmentService {
         semanticScore: row.semanticScore,
         compositeScore: row.compositeScore,
         totalScore: row.compositeScore,
-        rankTier: row.rankTier,
-        tier: row.rankTier,
+        rankTier: normalizeRankTierValue(row.rankTier),
+        tier: normalizeRankTierValue(row.rankTier),
         knockoutPassed: Boolean(row.knockoutPassed),
         convertedEmployeeId: row.convertedEmployeeId ?? null,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
       };
     });
+
+    const normalizedStageFilter = normalizeFacetKey(options.stage);
+    const normalizedRankTierFilter = normalizeRankTierValue(options.rankTier);
+    const normalizedChannelFilter = normalizeFacetKey(options.channel);
+
+    const queryMatched = q
+      ? mapped.filter((item) => {
+          const haystackParts = [
+            item.applicationId,
+            item.anonymizedCode,
+            item.sourceChannel,
+            item.stage,
+            item.rankTier ?? '',
+            item.cvObjectKey,
+          ];
+          if (!blindMode && item.candidate) {
+            haystackParts.push(
+              item.candidate.name ?? '',
+              item.candidate.email ?? '',
+              item.candidate.phone ?? '',
+              item.candidate.fileName ?? '',
+            );
+          }
+          return haystackParts.join(' ').toLowerCase().includes(q);
+        })
+      : mapped;
+
+    const facets = includeFacets
+      ? {
+          rankTier: CANONICAL_RANK_TIERS.map((tier) => ({
+            value: tier,
+            count: queryMatched.filter(
+              (item) => normalizeRankTierValue(item.rankTier) === tier,
+            ).length,
+          })),
+          stage: buildFacetBuckets(
+            queryMatched.map((item) => ({
+              value: normalizeFacetKey(item.stage),
+              count: 1,
+            })),
+          ),
+          channel: buildFacetBuckets(
+            queryMatched.map((item) => ({
+              value: normalizeFacetKey(item.sourceChannel),
+              count: 1,
+            })),
+          ),
+        }
+      : undefined;
+
+    const filtered = queryMatched.filter((item) => {
+      if (
+        normalizedStageFilter &&
+        normalizeFacetKey(item.stage) !== normalizedStageFilter
+      ) {
+        return false;
+      }
+      if (
+        normalizedRankTierFilter &&
+        normalizeRankTierValue(item.rankTier) !== normalizedRankTierFilter
+      ) {
+        return false;
+      }
+      if (
+        normalizedChannelFilter &&
+        normalizeFacetKey(item.sourceChannel) !== normalizedChannelFilter
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    filtered.sort((a, b) => {
+      const cmp = compareNullablePrimitive(
+        getCandidateSortValue(a, sortBy),
+        getCandidateSortValue(b, sortBy),
+        dirMultiplier,
+      );
+      if (cmp !== 0) return cmp;
+      return a.applicationId.localeCompare(b.applicationId) * dirMultiplier;
+    });
+
+    const decodedCursor = decodeCursor<{
+      sortBy?: string;
+      sortVal?: string | number | null;
+      id?: string;
+    }>(options.cursor);
+
+    const afterCursor =
+      decodedCursor &&
+      typeof decodedCursor.id === 'string' &&
+      decodedCursor.sortBy === sortBy
+        ? filtered.filter((item) => {
+            const itemVal = getCandidateSortValue(item, sortBy);
+            const cursorVal =
+              decodedCursor.sortVal === undefined ? null : decodedCursor.sortVal;
+            const cmp = compareNullablePrimitive(itemVal, cursorVal, dirMultiplier);
+            if (cmp > 0) return true;
+            if (cmp < 0) return false;
+            return (
+              item.applicationId.localeCompare(decodedCursor.id!) * dirMultiplier > 0
+            );
+          })
+        : filtered;
+
+    const hasNextPage = afterCursor.length > limit;
+    const items = afterCursor.slice(0, limit);
+    const lastItem = items.length > 0 ? items[items.length - 1] : null;
+    const nextCursor =
+      hasNextPage && lastItem
+        ? encodeCursor({
+            sortBy,
+            ...(getCandidateSortValue(lastItem, sortBy) !== null
+              ? {
+                  sortVal: getCandidateSortValue(lastItem, sortBy) as
+                    | string
+                    | number,
+                }
+              : {}),
+            id: lastItem.applicationId,
+          })
+        : null;
+
+    return {
+      items,
+      pageInfo: {
+        nextCursor,
+        hasNextPage,
+        limit,
+        total: filtered.length,
+      },
+      ...(facets !== undefined ? { facets } : {}),
+    };
   }
 
   async uploadAndEvaluateCandidate(
@@ -986,13 +1311,20 @@ export class RecruitmentService {
   async getChannelAnalytics(
     tenantId: string,
     jobId?: string,
-  ): Promise<ChannelAnalyticsSummary[]> {
-    const rows = await this.recruitmentRepo.listChannelEntries(tenantId, jobId);
+  ): Promise<ChannelAnalyticsResponse> {
+    const [rows, jobStatusCounts] = await Promise.all([
+      this.recruitmentRepo.listChannelEntries(tenantId, jobId),
+      this.recruitmentRepo.getJobStatusCounts(tenantId),
+    ]);
     const entries: ChannelApplicationEntry[] = rows.map((row) => ({
       sourceChannel: row.sourceChannel,
       stage: parseStage(row.stage),
     }));
-    return this.pipelineService.summarizeChannelAnalytics(entries);
+    return {
+      channels: this.pipelineService.summarizeChannelAnalytics(entries),
+      openJobsCount: jobStatusCounts.OPEN,
+      jobStatusCounts,
+    };
   }
 
   summarizeChannelAnalytics(

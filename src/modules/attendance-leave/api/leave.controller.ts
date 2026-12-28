@@ -27,6 +27,10 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import {
+  parseListQuery,
+  SortDirection,
+} from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import type { LeaveStatusKey } from '../data-access/interfaces/attendance.repository.interface';
 import { AttendanceLeaveService } from '../services/attendance-leave.service';
@@ -36,6 +40,9 @@ import {
   enforceEmployeeWriteScope,
   enforceLeaveDecisionScope,
   parseAttendanceDto,
+  parseDateBound,
+  parseOptionalLimit,
+  parseOptionalSortDir,
   requireActor,
   requireTenant,
   type AttendanceRequestLike,
@@ -52,6 +59,7 @@ import {
   LeaveDecisionDto,
   LeaveEntitlementResponseDto,
   LeaveOverlapCheckDto,
+  LeaveRequestListEnvelopeDto,
   LeaveRequestResponseDto,
   LeaveTypeResponseDto,
   OverlappingLeaveResponseDto,
@@ -77,6 +85,10 @@ export class LeaveController {
     summary: 'Get tenant holiday calendar for a given year',
   })
   @ApiQuery({ name: 'year', required: false, type: Number })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     description: 'Tenant holiday calendar entries',
     type: [HolidayCalendarResponseDto],
@@ -85,11 +97,21 @@ export class LeaveController {
   getHolidayCalendar(
     @CurrentTenant() tenantId: string | null,
     @Query('year') year?: string,
+    @Query('q') q?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortDir') sortDir?: string,
+    @Query('limit') limit?: string,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     return this.attendanceService.getHolidayCalendar(
       resolvedTenantId,
       Number(year) || new Date().getUTCFullYear(),
+      {
+        q,
+        sortBy,
+        sortDir: parseOptionalSortDir(sortDir),
+        limit: parseOptionalLimit(limit),
+      },
     );
   }
 
@@ -131,14 +153,29 @@ export class LeaveController {
   @ApiOperation({
     summary: 'List tenant leave types catalog',
   })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     description: 'List of leave types',
     type: [LeaveTypeResponseDto],
   })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
-  listLeaveTypes(@CurrentTenant() tenantId: string | null) {
+  listLeaveTypes(
+    @CurrentTenant() tenantId: string | null,
+    @Query('q') q?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortDir') sortDir?: string,
+    @Query('limit') limit?: string,
+  ) {
     const resolvedTenantId = requireTenant(tenantId);
-    return this.attendanceService.listLeaveTypes(resolvedTenantId);
+    return this.attendanceService.listLeaveTypes(resolvedTenantId, {
+      q,
+      sortBy,
+      sortDir: parseOptionalSortDir(sortDir),
+      limit: parseOptionalLimit(limit),
+    });
   }
 
   @Get('leave/balances')
@@ -150,6 +187,10 @@ export class LeaveController {
   @ApiQuery({ name: 'employeeId', required: false, type: String })
   @ApiQuery({ name: 'leaveTypeId', required: false, type: String })
   @ApiQuery({ name: 'year', required: false, type: Number })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     description: 'List of leave balance ledgers',
     type: [LeaveBalanceResponseDto],
@@ -161,6 +202,10 @@ export class LeaveController {
     @Query('employeeId') employeeId?: string,
     @Query('leaveTypeId') leaveTypeId?: string,
     @Query('year') year?: string,
+    @Query('q') q?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortDir') sortDir?: string,
+    @Query('limit') limit?: string,
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
@@ -180,6 +225,10 @@ export class LeaveController {
       managerEmployeeId: scoped.managerEmployeeId,
       leaveTypeId,
       year: year ? Number(year) : undefined,
+      q,
+      sortBy,
+      sortDir: parseOptionalSortDir(sortDir),
+      limit: parseOptionalLimit(limit),
     });
   }
 
@@ -187,27 +236,51 @@ export class LeaveController {
   @RequirePermission('leave:requests:read', 'SELF')
   @ApiOperation({
     summary:
-      'List leave requests for the active tenant (SELF/GROUP/BRANCH/TENANT scoped)',
+      'List leave requests for the active tenant (SELF/GROUP/BRANCH/TENANT scoped) with ListEnvelope pagination, bilingual search, sorting, and optional facets',
   })
   @ApiQuery({ name: 'employeeId', required: false, type: String })
   @ApiQuery({ name: 'branchId', required: false, type: String })
   @ApiQuery({ name: 'status', required: false, type: String })
+  @ApiQuery({ name: 'leaveType', required: false, type: String })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'dateFrom', required: false, type: String })
+  @ApiQuery({ name: 'dateTo', required: false, type: String })
+  @ApiQuery({ name: 'fromDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'toDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({ name: 'cursor', required: false, type: String })
   @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiQuery({ name: 'includeFacets', required: false, type: Boolean })
   @ApiOkResponse({
-    description: 'List of leave requests',
-    type: [LeaveRequestResponseDto],
+    description: 'Paginated list envelope of leave requests',
+    type: LeaveRequestListEnvelopeDto,
   })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   async listLeaveRequests(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Query('employeeId') employeeId?: string,
-    @Query('status') status?: LeaveStatusKey,
-    @Query('limit') limit?: string,
-    @Query('branchId') branchId?: string,
+    @Query() rawQuery: Record<string, unknown> = {},
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
+    const listQuery = parseListQuery(rawQuery);
+    const employeeId =
+      typeof rawQuery.employeeId === 'string' && rawQuery.employeeId.trim()
+        ? rawQuery.employeeId.trim()
+        : undefined;
+    const branchId =
+      typeof rawQuery.branchId === 'string' && rawQuery.branchId.trim()
+        ? rawQuery.branchId.trim()
+        : undefined;
+    const status =
+      typeof rawQuery.status === 'string' && rawQuery.status.trim()
+        ? (rawQuery.status.trim() as LeaveStatusKey)
+        : undefined;
+    const leaveType =
+      typeof rawQuery.leaveType === 'string' && rawQuery.leaveType.trim()
+        ? rawQuery.leaveType.trim()
+        : undefined;
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
       resolvedTenantId,
@@ -223,7 +296,15 @@ export class LeaveController {
       departmentId: scoped.departmentId,
       managerEmployeeId: scoped.managerEmployeeId,
       status,
-      limit: limit ? Number(limit) : undefined,
+      leaveType,
+      q: listQuery.q,
+      dateFrom: parseDateBound(listQuery.dateFrom, false),
+      dateTo: parseDateBound(listQuery.dateTo, true),
+      sortBy: listQuery.sortBy,
+      sortDir: listQuery.sortDir,
+      cursor: listQuery.cursor,
+      limit: listQuery.limit,
+      includeFacets: listQuery.includeFacets,
     });
   }
 

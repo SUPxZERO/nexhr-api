@@ -4,6 +4,7 @@ import { NestFactory, Reflector } from '@nestjs/core';
 import { SwaggerModule } from '@nestjs/swagger';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  ALLOW_AUTHENTICATED_KEY,
   REQUIRE_PERMISSION_KEY,
   type PermissionRequirement,
 } from '../../../common/decorators';
@@ -59,6 +60,15 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
       freezeSnapshotById: vi.fn(),
       prepareRollbackSnapshot: vi.fn(),
       runReadOnlyReportQuery: vi.fn(),
+      exportReportCsv: vi.fn(),
+      listSavedViews: vi.fn(),
+      createSavedView: vi.fn(),
+      updateSavedView: vi.fn(),
+      deleteSavedView: vi.fn(),
+      listFeatureFlags: vi.fn(),
+      upsertFeatureFlag: vi.fn(),
+      getLayoutPreference: vi.fn(),
+      upsertLayoutPreference: vi.fn(),
       listWormAuditLogs: vi.fn(),
       verifyTenantWormChain: vi.fn(),
       appendWormAuditEntry: vi.fn(),
@@ -198,6 +208,22 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
       'config:snapshots:write',
     );
     expect(getPerm(cfgProto, 'runReportQuery')?.target).toBe('reports:read');
+    expect(getPerm(cfgProto, 'exportReportCsv')?.target).toBe('reports:read');
+    expect(getPerm(cfgProto, 'upsertFeatureFlag')?.target).toBe('config:write');
+
+    const isAllowAuth = (proto: object, method: string): boolean => {
+      const handler = (proto as Record<string, unknown>)[method] as (
+        ...args: unknown[]
+      ) => unknown;
+      return Boolean(reflector.get<boolean>(ALLOW_AUTHENTICATED_KEY, handler));
+    };
+    expect(isAllowAuth(cfgProto, 'listSavedViews')).toBe(true);
+    expect(isAllowAuth(cfgProto, 'createSavedView')).toBe(true);
+    expect(isAllowAuth(cfgProto, 'updateSavedView')).toBe(true);
+    expect(isAllowAuth(cfgProto, 'deleteSavedView')).toBe(true);
+    expect(isAllowAuth(cfgProto, 'listFeatureFlags')).toBe(true);
+    expect(isAllowAuth(cfgProto, 'getLayoutPreference')).toBe(true);
+    expect(isAllowAuth(cfgProto, 'upsertLayoutPreference')).toBe(true);
 
     const auditProto = AuditLogsController.prototype;
     expect(getPerm(auditProto, 'listAuditLogs')?.target).toBe(

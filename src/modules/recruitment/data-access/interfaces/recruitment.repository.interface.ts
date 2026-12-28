@@ -143,6 +143,20 @@ export interface ChannelEntryRecord {
   stage: string;
 }
 
+export interface JobStatusCountsRecord {
+  DRAFT: number;
+  OPEN: number;
+  CLOSED: number;
+}
+
+export interface ListJobsFilter {
+  status?: RecruitmentJobStatus;
+  q?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  limit?: number;
+}
+
 export interface TransitionStageAtomicInput {
   tenantId: string;
   applicationId: string;
@@ -199,7 +213,12 @@ export interface ConvertCandidateToEmployeeRepoResult {
 }
 
 export interface IRecruitmentRepository {
-  listJobs(tenantId: string, status?: RecruitmentJobStatus): Promise<JobWithRubricRecord[]>;
+  listJobs(
+    tenantId: string,
+    filter?: RecruitmentJobStatus | ListJobsFilter,
+  ): Promise<JobWithRubricRecord[]>;
+
+  getJobStatusCounts(tenantId: string): Promise<JobStatusCountsRecord>;
 
   createJob(input: CreateJobInput, tenantId: string): Promise<JobWithRubricRecord>;
 

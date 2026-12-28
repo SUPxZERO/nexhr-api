@@ -470,13 +470,137 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
     const summaries = await repo.listSummaries({ tenantId: 't-1' });
     const exceptions = await repo.listExceptions({ tenantId: 't-1' });
 
-    expect(summaries[0].employeeCode).toBe('JL-007');
-    expect(summaries[0].fullNameEn).toBe('Dara Sok');
-    expect(summaries[0].fullNameKh).toBe('សុខ តារា');
+    expect(summaries.items[0].employeeCode).toBe('JL-007');
+    expect(summaries.items[0].fullNameEn).toBe('Dara Sok');
+    expect(summaries.items[0].fullNameKh).toBe('សុខ តារា');
+    expect(summaries.pageInfo.hasNextPage).toBe(false);
 
-    expect(exceptions[0].employeeCode).toBe('JL-007');
-    expect(exceptions[0].fullNameEn).toBe('Dara Sok');
-    expect(exceptions[0].fullNameKh).toBe('សុខ តារា');
+    expect(exceptions.items[0].employeeCode).toBe('JL-007');
+    expect(exceptions.items[0].fullNameEn).toBe('Dara Sok');
+    expect(exceptions.items[0].fullNameKh).toBe('សុខ តារា');
+    expect(exceptions.pageInfo.hasNextPage).toBe(false);
+  });
+
+  it('returns ListEnvelope with keyset cursor and facets on listPunches and listLeaveRequests', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    const p1 = {
+      punchId: 'p-1',
+      tenantId: 't-1',
+      employeeId: 'emp-1',
+      branchId: 'br-1',
+      punchedAt: '2026-12-24T02:00:00.000Z',
+      source: 'QR',
+      fsmState: 'CHECKED_IN',
+      geofenceValid: true,
+      debounced: false,
+      overtimeMinutes: 0,
+      nightMinutes2205: 0,
+      riskScore: 0,
+      clientRequestId: 'cli-1',
+      idempotencyKey: 'k-1',
+    };
+    const p2 = {
+      ...p1,
+      punchId: 'p-2',
+      punchedAt: '2026-12-24T01:00:00.000Z',
+      source: 'PWA',
+    };
+    tx.attendancePunch.findMany.mockResolvedValue([p1, p2]);
+    tx.leaveRequest.findMany.mockResolvedValue([
+      {
+        leaveId: 'lv-1',
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        leaveTypeId: 'lt-1',
+        leaveType: 'AL',
+        startDate: '2026-12-25T00:00:00.000Z',
+        endDate: '2026-12-26T00:00:00.000Z',
+        totalDays: '2',
+        sickMonthTier: null,
+        status: 'PENDING',
+        reason: 'Travel',
+        createdAt: '2026-12-20T00:00:00.000Z',
+      },
+    ]);
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    const punchesEnv = await repo.listPunches({
+      tenantId: 't-1',
+      source: 'QR',
+      limit: 1,
+      includeFacets: true,
+    });
+    expect(tx.attendancePunch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ tenantId: 't-1', source: 'QR' }),
+      }),
+    );
+    expect(punchesEnv.items).toHaveLength(1);
+    expect(punchesEnv.pageInfo.hasNextPage).toBe(true);
+    expect(punchesEnv.pageInfo.nextCursor).toBeTruthy();
+    expect(punchesEnv.pageInfo.limit).toBe(1);
+    expect(punchesEnv.facets?.source).toEqual([{ value: 'QR', count: 1 }]);
+    expect(punchesEnv.facets?.branchId).toEqual([{ value: 'br-1', count: 1 }]);
+
+    const leavesEnv = await repo.listLeaveRequests({
+      tenantId: 't-1',
+      leaveType: 'AL',
+      q: 'Travel',
+      limit: 25,
+      includeFacets: true,
+    });
+    expect(tx.leaveRequest.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ tenantId: 't-1', leaveType: 'AL' }),
+      }),
+    );
+    expect(leavesEnv.items).toHaveLength(1);
+    expect(leavesEnv.pageInfo.hasNextPage).toBe(false);
+    expect(leavesEnv.facets?.status).toEqual([{ value: 'PENDING', count: 1 }]);
+    expect(leavesEnv.facets?.leaveType).toEqual([{ value: 'AL', count: 1 }]);
+  });
+
+  it('supports additive q/sortBy/sortDir/limit on Tier-2 findHolidayCalendar while preserving array shape', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    tx.holidayCalendar.findMany.mockResolvedValue([
+      {
+        holidayId: 'h-1',
+        tenantId: 't-1',
+        officialKhDate: '2026-04-14T00:00:00.000Z',
+        observedDate: '2026-04-14T00:00:00.000Z',
+        holidayNameKh: 'ចូលឆ្នាំថ្មី',
+        holidayNameEn: 'Khmer New Year',
+        calendarMode: 'FOLLOW',
+        clashRules: {},
+        year: 2026,
+      },
+    ]);
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    const rows = await repo.findHolidayCalendar('t-1', 2026, {
+      q: 'Khmer',
+      sortBy: 'holidayNameEn',
+      limit: 10,
+    });
+    expect(Array.isArray(rows)).toBe(true);
+    expect(rows).toHaveLength(1);
+    expect(tx.holidayCalendar.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        take: 10,
+        orderBy: [{ holidayNameEn: 'asc' }],
+      }),
+    );
+  });
+
+  it('safely returns null from findActiveKnowledgeRuleSnapshot when model is absent', async () => {
+    const { tenantPrisma } = createMockTenantPrisma(vi.fn());
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    const snap = await repo.findActiveKnowledgeRuleSnapshot(
+      't-1',
+      'ATTENDANCE_LEAVE',
+      new Date('2026-12-24T00:00:00.000Z'),
+    );
+    expect(snap).toBeNull();
   });
 
   it('rejects updating a locked SavedDailySchedule', async () => {

@@ -6,6 +6,7 @@ import {
   HttpStatus,
   Param,
   Post,
+  Query,
   Req,
   StreamableFile,
   UnauthorizedException,
@@ -47,10 +48,14 @@ import {
   MarkPayrollCyclePaidDto,
   MarkPayrollCyclePaidResponseDto,
   PayGroupResponseDto,
+  PayrollAdditiveListQueryDto,
   PayrollComponentResponseDto,
+  PayrollCycleListQueryDto,
   PayrollCycleResponseDto,
   PayslipDetailResponseDto,
   PayslipExplainResponseDto,
+  PayslipListEnvelopeDto,
+  PayslipListQueryDto,
   ProblemDetailsDto,
   StatutoryParametersResponseDto,
   StatutoryPreviewDto,
@@ -102,8 +107,11 @@ export class PayrollComplianceController {
   @ApiOkResponse({ type: [PayGroupResponseDto], description: 'List of configured pay groups' })
   @ApiResponse({ status: 401, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
-  listPayGroups(@CurrentTenant() tenantId: string | null) {
-    return this.payrollService.listPayGroups(this.requireTenant(tenantId));
+  listPayGroups(
+    @CurrentTenant() tenantId: string | null,
+    @Query() query?: PayrollAdditiveListQueryDto,
+  ) {
+    return this.payrollService.listPayGroups(this.requireTenant(tenantId), query);
   }
 
   @Post('pay-groups')
@@ -131,8 +139,11 @@ export class PayrollComplianceController {
   })
   @ApiResponse({ status: 401, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
-  listComponents(@CurrentTenant() tenantId: string | null) {
-    return this.payrollService.listComponents(this.requireTenant(tenantId));
+  listComponents(
+    @CurrentTenant() tenantId: string | null,
+    @Query() query?: PayrollAdditiveListQueryDto,
+  ) {
+    return this.payrollService.listComponents(this.requireTenant(tenantId), query);
   }
 
   @Post('components')
@@ -182,8 +193,11 @@ export class PayrollComplianceController {
   })
   @ApiResponse({ status: 401, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
-  listCycles(@CurrentTenant() tenantId: string | null) {
-    return this.payrollService.listCycles(this.requireTenant(tenantId));
+  listCycles(
+    @CurrentTenant() tenantId: string | null,
+    @Query() query?: PayrollCycleListQueryDto,
+  ) {
+    return this.payrollService.listCycles(this.requireTenant(tenantId), query);
   }
 
   @Post('cycles')
@@ -396,18 +410,23 @@ export class PayrollComplianceController {
 
   @Get('cycles/:id/payslips')
   @RequirePermission('payroll:payslips:read', 'TENANT', 'Sensitive')
-  @ApiOperation({ summary: 'List all payslips for a payroll cycle' })
+  @ApiOperation({ summary: 'List paginated payslips for a payroll cycle with bilingual search and facets' })
   @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
   @ApiOkResponse({
-    type: [PayslipDetailResponseDto],
-    description: 'Payslips belonging to the specified cycle',
+    type: PayslipListEnvelopeDto,
+    description: 'Paginated ListEnvelope of payslips belonging to the specified cycle',
   })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
   listCyclePayslips(
     @CurrentTenant() tenantId: string | null,
     @Param('id') cycleId: string,
+    @Query() query?: PayslipListQueryDto,
   ) {
-    return this.payrollService.listCyclePayslips(this.requireTenant(tenantId), cycleId);
+    return this.payrollService.listCyclePayslips(
+      this.requireTenant(tenantId),
+      cycleId,
+      query,
+    );
   }
 
   @Get('payslips/me')
@@ -421,10 +440,12 @@ export class PayrollComplianceController {
   listMyPayslips(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
+    @Query() query?: PayrollAdditiveListQueryDto,
   ) {
     return this.payrollService.listMyPayslips(
       this.requireTenant(tenantId),
       this.requireUser(user).userId,
+      query,
     );
   }
 

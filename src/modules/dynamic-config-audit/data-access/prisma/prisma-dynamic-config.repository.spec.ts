@@ -315,4 +315,113 @@ describe('PrismaDynamicConfigRepository (Layer 4 Data Access Hardening)', () => 
     const empWhere = capturedFindManyArgs[2].where as Record<string, unknown>;
     expect(empWhere.AND).toEqual([{ departmentId: DEPT_A_ID }]);
   });
+
+  it('returns ListEnvelope with keyset cursor and facets from listWormAuditLogs', async () => {
+    const row1 = {
+      auditId: '10000000-0000-4000-8000-000000000001',
+      tenantId: TENANT_ID,
+      tenantSeq: 12n,
+      actorUserId: APPROVER_ID,
+      actorKind: 'HUMAN',
+      snapshotId: null,
+      changeRequestId: null,
+      workflowId: null,
+      action: 'FEATURE_FLAG_UPDATED',
+      entityType: 'FEATURE_FLAG',
+      entityId: null,
+      isStatutoryOverride: false,
+      summaryEn: 'Updated flag',
+      summaryKh: 'កែប្រែទង់',
+      beforeAfterJson: {},
+      prevHash: '0'.repeat(64),
+      rowHash: 'a'.repeat(64),
+      createdAt: new Date('2026-05-01T00:00:00Z'),
+    };
+    const row2 = {
+      ...row1,
+      auditId: '10000000-0000-4000-8000-000000000002',
+      tenantSeq: 11n,
+    };
+
+    const txClient = {
+      wormAuditLog: {
+        findMany: vi.fn().mockResolvedValue([row1, row2]),
+        count: vi.fn().mockResolvedValue(2),
+        groupBy: vi
+          .fn()
+          .mockResolvedValueOnce([
+            { action: 'FEATURE_FLAG_UPDATED', _count: { action: 2 } },
+          ])
+          .mockResolvedValueOnce([
+            { entityType: 'FEATURE_FLAG', _count: { entityType: 2 } },
+          ]),
+      },
+    };
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async (fn: (tx: unknown) => Promise<unknown>) => fn(txClient),
+      ),
+    } as unknown as TenantPrismaService;
+
+    const prismaRepo = new PrismaDynamicConfigRepository(tenantPrisma);
+    const res = await prismaRepo.listWormAuditLogs({
+      tenantId: TENANT_ID,
+      q: 'ទង់',
+      limit: 1,
+      includeFacets: true,
+    });
+
+    expect(res.items).toHaveLength(1);
+    expect(res.pageInfo.hasNextPage).toBe(true);
+    expect(res.pageInfo.nextCursor).toBeTruthy();
+    expect(res.pageInfo.total).toBe(2);
+    expect(res.facets?.action).toEqual([
+      { value: 'FEATURE_FLAG_UPDATED', count: 2 },
+    ]);
+    expect(res.facets?.entityType).toEqual([
+      { value: 'FEATURE_FLAG', count: 2 },
+    ]);
+  });
+
+  it('writes a WORM audit entry inside upsertFeatureFlagWithAudit', async () => {
+    const txClient = {
+      featureFlag: {
+        findFirst: vi.fn().mockResolvedValue(null),
+        create: vi.fn().mockImplementation(async ({ data }: { data: object }) => ({
+          flagId: '90000000-0000-4000-8000-000000000001',
+          updatedAt: new Date('2026-05-01T00:00:00Z'),
+          ...data,
+        })),
+      },
+      wormAuditLog: {
+        create: vi.fn().mockResolvedValue({ auditId: 'worm-ff-1' }),
+      },
+    };
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async (fn: (tx: unknown) => Promise<unknown>) => fn(txClient),
+      ),
+    } as unknown as TenantPrismaService;
+
+    const prismaRepo = new PrismaDynamicConfigRepository(tenantPrisma);
+    const saved = await prismaRepo.upsertFeatureFlagWithAudit({
+      tenantId: TENANT_ID,
+      flagKey: 'ui.explorer_tabs',
+      enabled: true,
+      actorUserId: APPROVER_ID,
+    });
+
+    expect(saved.flagKey).toBe('ui.explorer_tabs');
+    expect(saved.enabled).toBe(true);
+    expect(txClient.wormAuditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          tenantId: TENANT_ID,
+          action: 'FEATURE_FLAG_UPDATED',
+          entityType: 'FEATURE_FLAG',
+          actorUserId: APPROVER_ID,
+        }),
+      }),
+    );
+  });
 });

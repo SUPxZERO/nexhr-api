@@ -15,6 +15,7 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { SortDirection } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { AttendanceLeaveService } from '../services/attendance-leave.service';
 import {
@@ -22,6 +23,9 @@ import {
   enforceEmployeeReadScope,
   enforceEmployeeWriteScope,
   parseAttendanceDto,
+  parseDateBound,
+  parseOptionalLimit,
+  parseOptionalSortDir,
   requireTenant,
   type AttendanceRequestLike,
 } from './attendance-scope.util';
@@ -49,6 +53,10 @@ export class SchedulesController {
     summary: 'List shift schedule templates for the active tenant',
   })
   @ApiQuery({ name: 'branchId', required: false, type: String })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     description: 'List of shift schedule templates',
     type: [ShiftScheduleTemplateResponseDto],
@@ -58,6 +66,10 @@ export class SchedulesController {
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Query('branchId') branchId?: string,
+    @Query('q') q?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortDir') sortDir?: string,
+    @Query('limit') limit?: string,
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
@@ -73,6 +85,12 @@ export class SchedulesController {
     return this.attendanceService.listShiftTemplates(
       resolvedTenantId,
       branchId,
+      {
+        q,
+        sortBy,
+        sortDir: parseOptionalSortDir(sortDir),
+        limit: parseOptionalLimit(limit),
+      },
     );
   }
 
@@ -130,6 +148,9 @@ export class SchedulesController {
   @ApiQuery({ name: 'employeeId', required: false, type: String })
   @ApiQuery({ name: 'fromDate', required: false, type: String })
   @ApiQuery({ name: 'toDate', required: false, type: String })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     description: 'List of daily schedule snapshots',
@@ -142,6 +163,9 @@ export class SchedulesController {
     @Query('employeeId') employeeId?: string,
     @Query('fromDate') fromDate?: string,
     @Query('toDate') toDate?: string,
+    @Query('q') q?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortDir') sortDir?: string,
     @Query('limit') limit?: string,
     @Req() req?: AttendanceRequestLike,
   ) {
@@ -157,9 +181,12 @@ export class SchedulesController {
     return this.attendanceService.listDailySchedules({
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
-      fromDate: fromDate ? new Date(fromDate) : undefined,
-      toDate: toDate ? new Date(toDate) : undefined,
-      limit: limit ? Number(limit) : undefined,
+      fromDate: parseDateBound(fromDate, false),
+      toDate: parseDateBound(toDate, true),
+      q,
+      sortBy,
+      sortDir: parseOptionalSortDir(sortDir),
+      limit: parseOptionalLimit(limit),
     });
   }
 

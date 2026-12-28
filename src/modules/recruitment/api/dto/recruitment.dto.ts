@@ -1,9 +1,10 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
+  IsEnum,
   IsIn,
   IsInt,
   IsNotEmpty,
@@ -15,6 +16,11 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import {
+  createListEnvelopeDto,
+  ListQueryDto,
+  SortDirection,
+} from '../../../../common/dto/list-query.dto';
 
 export const ATS_STAGES = [
   'APPLIED',
@@ -230,14 +236,75 @@ export class UpdateJobDto {
   status?: JobStatusDto;
 }
 
+function normalizeUpperString(value: unknown): unknown {
+  if (typeof value !== 'string') {
+    return value;
+  }
+  const trimmed = value.trim().toUpperCase();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeRankTierInput(value: unknown): unknown {
+  if (typeof value !== 'string') {
+    return value;
+  }
+  const trimmed = value
+    .trim()
+    .toUpperCase()
+    .replace(/^TIER[\s_-]+/, '');
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 export class ListJobsQueryDto {
   @ApiPropertyOptional({ type: String, enum: JOB_STATUSES })
+  @Transform(({ value }) => normalizeUpperString(value))
   @IsOptional()
   @IsIn(JOB_STATUSES)
   status?: JobStatusDto;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Bilingual search query matched against job title.',
+    example: 'HR',
+  })
+  @IsOptional()
+  @IsString()
+  q?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description:
+      'Allowlisted sort field (createdAt, updatedAt, jobTitle, status, headcount).',
+    example: 'createdAt',
+  })
+  @IsOptional()
+  @IsString()
+  sortBy?: string;
+
+  @ApiPropertyOptional({
+    enum: SortDirection,
+    default: SortDirection.DESC,
+    description: 'Sort direction.',
+  })
+  @IsOptional()
+  @IsEnum(SortDirection)
+  sortDir?: SortDirection;
+
+  @ApiPropertyOptional({
+    type: Number,
+    minimum: 1,
+    maximum: 200,
+    description: 'Maximum number of job requisitions to return.',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(200)
+  limit?: number;
 }
 
-export class ListCandidatesQueryDto {
+export class ListCandidatesQueryDto extends ListQueryDto {
   @ApiPropertyOptional({
     type: Boolean,
     description: 'When true (default), scrubs candidate PII from response (BR-22)',
@@ -245,6 +312,64 @@ export class ListCandidatesQueryDto {
   })
   @IsOptional()
   blindMode?: string | boolean;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: ATS_STAGES,
+    description: 'Filter candidates by ATS pipeline stage.',
+  })
+  @Transform(({ value }) => normalizeUpperString(value))
+  @IsOptional()
+  @IsIn(ATS_STAGES)
+  stage?: AtsStageDto;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: RANK_TIERS,
+    description: 'Filter candidates by hybrid ranking tier (A, B, C, D).',
+  })
+  @Transform(({ value }) => normalizeRankTierInput(value))
+  @IsOptional()
+  @IsIn(RANK_TIERS)
+  rankTier?: RankTierDto;
+
+  @ApiPropertyOptional({
+    type: String,
+    description:
+      'Filter candidates by source channel (case-insensitive, e.g. TELEGRAM, LINKEDIN, DIRECT).',
+    example: 'TELEGRAM',
+  })
+  @Transform(({ value }) => normalizeUpperString(value))
+  @IsOptional()
+  @IsString()
+  channel?: string;
+}
+
+export class JobFacetsQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional bilingual search query to scope live job status facets.',
+    example: 'HR',
+  })
+  @IsOptional()
+  @IsString()
+  q?: string;
+}
+
+export class JobFacetBucketDto {
+  @ApiProperty({ type: String, enum: JOB_STATUSES, example: 'OPEN' })
+  value!: JobStatusDto;
+
+  @ApiProperty({ type: Number, example: 4 })
+  count!: number;
+}
+
+export class JobRequisitionsFacetsResponseDto {
+  @ApiProperty({ type: [JobFacetBucketDto] })
+  status!: JobFacetBucketDto[];
+
+  @ApiProperty({ type: Number, example: 6 })
+  total!: number;
 }
 
 export class UploadCandidateBase64Dto {
@@ -1103,3 +1228,30 @@ export class ChannelAnalyticsSummaryResponseDto {
   @ApiProperty({ type: Number, example: 16.67 })
   conversionRatePct!: number;
 }
+
+export class JobStatusCountsResponseDto {
+  @ApiProperty({ type: Number, example: 1 })
+  DRAFT!: number;
+
+  @ApiProperty({ type: Number, example: 3 })
+  OPEN!: number;
+
+  @ApiProperty({ type: Number, example: 2 })
+  CLOSED!: number;
+}
+
+export class ChannelAnalyticsResponseDto {
+  @ApiProperty({ type: [ChannelAnalyticsSummaryResponseDto] })
+  channels!: ChannelAnalyticsSummaryResponseDto[];
+
+  @ApiProperty({ type: Number, example: 3 })
+  openJobsCount!: number;
+
+  @ApiProperty({ type: () => JobStatusCountsResponseDto })
+  jobStatusCounts!: JobStatusCountsResponseDto;
+}
+
+export class CandidateShortlistListEnvelopeDto extends createListEnvelopeDto(
+  CandidateShortlistItemResponseDto,
+  'CandidateShortlistListEnvelopeDto',
+) {}

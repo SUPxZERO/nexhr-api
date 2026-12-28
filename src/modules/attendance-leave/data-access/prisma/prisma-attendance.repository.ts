@@ -1,6 +1,17 @@
 import { createHash } from 'node:crypto';
 import { Injectable, OnModuleDestroy, Optional } from '@nestjs/common';
 import Redis from 'ioredis';
+import {
+  decodeCursor,
+  encodeCursor,
+  SortDirection,
+  type ListEnvelope,
+} from '../../../../common/dto/list-query.dto';
+import {
+  buildFacetBuckets,
+  normalizeBilingualQuery,
+  resolveSortField,
+} from '../../../../common/utils/bilingual-search.util';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import type {
   AppendPunchInput,
@@ -24,8 +35,10 @@ import type {
   EmployeeScopeTargetRecord,
   ExceptionListQuery,
   FsmStateKey,
+  HolidayCalendarListQuery,
   HolidayCalendarRecord,
   IAttendanceRepository,
+  KnowledgeRuleSnapshotRecord,
   LeaveBalanceDeductionResult,
   LeaveBalanceListQuery,
   LeaveBalanceRecord,
@@ -33,6 +46,7 @@ import type {
   LeaveRequestListQuery,
   LeaveRequestRecord,
   LeaveRequestScopeTargetRecord,
+  LeaveTypeListQuery,
   LeaveTypeRecord,
   OverlappingLeaveRecord,
   PolicyHierarchyQuery,
@@ -41,9 +55,11 @@ import type {
   RejectLeaveRequestInput,
   ResolveAttendanceExceptionInput,
   ResolveAttendanceExceptionResult,
+  RuleModuleScopeKey,
   SavedDailyScheduleInput,
   SavedDailyScheduleRecord,
   ShiftScheduleTemplateRecord,
+  ShiftTemplateListQuery,
   SummaryListQuery,
   UpsertDailyAttendanceSummaryInput,
   UserEmployeeScopeRecord,
@@ -73,6 +89,9 @@ interface TxLike {
   policyOverride: {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
   };
+  knowledgeRuleSnapshot?: {
+    findFirst(args: unknown): Promise<Record<string, unknown> | null>;
+  };
   shiftSchedule: {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
     create(args: unknown): Promise<Record<string, unknown>>;
@@ -88,10 +107,12 @@ interface TxLike {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
     create(args: unknown): Promise<Record<string, unknown>>;
     update?(args: unknown): Promise<Record<string, unknown>>;
+    groupBy?(args: unknown): Promise<Array<Record<string, unknown>>>;
   };
   dailyAttendanceSummary: {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
     upsert(args: unknown): Promise<Record<string, unknown>>;
+    groupBy?(args: unknown): Promise<Array<Record<string, unknown>>>;
   };
   attendanceException: {
     findFirst?(args: unknown): Promise<Record<string, unknown> | null>;
@@ -99,6 +120,7 @@ interface TxLike {
     create(args: unknown): Promise<Record<string, unknown>>;
     update?(args: unknown): Promise<Record<string, unknown>>;
     updateMany?(args: unknown): Promise<{ count: number }>;
+    groupBy?(args: unknown): Promise<Array<Record<string, unknown>>>;
   };
   leaveType: {
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
@@ -114,6 +136,7 @@ interface TxLike {
     create(args: unknown): Promise<Record<string, unknown>>;
     update(args: unknown): Promise<Record<string, unknown>>;
     updateMany?(args: unknown): Promise<{ count: number }>;
+    groupBy?(args: unknown): Promise<Array<Record<string, unknown>>>;
   };
   approvalWorkflowInstance?: {
     findFirst?(args: unknown): Promise<Record<string, unknown> | null>;
@@ -288,6 +311,46 @@ export class PrismaAttendanceRepository
     return true;
   }
 
+  async findActiveKnowledgeRuleSnapshot(
+    tenantId: string,
+    moduleKey: RuleModuleScopeKey,
+    asOfDate: Date,
+  ): Promise<KnowledgeRuleSnapshotRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      if (
+        !tx.knowledgeRuleSnapshot ||
+        typeof tx.knowledgeRuleSnapshot.findFirst !== 'function'
+      ) {
+        return null;
+      }
+      const row = await tx.knowledgeRuleSnapshot.findFirst({
+        where: {
+          tenantId,
+          moduleKey,
+          status: 'PUBLISHED',
+          validFrom: { lte: asOfDate },
+          OR: [{ validTo: null }, { validTo: { gte: asOfDate } }],
+        },
+        orderBy: [{ validFrom: 'desc' }, { version: 'desc' }],
+      });
+      if (!row) {
+        return null;
+      }
+      return {
+        snapshotId: String(row.snapshotId),
+        tenantId: String(row.tenantId),
+        moduleKey: row.moduleKey as RuleModuleScopeKey,
+        versionTag: String(row.versionTag),
+        rulePayload: (row.rulePayload as Record<string, unknown>) ?? {},
+        validFrom: new Date(row.validFrom as string | Date),
+        validTo: row.validTo ? new Date(row.validTo as string | Date) : null,
+        isStatutoryOverride: Boolean(row.isStatutoryOverride),
+        status: String(row.status),
+      };
+    }, tenantId);
+  }
+
   async resolvePolicyHierarchy(
     query: PolicyHierarchyQuery,
   ): Promise<PolicyOverrideRecord[]> {
@@ -429,17 +492,43 @@ export class PrismaAttendanceRepository
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
       const where: Record<string, unknown> = { tenantId: query.tenantId };
-      if (query.employeeId) where.employeeId = query.employeeId;
+      if (query.employeeId) {
+        where.employeeId = query.employeeId;
+      }
+      const q = normalizeBilingualQuery(query.q);
+      if (q && !query.employeeId) {
+        const matchedIds = await this.findMatchingEmployeeIds(
+          tx,
+          query.tenantId,
+          q,
+        );
+        if (matchedIds.length > 0) {
+          where.employeeId = { in: matchedIds };
+        }
+      }
       if (query.fromDate || query.toDate) {
         where.workDate = {
           ...(query.fromDate ? { gte: query.fromDate } : {}),
           ...(query.toDate ? { lte: query.toDate } : {}),
         };
       }
+      const sortField = resolveSortField(
+        query.sortBy,
+        {
+          workDate: 'workDate',
+          attendanceMode: 'attendanceMode',
+          isLocked: 'isLocked',
+        },
+        'workDate',
+      );
+      const sortDir =
+        query.sortDir === SortDirection.ASC
+          ? SortDirection.ASC
+          : SortDirection.DESC;
       const rows = await tx.savedDailySchedule.findMany({
         where,
-        orderBy: [{ workDate: 'desc' }],
-        take: Math.min(query.limit ?? 100, 500),
+        orderBy: [{ [sortField]: sortDir }],
+        take: this.computeSafeLimit(query.limit, 100, 500),
       });
       return rows.map((row) => this.mapDailyScheduleRow(row));
     }, query.tenantId);
@@ -448,14 +537,36 @@ export class PrismaAttendanceRepository
   async listShiftTemplates(
     tenantId: string,
     branchId?: string,
+    options?: Omit<ShiftTemplateListQuery, 'tenantId' | 'branchId'>,
   ): Promise<ShiftScheduleTemplateRecord[]> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
       const where: Record<string, unknown> = { tenantId };
       if (branchId) where.branchId = branchId;
+      const q = normalizeBilingualQuery(options?.q);
+      if (q) {
+        where.shiftName = { contains: q, mode: 'insensitive' };
+      }
+      const sortField = resolveSortField(
+        options?.sortBy,
+        {
+          priority: 'priority',
+          shiftName: 'shiftName',
+          startTime: 'startTime',
+          graceMinutes: 'graceMinutes',
+        },
+        'priority',
+      );
+      const sortDir =
+        options?.sortDir === SortDirection.DESC
+          ? SortDirection.DESC
+          : SortDirection.ASC;
       const rows = await tx.shiftSchedule.findMany({
         where,
-        orderBy: [{ priority: 'asc' }, { shiftName: 'asc' }],
+        orderBy: [{ [sortField]: sortDir }, { shiftName: 'asc' }],
+        ...(options?.limit !== undefined
+          ? { take: this.computeSafeLimit(options.limit, 100, 500) }
+          : {}),
       });
       return rows.map((row) => this.mapShiftTemplateRow(row));
     }, tenantId);
@@ -772,29 +883,168 @@ export class PrismaAttendanceRepository
     }, tenantId);
   }
 
-  async listPunches(query: PunchListQuery): Promise<AttendancePunchRecord[]> {
+  async listPunches(
+    query: PunchListQuery,
+  ): Promise<ListEnvelope<AttendancePunchRecord>> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
-      const where: Record<string, unknown> = { tenantId: query.tenantId };
+      const baseWhere: Record<string, unknown> = { tenantId: query.tenantId };
       if (query.employeeId) {
-        where.employeeId = query.employeeId;
+        baseWhere.employeeId = query.employeeId;
       } else if (query.departmentId || query.managerEmployeeId) {
         const scopedIds = await this.resolveScopedEmployeeIds(tx, query);
-        if (scopedIds) where.employeeId = { in: scopedIds };
+        if (scopedIds) baseWhere.employeeId = { in: scopedIds };
       }
-      if (query.branchId) where.branchId = query.branchId;
-      if (query.fromDate || query.toDate) {
-        where.punchedAt = {
-          ...(query.fromDate ? { gte: query.fromDate } : {}),
-          ...(query.toDate ? { lte: query.toDate } : {}),
+      if (query.branchId) baseWhere.branchId = query.branchId;
+      if (query.source) baseWhere.source = query.source;
+      const fromBound = query.dateFrom ?? query.fromDate;
+      const toBound = query.dateTo ?? query.toDate;
+      if (fromBound || toBound) {
+        baseWhere.punchedAt = {
+          ...(fromBound ? { gte: fromBound } : {}),
+          ...(toBound ? { lte: toBound } : {}),
         };
       }
+
+      const q = normalizeBilingualQuery(query.q);
+      if (q) {
+        const orClauses: Array<Record<string, unknown>> = [
+          { clientRequestId: { contains: q, mode: 'insensitive' } },
+        ];
+        if (!query.employeeId) {
+          const matchedIds = await this.findMatchingEmployeeIds(
+            tx,
+            query.tenantId,
+            q,
+          );
+          if (matchedIds.length > 0) {
+            orClauses.push({ employeeId: { in: matchedIds } });
+          }
+        }
+        baseWhere.AND = [
+          ...(Array.isArray(baseWhere.AND) ? baseWhere.AND : []),
+          { OR: orClauses },
+        ];
+      }
+
+      const sortField = resolveSortField(
+        query.sortBy,
+        {
+          punchedAt: 'punchedAt',
+          riskScore: 'riskScore',
+          source: 'source',
+          fsmState: 'fsmState',
+        },
+        'punchedAt',
+      );
+      const sortDir =
+        query.sortDir === SortDirection.ASC
+          ? SortDirection.ASC
+          : SortDirection.DESC;
+      const limit = this.computeSafeLimit(query.limit, 25, 200);
+      const where = this.applyCursorWhere(
+        baseWhere,
+        query.cursor,
+        sortField,
+        'punchId',
+        sortDir,
+        sortField === 'punchedAt'
+          ? 'date'
+          : sortField === 'riskScore'
+            ? 'number'
+            : 'string',
+      );
+
       const rows = await tx.attendancePunch.findMany({
         where,
-        orderBy: [{ punchedAt: 'desc' }],
-        take: Math.min(query.limit ?? 100, 500),
+        orderBy: [{ [sortField]: sortDir }, { punchId: sortDir }],
+        take: limit + 1,
       });
-      return rows.map((row) => this.mapPunchRow(row));
+
+      const hasNextPage = rows.length > limit;
+      const pageRows = hasNextPage ? rows.slice(0, limit) : rows;
+      const items = pageRows.map((row) => this.mapPunchRow(row));
+      const lastItem = items[items.length - 1];
+      const nextCursor =
+        hasNextPage && lastItem
+          ? encodeCursor({
+              id: lastItem.punchId,
+              sortVal: this.serializeCursorSortVal(
+                lastItem as unknown as Record<string, unknown>,
+                sortField,
+              ),
+            })
+          : null;
+
+      let facets: ListEnvelope<AttendancePunchRecord>['facets'];
+      if (query.includeFacets) {
+        if (typeof tx.attendancePunch.groupBy === 'function') {
+          const [sourceGroups, fsmGroups, geoGroups, branchGroups] =
+            await Promise.all([
+              tx.attendancePunch.groupBy({
+                by: ['source'],
+                where: baseWhere,
+                _count: { _all: true },
+              }),
+              tx.attendancePunch.groupBy({
+                by: ['fsmState'],
+                where: baseWhere,
+                _count: { _all: true },
+              }),
+              tx.attendancePunch.groupBy({
+                by: ['geofenceValid'],
+                where: baseWhere,
+                _count: { _all: true },
+              }),
+              tx.attendancePunch.groupBy({
+                by: ['branchId'],
+                where: baseWhere,
+                _count: { _all: true },
+              }),
+            ]);
+          facets = {
+            source: buildFacetBuckets(
+              sourceGroups.map((g) => ({
+                value: g.source as string,
+                count: Number((g._count as { _all?: number })?._all ?? 0),
+              })),
+            ),
+            fsmState: buildFacetBuckets(
+              fsmGroups.map((g) => ({
+                value: (g.fsmState as string | null) ?? null,
+                count: Number((g._count as { _all?: number })?._all ?? 0),
+              })),
+            ),
+            geofenceValid: buildFacetBuckets(
+              geoGroups.map((g) => ({
+                value: String(g.geofenceValid),
+                count: Number((g._count as { _all?: number })?._all ?? 0),
+              })),
+            ),
+            branchId: buildFacetBuckets(
+              branchGroups.map((g) => ({
+                value: g.branchId as string,
+                count: Number((g._count as { _all?: number })?._all ?? 0),
+              })),
+            ),
+          };
+        } else {
+          facets = {
+            source: this.bucketInMemory(items.map((i) => i.source)),
+            fsmState: this.bucketInMemory(items.map((i) => i.fsmState)),
+            geofenceValid: this.bucketInMemory(
+              items.map((i) => String(i.geofenceValid)),
+            ),
+            branchId: this.bucketInMemory(items.map((i) => i.branchId)),
+          };
+        }
+      }
+
+      return {
+        items,
+        pageInfo: { nextCursor, hasNextPage, limit },
+        ...(facets !== undefined ? { facets } : {}),
+      };
     }, query.tenantId);
   }
 
@@ -1269,29 +1519,89 @@ export class PrismaAttendanceRepository
 
   async listSummaries(
     query: SummaryListQuery,
-  ): Promise<DailyAttendanceSummaryRecord[]> {
+  ): Promise<ListEnvelope<DailyAttendanceSummaryRecord>> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
-      const where: Record<string, unknown> = { tenantId: query.tenantId };
+      const baseWhere: Record<string, unknown> = { tenantId: query.tenantId };
       if (query.employeeId) {
-        where.employeeId = query.employeeId;
-      } else if (query.branchId || query.departmentId || query.managerEmployeeId) {
+        baseWhere.employeeId = query.employeeId;
+      } else if (
+        query.branchId ||
+        query.departmentId ||
+        query.managerEmployeeId
+      ) {
         const scopedIds = await this.resolveScopedEmployeeIds(tx, query);
-        if (scopedIds) where.employeeId = { in: scopedIds };
+        if (scopedIds) baseWhere.employeeId = { in: scopedIds };
       }
-      if (query.status) where.status = query.status;
-      if (query.fromDate || query.toDate) {
-        where.workDate = {
-          ...(query.fromDate ? { gte: query.fromDate } : {}),
-          ...(query.toDate ? { lte: query.toDate } : {}),
+      if (query.status) baseWhere.status = query.status;
+      const fromBound = query.dateFrom ?? query.fromDate;
+      const toBound = query.dateTo ?? query.toDate;
+      if (fromBound || toBound) {
+        baseWhere.workDate = {
+          ...(fromBound ? { gte: fromBound } : {}),
+          ...(toBound ? { lte: toBound } : {}),
         };
       }
+
+      const q = normalizeBilingualQuery(query.q);
+      if (q) {
+        const orClauses: Array<Record<string, unknown>> = [
+          { status: { contains: q, mode: 'insensitive' } },
+        ];
+        if (!query.employeeId) {
+          const matchedIds = await this.findMatchingEmployeeIds(
+            tx,
+            query.tenantId,
+            q,
+          );
+          if (matchedIds.length > 0) {
+            orClauses.push({ employeeId: { in: matchedIds } });
+          }
+        }
+        baseWhere.AND = [
+          ...(Array.isArray(baseWhere.AND) ? baseWhere.AND : []),
+          { OR: orClauses },
+        ];
+      }
+
+      const sortField = resolveSortField(
+        query.sortBy,
+        {
+          workDate: 'workDate',
+          status: 'status',
+          attendanceMode: 'attendanceMode',
+          workedMinutes: 'workedMinutes',
+          lateMinutes: 'lateMinutes',
+        },
+        'workDate',
+      );
+      const sortDir =
+        query.sortDir === SortDirection.ASC
+          ? SortDirection.ASC
+          : SortDirection.DESC;
+      const limit = this.computeSafeLimit(query.limit, 25, 200);
+      const where = this.applyCursorWhere(
+        baseWhere,
+        query.cursor,
+        sortField,
+        'summaryId',
+        sortDir,
+        sortField === 'workDate'
+          ? 'date'
+          : sortField === 'workedMinutes' || sortField === 'lateMinutes'
+            ? 'number'
+            : 'string',
+      );
+
       const rows = await tx.dailyAttendanceSummary.findMany({
         where,
-        orderBy: [{ workDate: 'desc' }, { version: 'desc' }],
-        take: Math.min(query.limit ?? 100, 500),
+        orderBy: [{ [sortField]: sortDir }, { summaryId: sortDir }],
+        take: limit + 1,
       });
-      const employeeIds = rows
+
+      const hasNextPage = rows.length > limit;
+      const pageRows = hasNextPage ? rows.slice(0, limit) : rows;
+      const employeeIds = pageRows
         .map((r) => (r.employeeId ? String(r.employeeId) : ''))
         .filter(Boolean);
       const empMap = await this.loadEmployeeNamesMap(
@@ -1299,32 +1609,152 @@ export class PrismaAttendanceRepository
         query.tenantId,
         employeeIds,
       );
-      return rows.map((row) =>
+      const items = pageRows.map((row) =>
         this.mapSummaryRow(row, empMap.get(String(row.employeeId))),
       );
+      const lastItem = items[items.length - 1];
+      const nextCursor =
+        hasNextPage && lastItem
+          ? encodeCursor({
+              id: lastItem.summaryId,
+              sortVal: this.serializeCursorSortVal(
+                lastItem as unknown as Record<string, unknown>,
+                sortField,
+              ),
+            })
+          : null;
+
+      let facets: ListEnvelope<DailyAttendanceSummaryRecord>['facets'];
+      if (query.includeFacets) {
+        if (typeof tx.dailyAttendanceSummary.groupBy === 'function') {
+          const [statusGroups, modeGroups] = await Promise.all([
+            tx.dailyAttendanceSummary.groupBy({
+              by: ['status'],
+              where: baseWhere,
+              _count: { _all: true },
+            }),
+            tx.dailyAttendanceSummary.groupBy({
+              by: ['attendanceMode'],
+              where: baseWhere,
+              _count: { _all: true },
+            }),
+          ]);
+          facets = {
+            status: buildFacetBuckets(
+              statusGroups.map((g) => ({
+                value: g.status as string,
+                count: Number((g._count as { _all?: number })?._all ?? 0),
+              })),
+            ),
+            attendanceMode: buildFacetBuckets(
+              modeGroups.map((g) => ({
+                value: g.attendanceMode as string,
+                count: Number((g._count as { _all?: number })?._all ?? 0),
+              })),
+            ),
+          };
+        } else {
+          facets = {
+            status: this.bucketInMemory(items.map((i) => i.status)),
+            attendanceMode: this.bucketInMemory(
+              items.map((i) => i.attendanceMode),
+            ),
+          };
+        }
+      }
+
+      return {
+        items,
+        pageInfo: { nextCursor, hasNextPage, limit },
+        ...(facets !== undefined ? { facets } : {}),
+      };
     }, query.tenantId);
   }
 
   async listExceptions(
     query: ExceptionListQuery,
-  ): Promise<AttendanceExceptionRecord[]> {
+  ): Promise<ListEnvelope<AttendanceExceptionRecord>> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
-      const where: Record<string, unknown> = { tenantId: query.tenantId };
+      const baseWhere: Record<string, unknown> = { tenantId: query.tenantId };
       if (query.employeeId) {
-        where.employeeId = query.employeeId;
-      } else if (query.branchId || query.departmentId || query.managerEmployeeId) {
+        baseWhere.employeeId = query.employeeId;
+      } else if (
+        query.branchId ||
+        query.departmentId ||
+        query.managerEmployeeId
+      ) {
         const scopedIds = await this.resolveScopedEmployeeIds(tx, query);
-        if (scopedIds) where.employeeId = { in: scopedIds };
+        if (scopedIds) baseWhere.employeeId = { in: scopedIds };
       }
-      if (query.status) where.status = query.status;
-      if (query.exceptionType) where.exceptionType = query.exceptionType;
+      if (query.status) baseWhere.status = query.status;
+      if (query.exceptionType) baseWhere.exceptionType = query.exceptionType;
+      const fromBound = query.dateFrom ?? query.fromDate;
+      const toBound = query.dateTo ?? query.toDate;
+      if (fromBound || toBound) {
+        baseWhere.workDate = {
+          ...(fromBound ? { gte: fromBound } : {}),
+          ...(toBound ? { lte: toBound } : {}),
+        };
+      }
+
+      const q = normalizeBilingualQuery(query.q);
+      if (q) {
+        const orClauses: Array<Record<string, unknown>> = [
+          { exceptionType: { contains: q, mode: 'insensitive' } },
+          { status: { contains: q, mode: 'insensitive' } },
+        ];
+        if (!query.employeeId) {
+          const matchedIds = await this.findMatchingEmployeeIds(
+            tx,
+            query.tenantId,
+            q,
+          );
+          if (matchedIds.length > 0) {
+            orClauses.push({ employeeId: { in: matchedIds } });
+          }
+        }
+        baseWhere.AND = [
+          ...(Array.isArray(baseWhere.AND) ? baseWhere.AND : []),
+          { OR: orClauses },
+        ];
+      }
+
+      const sortField = resolveSortField(
+        query.sortBy,
+        {
+          createdAt: 'createdAt',
+          workDate: 'workDate',
+          status: 'status',
+          exceptionType: 'exceptionType',
+        },
+        'createdAt',
+      );
+      const sortDir =
+        query.sortDir === SortDirection.ASC
+          ? SortDirection.ASC
+          : SortDirection.DESC;
+      const limit = this.computeSafeLimit(query.limit, 25, 200);
+      const where = this.applyCursorWhere(
+        baseWhere,
+        query.cursor,
+        sortField,
+        'exceptionId',
+        sortDir,
+        sortField === 'createdAt' || sortField === 'workDate'
+          ? 'date'
+          : 'string',
+      );
+
       const rows = await tx.attendanceException.findMany({
         where,
-        orderBy: [{ createdAt: 'desc' }],
-        take: Math.min(query.limit ?? 100, 500),
+        orderBy: [{ [sortField]: sortDir }, { exceptionId: sortDir }],
+        take: limit + 1,
       });
-      const employeeIds = rows
+
+      const hasNextPage = rows.length > limit;
+      const pageRows = hasNextPage ? rows.slice(0, limit) : rows;
+      const employeeIds = pageRows
         .map((r) => (r.employeeId ? String(r.employeeId) : ''))
         .filter(Boolean);
       const empMap = await this.loadEmployeeNamesMap(
@@ -1332,12 +1762,68 @@ export class PrismaAttendanceRepository
         query.tenantId,
         employeeIds,
       );
-      return rows.map((row) =>
+      const items = pageRows.map((row) =>
         this.mapExceptionRow(
           row,
           row.employeeId ? empMap.get(String(row.employeeId)) : undefined,
         ),
       );
+      const lastItem = items[items.length - 1];
+      const nextCursor =
+        hasNextPage && lastItem
+          ? encodeCursor({
+              id: lastItem.exceptionId,
+              sortVal: this.serializeCursorSortVal(
+                lastItem as unknown as Record<string, unknown>,
+                sortField,
+              ),
+            })
+          : null;
+
+      let facets: ListEnvelope<AttendanceExceptionRecord>['facets'];
+      if (query.includeFacets) {
+        if (typeof tx.attendanceException.groupBy === 'function') {
+          const [statusGroups, typeGroups] = await Promise.all([
+            tx.attendanceException.groupBy({
+              by: ['status'],
+              where: baseWhere,
+              _count: { _all: true },
+            }),
+            tx.attendanceException.groupBy({
+              by: ['exceptionType'],
+              where: baseWhere,
+              _count: { _all: true },
+            }),
+          ]);
+          facets = {
+            status: buildFacetBuckets(
+              statusGroups.map((g) => ({
+                value: g.status as string,
+                count: Number((g._count as { _all?: number })?._all ?? 0),
+              })),
+            ),
+            exceptionType: buildFacetBuckets(
+              typeGroups.map((g) => ({
+                value: g.exceptionType as string,
+                count: Number((g._count as { _all?: number })?._all ?? 0),
+              })),
+            ),
+          };
+        } else {
+          facets = {
+            status: this.bucketInMemory(items.map((i) => i.status)),
+            exceptionType: this.bucketInMemory(
+              items.map((i) => i.exceptionType),
+            ),
+          };
+        }
+      }
+
+      return {
+        items,
+        pageInfo: { nextCursor, hasNextPage, limit },
+        ...(facets !== undefined ? { facets } : {}),
+      };
     }, query.tenantId);
   }
 
@@ -1421,12 +1907,41 @@ export class PrismaAttendanceRepository
     }, input.tenantId);
   }
 
-  async listLeaveTypes(tenantId: string): Promise<LeaveTypeRecord[]> {
+  async listLeaveTypes(
+    tenantId: string,
+    options?: Omit<LeaveTypeListQuery, 'tenantId'>,
+  ): Promise<LeaveTypeRecord[]> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
+      const where: Record<string, unknown> = { tenantId };
+      const q = normalizeBilingualQuery(options?.q);
+      if (q) {
+        where.OR = [
+          { code: { contains: q, mode: 'insensitive' } },
+          { nameEn: { contains: q, mode: 'insensitive' } },
+          { nameKh: { contains: q, mode: 'insensitive' } },
+        ];
+      }
+      const sortField = resolveSortField(
+        options?.sortBy,
+        {
+          code: 'code',
+          nameEn: 'nameEn',
+          nameKh: 'nameKh',
+          annualQuotaDays: 'annualQuotaDays',
+        },
+        'code',
+      );
+      const sortDir =
+        options?.sortDir === SortDirection.DESC
+          ? SortDirection.DESC
+          : SortDirection.ASC;
       const rows = await tx.leaveType.findMany({
-        where: { tenantId },
-        orderBy: [{ code: 'asc' }],
+        where,
+        orderBy: [{ [sortField]: sortDir }],
+        ...(options?.limit !== undefined
+          ? { take: this.computeSafeLimit(options.limit, 100, 500) }
+          : {}),
       });
       return rows.map((row) => ({
         leaveTypeId: String(row.leaveTypeId),
@@ -1450,11 +1965,53 @@ export class PrismaAttendanceRepository
       const where: Record<string, unknown> = { tenantId: query.tenantId };
       if (query.employeeId) {
         where.employeeId = query.employeeId;
-      } else if (query.branchId || query.departmentId || query.managerEmployeeId) {
+      } else if (
+        query.branchId ||
+        query.departmentId ||
+        query.managerEmployeeId
+      ) {
         where.employee = this.buildEmployeeScopeRelationFilter(query);
       }
       if (query.leaveTypeId) where.leaveTypeId = query.leaveTypeId;
       if (query.year) where.year = query.year;
+      const q = normalizeBilingualQuery(query.q);
+      if (q) {
+        where.OR = [
+          {
+            employee: {
+              OR: [
+                { fullNameEn: { contains: q, mode: 'insensitive' } },
+                { fullNameKh: { contains: q, mode: 'insensitive' } },
+                { employeeCode: { contains: q, mode: 'insensitive' } },
+              ],
+            },
+          },
+          {
+            leaveType: {
+              OR: [
+                { code: { contains: q, mode: 'insensitive' } },
+                { nameEn: { contains: q, mode: 'insensitive' } },
+                { nameKh: { contains: q, mode: 'insensitive' } },
+              ],
+            },
+          },
+        ];
+      }
+
+      const sortField = resolveSortField(
+        query.sortBy,
+        {
+          year: 'year',
+          usedDays: 'usedDays',
+          openingDays: 'openingDays',
+          accruedDays: 'accruedDays',
+        },
+        'year',
+      );
+      const sortDir =
+        query.sortDir === SortDirection.ASC
+          ? SortDirection.ASC
+          : SortDirection.DESC;
 
       const rows = await tx.leaveBalance.findMany({
         where,
@@ -1466,7 +2023,10 @@ export class PrismaAttendanceRepository
             select: { employeeCode: true, fullNameEn: true, fullNameKh: true },
           },
         },
-        orderBy: [{ year: 'desc' }],
+        orderBy: [{ [sortField]: sortDir }],
+        ...(query.limit !== undefined
+          ? { take: this.computeSafeLimit(query.limit, 100, 500) }
+          : {}),
       });
 
       return rows.map((row) => {
@@ -1508,23 +2068,145 @@ export class PrismaAttendanceRepository
 
   async listLeaveRequests(
     query: LeaveRequestListQuery,
-  ): Promise<LeaveRequestRecord[]> {
+  ): Promise<ListEnvelope<LeaveRequestRecord>> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
-      const where: Record<string, unknown> = { tenantId: query.tenantId };
+      const baseWhere: Record<string, unknown> = { tenantId: query.tenantId };
       if (query.employeeId) {
-        where.employeeId = query.employeeId;
-      } else if (query.branchId || query.departmentId || query.managerEmployeeId) {
-        where.employee = this.buildEmployeeScopeRelationFilter(query);
+        baseWhere.employeeId = query.employeeId;
+      } else if (
+        query.branchId ||
+        query.departmentId ||
+        query.managerEmployeeId
+      ) {
+        baseWhere.employee = this.buildEmployeeScopeRelationFilter(query);
       }
-      if (query.status) where.status = query.status;
+      if (query.status) baseWhere.status = query.status;
+      if (query.leaveType) baseWhere.leaveType = query.leaveType;
+      const fromBound = query.dateFrom ?? query.fromDate;
+      const toBound = query.dateTo ?? query.toDate;
+      if (fromBound || toBound) {
+        baseWhere.startDate = {
+          ...(fromBound ? { gte: fromBound } : {}),
+          ...(toBound ? { lte: toBound } : {}),
+        };
+      }
+
+      const q = normalizeBilingualQuery(query.q);
+      if (q) {
+        const orClauses: Array<Record<string, unknown>> = [
+          { leaveType: { contains: q, mode: 'insensitive' } },
+          { reason: { contains: q, mode: 'insensitive' } },
+        ];
+        if (!query.employeeId) {
+          const matchedIds = await this.findMatchingEmployeeIds(
+            tx,
+            query.tenantId,
+            q,
+          );
+          if (matchedIds.length > 0) {
+            orClauses.push({ employeeId: { in: matchedIds } });
+          }
+        }
+        baseWhere.AND = [
+          ...(Array.isArray(baseWhere.AND) ? baseWhere.AND : []),
+          { OR: orClauses },
+        ];
+      }
+
+      const sortField = resolveSortField(
+        query.sortBy,
+        {
+          createdAt: 'createdAt',
+          startDate: 'startDate',
+          endDate: 'endDate',
+          status: 'status',
+          leaveType: 'leaveType',
+          totalDays: 'totalDays',
+        },
+        'createdAt',
+      );
+      const sortDir =
+        query.sortDir === SortDirection.ASC
+          ? SortDirection.ASC
+          : SortDirection.DESC;
+      const limit = this.computeSafeLimit(query.limit, 25, 200);
+      const where = this.applyCursorWhere(
+        baseWhere,
+        query.cursor,
+        sortField,
+        'leaveId',
+        sortDir,
+        sortField === 'createdAt' ||
+          sortField === 'startDate' ||
+          sortField === 'endDate'
+          ? 'date'
+          : 'string',
+      );
 
       const rows = await tx.leaveRequest.findMany({
         where,
-        orderBy: [{ createdAt: 'desc' }],
-        take: Math.min(query.limit ?? 100, 500),
+        orderBy: [{ [sortField]: sortDir }, { leaveId: sortDir }],
+        take: limit + 1,
       });
-      return rows.map((row) => this.mapLeaveRequestRow(row));
+
+      const hasNextPage = rows.length > limit;
+      const pageRows = hasNextPage ? rows.slice(0, limit) : rows;
+      const items = pageRows.map((row) => this.mapLeaveRequestRow(row));
+      const lastItem = items[items.length - 1];
+      const nextCursor =
+        hasNextPage && lastItem
+          ? encodeCursor({
+              id: lastItem.leaveId,
+              sortVal: this.serializeCursorSortVal(
+                lastItem as unknown as Record<string, unknown>,
+                sortField,
+              ),
+            })
+          : null;
+
+      let facets: ListEnvelope<LeaveRequestRecord>['facets'];
+      if (query.includeFacets) {
+        if (typeof tx.leaveRequest.groupBy === 'function') {
+          const [statusGroups, typeGroups] = await Promise.all([
+            tx.leaveRequest.groupBy({
+              by: ['status'],
+              where: baseWhere,
+              _count: { _all: true },
+            }),
+            tx.leaveRequest.groupBy({
+              by: ['leaveType'],
+              where: baseWhere,
+              _count: { _all: true },
+            }),
+          ]);
+          facets = {
+            status: buildFacetBuckets(
+              statusGroups.map((g) => ({
+                value: g.status as string,
+                count: Number((g._count as { _all?: number })?._all ?? 0),
+              })),
+            ),
+            leaveType: buildFacetBuckets(
+              typeGroups.map((g) => ({
+                value: g.leaveType as string,
+                count: Number((g._count as { _all?: number })?._all ?? 0),
+              })),
+            ),
+          };
+        } else {
+          facets = {
+            status: this.bucketInMemory(items.map((i) => i.status)),
+            leaveType: this.bucketInMemory(items.map((i) => i.leaveType)),
+          };
+        }
+      }
+
+      return {
+        items,
+        pageInfo: { nextCursor, hasNextPage, limit },
+        ...(facets !== undefined ? { facets } : {}),
+      };
     }, query.tenantId);
   }
 
@@ -2283,13 +2965,39 @@ export class PrismaAttendanceRepository
   async findHolidayCalendar(
     tenantId: string,
     year: number,
+    options?: Omit<HolidayCalendarListQuery, 'tenantId' | 'year'>,
   ): Promise<HolidayCalendarRecord[]> {
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
       if (!tx.holidayCalendar) return [];
+      const where: Record<string, unknown> = { tenantId, year };
+      const q = normalizeBilingualQuery(options?.q);
+      if (q) {
+        where.OR = [
+          { holidayNameEn: { contains: q, mode: 'insensitive' } },
+          { holidayNameKh: { contains: q, mode: 'insensitive' } },
+        ];
+      }
+      const sortField = resolveSortField(
+        options?.sortBy,
+        {
+          observedDate: 'observedDate',
+          officialKhDate: 'officialKhDate',
+          holidayNameEn: 'holidayNameEn',
+          holidayNameKh: 'holidayNameKh',
+        },
+        'observedDate',
+      );
+      const sortDir =
+        options?.sortDir === SortDirection.DESC
+          ? SortDirection.DESC
+          : SortDirection.ASC;
       const rows = await tx.holidayCalendar.findMany({
-        where: { tenantId, year },
-        orderBy: [{ observedDate: 'asc' }],
+        where,
+        orderBy: [{ [sortField]: sortDir }],
+        ...(options?.limit !== undefined
+          ? { take: this.computeSafeLimit(options.limit, 100, 500) }
+          : {}),
       });
 
       return rows.map((row) => this.mapHolidayRow(row));
@@ -2315,6 +3023,108 @@ export class PrismaAttendanceRepository
       });
       return this.mapHolidayRow(row);
     }, input.tenantId);
+  }
+
+  private computeSafeLimit(
+    raw: number | undefined,
+    fallback: number,
+    max: number,
+  ): number {
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+      return fallback;
+    }
+    return Math.min(Math.max(Math.trunc(raw), 1), max);
+  }
+
+  private serializeCursorSortVal(
+    item: Record<string, unknown>,
+    sortField: string,
+  ): string | number {
+    const val = item[sortField];
+    if (val instanceof Date) {
+      return val.toISOString();
+    }
+    if (typeof val === 'number') {
+      return val;
+    }
+    return String(val ?? '');
+  }
+
+  private applyCursorWhere(
+    baseWhere: Record<string, unknown>,
+    rawCursor: string | undefined,
+    sortField: string,
+    idField: string,
+    sortDir: SortDirection,
+    valueKind: 'date' | 'number' | 'string',
+  ): Record<string, unknown> {
+    const decoded = decodeCursor<{ id?: unknown; sortVal?: unknown }>(rawCursor);
+    if (!decoded || typeof decoded.id !== 'string' || !decoded.id) {
+      return baseWhere;
+    }
+
+    let sortVal: Date | number | string | null = null;
+    if (valueKind === 'date' && decoded.sortVal !== undefined) {
+      const d = new Date(String(decoded.sortVal));
+      if (!Number.isNaN(d.getTime())) sortVal = d;
+    } else if (valueKind === 'number' && decoded.sortVal !== undefined) {
+      const n = Number(decoded.sortVal);
+      if (Number.isFinite(n)) sortVal = n;
+    } else if (decoded.sortVal !== undefined) {
+      sortVal = String(decoded.sortVal);
+    }
+
+    const op = sortDir === SortDirection.ASC ? 'gt' : 'lt';
+    const cursorClause =
+      sortVal !== null
+        ? {
+            OR: [
+              { [sortField]: { [op]: sortVal } },
+              { [sortField]: sortVal, [idField]: { [op]: decoded.id } },
+            ],
+          }
+        : { [idField]: { [op]: decoded.id } };
+
+    return {
+      ...baseWhere,
+      AND: [
+        ...(Array.isArray(baseWhere.AND) ? baseWhere.AND : []),
+        cursorClause,
+      ],
+    };
+  }
+
+  private bucketInMemory(values: Array<string | null | undefined>) {
+    const counts = new Map<string, number>();
+    for (const v of values) {
+      if (typeof v !== 'string') continue;
+      counts.set(v, (counts.get(v) ?? 0) + 1);
+    }
+    return buildFacetBuckets(
+      Array.from(counts.entries()).map(([value, count]) => ({ value, count })),
+    );
+  }
+
+  private async findMatchingEmployeeIds(
+    tx: TxLike,
+    tenantId: string,
+    q: string,
+  ): Promise<string[]> {
+    if (typeof tx.employee.findMany !== 'function') {
+      return [];
+    }
+    const rows = await tx.employee.findMany({
+      where: {
+        tenantId,
+        OR: [
+          { fullNameEn: { contains: q, mode: 'insensitive' } },
+          { fullNameKh: { contains: q, mode: 'insensitive' } },
+          { employeeCode: { contains: q, mode: 'insensitive' } },
+        ],
+      },
+      select: { employeeId: true },
+    });
+    return rows.map((r) => String(r.employeeId));
   }
 
   private buildEmployeeScopeRelationFilter(query: {

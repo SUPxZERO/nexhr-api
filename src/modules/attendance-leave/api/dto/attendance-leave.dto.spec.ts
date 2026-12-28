@@ -281,7 +281,22 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
         managerId: null,
         requesterId: 'user-b',
       }),
-      listLeaveRequests: vi.fn().mockResolvedValue([]),
+      listLeaveRequests: vi.fn().mockResolvedValue({
+        items: [],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 25 },
+      }),
+      listPunches: vi.fn().mockResolvedValue({
+        items: [],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 25 },
+      }),
+      listSummaries: vi.fn().mockResolvedValue({
+        items: [],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 25 },
+      }),
+      listExceptions: vi.fn().mockResolvedValue({
+        items: [],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 25 },
+      }),
       approveLeaveRequest: vi.fn(),
       rejectLeaveRequest: vi.fn(),
       cancelLeaveRequest: vi.fn().mockResolvedValue({
@@ -302,12 +317,21 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
       sessionId: 'sess-mgr-1',
     };
 
-    // List enforces branchId='branch-A'
-    await leaveCtrl.listLeaveRequests('tenant-1', branchManagerUser);
+    // List enforces branchId='branch-A' and forwards legacy fromDate/toDate aliases
+    await leaveCtrl.listLeaveRequests('tenant-1', branchManagerUser, {
+      fromDate: '2026-12-01',
+      toDate: '2026-12-31',
+      includeFacets: 'true',
+      limit: '10',
+    });
     expect(mockService.listLeaveRequests).toHaveBeenCalledWith(
       expect.objectContaining({
         tenantId: 'tenant-1',
         branchId: 'branch-A',
+        dateFrom: new Date('2026-12-01T00:00:00.000Z'),
+        dateTo: new Date('2026-12-31T23:59:59.999Z'),
+        includeFacets: true,
+        limit: 10,
       }),
     );
 
@@ -418,5 +442,23 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
         scheduledMinutes: 480,
       }),
     ).toThrow(BadRequestException);
+
+    // AttendanceController forwards legacy aliases & bilingual q to ListEnvelope service methods
+    await attCtrl.listPunches('tenant-1', branchManagerUser, {
+      fromDate: '2026-12-01',
+      toDate: '2026-12-02',
+      q: '  សុភា\u200B  ',
+      includeFacets: 'true',
+    });
+    expect(mockService.listPunches).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId: 'tenant-1',
+        branchId: 'branch-A',
+        q: 'សុភា',
+        dateFrom: new Date('2026-12-01T00:00:00.000Z'),
+        dateTo: new Date('2026-12-02T23:59:59.999Z'),
+        includeFacets: true,
+      }),
+    );
   });
 });

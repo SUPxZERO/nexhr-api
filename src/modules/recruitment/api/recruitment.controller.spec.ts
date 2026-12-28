@@ -10,8 +10,12 @@ import { RecruitmentController } from './recruitment.controller';
 
 describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
   it('gates blindMode=false behind recruitment:pii:unmask (Sensitive) permission', async () => {
+    const emptyEnvelope = {
+      items: [],
+      pageInfo: { nextCursor: null, hasNextPage: false, limit: 25, total: 0 },
+    };
     const service = {
-      listCandidatesForJob: vi.fn(async () => []),
+      listCandidatesForJob: vi.fn(async () => emptyEnvelope),
     } as unknown as RecruitmentService;
 
     const rbacDeny = {
@@ -28,7 +32,7 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
         'tenant-jl-001',
         { userId: 'u-1', tenantId: 'tenant-jl-001' } as never,
         '11111111-1111-1111-1111-111111111111',
-        { blindMode: 'false' },
+        { blindMode: 'false' } as RecruitmentDtos.ListCandidatesQueryDto,
       ),
     ).rejects.toBeInstanceOf(ForbiddenException);
 
@@ -47,19 +51,86 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
         'tenant-jl-001',
         { userId: 'u-1', tenantId: 'tenant-jl-001' } as never,
         '11111111-1111-1111-1111-111111111111',
-        { blindMode: false },
+        { blindMode: false } as RecruitmentDtos.ListCandidatesQueryDto,
       ),
     ).rejects.toBeInstanceOf(ForbiddenException);
 
-    // blindMode=true (default) succeeds without needing pii:unmask
+    // blindMode=true (default) succeeds without needing pii:unmask and returns ListEnvelope
     await expect(
       controllerNoRbac.listCandidatesForJob(
         'tenant-jl-001',
         { userId: 'u-1', tenantId: 'tenant-jl-001' } as never,
         '11111111-1111-1111-1111-111111111111',
-        {},
+        {} as RecruitmentDtos.ListCandidatesQueryDto,
       ),
-    ).resolves.toEqual([]);
+    ).resolves.toEqual(emptyEnvelope);
+  });
+
+  it('forwards parsed list query params for candidates, additive params for jobs, and returns analytics object', async () => {
+    const service = {
+      listJobs: vi.fn(async () => []),
+      listCandidatesForJob: vi.fn(async () => ({
+        items: [],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 10, total: 0 },
+        facets: { rankTier: [{ value: 'A', count: 2 }], stage: [] },
+      })),
+      getChannelAnalytics: vi.fn(async () => ({
+        channels: [],
+        openJobsCount: 2,
+        jobStatusCounts: { DRAFT: 1, OPEN: 2, CLOSED: 3 },
+      })),
+    } as unknown as RecruitmentService;
+
+    const controller = new RecruitmentController(service);
+
+    await controller.listJobs('tenant-jl-001', {
+      status: 'OPEN',
+      q: 'HR',
+      sortBy: 'jobTitle',
+      sortDir: 'asc' as never,
+      limit: 15,
+    });
+    expect(service.listJobs).toHaveBeenCalledWith('tenant-jl-001', {
+      status: 'OPEN',
+      q: 'HR',
+      sortBy: 'jobTitle',
+      sortDir: 'asc',
+      limit: 15,
+    });
+
+    const candidatesRes = await controller.listCandidatesForJob(
+      'tenant-jl-001',
+      { userId: 'u-1', tenantId: 'tenant-jl-001' } as never,
+      '11111111-1111-1111-1111-111111111111',
+      {
+        q: '  TELEGRAM\u200B ',
+        stage: 'INTERVIEW',
+        rankTier: 'A',
+        sortBy: 'compositeScore',
+        sortDir: 'asc',
+        limit: 10,
+        includeFacets: true,
+      } as RecruitmentDtos.ListCandidatesQueryDto,
+    );
+    expect(candidatesRes.facets?.rankTier).toEqual([{ value: 'A', count: 2 }]);
+    expect(service.listCandidatesForJob).toHaveBeenCalledWith(
+      '11111111-1111-1111-1111-111111111111',
+      'tenant-jl-001',
+      expect.objectContaining({
+        blindMode: true,
+        q: 'TELEGRAM',
+        stage: 'INTERVIEW',
+        rankTier: 'A',
+        sortBy: 'compositeScore',
+        sortDir: 'asc',
+        limit: 10,
+        includeFacets: true,
+      }),
+    );
+
+    const analytics = await controller.channelAnalytics('tenant-jl-001', {});
+    expect(analytics.openJobsCount).toBe(2);
+    expect(analytics.jobStatusCounts).toEqual({ DRAFT: 1, OPEN: 2, CLOSED: 3 });
   });
 
   it('decorates query @Post routes with HttpStatus.OK (200) and canonical granular RBAC permissions', () => {

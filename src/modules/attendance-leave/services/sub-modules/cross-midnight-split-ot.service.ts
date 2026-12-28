@@ -86,7 +86,6 @@ export class CrossMidnightSplitOtService {
     let nightOvertimeMinutes = 0;
 
     const startLocalMs = startMs + tzOffsetMin * 60000;
-    const startLocalDate = new Date(startLocalMs);
     const startDayIndex = Math.floor(startLocalMs / 86400000);
 
     for (let offsetMin = 0; offsetMin < totalMinutes; offsetMin += 1) {
@@ -128,9 +127,6 @@ export class CrossMidnightSplitOtService {
         : nightOvertimeMinutes > 0
           ? STATUTORY_OT_MULTIPLIERS.NIGHT_OT
           : STATUTORY_OT_MULTIPLIERS.WEEKDAY_DAY_OT;
-
-    // Keep reference to startLocalDate unused check clean by exporting date anchor
-    void startLocalDate;
 
     return {
       totalMinutes,

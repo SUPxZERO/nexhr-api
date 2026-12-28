@@ -15,6 +15,7 @@ import {
   type ApprovalWorkflowInstanceRecord,
   type CreateWorkflowInstanceInput,
   type IDynamicConfigRepository,
+  type ListFilterSortQuery,
   type LockedApprovalDecisionPort,
   type RecordWorkflowDecisionResult,
   type UpsertWorkflowPolicyInput,
@@ -153,8 +154,9 @@ export class ApprovalWorkflowDagService {
 
   listPendingApprovals(
     tenantId: string,
+    options?: ListFilterSortQuery,
   ): Promise<ApprovalWorkflowInstanceRecord[]> {
-    return this.repository.listPendingApprovals(tenantId);
+    return this.repository.listPendingApprovals(tenantId, options);
   }
 
   createWorkflowInstance(

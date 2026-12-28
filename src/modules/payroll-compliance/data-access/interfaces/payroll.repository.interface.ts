@@ -338,6 +338,9 @@ export interface PayslipDetailRecord {
   employeeCode: string;
   fullNameEn: string;
   fullNameKh: string;
+  branchId?: string | null;
+  branchName?: string | null;
+  departmentId?: string | null;
   departmentName: string | null;
   positionTitle: string | null;
   contractType: string | null;

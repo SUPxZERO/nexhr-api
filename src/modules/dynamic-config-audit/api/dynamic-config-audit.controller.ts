@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
@@ -33,6 +34,7 @@ import {
 } from '@nestjs/swagger';
 import type { ZodType } from 'zod';
 import {
+  AllowAuthenticated,
   CurrentTenant,
   CurrentUser,
   RequirePermission,
@@ -47,32 +49,48 @@ import type {
 import { DynamicConfigAuditService } from '../services/dynamic-config-audit.service';
 import {
   ApprovalWorkflowInstanceResponseDto,
+  CreateSavedFilterViewDto,
   CustomFieldDefinitionResponseDto,
   CustomFieldValidationResponseDto,
   DecideApprovalDto,
   DecideApprovalResponseDto,
+  DeleteSavedFilterViewResponseDto,
   EvaluateWorkflowDto,
   EvaluateWorkflowResponseDto,
+  FeatureFlagResponseDto,
   FrozenSnapshotResponseDto,
+  MergedLayoutPreferenceResponseDto,
   PrepareRollbackDto,
   ReadOnlyReportQueryDto,
   ReadOnlyReportQueryResponseDto,
   RegisterCustomFieldDto,
+  ReportCsvExportResponseDto,
+  RoleLayoutPreferenceResponseDto,
   RuleSnapshotResponseDto,
   RunSandboxDraftDto,
   SandboxPreviewResponseDto,
+  SavedFilterViewResponseDto,
   UpdateCustomFieldDto,
+  UpdateSavedFilterViewDto,
+  UpsertFeatureFlagDto,
+  UpsertRoleLayoutPreferenceDto,
   UpsertWorkflowPolicyDto,
   ValidateCustomFieldPayloadDto,
   WorkflowDagResponseDto,
+  createSavedFilterViewSchema,
   decideApprovalSchema,
   evaluateWorkflowSchema,
+  layoutSurfaceSchema,
+  listFilterSortQuerySchema,
   prepareRollbackSchema,
   readOnlyReportQuerySchema,
   registerCustomFieldSchema,
   ruleModuleKeySchema,
   runSandboxDraftSchema,
   updateCustomFieldSchema,
+  updateSavedFilterViewSchema,
+  upsertFeatureFlagSchema,
+  upsertRoleLayoutPreferenceSchema,
   upsertWorkflowPolicySchema,
   validateCustomFieldPayloadSchema,
 } from './dto/dynamic-config-audit.dto';
@@ -146,6 +164,15 @@ export class DynamicConfigAuditController {
   @RequirePermission('config:custom-fields:read')
   @ApiOperation({ summary: 'List tenant custom field definitions' })
   @ApiQuery({ name: 'entityType', required: false })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({
+    name: 'sortDir',
+    required: false,
+    type: String,
+    enum: ['asc', 'desc'],
+  })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     type: [CustomFieldDefinitionResponseDto],
     description: 'Custom field definitions list',
@@ -153,8 +180,14 @@ export class DynamicConfigAuditController {
   listCustomFields(
     @CurrentTenant() tenantId: string | null,
     @Query('entityType') entityType?: string,
+    @Query() query: Record<string, unknown> = {},
   ) {
-    return this.service.listCustomFields(requireTenant(tenantId), entityType);
+    const options = parseOrThrow(listFilterSortQuerySchema, query);
+    return this.service.listCustomFields(
+      requireTenant(tenantId),
+      entityType,
+      options,
+    );
   }
 
   @Post('custom-fields')
@@ -330,12 +363,25 @@ export class DynamicConfigAuditController {
   @ApiOperation({
     summary: 'List pending approval workflow instances for the current tenant',
   })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({
+    name: 'sortDir',
+    required: false,
+    type: String,
+    enum: ['asc', 'desc'],
+  })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     type: [ApprovalWorkflowInstanceResponseDto],
     description: 'Pending approval workflow instances',
   })
-  listPendingApprovals(@CurrentTenant() tenantId: string | null) {
-    return this.service.listPendingApprovals(requireTenant(tenantId));
+  listPendingApprovals(
+    @CurrentTenant() tenantId: string | null,
+    @Query() query: Record<string, unknown> = {},
+  ) {
+    const options = parseOrThrow(listFilterSortQuerySchema, query);
+    return this.service.listPendingApprovals(requireTenant(tenantId), options);
   }
 
   @Post('approvals/:id/decide')
@@ -383,6 +429,15 @@ export class DynamicConfigAuditController {
     summary: 'List knowledge rule snapshots for the current tenant',
   })
   @ApiQuery({ name: 'moduleKey', required: false })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({
+    name: 'sortDir',
+    required: false,
+    type: String,
+    enum: ['asc', 'desc'],
+  })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
     type: [RuleSnapshotResponseDto],
     description: 'Rule snapshots list',
@@ -390,12 +445,18 @@ export class DynamicConfigAuditController {
   listSnapshots(
     @CurrentTenant() tenantId: string | null,
     @Query('moduleKey') moduleKey?: string,
+    @Query() query: Record<string, unknown> = {},
   ) {
     let parsedModuleKey: RuleModuleKeyValue | undefined;
     if (moduleKey !== undefined) {
       parsedModuleKey = parseOrThrow(ruleModuleKeySchema, moduleKey);
     }
-    return this.service.listSnapshots(requireTenant(tenantId), parsedModuleKey);
+    const options = parseOrThrow(listFilterSortQuerySchema, query);
+    return this.service.listSnapshots(
+      requireTenant(tenantId),
+      parsedModuleKey,
+      options,
+    );
   }
 
   @Post('snapshots/sandbox')
@@ -503,6 +564,240 @@ export class DynamicConfigAuditController {
       limit: dto.limit ?? 50,
       offset: dto.offset ?? 0,
       scopeContext,
+    });
+  }
+
+  @Post('reports/export')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('reports:read', 'SELF')
+  @ApiOperation({
+    summary:
+      'Export an allowlisted read-only dynamic report query as RFC 4180 CSV with formula-injection neutralization',
+  })
+  @ApiBody({ type: ReadOnlyReportQueryDto })
+  @ApiOkResponse({
+    type: ReportCsvExportResponseDto,
+    description: 'RFC 4180 CSV export payload',
+  })
+  exportReportCsv(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: RbacRequestEnvelope | undefined,
+    @Body() body: unknown,
+  ) {
+    const dto = parseOrThrow(readOnlyReportQuerySchema, body);
+    const scopeContext = extractReportScopeContext(req, user);
+    return this.service.exportReportCsv({
+      ...dto,
+      tenantId: requireTenant(tenantId),
+      limit: dto.limit ?? 50,
+      offset: dto.offset ?? 0,
+      scopeContext,
+    });
+  }
+
+  @Get('saved-views')
+  @AllowAuthenticated()
+  @ApiOperation({
+    summary: 'List caller-owned and tenant-shared saved filter views',
+  })
+  @ApiQuery({ name: 'entityKey', required: false, type: String })
+  @ApiOkResponse({
+    type: [SavedFilterViewResponseDto],
+    description: 'Saved filter views list',
+  })
+  listSavedViews(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Query('entityKey') entityKey?: string,
+  ) {
+    return this.service.listSavedViews(
+      requireTenant(tenantId),
+      requireUserId(user),
+      entityKey,
+    );
+  }
+
+  @Post('saved-views')
+  @AllowAuthenticated()
+  @ApiOperation({ summary: 'Create a saved filter view for the current user' })
+  @ApiBody({ type: CreateSavedFilterViewDto })
+  @ApiCreatedResponse({
+    type: SavedFilterViewResponseDto,
+    description: 'Saved filter view created',
+  })
+  createSavedView(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Body() body: unknown,
+  ) {
+    const dto = parseOrThrow(createSavedFilterViewSchema, body);
+    return this.service.createSavedView({
+      ...dto,
+      tenantId: requireTenant(tenantId),
+      ownerUserId: requireUserId(user),
+    });
+  }
+
+  @Patch('saved-views/:viewId')
+  @AllowAuthenticated()
+  @ApiOperation({ summary: 'Update a saved filter view (owner or admin)' })
+  @ApiParam({ name: 'viewId', description: 'Saved filter view UUID' })
+  @ApiBody({ type: UpdateSavedFilterViewDto })
+  @ApiOkResponse({
+    type: SavedFilterViewResponseDto,
+    description: 'Saved filter view updated',
+  })
+  @ApiNotFoundResponse({
+    type: ProblemDetailsDto,
+    description: 'Saved filter view not found',
+  })
+  updateSavedView(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('viewId', ParseUUIDPipe) viewId: string,
+    @Body() body: unknown,
+  ) {
+    const dto = parseOrThrow(updateSavedFilterViewSchema, body);
+    return this.service.updateSavedView(
+      {
+        ...dto,
+        tenantId: requireTenant(tenantId),
+        viewId,
+      },
+      requireUserId(user),
+      user?.roleKeys ?? [],
+    );
+  }
+
+  @Delete('saved-views/:viewId')
+  @AllowAuthenticated()
+  @ApiOperation({ summary: 'Delete a saved filter view (owner or admin)' })
+  @ApiParam({ name: 'viewId', description: 'Saved filter view UUID' })
+  @ApiOkResponse({
+    type: DeleteSavedFilterViewResponseDto,
+    description: 'Saved filter view deleted',
+  })
+  @ApiNotFoundResponse({
+    type: ProblemDetailsDto,
+    description: 'Saved filter view not found',
+  })
+  deleteSavedView(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('viewId', ParseUUIDPipe) viewId: string,
+  ) {
+    return this.service.deleteSavedView(
+      requireTenant(tenantId),
+      viewId,
+      requireUserId(user),
+      user?.roleKeys ?? [],
+    );
+  }
+
+  @Get('feature-flags')
+  @AllowAuthenticated()
+  @ApiOperation({
+    summary: 'List tenant feature flags with optional branch override scope',
+  })
+  @ApiQuery({ name: 'branchId', required: false, type: String })
+  @ApiOkResponse({
+    type: [FeatureFlagResponseDto],
+    description: 'Feature flags list',
+  })
+  listFeatureFlags(
+    @CurrentTenant() tenantId: string | null,
+    @Query('branchId') branchId?: string,
+  ) {
+    return this.service.listFeatureFlags(requireTenant(tenantId), branchId);
+  }
+
+  @Put('feature-flags/:flagKey')
+  @RequirePermission('config:write')
+  @ApiOperation({
+    summary:
+      'Upsert a tenant or branch-override feature flag and write a WORM audit entry',
+  })
+  @ApiParam({ name: 'flagKey', example: 'payroll.auto_lock' })
+  @ApiBody({ type: UpsertFeatureFlagDto })
+  @ApiOkResponse({
+    type: FeatureFlagResponseDto,
+    description: 'Feature flag upserted',
+  })
+  upsertFeatureFlag(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('flagKey') flagKey: string,
+    @Body() body: unknown,
+  ) {
+    const dto = parseOrThrow(upsertFeatureFlagSchema, body);
+    return this.service.upsertFeatureFlag({
+      ...dto,
+      tenantId: requireTenant(tenantId),
+      flagKey,
+      actorUserId: requireUserId(user),
+    });
+  }
+
+  @Get('layouts/:surface')
+  @AllowAuthenticated()
+  @ApiOperation({
+    summary:
+      'Resolve merged layout preference (user > role > default) for sidebar or dashboard',
+  })
+  @ApiParam({
+    name: 'surface',
+    enum: ['sidebar', 'dashboard'],
+    example: 'sidebar',
+  })
+  @ApiOkResponse({
+    type: MergedLayoutPreferenceResponseDto,
+    description: 'Merged layout preference',
+  })
+  getLayoutPreference(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('surface') surface: string,
+  ) {
+    const parsedSurface = parseOrThrow(layoutSurfaceSchema, surface);
+    return this.service.getLayoutPreference(
+      requireTenant(tenantId),
+      parsedSurface,
+      requireUserId(user),
+    );
+  }
+
+  @Put('layouts/:surface')
+  @AllowAuthenticated()
+  @ApiOperation({
+    summary:
+      'Save own user layout preference, or a role layout template (requires config:write)',
+  })
+  @ApiParam({
+    name: 'surface',
+    enum: ['sidebar', 'dashboard'],
+    example: 'sidebar',
+  })
+  @ApiBody({ type: UpsertRoleLayoutPreferenceDto })
+  @ApiOkResponse({
+    type: RoleLayoutPreferenceResponseDto,
+    description: 'Layout preference saved',
+  })
+  upsertLayoutPreference(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('surface') surface: string,
+    @Body() body: unknown,
+  ) {
+    const parsedSurface = parseOrThrow(layoutSurfaceSchema, surface);
+    const dto = parseOrThrow(upsertRoleLayoutPreferenceSchema, body);
+    return this.service.upsertLayoutPreference({
+      tenantId: requireTenant(tenantId),
+      surface: parsedSurface,
+      actorUserId: requireUserId(user),
+      actorRoleKeys: user?.roleKeys ?? [],
+      roleId: dto.roleId ?? null,
+      layoutJson: dto.layoutJson,
     });
   }
 }

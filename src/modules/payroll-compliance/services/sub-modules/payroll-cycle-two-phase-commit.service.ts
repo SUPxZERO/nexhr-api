@@ -75,6 +75,7 @@ export class PayrollCycleTwoPhaseCommitService {
   evaluateVariance(
     currentTotalKhr: Decimal,
     previousCycle: PreviousCycleTotals | null,
+    varianceThreshold: Decimal = PAYROLL_VARIANCE_FLAG_RATIO,
   ): CycleVarianceReport {
     if (!previousCycle) {
       return {
@@ -99,7 +100,7 @@ export class PayrollCycleTwoPhaseCommitService {
       currentTotalKhr: currentTotalKhr.toFixed(0),
       varianceAmountKhr: diff.toFixed(0),
       varianceRatio: ratio.toDecimalPlaces(4, Decimal.ROUND_HALF_EVEN).toFixed(4),
-      flaggedAnomaly: ratio.gt(PAYROLL_VARIANCE_FLAG_RATIO),
+      flaggedAnomaly: ratio.gt(varianceThreshold),
     };
   }
 }

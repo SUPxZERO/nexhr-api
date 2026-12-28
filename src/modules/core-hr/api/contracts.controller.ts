@@ -7,6 +7,7 @@ import {
   Param,
   Patch,
   Post,
+  Query,
   Req,
 } from '@nestjs/common';
 import {
@@ -18,6 +19,7 @@ import {
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiQuery,
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
@@ -28,6 +30,10 @@ import {
   type AuthenticatedUser,
 } from '../../../common/decorators';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import {
+  normalizeBilingualQuery,
+  resolveSortField,
+} from '../../../common/utils/bilingual-search.util';
 import { CoreHrService } from '../services/core-hr.service';
 import type { DecryptedContractView } from '../services/sub-modules/bitemporal-contract-fdc.service';
 import {
@@ -74,6 +80,20 @@ export class ContractsController {
   @ApiOperation({
     summary: 'List bi-temporal UDC/FDC contracts for an employee',
   })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({
+    name: 'sortBy',
+    required: false,
+    enum: ['validFrom', 'validTo', 'contractType', 'status', 'createdAt', 'version'],
+    type: String,
+  })
+  @ApiQuery({
+    name: 'sortDir',
+    required: false,
+    enum: ['asc', 'desc'],
+    type: String,
+  })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({ type: [ContractResponseDto] })
   @ApiNotFoundResponse({ type: ProblemDetailsDto })
   async listContracts(
@@ -81,6 +101,10 @@ export class ContractsController {
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: CoreHrRequestLike,
     @Param('employeeId') employeeId: string,
+    @Query('q') rawQ?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortDir') sortDir?: string,
+    @Query('limit') rawLimit?: string,
   ): Promise<DecryptedContractView[]> {
     const resolvedTenantId = requireTenant(tenantId);
     const rbac = await this.assertEmployeeInScope(
@@ -90,9 +114,57 @@ export class ContractsController {
       user,
     );
     const includeSalary = canViewSensitiveSalary(rbac, user);
-    return this.coreHrService.listContracts(resolvedTenantId, employeeId, {
-      includeSalary,
+    let contracts = await this.coreHrService.listContracts(
+      resolvedTenantId,
+      employeeId,
+      {
+        includeSalary,
+      },
+    );
+
+    const q = normalizeBilingualQuery(rawQ)?.toLowerCase();
+    if (q) {
+      contracts = contracts.filter(
+        (c) =>
+          c.contractType.toLowerCase().includes(q) ||
+          c.payBasis.toLowerCase().includes(q) ||
+          c.status.toLowerCase().includes(q),
+      );
+    }
+
+    const sortField = resolveSortField(
+      sortBy,
+      {
+        validFrom: 'validFrom',
+        validTo: 'validTo',
+        contractType: 'contractType',
+        status: 'status',
+        createdAt: 'createdAt',
+        version: 'version',
+      } as const,
+      'validFrom',
+    );
+    const dir = sortDir?.trim().toLowerCase() === 'asc' ? 1 : -1;
+    contracts = [...contracts].sort((a, b) => {
+      const av = a[sortField];
+      const bv = b[sortField];
+      if (av instanceof Date && bv instanceof Date) {
+        return (av.getTime() - bv.getTime()) * dir;
+      }
+      if (typeof av === 'number' && typeof bv === 'number') {
+        return (av - bv) * dir;
+      }
+      return String(av ?? '').localeCompare(String(bv ?? '')) * dir;
     });
+
+    if (rawLimit !== undefined && rawLimit !== '') {
+      const parsedLimit = Number(rawLimit);
+      if (Number.isFinite(parsedLimit) && parsedLimit >= 1) {
+        contracts = contracts.slice(0, Math.min(200, Math.trunc(parsedLimit)));
+      }
+    }
+
+    return contracts;
   }
 
   @Post()
