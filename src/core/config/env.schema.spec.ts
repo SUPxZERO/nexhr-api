@@ -105,6 +105,70 @@ describe('env.schema', () => {
         validateEnv({ NODE_ENV: 'test', DEVICE_GATEWAY_PORT: '0' }, 'device-gateway'),
       ).toThrow(/DEVICE_GATEWAY_PORT/);
     });
+
+    it('validates JWT_AUDIENCE, JWT_KEY_ID, and R2_MAX_OBJECT_BYTES bounds across environments', () => {
+      const valid = validateEnv(
+        {
+          NODE_ENV: 'test',
+          JWT_AUDIENCE: 'nexhr-api',
+          JWT_KEY_ID: 'nexhr-rs256-2026_01:v1',
+          R2_MAX_OBJECT_BYTES: '10485760',
+        },
+        'api',
+      );
+      expect(valid.JWT_AUDIENCE).toBe('nexhr-api');
+      expect(valid.JWT_KEY_ID).toBe('nexhr-rs256-2026_01:v1');
+      expect(valid.R2_MAX_OBJECT_BYTES).toBe('10485760');
+
+      // Empty strings are permitted for optional overrides (matching .env.example)
+      expect(() =>
+        validateEnv(
+          {
+            NODE_ENV: 'test',
+            JWT_AUDIENCE: '',
+            JWT_KEY_ID: '',
+            R2_MAX_OBJECT_BYTES: '',
+          },
+          'api',
+        ),
+      ).not.toThrow();
+
+      // JWT_AUDIENCE rejections
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', JWT_AUDIENCE: '   ' }, 'api'),
+      ).toThrow(/JWT_AUDIENCE/);
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', JWT_AUDIENCE: 'nexhr web' }, 'api'),
+      ).toThrow(/JWT_AUDIENCE/);
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', JWT_AUDIENCE: 'a'.repeat(129) }, 'api'),
+      ).toThrow(/JWT_AUDIENCE/);
+
+      // JWT_KEY_ID rejections
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', JWT_KEY_ID: '   ' }, 'api'),
+      ).toThrow(/JWT_KEY_ID/);
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', JWT_KEY_ID: 'bad kid/1' }, 'api'),
+      ).toThrow(/JWT_KEY_ID/);
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', JWT_KEY_ID: 'k'.repeat(129) }, 'api'),
+      ).toThrow(/JWT_KEY_ID/);
+
+      // R2_MAX_OBJECT_BYTES rejections
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', R2_MAX_OBJECT_BYTES: '1023' }, 'api'),
+      ).toThrow(/R2_MAX_OBJECT_BYTES/);
+      expect(() =>
+        validateEnv(
+          { NODE_ENV: 'test', R2_MAX_OBJECT_BYTES: '104857601' },
+          'api',
+        ),
+      ).toThrow(/R2_MAX_OBJECT_BYTES/);
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', R2_MAX_OBJECT_BYTES: '10mb' }, 'api'),
+      ).toThrow(/R2_MAX_OBJECT_BYTES/);
+    });
   });
 
   describe('parseTrustProxyHops', () => {

@@ -31,6 +31,20 @@ const DEV_DATABASE_PASSWORD_PATTERN = /nexhr_dev_password/i;
 const LOCALHOST_HOST_PATTERN = /^(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)$/i;
 const KEY_LENGTH_BYTES = 32;
 const MAX_TRUST_PROXY_HOPS = 10;
+const MAX_JWT_META_LENGTH = 128;
+const MIN_R2_MAX_OBJECT_BYTES = 1024;
+const MAX_R2_MAX_OBJECT_BYTES = 104_857_600; // 100 MiB
+const SAFE_JWT_KEY_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
+
+function hasControlOrWhitespace(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
 
 let activeServiceProfile: ServiceProfile = 'api';
 
@@ -192,6 +206,7 @@ export const baseEnvSchema = z
     R2_SECRET_ACCESS_KEY: optionalString,
     R2_BUCKET_NAME: optionalString,
     R2_BUCKET: optionalString,
+    R2_MAX_OBJECT_BYTES: optionalString,
     R2_PUBLIC_MAPS_URL: optionalString,
     LOCAL_R2_DIR: optionalString,
     STORAGE_LOCAL_DIR: optionalString,
@@ -200,6 +215,8 @@ export const baseEnvSchema = z
     JWT_ALGORITHM: optionalString,
     JWT_PRIVATE_KEY_PEM: optionalString,
     JWT_PUBLIC_KEY_PEM: optionalString,
+    JWT_AUDIENCE: optionalString,
+    JWT_KEY_ID: optionalString,
     JWT_ACCESS_TTL_SECONDS: optionalString,
     SESSION_RTR_TTL_DAYS: optionalString,
     WEBAUTHN_RP_ID: optionalString,
@@ -284,6 +301,43 @@ export function createEnvSchema(profile: ServiceProfile = 'api') {
       365,
       ctx,
     );
+    parseIntInRange(
+      env.R2_MAX_OBJECT_BYTES,
+      'R2_MAX_OBJECT_BYTES',
+      MIN_R2_MAX_OBJECT_BYTES,
+      MAX_R2_MAX_OBJECT_BYTES,
+      ctx,
+    );
+
+    if (env.JWT_AUDIENCE !== undefined && env.JWT_AUDIENCE !== '') {
+      const audience = env.JWT_AUDIENCE.trim();
+      if (
+        audience.length === 0 ||
+        audience.length > MAX_JWT_META_LENGTH ||
+        hasControlOrWhitespace(audience)
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['JWT_AUDIENCE'],
+          message: `JWT_AUDIENCE must be a non-empty string up to ${MAX_JWT_META_LENGTH} characters without whitespace or control characters.`,
+        });
+      }
+    }
+
+    if (env.JWT_KEY_ID !== undefined && env.JWT_KEY_ID !== '') {
+      const keyId = env.JWT_KEY_ID.trim();
+      if (
+        keyId.length === 0 ||
+        keyId.length > MAX_JWT_META_LENGTH ||
+        !SAFE_JWT_KEY_ID_PATTERN.test(keyId)
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['JWT_KEY_ID'],
+          message: `JWT_KEY_ID must be 1..${MAX_JWT_META_LENGTH} characters matching [A-Za-z0-9._:-].`,
+        });
+      }
+    }
 
     if (env.NODE_ENV !== 'production') {
       return;
