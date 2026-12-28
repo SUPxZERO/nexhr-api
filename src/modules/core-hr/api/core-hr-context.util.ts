@@ -39,18 +39,23 @@ const SENSITIVE_SALARY_ROLES = new Set([
 ]);
 
 export function requireTenant(tenantId: string | null): string {
-  if (!tenantId) {
+  const normalized = typeof tenantId === 'string' ? tenantId.trim() : '';
+  if (!normalized) {
     throw new ForbiddenException(
       'Active tenant context is required for this endpoint.',
     );
   }
-  return tenantId;
+  return normalized;
 }
 
 export function requireActorUser(
   user: AuthenticatedUser | undefined,
 ): AuthenticatedUser {
-  if (!user || !user.userId) {
+  if (
+    !user ||
+    typeof user.userId !== 'string' ||
+    user.userId.trim().length === 0
+  ) {
     throw new ForbiddenException('Authenticated user context is required.');
   }
   return user;
@@ -80,16 +85,30 @@ export function resolveRbacContext(
   request: CoreHrRequestLike,
   user: AuthenticatedUser | undefined,
 ): CoreHrRbacContext {
-  const actorUserId = request.rbacContext?.actorUserId ?? user?.userId;
+  const rawActorUserId = request.rbacContext?.actorUserId ?? user?.userId;
+  const actorUserId =
+    typeof rawActorUserId === 'string' ? rawActorUserId.trim() : '';
   if (!actorUserId) {
     throw new ForbiddenException('Authenticated RBAC context is required.');
   }
   const effectiveScope = normalizeScopeTier(
     request.rbacContext?.effectiveScope,
   );
-  const actorEmployeeId = request.rbacContext?.actorEmployeeId ?? null;
-  const actorBranchId = request.rbacContext?.actorBranchId ?? null;
-  const actorDepartmentId = request.rbacContext?.actorDepartmentId ?? null;
+  const actorEmployeeId =
+    typeof request.rbacContext?.actorEmployeeId === 'string' &&
+    request.rbacContext.actorEmployeeId.trim().length > 0
+      ? request.rbacContext.actorEmployeeId.trim()
+      : null;
+  const actorBranchId =
+    typeof request.rbacContext?.actorBranchId === 'string' &&
+    request.rbacContext.actorBranchId.trim().length > 0
+      ? request.rbacContext.actorBranchId.trim()
+      : null;
+  const actorDepartmentId =
+    typeof request.rbacContext?.actorDepartmentId === 'string' &&
+    request.rbacContext.actorDepartmentId.trim().length > 0
+      ? request.rbacContext.actorDepartmentId.trim()
+      : null;
 
   if (effectiveScope === 'BRANCH' && !actorBranchId) {
     throw new ForbiddenException(

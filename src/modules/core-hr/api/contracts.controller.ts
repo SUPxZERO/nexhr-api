@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -51,6 +52,30 @@ import {
   createContractSchema,
   updateContractSchema,
 } from './dto/core-hr.dto';
+
+const MAX_CONTRACTS_LIMIT = 200;
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertUuidParam(value: string, fieldName: string): string {
+  if (!UUID_REGEX.test(value)) {
+    throw new BadRequestException(`${fieldName} must be a valid UUID.`);
+  }
+  return value;
+}
+
+function parseContractsLimit(rawLimit?: string): number {
+  if (rawLimit === undefined || rawLimit.trim() === '') {
+    return MAX_CONTRACTS_LIMIT;
+  }
+  const parsed = Number(rawLimit);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1) {
+    throw new BadRequestException(
+      'limit must be a positive integer between 1 and 200.',
+    );
+  }
+  return Math.min(MAX_CONTRACTS_LIMIT, parsed);
+}
 
 @ApiTags('contracts')
 @ApiUnauthorizedResponse({ type: ProblemDetailsDto })
@@ -107,6 +132,8 @@ export class ContractsController {
     @Query('limit') rawLimit?: string,
   ): Promise<DecryptedContractView[]> {
     const resolvedTenantId = requireTenant(tenantId);
+    assertUuidParam(employeeId, 'employeeId');
+    const limit = parseContractsLimit(rawLimit);
     const rbac = await this.assertEmployeeInScope(
       resolvedTenantId,
       employeeId,
@@ -148,6 +175,9 @@ export class ContractsController {
     contracts = [...contracts].sort((a, b) => {
       const av = a[sortField];
       const bv = b[sortField];
+      if (av === null && bv === null) return 0;
+      if (av === null) return 1;
+      if (bv === null) return -1;
       if (av instanceof Date && bv instanceof Date) {
         return (av.getTime() - bv.getTime()) * dir;
       }
@@ -157,14 +187,7 @@ export class ContractsController {
       return String(av ?? '').localeCompare(String(bv ?? '')) * dir;
     });
 
-    if (rawLimit !== undefined && rawLimit !== '') {
-      const parsedLimit = Number(rawLimit);
-      if (Number.isFinite(parsedLimit) && parsedLimit >= 1) {
-        contracts = contracts.slice(0, Math.min(200, Math.trunc(parsedLimit)));
-      }
-    }
-
-    return contracts;
+    return contracts.slice(0, limit);
   }
 
   @Post()
@@ -186,9 +209,8 @@ export class ContractsController {
     @Body() body: unknown,
   ): Promise<DecryptedContractView> {
     const resolvedTenantId = requireTenant(tenantId);
-    if (req?.rbacContext && req.rbacContext.effectiveScope !== 'TENANT') {
-      await this.assertEmployeeInScope(resolvedTenantId, employeeId, req, user);
-    }
+    assertUuidParam(employeeId, 'employeeId');
+    await this.assertEmployeeInScope(resolvedTenantId, employeeId, req, user);
     const dto = parseBody(createContractSchema, body);
     return this.coreHrService.createContract({
       tenantId: resolvedTenantId,
@@ -230,9 +252,9 @@ export class ContractsController {
     @Body() body: unknown,
   ): Promise<DecryptedContractView> {
     const resolvedTenantId = requireTenant(tenantId);
-    if (req?.rbacContext && req.rbacContext.effectiveScope !== 'TENANT') {
-      await this.assertEmployeeInScope(resolvedTenantId, employeeId, req, user);
-    }
+    assertUuidParam(employeeId, 'employeeId');
+    assertUuidParam(contractId, 'contractId');
+    await this.assertEmployeeInScope(resolvedTenantId, employeeId, req, user);
     const dto = parseBody(updateContractSchema, body);
     return this.coreHrService.updateContract(
       resolvedTenantId,

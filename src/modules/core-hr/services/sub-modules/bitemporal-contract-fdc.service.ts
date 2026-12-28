@@ -5,6 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import Decimal from 'decimal.js';
 import { FieldEncryptionService } from '../../../../core/crypto/field-encryption.service';
 import {
   CONTRACT_STATUSES,
@@ -21,11 +22,18 @@ import {
 export const FDC_MAX_CUMULATIVE_MONTHS = 24;
 export const FDC_WARN_90D_MONTHS = 21;
 export const FDC_ALERT_THRESHOLDS_DAYS = [90, 60, 30, 15] as const;
+const MAX_STATUTORY_OVERRIDE_FDC_MONTHS = 120;
+const MAX_FDC_MONTHS_BOUND = 600;
+const MAX_CONTRACT_MONETARY_AMOUNT = new Decimal('999999999999.99');
+const STRICT_DECIMAL_REGEX = /^\d+(?:\.\d{1,4})?$/;
 
 export interface CoreHrRuleSnapshot {
   snapshotId?: string;
   moduleKey?: string;
   isStatutoryOverride?: boolean;
+  overrideReason?: string | null;
+  justification?: string | null;
+  approvedByUserId?: string | null;
   rulePayload?: {
     maxCumulativeFdcMonths?: number;
     warnMonths?: number;
@@ -38,29 +46,53 @@ export interface ResolvedFdcPolicyLimits {
   warnMonths: number;
   appliedSnapshotId: string | null;
   isStatutoryOverride: boolean;
+  overrideReason: string | null;
 }
 
 /**
  * Resolves effective FDC cap limits. Keeps the 24-month statutory cap by default;
- * overrides are permitted ONLY when a frozen `KnowledgeRuleSnapshot` explicitly
- * sets `isStatutoryOverride: true`.
+ * overrides are permitted ONLY when a frozen `CORE_HR` `KnowledgeRuleSnapshot`
+ * with a non-empty `snapshotId` explicitly sets `isStatutoryOverride: true`.
  */
 export function resolveFdcPolicyLimits(
   snapshot?: CoreHrRuleSnapshot | null,
 ): ResolvedFdcPolicyLimits {
+  const defaultLimits: ResolvedFdcPolicyLimits = {
+    maxAllowedMonths: FDC_MAX_CUMULATIVE_MONTHS,
+    warnMonths: FDC_WARN_90D_MONTHS,
+    appliedSnapshotId: null,
+    isStatutoryOverride: false,
+    overrideReason: null,
+  };
+
   if (!snapshot || snapshot.isStatutoryOverride !== true) {
-    return {
-      maxAllowedMonths: FDC_MAX_CUMULATIVE_MONTHS,
-      warnMonths: FDC_WARN_90D_MONTHS,
-      appliedSnapshotId: null,
-      isStatutoryOverride: false,
-    };
+    return defaultLimits;
   }
+  if (snapshot.moduleKey !== undefined && snapshot.moduleKey !== 'CORE_HR') {
+    return defaultLimits;
+  }
+  const snapshotId = snapshot.snapshotId?.trim();
+  if (!snapshotId) {
+    return defaultLimits;
+  }
+
+  const rawReason =
+    snapshot.overrideReason !== undefined
+      ? snapshot.overrideReason
+      : snapshot.justification;
+  if (typeof rawReason === 'string' && rawReason.trim() === '') {
+    return defaultLimits;
+  }
+  const overrideReason =
+    typeof rawReason === 'string' ? rawReason.trim() : null;
 
   const rawMax = snapshot.rulePayload?.maxCumulativeFdcMonths;
   const maxAllowedMonths =
-    typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax > 0
-      ? rawMax
+    typeof rawMax === 'number' &&
+    Number.isFinite(rawMax) &&
+    rawMax > 0 &&
+    rawMax <= MAX_STATUTORY_OVERRIDE_FDC_MONTHS
+      ? new Decimal(rawMax).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber()
       : FDC_MAX_CUMULATIVE_MONTHS;
 
   const rawWarn = snapshot.rulePayload?.warnMonths;
@@ -69,14 +101,17 @@ export function resolveFdcPolicyLimits(
     Number.isFinite(rawWarn) &&
     rawWarn > 0 &&
     rawWarn <= maxAllowedMonths
-      ? rawWarn
-      : Math.max(0, maxAllowedMonths - 3);
+      ? new Decimal(rawWarn)
+          .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+          .toNumber()
+      : Decimal.max(0, new Decimal(maxAllowedMonths).minus(3)).toNumber();
 
   return {
     maxAllowedMonths,
     warnMonths,
-    appliedSnapshotId: snapshot.snapshotId ?? null,
+    appliedSnapshotId: snapshotId,
     isStatutoryOverride: true,
+    overrideReason,
   };
 }
 
@@ -171,6 +206,8 @@ export interface FdcTenureEvaluation extends FdcAlertSummary {
   maxAllowedMonths: number;
   probationCapMonths: number;
   alertThresholdDays: number | null;
+  appliedSnapshotId: string | null;
+  isStatutoryOverride: boolean;
   contracts: ContractWithPriorTenureRecord[];
 }
 
@@ -268,7 +305,10 @@ export function computeFdcDurationMonths(validFrom: Date, validTo: Date): number
     Math.round((endExclusiveMs - anchorMs) / 86_400_000),
   );
 
-  return Number((wholeMonths + remainderDays / spanDays).toFixed(2));
+  return new Decimal(wholeMonths)
+    .plus(new Decimal(remainderDays).div(spanDays))
+    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+    .toNumber();
 }
 
 export function classifyFdcCapAlert(
@@ -325,9 +365,12 @@ export function computeTotalCumulativeFdcMonths(
         : c.validFrom && c.validTo
           ? computeFdcDurationMonths(c.validFrom, c.validTo)
           : 0;
-    return sum + ownMonths;
-  }, 0);
-  return Number((priorMonths + currentContractsMonths).toFixed(2));
+    return sum.plus(ownMonths);
+  }, new Decimal(0));
+  return new Decimal(priorMonths)
+    .plus(currentContractsMonths)
+    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+    .toNumber();
 }
 
 export function buildFdcAlertSummary(
@@ -348,10 +391,12 @@ export function buildFdcAlertSummary(
 ): FdcAlertSummary {
   const limits = resolveFdcPolicyLimits(ruleSnapshot);
   const totalCumulativeFdcMonths = computeTotalCumulativeFdcMonths(contracts);
-  const remainingMonths = Math.max(
+  const remainingMonths = Decimal.max(
     0,
-    Number((limits.maxAllowedMonths - totalCumulativeFdcMonths).toFixed(2)),
-  );
+    new Decimal(limits.maxAllowedMonths).minus(totalCumulativeFdcMonths),
+  )
+    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+    .toNumber();
   const hasTacitFlag = contracts.some(
     (c) => c.contractType === 'FDC' && c.tacitUdcConversionPending,
   );
@@ -371,10 +416,87 @@ export function buildFdcAlertSummary(
   };
 }
 
+function assertValidMonetarySalaryString(rawSalary: string): string {
+  if (typeof rawSalary !== 'string') {
+    throw new BadRequestException('baseSalary must be a valid decimal string.');
+  }
+  const trimmed = rawSalary.trim();
+  if (!STRICT_DECIMAL_REGEX.test(trimmed)) {
+    throw new BadRequestException(
+      'baseSalary must be a non-negative decimal amount with up to 4 decimal places.',
+    );
+  }
+  let parsed: Decimal;
+  try {
+    parsed = new Decimal(trimmed);
+  } catch {
+    throw new BadRequestException('baseSalary must be a valid decimal number.');
+  }
+  if (!parsed.isFinite() || parsed.isNegative()) {
+    throw new BadRequestException(
+      'baseSalary must be a finite non-negative amount.',
+    );
+  }
+  if (parsed.gt(MAX_CONTRACT_MONETARY_AMOUNT)) {
+    throw new BadRequestException(
+      `baseSalary exceeds maximum allowed amount (${MAX_CONTRACT_MONETARY_AMOUNT.toFixed(2)}).`,
+    );
+  }
+  return trimmed;
+}
+
+function assertValidMonetaryNumber(
+  value: number | undefined,
+  fieldName: string,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new BadRequestException(
+      `${fieldName} must be a finite non-negative number.`,
+    );
+  }
+  const parsed = new Decimal(value);
+  if (parsed.gt(MAX_CONTRACT_MONETARY_AMOUNT)) {
+    throw new BadRequestException(
+      `${fieldName} exceeds maximum allowed amount (${MAX_CONTRACT_MONETARY_AMOUNT.toFixed(2)}).`,
+    );
+  }
+  return parsed.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
+}
+
+function assertValidPriorFdcMonths(
+  value: number | undefined,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > MAX_FDC_MONTHS_BOUND
+  ) {
+    throw new BadRequestException(
+      `priorCumulativeFdcMonths must be a finite number between 0 and ${MAX_FDC_MONTHS_BOUND}.`,
+    );
+  }
+  return new Decimal(value).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
+}
+
+function assertValidOptionalDate(
+  value: Date | null | undefined,
+  fieldName: string,
+): void {
+  if (value === undefined || value === null) return;
+  if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
+    throw new BadRequestException(`Invalid ${fieldName} date.`);
+  }
+}
+
 function assertValidDateRange(validFrom: Date, validTo: Date | null): void {
   if (
+    !(validFrom instanceof Date) ||
     Number.isNaN(validFrom.getTime()) ||
-    (validTo !== null && Number.isNaN(validTo.getTime()))
+    (validTo !== null &&
+      (!(validTo instanceof Date) || Number.isNaN(validTo.getTime())))
   ) {
     throw new BadRequestException('Invalid contract validFrom or validTo date.');
   }
@@ -421,14 +543,19 @@ export class BiTemporalContractFdcService {
 
   private encryptSalary(baseSalary: string): string {
     if (this.fieldEncryption.isEncrypted(baseSalary)) {
+      let decrypted: string | null = null;
       try {
-        this.fieldEncryption.decrypt(baseSalary);
-        return baseSalary;
+        decrypted = this.fieldEncryption.decrypt(baseSalary);
       } catch {
-        return this.fieldEncryption.encrypt(baseSalary);
+        decrypted = null;
+      }
+      if (decrypted !== null) {
+        assertValidMonetarySalaryString(decrypted);
+        return baseSalary;
       }
     }
-    return this.fieldEncryption.encrypt(baseSalary);
+    const validated = assertValidMonetarySalaryString(baseSalary);
+    return this.fieldEncryption.encrypt(validated);
   }
 
   private toDecryptedView(
@@ -482,7 +609,15 @@ export class BiTemporalContractFdcService {
     const limits = resolveFdcPolicyLimits(ruleSnapshot);
     const validTo = command.validTo ?? null;
     assertValidDateRange(command.validFrom, validTo);
+    assertValidOptionalDate(command.priorFdcStartDate, 'priorFdcStartDate');
     assertValidProbationMonths(command.probationMonths);
+    const priorFdcMonths =
+      assertValidPriorFdcMonths(command.priorCumulativeFdcMonths) ?? 0;
+    const priorFdcGrossWagesTotal =
+      assertValidMonetaryNumber(
+        command.priorFdcGrossWagesTotal,
+        'priorFdcGrossWagesTotal',
+      ) ?? 0;
     if (command.contractType === 'FDC') {
       assertFdcHasValidTo(command.contractType, validTo);
     }
@@ -492,10 +627,10 @@ export class BiTemporalContractFdcService {
       command.contractType === 'FDC' && validTo
         ? computeFdcDurationMonths(command.validFrom, validTo)
         : 0;
-    const priorFdcMonths = command.priorCumulativeFdcMonths ?? 0;
-    const projectedTotal = Number(
-      (computedFdcMonths + priorFdcMonths).toFixed(2),
-    );
+    const projectedTotal = new Decimal(computedFdcMonths)
+      .plus(priorFdcMonths)
+      .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+      .toNumber();
 
     if (
       command.contractType === 'FDC' &&
@@ -520,7 +655,7 @@ export class BiTemporalContractFdcService {
       cumulativeFdcMonths: computedFdcMonths,
       priorCumulativeFdcMonths: priorFdcMonths,
       priorFdcStartDate: command.priorFdcStartDate ?? null,
-      priorFdcGrossWagesTotal: command.priorFdcGrossWagesTotal ?? 0,
+      priorFdcGrossWagesTotal,
       probationMonths: command.probationMonths ?? PROBATION_MONTHS.SPECIALIZED,
       tacitUdcConversionPending: false,
       status: nextStatus,
@@ -547,7 +682,15 @@ export class BiTemporalContractFdcService {
     const limits = resolveFdcPolicyLimits(ruleSnapshot);
     const validTo = command.validTo ?? null;
     assertValidDateRange(command.validFrom, validTo);
+    assertValidOptionalDate(command.priorFdcStartDate, 'priorFdcStartDate');
     assertValidProbationMonths(command.probationMonths);
+    const priorFdcMonths = assertValidPriorFdcMonths(
+      command.priorCumulativeFdcMonths,
+    );
+    const priorFdcGrossWagesTotal = assertValidMonetaryNumber(
+      command.priorFdcGrossWagesTotal,
+      'priorFdcGrossWagesTotal',
+    );
     if (command.contractType === 'FDC') {
       assertFdcHasValidTo(command.contractType, validTo);
     }
@@ -594,7 +737,7 @@ export class BiTemporalContractFdcService {
         contractType: command.contractType,
         status: nextStatus,
         cumulativeFdcMonths: computedFdcMonths,
-        priorCumulativeFdcMonths: command.priorCumulativeFdcMonths ?? 0,
+        priorCumulativeFdcMonths: priorFdcMonths ?? 0,
         validFrom: command.validFrom,
         validTo,
       },
@@ -625,9 +768,9 @@ export class BiTemporalContractFdcService {
       validTo,
       supersedesContractId: command.supersedesContractId ?? null,
       cumulativeFdcMonths: computedFdcMonths,
-      priorCumulativeFdcMonths: command.priorCumulativeFdcMonths,
+      priorCumulativeFdcMonths: priorFdcMonths,
       priorFdcStartDate: command.priorFdcStartDate ?? null,
-      priorFdcGrossWagesTotal: command.priorFdcGrossWagesTotal,
+      priorFdcGrossWagesTotal,
       probationMonths: command.probationMonths,
       tacitUdcConversionPending: false,
       status: nextStatus,
@@ -659,7 +802,15 @@ export class BiTemporalContractFdcService {
     const nextValidTo =
       command.validTo === undefined ? existing.validTo : command.validTo;
     assertValidDateRange(nextValidFrom, nextValidTo);
+    assertValidOptionalDate(command.priorFdcStartDate, 'priorFdcStartDate');
     assertValidProbationMonths(command.probationMonths);
+    const priorFdcMonths = assertValidPriorFdcMonths(
+      command.priorCumulativeFdcMonths,
+    );
+    const priorFdcGrossWagesTotal = assertValidMonetaryNumber(
+      command.priorFdcGrossWagesTotal,
+      'priorFdcGrossWagesTotal',
+    );
 
     const nextContractType = command.contractType ?? existing.contractType;
     if (nextContractType === 'FDC') {
@@ -702,8 +853,7 @@ export class BiTemporalContractFdcService {
             status: nextStatus,
             cumulativeFdcMonths: computedFdcMonths,
             priorCumulativeFdcMonths:
-              command.priorCumulativeFdcMonths ??
-              existing.priorCumulativeFdcMonths,
+              priorFdcMonths ?? existing.priorCumulativeFdcMonths,
             validFrom: nextValidFrom,
             validTo: nextValidTo,
           }
@@ -739,9 +889,9 @@ export class BiTemporalContractFdcService {
         validFrom: command.validFrom,
         validTo: command.validTo,
         cumulativeFdcMonths: computedFdcMonths,
-        priorCumulativeFdcMonths: command.priorCumulativeFdcMonths,
+        priorCumulativeFdcMonths: priorFdcMonths,
         priorFdcStartDate: command.priorFdcStartDate,
-        priorFdcGrossWagesTotal: command.priorFdcGrossWagesTotal,
+        priorFdcGrossWagesTotal,
         probationMonths: command.probationMonths,
         tacitUdcConversionPending: command.tacitUdcConversionPending,
         status: nextStatus,
@@ -774,6 +924,8 @@ export class BiTemporalContractFdcService {
       maxAllowedMonths: limits.maxAllowedMonths,
       probationCapMonths: PROBATION_MONTHS.SPECIALIZED,
       alertThresholdDays,
+      appliedSnapshotId: limits.appliedSnapshotId,
+      isStatutoryOverride: limits.isStatutoryOverride,
       contracts,
     };
   }

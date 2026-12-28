@@ -317,4 +317,205 @@ describe('PrismaCoreHrRepository', () => {
       }),
     );
   });
+
+  it('includes explicit tenantId and employeeId in updateContract WHERE clause', async () => {
+    const now = new Date('2026-01-01T00:00:00.000Z');
+    const updateSpy = vi.fn(async () => ({
+      contractId: NEW_CONTRACT_ID,
+      tenantId: TENANT_ID,
+      employeeId: EMP_ID,
+      contractType: 'UDC',
+      payBasis: 'MONTHLY_FIXED',
+      baseSalaryEnc: 'v1:a:b:c',
+      salaryCurrency: 'USD',
+      validFrom: now,
+      validTo: null,
+      systemValidFrom: now,
+      supersedesContractId: null,
+      version: 2,
+      cumulativeFdcMonths: 0,
+      priorCumulativeFdcMonths: 0,
+      priorFdcStartDate: null,
+      priorFdcGrossWagesTotal: 0,
+      probationMonths: 0,
+      tacitUdcConversionPending: false,
+      status: 'RUNNING',
+      createdAt: now,
+      updatedAt: now,
+    }));
+
+    const repo = buildRepoWithMockTx({
+      employmentContract: { update: updateSpy },
+    });
+    await repo.updateContract(TENANT_ID, EMP_ID, NEW_CONTRACT_ID, {
+      status: 'TERMINATED',
+    });
+
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          contractId: NEW_CONTRACT_ID,
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+        },
+      }),
+    );
+  });
+
+  it('includes explicit tenantId in updateEmployee, updateBranch, and updateDepartment WHERE clauses', async () => {
+    const now = new Date('2026-01-01T00:00:00.000Z');
+    const empUpdate = vi.fn(async () => ({
+      employeeId: EMP_ID,
+      tenantId: TENANT_ID,
+      createdAt: now,
+      updatedAt: now,
+    }));
+    const branchUpdate = vi.fn(async () => ({
+      branchId: '22222222-2222-4222-8222-222222222222',
+      tenantId: TENANT_ID,
+      branchName: 'HQ',
+      isPilot: false,
+      radiusMeters: 150,
+      deviceIps: [],
+      createdAt: now,
+      updatedAt: now,
+    }));
+    const deptUpdate = vi.fn(async () => ({
+      departmentId: '33333333-3333-4333-8333-333333333333',
+      tenantId: TENANT_ID,
+      branchId: null,
+      parentDeptId: null,
+      deptName: 'Ops',
+      costCenterCode: null,
+      createdAt: now,
+      updatedAt: now,
+    }));
+
+    const repo = buildRepoWithMockTx({
+      employee: { update: empUpdate },
+      branch: { update: branchUpdate },
+      department: { update: deptUpdate },
+      $queryRaw: vi.fn(async () => []),
+    });
+
+    await repo.updateEmployee(TENANT_ID, EMP_ID, { fullNameEn: 'Updated' });
+    await repo.updateBranch(
+      TENANT_ID,
+      '22222222-2222-4222-8222-222222222222',
+      { branchName: 'HQ 2' },
+    );
+    await repo.updateDepartment(
+      TENANT_ID,
+      '33333333-3333-4333-8333-333333333333',
+      { deptName: 'Ops 2' },
+    );
+
+    expect(empUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { employeeId: EMP_ID, tenantId: TENANT_ID },
+      }),
+    );
+    expect(branchUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          branchId: '22222222-2222-4222-8222-222222222222',
+          tenantId: TENANT_ID,
+        },
+      }),
+    );
+    expect(deptUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          departmentId: '33333333-3333-4333-8333-333333333333',
+          tenantId: TENANT_ID,
+        },
+      }),
+    );
+  });
+
+  it('rejects calendar rollover asOfDate and negative balanceDays in saveOpeningBalances', async () => {
+    const now = new Date('2026-01-01T00:00:00.000Z');
+    const repo = buildRepoWithMockTx({
+      employee: {
+        findFirst: vi.fn(async () => ({ employeeId: EMP_ID })),
+        update: vi.fn(async () => ({
+          employeeId: EMP_ID,
+          createdAt: now,
+          updatedAt: now,
+        })),
+      },
+      leaveType: {
+        findMany: vi.fn(async () => [{ leaveTypeId: 'lt-1', code: 'AL' }]),
+      },
+      leaveBalance: { upsert: vi.fn() },
+    });
+
+    await expect(
+      repo.saveOpeningBalances({
+        tenantId: TENANT_ID,
+        employeeId: EMP_ID,
+        opening6mWageHistory: [],
+        openingWorkedDaysInSemester: 10,
+        openingLeaveBalances: [
+          { leaveTypeCode: 'AL', balanceDays: 5, asOfDate: '2026-02-31' },
+        ],
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      repo.saveOpeningBalances({
+        tenantId: TENANT_ID,
+        employeeId: EMP_ID,
+        opening6mWageHistory: [],
+        openingWorkedDaysInSemester: 10,
+        openingLeaveBalances: [
+          { leaveTypeCode: 'AL', balanceDays: -2, asOfDate: '2026-01-01' },
+        ],
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('rejects prototype-pollution keys in JSONB DTO schemas', async () => {
+    const {
+      safeJsonObjectSchema,
+      updateTenantSchema,
+      updateBranchSchema,
+      updateEmployeeSchema,
+      saveOpeningBalancesSchema,
+    } = await import('../../api/dto/core-hr.dto');
+
+    const polluted = JSON.parse('{"__proto__":{"isAdmin":true}}');
+    expect(safeJsonObjectSchema.safeParse(polluted).success).toBe(false);
+    expect(
+      safeJsonObjectSchema.safeParse({ nested: { constructor: {} } }).success,
+    ).toBe(false);
+    expect(
+      safeJsonObjectSchema.safeParse({ prototype: { x: 1 } }).success,
+    ).toBe(false);
+    expect(
+      updateTenantSchema.safeParse({ retentionPolicyJson: polluted }).success,
+    ).toBe(false);
+    expect(
+      updateBranchSchema.safeParse({ geofencePolygon: polluted }).success,
+    ).toBe(false);
+    expect(
+      updateEmployeeSchema.safeParse({ customFields: polluted }).success,
+    ).toBe(false);
+    expect(
+      saveOpeningBalancesSchema.safeParse({
+        opening6mWageHistory: [],
+        openingWorkedDaysInSemester: Number.NaN,
+        openingLeaveBalances: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      saveOpeningBalancesSchema.safeParse({
+        opening6mWageHistory: [],
+        openingWorkedDaysInSemester: 10,
+        openingLeaveBalances: [
+          { leaveTypeCode: '=SUM(A1)', balanceDays: 5, asOfDate: '2026-01-01' },
+        ],
+      }).success,
+    ).toBe(false);
+  });
 });

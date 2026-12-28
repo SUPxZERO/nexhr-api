@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Inject,
   Injectable,
   NotFoundException,
@@ -717,6 +718,11 @@ export class EmployeeLifecycleService {
           `Manager ${params.managerId} not found in active tenant.`,
         );
       }
+      if (manager.status === 'TERMINATED') {
+        throw new BadRequestException(
+          `Cannot assign TERMINATED employee ${params.managerId} as manager.`,
+        );
+      }
 
       if (params.employeeId || manager.managerId) {
         const visited = new Set<string>(
@@ -1087,6 +1093,12 @@ export class EmployeeLifecycleService {
     );
     if (!existing) {
       throw new NotFoundException(`Employee ${employeeId} not found`);
+    }
+
+    if (input.status === 'TERMINATED' && existing.status !== 'TERMINATED') {
+      throw new BadRequestException(
+        'Use POST /employees/:id/offboard to terminate an employee so contracts, sessions, biometric enrollments, and WORM audit logs are processed atomically.',
+      );
     }
 
     if (input.userId !== undefined) {
@@ -1862,6 +1874,44 @@ export class EmployeeLifecycleService {
   async executeOffboardingBundle(
     input: OffboardingBundleInput,
   ): Promise<OffboardingBundleResult> {
+    if (!input.actorUserId || !input.actorUserId.trim()) {
+      throw new BadRequestException(
+        'Authenticated actorUserId is required to execute offboarding.',
+      );
+    }
+    if (
+      !(input.terminationDate instanceof Date) ||
+      Number.isNaN(input.terminationDate.getTime())
+    ) {
+      throw new BadRequestException(
+        'A valid terminationDate is required to execute offboarding.',
+      );
+    }
+
+    const existing = await this.repository.findEmployeeById(
+      input.tenantId,
+      input.employeeId,
+    );
+    if (!existing) {
+      throw new NotFoundException(
+        `Employee ${input.employeeId} not found in tenant ${input.tenantId}`,
+      );
+    }
+    if (existing.status === 'TERMINATED') {
+      throw new ConflictException(
+        `Employee ${existing.employeeCode} is already TERMINATED.`,
+      );
+    }
+    if (
+      existing.hireDate instanceof Date &&
+      !Number.isNaN(existing.hireDate.getTime()) &&
+      input.terminationDate.getTime() < existing.hireDate.getTime()
+    ) {
+      throw new BadRequestException(
+        'terminationDate cannot be earlier than employee hireDate.',
+      );
+    }
+
     const result = await this.repository.executeOffboardingBundle(input);
     const payload: EmployeeOffboardedEventPayload = {
       tenantId: result.tenantId,

@@ -58,6 +58,24 @@ import type {
   UpsertEmployeeInput,
 } from '../interfaces/core-hr.repository.interface';
 
+const UUID_CURSOR_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function parseStrictIsoDate(value: string): Date | null {
+  if (!ISO_DATE_RE.test(value)) return null;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() !== m - 1 ||
+    dt.getUTCDate() !== d
+  ) {
+    return null;
+  }
+  return dt;
+}
+
 function toPrismaNullableJson(
   value: Record<string, unknown> | null | undefined,
 ): Prisma.InputJsonValue | Prisma.NullableJsonNullValueInput | undefined {
@@ -468,7 +486,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as Prisma.TransactionClient;
       const row = await db.branch.update({
-        where: { branchId },
+        where: { branchId, tenantId },
         data: {
           branchName: input.branchName,
           isPilot: input.isPilot,
@@ -487,7 +505,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
       const db = tx as Prisma.TransactionClient;
       const row = input.branchId
         ? await db.branch.upsert({
-            where: { branchId: input.branchId },
+            where: { branchId: input.branchId, tenantId: input.tenantId },
             create: {
               branchId: input.branchId,
               tenantId: input.tenantId,
@@ -572,7 +590,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as Prisma.TransactionClient;
       const row = await db.department.update({
-        where: { departmentId },
+        where: { departmentId, tenantId },
         data: {
           branchId: input.branchId,
           parentDeptId: input.parentDeptId,
@@ -713,8 +731,9 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
       if (
         decoded &&
         typeof decoded.id === 'string' &&
-        decoded.id.length > 0 &&
+        UUID_CURSOR_RE.test(decoded.id) &&
         typeof decoded.sortValue === 'string' &&
+        decoded.sortValue.length <= 256 &&
         (!decoded.sortBy || decoded.sortBy === sortField)
       ) {
         const op = sortDir === 'asc' ? 'gt' : 'lt';
@@ -1044,7 +1063,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as Prisma.TransactionClient;
       const row = await db.employee.update({
-        where: { employeeId },
+        where: { employeeId, tenantId },
         data: {
           branchId: input.branchId,
           departmentId: input.departmentId,
@@ -1220,14 +1239,14 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
 
   async updateContract(
     tenantId: string,
-    _employeeId: string,
+    employeeId: string,
     contractId: string,
     input: UpdateContractInput,
   ): Promise<ContractWithPriorTenureRecord> {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as Prisma.TransactionClient;
       const row = await db.employmentContract.update({
-        where: { contractId },
+        where: { contractId, tenantId, employeeId },
         data: {
           contractType: input.contractType,
           payBasis: input.payBasis,
@@ -1264,7 +1283,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     }
 
     const updated = await db.employee.update({
-      where: { employeeId: input.employeeId },
+      where: { employeeId: input.employeeId, tenantId: input.tenantId },
       data: {
         opening6mWageHistory:
           input.opening6mWageHistory as unknown as Prisma.InputJsonValue,
@@ -1285,15 +1304,19 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
       );
 
       for (const entry of input.openingLeaveBalances) {
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(entry.asOfDate)) {
-          throw new BadRequestException(
-            `Invalid non-ISO asOfDate "${entry.asOfDate}"; expected YYYY-MM-DD.`,
-          );
-        }
-        const parsedDate = new Date(`${entry.asOfDate}T00:00:00.000Z`);
-        if (Number.isNaN(parsedDate.getTime())) {
+        const parsedDate = parseStrictIsoDate(entry.asOfDate);
+        if (!parsedDate) {
           throw new BadRequestException(
             `Invalid calendar asOfDate "${entry.asOfDate}"; expected YYYY-MM-DD.`,
+          );
+        }
+        if (
+          typeof entry.balanceDays !== 'number' ||
+          !Number.isFinite(entry.balanceDays) ||
+          entry.balanceDays < 0
+        ) {
+          throw new BadRequestException(
+            `balanceDays for "${entry.leaveTypeCode}" must be a finite non-negative number.`,
           );
         }
         const leaveTypeId = leaveTypeByCode.get(
@@ -1350,7 +1373,10 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
 
       if (targetContract) {
         await db.employmentContract.update({
-          where: { contractId: targetContract.contractId },
+          where: {
+            contractId: targetContract.contractId,
+            tenantId: input.tenantId,
+          },
           data: {
             priorCumulativeFdcMonths: input.priorCumulativeFdcMonths,
             priorFdcStartDate: input.priorFdcStartDate,
@@ -1444,7 +1470,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
       }
 
       const employee = await db.employee.update({
-        where: { employeeId: input.employeeId },
+        where: { employeeId: input.employeeId, tenantId: input.tenantId },
         data: {
           status: 'TERMINATED',
           terminationDate: input.terminationDate,

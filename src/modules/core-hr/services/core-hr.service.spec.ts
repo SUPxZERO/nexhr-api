@@ -821,6 +821,13 @@ describe('CoreHrService', () => {
           parentDeptId: deptB.departmentId,
         }),
       ).rejects.toThrow(BadRequestException);
+
+      // Moving parent deptA to BRANCH_2 while child deptB stays in BRANCH_ID must fail
+      await expect(
+        service.updateDepartment(TENANT_ID, deptA.departmentId, {
+          branchId: BRANCH_2_ID,
+        }),
+      ).rejects.toThrow(BadRequestException);
     });
 
     it('blocks cross-branch department assignment and Employee.managerId cycles', async () => {
@@ -872,6 +879,32 @@ describe('CoreHrService', () => {
       await expect(
         service.updateEmployee(TENANT_ID, empA.employeeId, {
           managerId: empB.employeeId,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      // Assigning a TERMINATED employee as manager must fail
+      const exitedMgr = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000003',
+        status: 'TERMINATED',
+      });
+      vi.mocked(repository.findEmployeeById).mockImplementation(
+        async (_t, id) =>
+          id === empA.employeeId
+            ? empA
+            : id === exitedMgr.employeeId
+              ? exitedMgr
+              : null,
+      );
+      await expect(
+        service.updateEmployee(TENANT_ID, empA.employeeId, {
+          managerId: exitedMgr.employeeId,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      // Bypassing atomic offboarding via PATCH status: 'TERMINATED' must fail
+      await expect(
+        service.updateEmployee(TENANT_ID, empA.employeeId, {
+          status: 'TERMINATED',
         }),
       ).rejects.toThrow(BadRequestException);
     });
@@ -1041,6 +1074,13 @@ describe('CoreHrService', () => {
   describe('Offboarding kill switch & WORM audit', () => {
     it('emits core-hr.employee.offboarded with auditId and forwards actorUserId', async () => {
       const { service, repository, eventEmitter } = buildService();
+      vi.mocked(repository.findEmployeeById).mockResolvedValue(
+        makeEmployee({
+          employeeId: EMP_ID,
+          hireDate: new Date('2026-01-01T00:00:00.000Z'),
+          status: 'ACTIVE',
+        }),
+      );
       const offboardResult: OffboardingBundleResult = {
         employeeId: EMP_ID,
         tenantId: TENANT_ID,
@@ -1082,6 +1122,73 @@ describe('CoreHrService', () => {
         biometricWipeQueued: true,
         auditId: offboardResult.auditId,
       });
+    });
+
+    it('rejects offboarding with missing actor, invalid/pre-hire terminationDate, unknown or already TERMINATED employee', async () => {
+      const { service, repository } = buildService();
+
+      await expect(
+        service.executeOffboardingBundle({
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+          terminationDate: new Date('2026-12-31T00:00:00.000Z'),
+          departureReason: 'RESIGNATION',
+          actorUserId: '   ',
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.executeOffboardingBundle({
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+          terminationDate: new Date('invalid'),
+          departureReason: 'RESIGNATION',
+          actorUserId: ACTOR_ID,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      vi.mocked(repository.findEmployeeById).mockResolvedValueOnce(null);
+      await expect(
+        service.executeOffboardingBundle({
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+          terminationDate: new Date('2026-12-31T00:00:00.000Z'),
+          departureReason: 'RESIGNATION',
+          actorUserId: ACTOR_ID,
+        }),
+      ).rejects.toThrow(NotFoundException);
+
+      vi.mocked(repository.findEmployeeById).mockResolvedValueOnce(
+        makeEmployee({ employeeId: EMP_ID, status: 'TERMINATED' }),
+      );
+      await expect(
+        service.executeOffboardingBundle({
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+          terminationDate: new Date('2026-12-31T00:00:00.000Z'),
+          departureReason: 'RESIGNATION',
+          actorUserId: ACTOR_ID,
+        }),
+      ).rejects.toThrow(ConflictException);
+
+      vi.mocked(repository.findEmployeeById).mockResolvedValueOnce(
+        makeEmployee({
+          employeeId: EMP_ID,
+          hireDate: new Date('2026-06-01T00:00:00.000Z'),
+          status: 'ACTIVE',
+        }),
+      );
+      await expect(
+        service.executeOffboardingBundle({
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+          terminationDate: new Date('2026-05-31T00:00:00.000Z'),
+          departureReason: 'RESIGNATION',
+          actorUserId: ACTOR_ID,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      expect(repository.executeOffboardingBundle).not.toHaveBeenCalled();
     });
   });
 

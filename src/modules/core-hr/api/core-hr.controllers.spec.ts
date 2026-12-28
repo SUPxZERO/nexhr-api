@@ -10,7 +10,7 @@ import {
 } from '../../../common/decorators';
 import { CoreHrService } from '../services/core-hr.service';
 import { ContractsController } from './contracts.controller';
-import { resolveRbacContext } from './core-hr-context.util';
+import { resolveRbacContext, requireTenant, requireActorUser } from './core-hr-context.util';
 import * as CoreHrDtos from './dto/core-hr.dto';
 import { EmployeesController } from './employees.controller';
 
@@ -56,6 +56,37 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
               effectiveScope: 'GROUP',
               actorUserId: USER_A,
               actorDepartmentId: null,
+            },
+          },
+          mockUser,
+        ),
+      ).toThrow(ForbiddenException);
+    });
+
+    it('fails closed (403) for whitespace-only tenantId, userId, or scope bindings', () => {
+      expect(() => requireTenant('   ')).toThrow(ForbiddenException);
+      expect(() =>
+        requireActorUser({ ...mockUser, userId: '   ' }),
+      ).toThrow(ForbiddenException);
+      expect(() =>
+        resolveRbacContext(
+          {
+            rbacContext: {
+              effectiveScope: 'BRANCH',
+              actorUserId: USER_A,
+              actorBranchId: '   ',
+            },
+          },
+          mockUser,
+        ),
+      ).toThrow(ForbiddenException);
+      expect(() =>
+        resolveRbacContext(
+          {
+            rbacContext: {
+              effectiveScope: 'GROUP',
+              actorUserId: USER_A,
+              actorDepartmentId: '   ',
             },
           },
           mockUser,

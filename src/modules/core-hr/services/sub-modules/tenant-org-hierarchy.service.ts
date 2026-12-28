@@ -45,9 +45,13 @@ export class TenantOrgHierarchyService {
     let sanitizedInput = input;
     if (input.brandingJson && typeof input.brandingJson === 'object') {
       const validation = validateTenantBranding(input.brandingJson);
-      if (!validation.valid) {
+      if (
+        !validation.valid ||
+        (validation.darkRatio !== undefined && validation.darkRatio < 4.5)
+      ) {
         throw new UnprocessableEntityException(
-          validation.error ?? 'Invalid tenant branding configuration.',
+          validation.error ??
+            `Derived dark-mode branding contrast (${validation.darkRatio}:1) is below WCAG 2.1 AA minimum (4.5:1).`,
         );
       }
       sanitizedInput = {
@@ -171,6 +175,31 @@ export class TenantOrgHierarchyService {
       input.parentDeptId === undefined
         ? existing.parentDeptId
         : input.parentDeptId;
+    const branchChanged =
+      input.branchId !== undefined && input.branchId !== existing.branchId;
+
+    let cachedDepartments: DepartmentRecord[] | null = null;
+    const loadDepartments = async (): Promise<DepartmentRecord[]> => {
+      if (!cachedDepartments) {
+        cachedDepartments = await this.repository.listDepartments(tenantId);
+      }
+      return cachedDepartments;
+    };
+
+    if (branchChanged && nextBranchId !== null) {
+      const allDepartments = await loadDepartments();
+      const mismatchedChild = allDepartments.find(
+        (d) =>
+          d.parentDeptId === departmentId &&
+          d.branchId !== null &&
+          d.branchId !== nextBranchId,
+      );
+      if (mismatchedChild) {
+        throw new BadRequestException(
+          `Cannot move department ${departmentId} to branch ${nextBranchId}: child department ${mismatchedChild.departmentId} belongs to branch ${mismatchedChild.branchId}.`,
+        );
+      }
+    }
 
     if (nextParentDeptId) {
       if (nextParentDeptId === departmentId) {
@@ -179,7 +208,7 @@ export class TenantOrgHierarchyService {
         );
       }
 
-      const allDepartments = await this.repository.listDepartments(tenantId);
+      const allDepartments = await loadDepartments();
       const deptById = new Map(
         allDepartments.map((d) => [d.departmentId, d]),
       );

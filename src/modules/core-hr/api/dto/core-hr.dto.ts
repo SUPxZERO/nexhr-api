@@ -39,6 +39,113 @@ export {
 export const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 export const ISO_MONTH_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
 export const DEVICE_PIN_REGEX = /^[0-9]{1,9}$/;
+export const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{3,8}$/;
+export const CURRENCY_CODE_REGEX = /^[A-Za-z]{3,8}$/;
+export const NON_NEGATIVE_DECIMAL_STRING_REGEX = /^\d{1,12}(\.\d{1,4})?$/;
+export const CSV_FORMULA_PREFIX_REGEX = /^[=+\-@\t\r]/;
+
+const DANGEROUS_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_JSON_DEPTH = 6;
+const MAX_JSON_KEYS = 100;
+const MAX_JSON_BYTES = 65_536;
+
+function inspectSafeJsonValue(
+  value: unknown,
+  depth: number,
+  state: { keyCount: number },
+  ctx: z.RefinementCtx,
+  path: (string | number)[],
+): void {
+  if (depth > MAX_JSON_DEPTH) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path,
+      message: `JSON nesting depth cannot exceed ${MAX_JSON_DEPTH}.`,
+    });
+    return;
+  }
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path,
+      message: 'Non-finite numbers (NaN/Infinity) are not allowed in JSON.',
+    });
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      inspectSafeJsonValue(value[i], depth + 1, state, ctx, [...path, i]);
+    }
+    return;
+  }
+  if (value !== null && typeof value === 'object') {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      if (DANGEROUS_JSON_KEYS.has(key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [...path, key],
+          message: `Forbidden object key "${key}".`,
+        });
+        return;
+      }
+      state.keyCount += 1;
+      if (state.keyCount > MAX_JSON_KEYS) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path,
+          message: `JSON object cannot exceed ${MAX_JSON_KEYS} total keys.`,
+        });
+        return;
+      }
+      inspectSafeJsonValue(
+        (value as Record<string, unknown>)[key],
+        depth + 1,
+        state,
+        ctx,
+        [...path, key],
+      );
+    }
+  }
+}
+
+export const safeJsonObjectSchema = z
+  .unknown()
+  .superRefine((val, ctx) => {
+    if (val === null || typeof val !== 'object' || Array.isArray(val)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Expected a plain JSON object.',
+      });
+      return;
+    }
+    inspectSafeJsonValue(val, 1, { keyCount: 0 }, ctx, []);
+    try {
+      if (Buffer.byteLength(JSON.stringify(val), 'utf8') > MAX_JSON_BYTES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `JSON payload cannot exceed ${MAX_JSON_BYTES} bytes.`,
+        });
+      }
+    } catch {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'JSON payload must be serializable.',
+      });
+    }
+  })
+  .pipe(z.record(z.unknown()));
+
+export const nonNegativeDecimalInputSchema = z.union([
+  z
+    .string()
+    .trim()
+    .max(32)
+    .regex(
+      NON_NEGATIVE_DECIMAL_STRING_REGEX,
+      'Must be a non-negative decimal string (up to 4 decimal places).',
+    ),
+  z.number().finite().nonnegative().max(1_000_000_000),
+]);
 
 export function isValidIsoDateString(value: string): boolean {
   if (!ISO_DATE_REGEX.test(value)) return false;
@@ -95,8 +202,21 @@ export const contractStatusInputSchema = z
 
 export const tenantBrandingSchema = z
   .object({
-    primaryHex: z.string().nullable().optional(),
-    logoObjectKey: z.string().nullable().optional(),
+    primaryHex: z
+      .string()
+      .max(32)
+      .regex(HEX_COLOR_REGEX, 'primaryHex must be a valid hex color (e.g. #1E40AF).')
+      .nullable()
+      .optional(),
+    logoObjectKey: z
+      .string()
+      .max(512)
+      .refine(
+        (val) => !val.includes('..') && !val.startsWith('/'),
+        'logoObjectKey cannot contain path traversal or start with "/".',
+      )
+      .nullable()
+      .optional(),
   })
   .strict();
 
@@ -106,7 +226,7 @@ export const updateTenantSchema = z
     khmerName: z.string().min(1).max(200).optional(),
     taxId: z.string().max(64).nullable().optional(),
     defaultCurrency: z.string().min(3).max(8).optional(),
-    retentionPolicyJson: z.record(z.unknown()).nullable().optional(),
+    retentionPolicyJson: safeJsonObjectSchema.nullable().optional(),
     brandingJson: tenantBrandingSchema.nullable().optional(),
   })
   .strict();
@@ -273,10 +393,10 @@ export const createBranchSchema = z
     branchName: z.string().min(1).max(200),
     isPilot: z.boolean().optional(),
     radiusMeters: z.number().int().min(10).max(50000).optional(),
-    deviceIps: z.array(z.string().min(1).max(64)).optional(),
-    latitude: z.number().min(-90).max(90).nullable().optional(),
-    longitude: z.number().min(-180).max(180).nullable().optional(),
-    geofencePolygon: z.record(z.unknown()).nullable().optional(),
+    deviceIps: z.array(z.string().min(1).max(64)).max(200).optional(),
+    latitude: z.number().finite().min(-90).max(90).nullable().optional(),
+    longitude: z.number().finite().min(-180).max(180).nullable().optional(),
+    geofencePolygon: safeJsonObjectSchema.nullable().optional(),
   })
   .strict();
 
@@ -285,10 +405,10 @@ export const updateBranchSchema = z
     branchName: z.string().min(1).max(200).optional(),
     isPilot: z.boolean().optional(),
     radiusMeters: z.number().int().min(10).max(50000).optional(),
-    deviceIps: z.array(z.string().min(1).max(64)).optional(),
-    latitude: z.number().min(-90).max(90).nullable().optional(),
-    longitude: z.number().min(-180).max(180).nullable().optional(),
-    geofencePolygon: z.record(z.unknown()).nullable().optional(),
+    deviceIps: z.array(z.string().min(1).max(64)).max(200).optional(),
+    latitude: z.number().finite().min(-90).max(90).nullable().optional(),
+    longitude: z.number().finite().min(-180).max(180).nullable().optional(),
+    geofencePolygon: safeJsonObjectSchema.nullable().optional(),
   })
   .strict();
 
@@ -469,14 +589,19 @@ export const initialContractSchema = z
   .object({
     contractType: z.enum(CONTRACT_TYPES),
     payBasis: z.enum(PAY_BASES).default('MONTHLY_FIXED'),
-    baseSalary: z.union([z.string().min(1), z.number().nonnegative()]),
+    baseSalary: nonNegativeDecimalInputSchema,
     salaryCurrency: z.string().min(3).max(8).optional(),
     validFrom: isoDateSchema,
     validTo: nullableIsoDateSchema,
-    cumulativeFdcMonths: z.number().min(0).optional(),
-    priorCumulativeFdcMonths: z.number().min(0).optional(),
+    cumulativeFdcMonths: z.number().finite().min(0).max(600).optional(),
+    priorCumulativeFdcMonths: z.number().finite().min(0).max(600).optional(),
     priorFdcStartDate: nullableIsoDateSchema,
-    priorFdcGrossWagesTotal: z.number().min(0).optional(),
+    priorFdcGrossWagesTotal: z
+      .number()
+      .finite()
+      .min(0)
+      .max(100_000_000)
+      .optional(),
     probationMonths: z.number().int().min(0).max(3).optional(),
     status: contractStatusInputSchema.optional(),
   })
@@ -643,7 +768,7 @@ export const createEmployeeSchema = z
     devicePin: nullableDevicePinSchema,
     hireDate: isoDateSchema,
     status: z.enum(EMPLOYEE_STATUSES).optional(),
-    customFields: z.record(z.unknown()).nullable().optional(),
+    customFields: safeJsonObjectSchema.nullable().optional(),
     initialContract: initialContractSchema.nullable().optional(),
   })
   .strict();
@@ -669,7 +794,7 @@ export const updateEmployeeSchema = z
     payGroupId: z.string().uuid().nullable().optional(),
     devicePin: nullableDevicePinSchema,
     status: z.enum(EMPLOYEE_STATUSES).optional(),
-    customFields: z.record(z.unknown()).nullable().optional(),
+    customFields: safeJsonObjectSchema.nullable().optional(),
   })
   .strict();
 
@@ -1205,28 +1330,44 @@ export class ImportEmployeesCsvResponseDto {
 const wageEntrySchema = z
   .object({
     period: isoMonthOrDateSchema,
-    grossWage: z.number().nonnegative(),
-    currency: z.string().min(3).max(8),
-    workedDays: z.number().nonnegative(),
+    grossWage: z.number().finite().nonnegative().max(100_000_000),
+    currency: z
+      .string()
+      .trim()
+      .regex(CURRENCY_CODE_REGEX, 'Expected a 3-8 letter currency code.'),
+    workedDays: z.number().finite().nonnegative().max(156),
   })
   .strict();
 
 const leaveEntrySchema = z
   .object({
-    leaveTypeCode: z.string().min(1).max(32),
-    balanceDays: z.number(),
+    leaveTypeCode: z
+      .string()
+      .trim()
+      .min(1)
+      .max(32)
+      .refine(
+        (val) => !CSV_FORMULA_PREFIX_REGEX.test(val),
+        'leaveTypeCode cannot start with a formula-injection character.',
+      ),
+    balanceDays: z.number().finite().nonnegative().max(3650),
     asOfDate: isoDateSchema,
   })
   .strict();
 
 export const saveOpeningBalancesSchema = z
   .object({
-    opening6mWageHistory: z.array(wageEntrySchema),
-    openingWorkedDaysInSemester: z.number().min(0).max(156),
-    openingLeaveBalances: z.array(leaveEntrySchema),
-    priorCumulativeFdcMonths: z.number().min(0).optional(),
+    opening6mWageHistory: z.array(wageEntrySchema).max(60),
+    openingWorkedDaysInSemester: z.number().finite().min(0).max(156),
+    openingLeaveBalances: z.array(leaveEntrySchema).max(50),
+    priorCumulativeFdcMonths: z.number().finite().min(0).max(600).optional(),
     priorFdcStartDate: nullableIsoDateSchema,
-    priorFdcGrossWagesTotal: z.number().min(0).optional(),
+    priorFdcGrossWagesTotal: z
+      .number()
+      .finite()
+      .min(0)
+      .max(100_000_000)
+      .optional(),
   })
   .strict();
 
@@ -1402,15 +1543,20 @@ export const createContractSchema = z
   .object({
     contractType: z.enum(CONTRACT_TYPES),
     payBasis: z.enum(PAY_BASES).default('MONTHLY_FIXED'),
-    baseSalary: z.union([z.string().min(1), z.number().nonnegative()]),
+    baseSalary: nonNegativeDecimalInputSchema,
     salaryCurrency: z.string().min(3).max(8).optional(),
     validFrom: isoDateSchema,
     validTo: nullableIsoDateSchema,
     supersedesContractId: z.string().uuid().nullable().optional(),
-    cumulativeFdcMonths: z.number().min(0).optional(),
-    priorCumulativeFdcMonths: z.number().min(0).optional(),
+    cumulativeFdcMonths: z.number().finite().min(0).max(600).optional(),
+    priorCumulativeFdcMonths: z.number().finite().min(0).max(600).optional(),
     priorFdcStartDate: nullableIsoDateSchema,
-    priorFdcGrossWagesTotal: z.number().min(0).optional(),
+    priorFdcGrossWagesTotal: z
+      .number()
+      .finite()
+      .min(0)
+      .max(100_000_000)
+      .optional(),
     probationMonths: z.number().int().min(0).max(3).optional(),
     status: contractStatusInputSchema.optional(),
   })
@@ -1430,16 +1576,19 @@ export const updateContractSchema = z
   .object({
     contractType: z.enum(CONTRACT_TYPES).optional(),
     payBasis: z.enum(PAY_BASES).optional(),
-    baseSalary: z
-      .union([z.string().min(1), z.number().nonnegative()])
-      .optional(),
+    baseSalary: nonNegativeDecimalInputSchema.optional(),
     salaryCurrency: z.string().min(3).max(8).optional(),
     validFrom: isoDateSchema.optional(),
     validTo: nullableIsoDateSchema,
-    cumulativeFdcMonths: z.number().min(0).optional(),
-    priorCumulativeFdcMonths: z.number().min(0).optional(),
+    cumulativeFdcMonths: z.number().finite().min(0).max(600).optional(),
+    priorCumulativeFdcMonths: z.number().finite().min(0).max(600).optional(),
     priorFdcStartDate: nullableIsoDateSchema,
-    priorFdcGrossWagesTotal: z.number().min(0).optional(),
+    priorFdcGrossWagesTotal: z
+      .number()
+      .finite()
+      .min(0)
+      .max(100_000_000)
+      .optional(),
     probationMonths: z.number().int().min(0).max(3).optional(),
     tacitUdcConversionPending: z.boolean().optional(),
     status: contractStatusInputSchema.optional(),
