@@ -5,6 +5,52 @@ import {
   PageInfoDto,
 } from '../../../../common/dto/list-query.dto';
 
+const DANGEROUS_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_JSON_DEPTH = 16;
+
+function hasPrototypePollutionKey(value: unknown, depth = 0): boolean {
+  if (depth > MAX_JSON_DEPTH) {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => hasPrototypePollutionKey(item, depth + 1));
+  }
+  if (value !== null && typeof value === 'object' && !(value instanceof Date)) {
+    for (const key of Object.getOwnPropertyNames(value)) {
+      if (DANGEROUS_PROTO_KEYS.has(key)) {
+        return true;
+      }
+      if (
+        hasPrototypePollutionKey(
+          (value as Record<string, unknown>)[key],
+          depth + 1,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export const safeJsonRecordSchema = z
+  .unknown()
+  .refine((val) => !hasPrototypePollutionKey(val), {
+    message:
+      'JSON payload contains forbidden prototype keys or exceeds maximum nesting depth.',
+  })
+  .pipe(z.record(z.string(), z.unknown())) as z.ZodType<Record<string, unknown>>;
+
+const safeJsonObjectOrArraySchema = z
+  .unknown()
+  .refine((val) => !hasPrototypePollutionKey(val), {
+    message:
+      'JSON payload contains forbidden prototype keys or exceeds maximum nesting depth.',
+  })
+  .pipe(z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())])) as z.ZodType<
+  Record<string, unknown> | unknown[]
+>;
+
 export const sensitivityTierSchema = z.enum(['Basic', 'Personal', 'Sensitive']);
 
 export const customFieldDataTypeSchema = z.enum([
@@ -112,14 +158,14 @@ export const validateCustomFieldPayloadSchema = z.object({
       createdAt: z.coerce.date(),
     }),
   ),
-  payload: z.record(z.string(), z.unknown()),
+  payload: safeJsonRecordSchema,
 });
 
 export const upsertWorkflowPolicySchema = z.object({
   requireApproval: z.boolean(),
   allowTelegramTap: z.boolean().optional(),
   requireStepUpMfa: z.boolean().optional(),
-  conditionsJson: z.record(z.string(), z.unknown()).nullable().optional(),
+  conditionsJson: safeJsonRecordSchema.nullable().optional(),
   priority: z.number().int().min(1).max(10000).optional(),
   validFrom: z.coerce.date().optional(),
   validTo: z.coerce.date().nullable().optional(),
@@ -173,9 +219,9 @@ export const runSandboxDraftSchema = z.object({
   entityId: z.string().max(128).nullable().optional(),
   versionTag: z.string().min(1).max(64),
   baseVersion: z.number().int().min(1),
-  currentPayload: z.record(z.string(), z.unknown()),
-  proposedPayload: z.record(z.string(), z.unknown()),
-  impactJson: z.record(z.string(), z.unknown()).nullable().optional(),
+  currentPayload: safeJsonRecordSchema,
+  proposedPayload: safeJsonRecordSchema,
+  impactJson: safeJsonRecordSchema.nullable().optional(),
   summaryEn: z.string().min(1).max(500),
   summaryKh: z.string().min(1).max(500),
   validFrom: z.coerce.date(),
@@ -192,8 +238,8 @@ export const prepareRollbackSchema = z.object({
   targetSnapshotId: z.string().uuid(),
   newVersionTag: z.string().min(1).max(64),
   baseVersion: z.number().int().min(1),
-  currentPayload: z.record(z.string(), z.unknown()),
-  rollbackTargetPayload: z.record(z.string(), z.unknown()),
+  currentPayload: safeJsonRecordSchema,
+  rollbackTargetPayload: safeJsonRecordSchema,
   summaryEn: z.string().min(1).max(500),
   summaryKh: z.string().min(1).max(500),
   validFrom: z.coerce.date(),
@@ -209,7 +255,7 @@ export const appendWormAuditSchema = z.object({
   isStatutoryOverride: z.boolean().optional(),
   summaryEn: z.string().max(500).nullable().optional(),
   summaryKh: z.string().max(500).nullable().optional(),
-  beforeAfterJson: z.record(z.string(), z.unknown()),
+  beforeAfterJson: safeJsonRecordSchema,
 });
 
 export const listWormAuditLogsQuerySchema = z.object({
@@ -234,11 +280,8 @@ export const createSavedFilterViewSchema = z.object({
   entityKey: z.string().min(1).max(64),
   nameEn: z.string().min(1).max(120),
   nameKh: z.string().min(1).max(120),
-  queryJson: z.record(z.string(), z.unknown()),
-  columnsJson: z
-    .union([z.record(z.string(), z.unknown()), z.array(z.unknown())])
-    .nullable()
-    .optional(),
+  queryJson: safeJsonRecordSchema,
+  columnsJson: safeJsonObjectOrArraySchema.nullable().optional(),
   isShared: z.boolean().optional(),
   isDefault: z.boolean().optional(),
 });
@@ -247,11 +290,8 @@ export const updateSavedFilterViewSchema = z.object({
   entityKey: z.string().min(1).max(64).optional(),
   nameEn: z.string().min(1).max(120).optional(),
   nameKh: z.string().min(1).max(120).optional(),
-  queryJson: z.record(z.string(), z.unknown()).optional(),
-  columnsJson: z
-    .union([z.record(z.string(), z.unknown()), z.array(z.unknown())])
-    .nullable()
-    .optional(),
+  queryJson: safeJsonRecordSchema.optional(),
+  columnsJson: safeJsonObjectOrArraySchema.nullable().optional(),
   isShared: z.boolean().optional(),
   isDefault: z.boolean().optional(),
 });
@@ -259,13 +299,13 @@ export const updateSavedFilterViewSchema = z.object({
 export const upsertFeatureFlagSchema = z.object({
   branchId: z.string().uuid().nullable().optional(),
   enabled: z.boolean(),
-  configJson: z.record(z.string(), z.unknown()).nullable().optional(),
+  configJson: safeJsonRecordSchema.nullable().optional(),
   description: z.string().max(255).nullable().optional(),
 });
 
 export const upsertRoleLayoutPreferenceSchema = z.object({
   roleId: z.string().uuid().nullable().optional(),
-  layoutJson: z.record(z.string(), z.unknown()),
+  layoutJson: safeJsonRecordSchema,
 });
 
 export const readOnlyReportQuerySchema = z.object({

@@ -401,11 +401,12 @@ export interface ReportCsvExportResult {
   csv: string;
 }
 
-const FORMULA_INJECTION_PREFIX_RE = /^[=+\-@]/;
+const FORMULA_INJECTION_PREFIX_RE = /^[=+\-@\t\r]/;
 
 /**
  * Neutralizes spreadsheet formula injection by prefixing cells that start
- * with `=`, `+`, `-`, or `@` with a single quote, then formats per RFC 4180.
+ * with `=`, `+`, `-`, `@`, tab (`\t`), or CR (`\r`) with a single quote,
+ * then formats per RFC 4180.
  */
 export function escapeCsvCell(value: unknown): string {
   if (value === null || value === undefined) {
@@ -524,8 +525,19 @@ export class WormAuditReportBuilderService {
       };
     }
 
+    const firstSeqRaw = entries[0].tenantSeq.trim();
+    if (!/^\d+$/.test(firstSeqRaw)) {
+      return {
+        valid: false,
+        entryCount: entries.length,
+        headHash: null,
+        brokenAtId: entries[0].auditId,
+        reason: `Invalid tenantSeq "${entries[0].tenantSeq}" at auditId=${entries[0].auditId}.`,
+      };
+    }
+
     const firstPrev = entries[0].prevHash.trim();
-    if (entries[0].tenantSeq === '1' && firstPrev !== GENESIS_HASH) {
+    if (firstSeqRaw === '1' && firstPrev !== GENESIS_HASH) {
       return {
         valid: false,
         entryCount: entries.length,
@@ -535,7 +547,50 @@ export class WormAuditReportBuilderService {
       };
     }
 
+    if (BigInt(firstSeqRaw) !== 1n) {
+      return {
+        valid: false,
+        entryCount: entries.length,
+        headHash: null,
+        brokenAtId: entries[0].auditId,
+        reason: `Missing genesis entry: chain starts at tenantSeq=${firstSeqRaw} (auditId=${entries[0].auditId}).`,
+      };
+    }
+
+    if (!entries[0].rowHash.trim()) {
+      return {
+        valid: false,
+        entryCount: entries.length,
+        headHash: null,
+        brokenAtId: entries[0].auditId,
+        reason: `Empty rowHash at auditId=${entries[0].auditId}.`,
+      };
+    }
+
+    let prevSeq = BigInt(firstSeqRaw);
     for (let i = 1; i < entries.length; i += 1) {
+      const currentSeqRaw = entries[i].tenantSeq.trim();
+      if (!/^\d+$/.test(currentSeqRaw)) {
+        return {
+          valid: false,
+          entryCount: entries.length,
+          headHash: entries[i - 1].rowHash.trim() || null,
+          brokenAtId: entries[i].auditId,
+          reason: `Invalid tenantSeq "${entries[i].tenantSeq}" at auditId=${entries[i].auditId}.`,
+        };
+      }
+
+      const currentSeq = BigInt(currentSeqRaw);
+      if (currentSeq !== prevSeq + 1n) {
+        return {
+          valid: false,
+          entryCount: entries.length,
+          headHash: entries[i - 1].rowHash.trim() || null,
+          brokenAtId: entries[i].auditId,
+          reason: `Sequence gap or disorder detected at auditId=${entries[i].auditId} (expected tenantSeq=${(prevSeq + 1n).toString()}, got ${currentSeq.toString()}).`,
+        };
+      }
+
       const prevRowHash = entries[i - 1].rowHash.trim();
       const currentPrevHash = entries[i].prevHash.trim();
       if (!prevRowHash || currentPrevHash !== prevRowHash) {
@@ -547,6 +602,18 @@ export class WormAuditReportBuilderService {
           reason: `prevHash chain break at auditId=${entries[i].auditId}.`,
         };
       }
+
+      if (!entries[i].rowHash.trim()) {
+        return {
+          valid: false,
+          entryCount: entries.length,
+          headHash: prevRowHash || null,
+          brokenAtId: entries[i].auditId,
+          reason: `Empty rowHash at auditId=${entries[i].auditId}.`,
+        };
+      }
+
+      prevSeq = currentSeq;
     }
 
     const headHash = entries[entries.length - 1].rowHash.trim();
@@ -562,12 +629,12 @@ export class WormAuditReportBuilderService {
   async runReportQuery(
     input: ReadOnlyReportQueryInput,
   ): Promise<ReadOnlyReportQueryResult> {
-    const allowedFields = ALLOWED_REPORT_FIELDS[input.entity];
-    if (!allowedFields) {
+    if (!Object.prototype.hasOwnProperty.call(ALLOWED_REPORT_FIELDS, input.entity)) {
       throw new BadRequestException(
         `Report entity "${String(input.entity)}" is not allowlisted. Allowed entities: ${Object.keys(ALLOWED_REPORT_FIELDS).sort().join(', ')}.`,
       );
     }
+    const allowedFields = ALLOWED_REPORT_FIELDS[input.entity];
 
     const allowedList = Array.from(allowedFields).sort().join(', ');
 

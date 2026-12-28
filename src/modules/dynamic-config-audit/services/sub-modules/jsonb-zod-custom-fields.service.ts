@@ -25,7 +25,175 @@ const VALID_SENSITIVITY_TIERS: ReadonlySet<SensitivityTier> = new Set([
 ]);
 
 const MAX_REGEX_PATTERN_LENGTH = 200;
+const MAX_REGEX_QUANTIFIER_BOUND = 1000;
 const MAX_COMPILED_CACHE_ENTRIES = 500;
+const MAX_JSON_DEPTH = 8;
+const MAX_JSON_KEYS = 100;
+const MAX_JSON_ARRAY_LENGTH = 500;
+const MAX_JSON_BYTES = 65_536;
+const MAX_ENUM_VALUES = 200;
+const MAX_ENUM_VALUE_LENGTH = 128;
+
+export const FORBIDDEN_PROTOTYPE_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+export const ALLOWED_CUSTOM_FIELD_ENTITY_TYPES: ReadonlySet<string> = new Set([
+  'employees',
+  'attendance_punches',
+  'daily_attendance_summaries',
+  'leave_requests',
+  'payroll_cycles',
+  'change_requests',
+  'job_postings',
+  'candidates',
+  'applications',
+  'departments',
+  'branches',
+  'positions',
+  'contracts',
+  'payslips',
+]);
+
+const FIELD_KEY_PATTERN = /^[a-z][a-z0-9_]{1,63}$/;
+
+/**
+ * Recursively inspects a raw JSON-like value to reject forbidden prototype keys
+ * (`__proto__`, `constructor`, `prototype`), excessive nesting depth, excessive
+ * total key count, excessive array length, circular references, and oversized payloads.
+ */
+export function assertSafeJsonValue(
+  value: unknown,
+  label = 'JSON payload',
+  limits: {
+    maxDepth?: number;
+    maxKeys?: number;
+    maxArrayLength?: number;
+    maxBytes?: number;
+  } = {},
+): void {
+  const maxDepth = limits.maxDepth ?? MAX_JSON_DEPTH;
+  const maxKeys = limits.maxKeys ?? MAX_JSON_KEYS;
+  const maxArrayLength = limits.maxArrayLength ?? MAX_JSON_ARRAY_LENGTH;
+  const maxBytes = limits.maxBytes ?? MAX_JSON_BYTES;
+
+  let totalKeys = 0;
+  const activeAncestors = new WeakSet<object>();
+
+  const walk = (node: unknown, depth: number): void => {
+    if (node === null || typeof node !== 'object') {
+      return;
+    }
+
+    if (depth > maxDepth) {
+      throw new BadRequestException(
+        `${label} exceeds maximum nesting depth of ${maxDepth}.`,
+      );
+    }
+
+    if (activeAncestors.has(node)) {
+      throw new BadRequestException(
+        `${label} contains a circular reference and cannot be processed.`,
+      );
+    }
+
+    activeAncestors.add(node);
+    try {
+      if (Array.isArray(node)) {
+        if (node.length > maxArrayLength) {
+          throw new BadRequestException(
+            `${label} array exceeds maximum length of ${maxArrayLength} items.`,
+          );
+        }
+        for (let i = 0; i < node.length; i += 1) {
+          walk(node[i], depth + 1);
+        }
+        return;
+      }
+
+      const ownKeys = Object.getOwnPropertyNames(node);
+      for (const key of ownKeys) {
+        if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+          throw new BadRequestException(
+            `${label} contains forbidden prototype key "${key}".`,
+          );
+        }
+        totalKeys += 1;
+        if (totalKeys > maxKeys) {
+          throw new BadRequestException(
+            `${label} exceeds maximum allowed key count of ${maxKeys}.`,
+          );
+        }
+        walk((node as Record<string, unknown>)[key], depth + 1);
+      }
+    } finally {
+      activeAncestors.delete(node);
+    }
+  };
+
+  walk(value, 0);
+
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(value) ?? '';
+  } catch (err) {
+    throw new BadRequestException(
+      `${label} is not valid serializable JSON: ${err instanceof Error ? err.message : 'serialization error'}.`,
+    );
+  }
+
+  const byteLength = Buffer.byteLength(serialized, 'utf8');
+  if (byteLength > maxBytes) {
+    throw new BadRequestException(
+      `${label} exceeds maximum allowed size of ${maxBytes} bytes.`,
+    );
+  }
+}
+
+export function assertSafeEntityType(entityType: string): string {
+  const normalized = typeof entityType === 'string' ? entityType.trim() : '';
+  if (!ALLOWED_CUSTOM_FIELD_ENTITY_TYPES.has(normalized)) {
+    throw new BadRequestException(
+      `Invalid custom field entityType "${String(entityType)}". Must be an allowlisted entity type.`,
+    );
+  }
+  return normalized;
+}
+
+export function assertSafeFieldKey(fieldKey: string): string {
+  if (typeof fieldKey !== 'string' || !FIELD_KEY_PATTERN.test(fieldKey)) {
+    throw new BadRequestException(
+      'fieldKey must start with a lowercase letter and contain only lowercase letters, digits, or underscores (2-64 chars).',
+    );
+  }
+  if (FORBIDDEN_PROTOTYPE_KEYS.has(fieldKey)) {
+    throw new BadRequestException(
+      `fieldKey "${fieldKey}" is forbidden because it is a prototype property name.`,
+    );
+  }
+  return fieldKey;
+}
+
+function isValidIsoCalendarDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) {
+    return false;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
 
 const strictServiceValidationRulesSchema = z
   .object({
@@ -35,7 +203,13 @@ const strictServiceValidationRulesSchema = z
     minLength: z.number().int().min(0).optional(),
     maxLength: z.number().int().min(0).optional(),
     pattern: z.string().max(MAX_REGEX_PATTERN_LENGTH).optional(),
-    enumValues: z.array(z.string()).optional(),
+    enumValues: z
+      .array(z.string().trim().min(1).max(MAX_ENUM_VALUE_LENGTH))
+      .max(MAX_ENUM_VALUES)
+      .refine((values) => new Set(values).size === values.length, {
+        message: 'enumValues must not contain duplicate entries.',
+      })
+      .optional(),
     defaultValue: z.unknown().optional(),
   })
   .strict()
@@ -60,7 +234,13 @@ const strictServiceValidationRulesSchema = z
       : maxLength !== undefined
         ? { max: maxLength }
         : {}),
-  }));
+  }))
+  .refine(
+    (v) => v.min === undefined || v.max === undefined || v.min <= v.max,
+    {
+      message: 'validationJson min/minLength cannot exceed max/maxLength.',
+    },
+  );
 
 export function normalizeCustomFieldValidationRules(
   raw: CustomFieldValidationRules | null | undefined,
@@ -68,6 +248,7 @@ export function normalizeCustomFieldValidationRules(
   if (raw === undefined || raw === null) {
     return raw;
   }
+  assertSafeJsonValue(raw, 'validationJson');
   const parsed = strictServiceValidationRulesSchema.safeParse(raw);
   if (!parsed.success) {
     throw new BadRequestException({
@@ -106,19 +287,24 @@ interface CachedFieldSchema {
 }
 
 /**
- * Checks for backreferences and repeated alternation groups (e.g. `(a|aa)+$`)
- * that some star-height analyzers do not reject on their own.
+ * Checks for null bytes, numeric/named backreferences, excessive `{m,n}` repeat
+ * bounds, nested quantifiers inside groups, and repeated alternation groups
+ * (e.g. `(a|aa)+$`) that some star-height analyzers do not reject on their own.
  */
 function hasBackrefOrQuantifiedAlternation(pattern: string): string | null {
+  if (pattern.includes('\0')) {
+    return 'Regex pattern must not contain null bytes.';
+  }
+
   let inCharClass = false;
-  const groupHasAltStack: boolean[] = [];
+  const groupStack: Array<{ hasAlt: boolean; hasQuantifier: boolean }> = [];
 
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i];
 
     if (ch === '\\') {
       const next = pattern[i + 1];
-      if (!inCharClass && next && /[1-9]/.test(next)) {
+      if (!inCharClass && next && (/[1-9]/.test(next) || next === 'k')) {
         return 'Regex backreferences are not allowed due to ReDoS risk.';
       }
       i += 1;
@@ -138,20 +324,57 @@ function hasBackrefOrQuantifiedAlternation(pattern: string): string | null {
     }
 
     if (ch === '(') {
-      groupHasAltStack.push(false);
+      groupStack.push({ hasAlt: false, hasQuantifier: false });
       continue;
     }
 
-    if (ch === '|' && groupHasAltStack.length > 0) {
-      groupHasAltStack[groupHasAltStack.length - 1] = true;
+    if (ch === '|' && groupStack.length > 0) {
+      groupStack[groupStack.length - 1].hasAlt = true;
+      continue;
+    }
+
+    if (ch === '{') {
+      const closeIdx = pattern.indexOf('}', i + 1);
+      if (closeIdx !== -1) {
+        const inner = pattern.slice(i + 1, closeIdx);
+        const match = /^(\d+)(?:,(\d*))?$/.exec(inner);
+        if (match) {
+          const minBound = Number(match[1]);
+          const maxBound =
+            match[2] !== undefined && match[2] !== ''
+              ? Number(match[2])
+              : undefined;
+          if (
+            minBound > MAX_REGEX_QUANTIFIER_BOUND ||
+            (maxBound !== undefined && maxBound > MAX_REGEX_QUANTIFIER_BOUND)
+          ) {
+            return `Regex quantifier bound exceeds maximum allowed limit of ${MAX_REGEX_QUANTIFIER_BOUND}.`;
+          }
+          if (groupStack.length > 0) {
+            groupStack[groupStack.length - 1].hasQuantifier = true;
+          }
+        }
+      }
+      continue;
+    }
+
+    if ((ch === '+' || ch === '*') && groupStack.length > 0) {
+      groupStack[groupStack.length - 1].hasQuantifier = true;
       continue;
     }
 
     if (ch === ')') {
-      const hasAlt = groupHasAltStack.pop() ?? false;
+      const popped = groupStack.pop();
       const next = pattern[i + 1];
-      if (hasAlt && (next === '+' || next === '*' || next === '{')) {
+      const isQuantified = next === '+' || next === '*' || next === '{';
+      if (popped?.hasAlt && isQuantified) {
         return 'Regex pattern contains a quantified alternation group and is rejected to prevent ReDoS.';
+      }
+      if (popped?.hasQuantifier && isQuantified) {
+        return 'Regex pattern contains nested quantifiers and is rejected to prevent ReDoS.';
+      }
+      if (isQuantified && groupStack.length > 0) {
+        groupStack[groupStack.length - 1].hasQuantifier = true;
       }
     }
   }
@@ -214,9 +437,16 @@ export class JsonbZodCustomFieldsService {
     entityType?: string,
     options?: ListFilterSortQuery,
   ): Promise<CustomFieldDefinitionRecord[]> {
+    if (!tenantId?.trim()) {
+      throw new BadRequestException('Active tenant context is required.');
+    }
+    const safeEntityType =
+      entityType !== undefined && entityType !== ''
+        ? assertSafeEntityType(entityType)
+        : undefined;
     return this.repository.listCustomFieldDefinitions(
       tenantId,
-      entityType,
+      safeEntityType,
       options,
     );
   }
@@ -224,17 +454,18 @@ export class JsonbZodCustomFieldsService {
   async registerCustomField(
     input: SaveCustomFieldDefinitionInput,
   ): Promise<CustomFieldDefinitionRecord> {
+    if (!input.tenantId?.trim()) {
+      throw new BadRequestException('Active tenant context is required.');
+    }
+
     if (!VALID_SENSITIVITY_TIERS.has(input.sensitivity)) {
       throw new BadRequestException(
         `Invalid sensitivity tier "${String(input.sensitivity)}". Must be Basic, Personal, or Sensitive.`,
       );
     }
 
-    if (!/^[a-z][a-z0-9_]{1,63}$/.test(input.fieldKey)) {
-      throw new BadRequestException(
-        'fieldKey must start with a lowercase letter and contain only lowercase letters, digits, or underscores (2-64 chars).',
-      );
-    }
+    const safeEntityType = assertSafeEntityType(input.entityType);
+    const safeFieldKey = assertSafeFieldKey(input.fieldKey);
 
     const normalizedValidation = normalizeCustomFieldValidationRules(
       input.validationJson,
@@ -256,15 +487,21 @@ export class JsonbZodCustomFieldsService {
 
     const saved = await this.repository.saveCustomFieldDefinition({
       ...input,
+      entityType: safeEntityType,
+      fieldKey: safeFieldKey,
       validationJson: normalizedValidation,
     });
-    this.invalidateFieldCache(input.tenantId, input.fieldKey);
+    this.invalidateFieldCache(input.tenantId, safeFieldKey);
     return saved;
   }
 
   async updateCustomField(
     input: UpdateCustomFieldDefinitionInput,
   ): Promise<CustomFieldDefinitionRecord> {
+    if (!input.tenantId?.trim()) {
+      throw new BadRequestException('Active tenant context is required.');
+    }
+
     const existing = await this.repository.findCustomFieldDefinitionById(
       input.tenantId,
       input.fieldDefId,
@@ -300,8 +537,8 @@ export class JsonbZodCustomFieldsService {
       );
     }
 
-    if (normalizedValidation?.pattern) {
-      assertSafeRegexPattern(normalizedValidation.pattern);
+    if (effectiveValidation?.pattern) {
+      assertSafeRegexPattern(effectiveValidation.pattern);
     }
 
     const updated = await this.repository.updateCustomFieldDefinition({
@@ -322,7 +559,8 @@ export class JsonbZodCustomFieldsService {
 
     const shape: Record<string, ZodTypeAny> = {};
     for (const def of definitions) {
-      const cacheKey = `${tenantId}:${def.fieldKey}`;
+      const safeFieldKey = assertSafeFieldKey(def.fieldKey);
+      const cacheKey = `${tenantId}:${safeFieldKey}`;
       const signature = JSON.stringify({
         dataType: def.dataType,
         version: def.version,
@@ -331,13 +569,16 @@ export class JsonbZodCustomFieldsService {
 
       const cached = this.getCachedSchema(cacheKey, signature);
       if (cached) {
-        shape[def.fieldKey] = cached;
+        shape[safeFieldKey] = cached;
         continue;
       }
 
-      const fieldSchema = this.buildFieldSchema(def);
+      const fieldSchema = this.buildFieldSchema({
+        ...def,
+        fieldKey: safeFieldKey,
+      });
       this.setCachedSchema(cacheKey, signature, fieldSchema);
-      shape[def.fieldKey] = fieldSchema;
+      shape[safeFieldKey] = fieldSchema;
     }
 
     return z.object(shape).strict();
@@ -348,6 +589,7 @@ export class JsonbZodCustomFieldsService {
     definitions: CustomFieldValidationDefinitionInput[],
     payload: Record<string, unknown>,
   ): CustomFieldValidationResult {
+    assertSafeJsonValue(payload, 'Custom field payload');
     const schema = this.compileSchema(tenantId, definitions);
     const result = schema.safeParse(payload);
     if (result.success) {
@@ -440,7 +682,13 @@ export class JsonbZodCustomFieldsService {
         fieldSchema = z
           .string()
           .datetime({ offset: true })
-          .or(z.string().regex(/^\d{4}-\d{2}-\d{2}$/));
+          .or(
+            z
+              .string()
+              .refine(isValidIsoCalendarDate, {
+                message: 'Invalid ISO calendar date (expected YYYY-MM-DD).',
+              }),
+          );
         break;
       case 'ENUM': {
         const values = rules.enumValues ?? [];
@@ -454,7 +702,11 @@ export class JsonbZodCustomFieldsService {
       case 'ARRAY': {
         let arr = z.array(z.unknown());
         if (effectiveMin !== undefined) arr = arr.min(effectiveMin);
-        if (effectiveMax !== undefined) arr = arr.max(effectiveMax);
+        arr = arr.max(
+          effectiveMax !== undefined
+            ? Math.min(effectiveMax, MAX_JSON_ARRAY_LENGTH)
+            : MAX_JSON_ARRAY_LENGTH,
+        );
         fieldSchema = arr;
         break;
       }

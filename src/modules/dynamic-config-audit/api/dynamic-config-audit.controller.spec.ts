@@ -299,6 +299,27 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
     expect('actorKind' in wormDto).toBe(false);
   });
 
+  it('rejects prototype-pollution keys in JSON payloads and invalid branchId query params', () => {
+    const protoPayload = JSON.parse('{"__proto__":{"admin":true}}');
+    expect(dtoExports.safeJsonRecordSchema.safeParse(protoPayload).success).toBe(
+      false,
+    );
+    const nestedCtor = JSON.parse('{"a":{"constructor":{"prototype":{}}}}');
+    expect(dtoExports.safeJsonRecordSchema.safeParse(nestedCtor).success).toBe(
+      false,
+    );
+    expect(
+      dtoExports.safeJsonRecordSchema.safeParse({ ok: true, count: 1 }).success,
+    ).toBe(true);
+
+    const controller = new DynamicConfigAuditController({
+      listFeatureFlags: vi.fn(),
+    } as unknown as DynamicConfigAuditService);
+    expect(() =>
+      controller.listFeatureFlags(TENANT_ID, 'not-a-uuid'),
+    ).toThrow(/valid UUID/);
+  });
+
   it('forwards caller RbacContext effectiveScope into service.runReadOnlyReportQuery', async () => {
     const runReadOnlyReportQuery = vi.fn().mockResolvedValue({
       entity: 'employees',

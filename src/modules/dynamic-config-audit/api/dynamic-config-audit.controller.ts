@@ -127,6 +127,9 @@ function requireUserId(user: AuthenticatedUser | undefined): string {
   return user.userId;
 }
 
+const BRANCH_ID_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function extractReportScopeContext(
   req: RbacRequestEnvelope | undefined,
   user: AuthenticatedUser | undefined,
@@ -611,6 +614,9 @@ export class DynamicConfigAuditController {
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Query('entityKey') entityKey?: string,
   ) {
+    if (entityKey !== undefined && entityKey.length > 64) {
+      throw new BadRequestException('entityKey must not exceed 64 characters.');
+    }
     return this.service.listSavedViews(
       requireTenant(tenantId),
       requireUserId(user),
@@ -709,6 +715,9 @@ export class DynamicConfigAuditController {
     @CurrentTenant() tenantId: string | null,
     @Query('branchId') branchId?: string,
   ) {
+    if (branchId !== undefined && !BRANCH_ID_UUID_RE.test(branchId)) {
+      throw new BadRequestException('branchId must be a valid UUID.');
+    }
     return this.service.listFeatureFlags(requireTenant(tenantId), branchId);
   }
 

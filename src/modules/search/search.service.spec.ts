@@ -213,4 +213,31 @@ describe('SearchService', () => {
       expect.objectContaining({ limitPerType: 10 }),
     );
   });
+
+  it('defaults non-finite limitPerType safely to 5', async () => {
+    const searchByTypes = vi.fn().mockResolvedValue([]);
+    const repo: ISearchRepository = { searchByTypes };
+    const evaluatePermission = vi
+      .fn()
+      .mockResolvedValue(makeDecision(true, 'TENANT'));
+    const dynamicRbac = {
+      evaluatePermission,
+    } as unknown as DynamicRbacEngineService;
+    const service = new SearchService(repo, dynamicRbac);
+
+    await service.search({
+      tenantId: 'tenant-1',
+      actorUserId: 'user-1',
+      actorEmployeeId: 'emp-1',
+      actorBranchId: 'br-1',
+      actorDepartmentId: 'dp-1',
+      query: 'Sophea',
+      types: ['employees'],
+      limitPerType: Number.NaN,
+    });
+
+    expect(searchByTypes).toHaveBeenCalledWith(
+      expect.objectContaining({ limitPerType: 5 }),
+    );
+  });
 });

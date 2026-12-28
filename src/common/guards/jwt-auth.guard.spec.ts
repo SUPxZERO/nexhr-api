@@ -84,4 +84,40 @@ describe('JwtAuthGuard', () => {
     );
     expect(verifyToken).toHaveBeenCalledWith('eyJ.token');
   });
+
+  it('accepts arbitrary Authorization header casing (e.g. AUTHORIZATION)', async () => {
+    const verifyToken = vi.fn().mockResolvedValueOnce({
+      typ: 'access',
+      sub: 'user-1',
+      email: 'u@nexhr.io',
+      tid: 'tenant-1',
+      sid: 'sess-1',
+      tv: 1,
+    });
+    const validateAccessTokenAccount = vi
+      .fn()
+      .mockResolvedValueOnce({ email: 'u@nexhr.io' });
+    const isSessionActive = vi.fn().mockResolvedValueOnce(true);
+    const getUserRoleKeys = vi.fn().mockResolvedValueOnce(['HR_ADMIN']);
+    const clsSet = vi.fn();
+
+    const guard = new JwtAuthGuard(
+      new Reflector(),
+      { verifyToken } as unknown as LeanNestAuthRtrService,
+      {
+        validateAccessTokenAccount,
+        isSessionActive,
+        getUserRoleKeys,
+      } as unknown as AuthIamService,
+      { set: clsSet } as unknown as ClsService,
+    );
+
+    const { context, request } = makeContext({
+      headers: { AUTHORIZATION: 'Bearer upper.case.token' },
+    });
+    await expect(guard.canActivate(context)).resolves.toBe(true);
+    expect(verifyToken).toHaveBeenCalledWith('upper.case.token');
+    expect(request.tenantId).toBe('tenant-1');
+    expect(clsSet).toHaveBeenCalledWith('tenantId', 'tenant-1');
+  });
 });

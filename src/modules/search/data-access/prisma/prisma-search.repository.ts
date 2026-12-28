@@ -166,19 +166,16 @@ export class PrismaSearchRepository implements ISearchRepository {
     if (scope.effectiveScope === 'SELF' || scope.effectiveScope === 'GROUP') {
       return null;
     }
+    if (scope.effectiveScope === 'BRANCH' && !scope.actorBranchId) {
+      return null;
+    }
     const where: Prisma.BranchWhereInput = {
       tenantId,
       branchName: { contains: query, mode: 'insensitive' },
       ...(scope.effectiveScope === 'BRANCH'
-        ? scope.actorBranchId
-          ? { branchId: scope.actorBranchId }
-          : { branchId: '00000000-0000-0000-0000-000000000000' }
+        ? { branchId: scope.actorBranchId! }
         : {}),
     };
-
-    if (scope.effectiveScope === 'BRANCH' && !scope.actorBranchId) {
-      return null;
-    }
 
     const [totalEstimate, rows] = await Promise.all([
       tx.branch.count({ where }),

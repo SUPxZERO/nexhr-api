@@ -94,8 +94,7 @@ export class JwtAuthGuard implements CanActivate {
       return cookieToken;
     }
 
-    const authHeader =
-      req.headers?.authorization ?? req.headers?.Authorization;
+    const authHeader = this.getHeader(req, 'authorization');
     if (typeof authHeader === 'string') {
       const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
       if (match?.[1]) {
@@ -105,5 +104,23 @@ export class JwtAuthGuard implements CanActivate {
     }
 
     return null;
+  }
+
+  private getHeader(req: GuardRequestLike, name: string): string | undefined {
+    const headers = req.headers;
+    if (!headers) {
+      return undefined;
+    }
+    const lower = name.toLowerCase();
+    const direct = headers[lower];
+    if (typeof direct === 'string') {
+      return direct;
+    }
+    for (const [key, val] of Object.entries(headers)) {
+      if (key.toLowerCase() === lower) {
+        return typeof val === 'string' ? val : undefined;
+      }
+    }
+    return undefined;
   }
 }

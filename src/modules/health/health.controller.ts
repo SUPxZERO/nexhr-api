@@ -31,6 +31,27 @@ export class HealthResponseDto {
   timestamp!: string;
 }
 
+export const HEALTH_CHECK_TIMEOUT_MS = 2000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('Health check timed out'));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        if (timer) clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 @ApiTags('health')
 @Controller('health')
 export class HealthController implements OnModuleDestroy {
@@ -84,19 +105,24 @@ export class HealthController implements OnModuleDestroy {
     rlsRole: 'least-privilege' | 'privileged' | 'unknown' | 'error';
   }> {
     try {
-      await this.tenantPrisma.$queryRaw`SELECT 1`;
-      const rows = await this.tenantPrisma.$queryRaw<
-        Array<{ rolsuper: boolean; rolbypassrls: boolean }>
-      >`SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`;
+      return await withTimeout(
+        (async () => {
+          await this.tenantPrisma.$queryRaw`SELECT 1`;
+          const rows = await this.tenantPrisma.$queryRaw<
+            Array<{ rolsuper: boolean; rolbypassrls: boolean }>
+          >`SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`;
 
-      const role = rows[0];
-      if (!role) {
-        return { db: 'up', rlsRole: 'unknown' };
-      }
+          const role = rows[0];
+          if (!role) {
+            return { db: 'up' as const, rlsRole: 'unknown' as const };
+          }
 
-      const rlsRole =
-        role.rolsuper || role.rolbypassrls ? 'privileged' : 'least-privilege';
-      return { db: 'up', rlsRole };
+          const rlsRole =
+            role.rolsuper || role.rolbypassrls ? 'privileged' : 'least-privilege';
+          return { db: 'up' as const, rlsRole };
+        })(),
+        HEALTH_CHECK_TIMEOUT_MS,
+      );
     } catch {
       return { db: 'down', rlsRole: 'error' };
     }
@@ -114,7 +140,8 @@ export class HealthController implements OnModuleDestroy {
     const client = new Redis(redisUrl, {
       lazyConnect: true,
       maxRetriesPerRequest: 1,
-      connectTimeout: 2000,
+      connectTimeout: HEALTH_CHECK_TIMEOUT_MS,
+      commandTimeout: HEALTH_CHECK_TIMEOUT_MS,
       enableOfflineQueue: false,
     });
     client.on('error', () => {
@@ -133,10 +160,15 @@ export class HealthController implements OnModuleDestroy {
 
     const client = this.getRedisClient(redisUrl);
     try {
-      if (client.status === 'wait') {
-        await client.connect();
-      }
-      const pong = await client.ping();
+      const pong = await withTimeout(
+        (async () => {
+          if (client.status === 'wait') {
+            await client.connect();
+          }
+          return client.ping();
+        })(),
+        HEALTH_CHECK_TIMEOUT_MS,
+      );
       return pong === 'PONG' ? 'up' : 'down';
     } catch {
       return 'down';

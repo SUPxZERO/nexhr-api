@@ -1,9 +1,11 @@
 import 'reflect-metadata';
+import { createRequire } from 'node:module';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { SwaggerModule } from '@nestjs/swagger';
 import cookieParser from 'cookie-parser';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
 import { ProblemDetailsFilter } from './common/filters/problem-details.filter';
@@ -23,6 +25,18 @@ import {
   function (): string {
     return this.toString();
   };
+
+const DEFAULT_JSON_BODY_LIMIT = '1mb';
+const RECRUITMENT_UPLOAD_JSON_LIMIT = '15mb';
+const RECRUITMENT_UPLOAD_PATH_REGEX =
+  /^\/api\/v1\/recruitment\/jobs\/[^/]+\/candidates\/upload\/?$/;
+
+const platformExpressRequire = createRequire(
+  require.resolve('@nestjs/platform-express'),
+);
+const { json: expressJson } = platformExpressRequire('express') as {
+  json: (options?: { limit?: string }) => RequestHandler;
+};
 
 const DEFAULT_DEV_CORS_ORIGINS = [
   'http://localhost:3000',
@@ -71,8 +85,22 @@ async function bootstrap(): Promise<void> {
   app.setGlobalPrefix('api/v1');
   app.use(helmet());
   app.use(cookieParser());
-  // 15mb JSON limit preserves UploadCandidateBase64Dto (10 MB decoded / ~13.3 MB base64).
-  app.useBodyParser('json', { limit: '15mb' });
+  // Route-scope the 15mb JSON body limit exclusively to base64 CV upload
+  // (UploadCandidateBase64Dto: 10 MB decoded / ~13.3 MB base64); all other routes default to 1mb.
+  const defaultJsonParser = expressJson({ limit: DEFAULT_JSON_BODY_LIMIT });
+  const recruitmentUploadJsonParser = expressJson({
+    limit: RECRUITMENT_UPLOAD_JSON_LIMIT,
+  });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const pathname = (req.originalUrl ?? req.url ?? '').split('?')[0];
+    if (
+      req.method === 'POST' &&
+      RECRUITMENT_UPLOAD_PATH_REGEX.test(pathname)
+    ) {
+      return recruitmentUploadJsonParser(req, res, next);
+    }
+    return defaultJsonParser(req, res, next);
+  });
   app.useBodyParser('urlencoded', { extended: true, limit: '1mb' });
   app.useGlobalPipes(
     new ValidationPipe({

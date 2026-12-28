@@ -129,10 +129,12 @@ export class SearchService {
       );
     }
 
-    const limitPerType = Math.min(
-      Math.max(params.limitPerType ?? DEFAULT_LIMIT_PER_TYPE, 1),
-      MAX_LIMIT_PER_TYPE,
-    );
+    const rawLimit =
+      typeof params.limitPerType === 'number' &&
+      Number.isFinite(params.limitPerType)
+        ? Math.trunc(params.limitPerType)
+        : DEFAULT_LIMIT_PER_TYPE;
+    const limitPerType = Math.min(Math.max(rawLimit, 1), MAX_LIMIT_PER_TYPE);
 
     const requestedTypes =
       params.types && params.types.length > 0

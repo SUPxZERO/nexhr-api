@@ -424,4 +424,60 @@ describe('PrismaDynamicConfigRepository (Layer 4 Data Access Hardening)', () => 
       }),
     );
   });
+
+  it('rejects cross-tenant branchId on upsertFeatureFlagWithAudit and enforces roleId XOR userId on upsertRoleLayoutPreference', async () => {
+    const txClient = {
+      branch: {
+        findFirst: vi.fn().mockResolvedValue(null),
+      },
+      featureFlag: {
+        findFirst: vi.fn(),
+        create: vi.fn(),
+      },
+      wormAuditLog: {
+        create: vi.fn(),
+      },
+      roleLayoutPreference: {
+        findFirst: vi.fn(),
+        create: vi.fn(),
+      },
+    };
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async (fn: (tx: unknown) => Promise<unknown>) => fn(txClient),
+      ),
+    } as unknown as TenantPrismaService;
+
+    const prismaRepo = new PrismaDynamicConfigRepository(tenantPrisma);
+
+    await expect(
+      prismaRepo.upsertFeatureFlagWithAudit({
+        tenantId: TENANT_ID,
+        branchId: BRANCH_A_ID,
+        flagKey: 'ui.explorer_tabs',
+        enabled: true,
+        actorUserId: APPROVER_ID,
+      }),
+    ).rejects.toThrow(/not found in active tenant/i);
+
+    await expect(
+      prismaRepo.upsertRoleLayoutPreference({
+        tenantId: TENANT_ID,
+        surface: 'sidebar',
+        roleId: 'role-1',
+        userId: REQUESTER_ID,
+        layoutJson: {},
+      }),
+    ).rejects.toThrow(/mutually exclusive/i);
+
+    await expect(
+      prismaRepo.upsertRoleLayoutPreference({
+        tenantId: TENANT_ID,
+        surface: 'sidebar',
+        roleId: null,
+        userId: null,
+        layoutJson: {},
+      }),
+    ).rejects.toThrow(/mutually exclusive/i);
+  });
 });

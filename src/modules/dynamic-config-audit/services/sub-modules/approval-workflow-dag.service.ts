@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import {
   BadRequestException,
   ConflictException,
@@ -5,12 +6,14 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { KnowledgePrepService } from '../../../../core/knowledge-prep/knowledge-prep.service';
 import {
   DYNAMIC_CONFIG_REPOSITORY,
   type ActorApprovalRoles,
   type ApprovalDecisionValue,
+  type ApprovalStageInput,
   type ApprovalStageRecord,
   type ApprovalWorkflowInstanceRecord,
   type CreateWorkflowInstanceInput,
@@ -21,6 +24,348 @@ import {
   type UpsertWorkflowPolicyInput,
   type WorkflowDagRecord,
 } from '../../data-access/interfaces/dynamic-config.repository.interface';
+
+export const DEFAULT_BACKDATE_EXTRA_STAGE_DAYS = 31;
+const MS_PER_DAY = 86_400_000;
+const MIN_HMAC_SECRET_LENGTH = 32;
+
+export type WorkflowStageNodeInput = Pick<
+  ApprovalStageInput,
+  'stageOrder' | 'quorum' | 'approverRef' | 'escalateToRef'
+> & {
+  nextStageOrder?: number | null;
+  dependsOn?: readonly number[];
+  escalateToStageOrder?: number | null;
+};
+
+export interface ApprovalTokenPayload {
+  workflowId: string;
+  stageOrder: number;
+  approverUserId: string;
+  targetVersion: number;
+  expiresAt: number;
+}
+
+export function resolveBackdateExtraStageDays(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = env.BACKDATE_EXTRA_STAGE_DAYS;
+  if (!raw) {
+    return DEFAULT_BACKDATE_EXTRA_STAGE_DAYS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1) {
+    return DEFAULT_BACKDATE_EXTRA_STAGE_DAYS;
+  }
+  return parsed;
+}
+
+export function isBackdateBeyondThreshold(
+  effectiveDate: Date | string,
+  referenceDate: Date | string = new Date(),
+  thresholdDays: number = resolveBackdateExtraStageDays(),
+): boolean {
+  const effMs =
+    effectiveDate instanceof Date
+      ? effectiveDate.getTime()
+      : Date.parse(effectiveDate);
+  const refMs =
+    referenceDate instanceof Date
+      ? referenceDate.getTime()
+      : Date.parse(referenceDate);
+
+  if (!Number.isFinite(effMs) || !Number.isFinite(refMs)) {
+    throw new BadRequestException(
+      'Invalid effectiveDate or referenceDate supplied for backdate policy check.',
+    );
+  }
+
+  return refMs - effMs > thresholdDays * MS_PER_DAY;
+}
+
+export function resolveApprovalHmacSecret(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const secret = env.APPROVAL_HMAC_SECRET ?? env.APPROVAL_TOKEN_SECRET ?? '';
+  if (!secret || secret.trim().length === 0) {
+    throw new ForbiddenException(
+      'Approval HMAC secret is not configured; refusing to verify or sign approval tokens.',
+    );
+  }
+  if (env.NODE_ENV === 'production' && secret.length < MIN_HMAC_SECRET_LENGTH) {
+    throw new ForbiddenException(
+      `Approval HMAC secret must be at least ${MIN_HMAC_SECRET_LENGTH} characters in production.`,
+    );
+  }
+  return secret;
+}
+
+export function signApprovalToken(
+  payload: ApprovalTokenPayload,
+  secret?: string,
+): string {
+  const resolvedSecret = secret ?? resolveApprovalHmacSecret();
+  const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString(
+    'base64url',
+  );
+  const signature = createHmac('sha256', resolvedSecret)
+    .update(encodedPayload)
+    .digest('base64url');
+  return `${encodedPayload}.${signature}`;
+}
+
+export function verifyApprovalToken(
+  token: string,
+  expected: {
+    workflowId: string;
+    stageOrder: number;
+    approverUserId: string;
+    targetVersion: number;
+  },
+  options: { secret?: string; nowMs?: number } = {},
+): ApprovalTokenPayload {
+  const resolvedSecret = options.secret ?? resolveApprovalHmacSecret();
+  const nowMs = options.nowMs ?? Date.now();
+
+  if (typeof token !== 'string' || !token.includes('.')) {
+    throw new UnauthorizedException('Malformed approval token.');
+  }
+  const parts = token.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new UnauthorizedException('Malformed approval token.');
+  }
+
+  const [encodedPayload, providedSigB64] = parts;
+  const expectedSigBuf = createHmac('sha256', resolvedSecret)
+    .update(encodedPayload)
+    .digest();
+  let providedSigBuf: Buffer;
+  try {
+    providedSigBuf = Buffer.from(providedSigB64, 'base64url');
+  } catch {
+    throw new UnauthorizedException('Invalid approval token signature encoding.');
+  }
+
+  if (
+    providedSigBuf.length !== expectedSigBuf.length ||
+    !timingSafeEqual(providedSigBuf, expectedSigBuf)
+  ) {
+    throw new UnauthorizedException('Invalid approval token signature.');
+  }
+
+  let parsed: Partial<ApprovalTokenPayload>;
+  try {
+    parsed = JSON.parse(
+      Buffer.from(encodedPayload, 'base64url').toString('utf8'),
+    ) as Partial<ApprovalTokenPayload>;
+  } catch {
+    throw new UnauthorizedException('Invalid approval token payload.');
+  }
+
+  if (
+    typeof parsed.workflowId !== 'string' ||
+    typeof parsed.approverUserId !== 'string' ||
+    typeof parsed.stageOrder !== 'number' ||
+    typeof parsed.targetVersion !== 'number' ||
+    typeof parsed.expiresAt !== 'number' ||
+    !Number.isFinite(parsed.expiresAt)
+  ) {
+    throw new UnauthorizedException('Incomplete approval token payload.');
+  }
+
+  if (parsed.expiresAt <= nowMs) {
+    throw new UnauthorizedException('Approval token has expired.');
+  }
+
+  if (
+    normalizeUserId(parsed.workflowId) !==
+      normalizeUserId(expected.workflowId) ||
+    normalizeUserId(parsed.approverUserId) !==
+      normalizeUserId(expected.approverUserId) ||
+    parsed.stageOrder !== expected.stageOrder ||
+    parsed.targetVersion !== expected.targetVersion
+  ) {
+    throw new ForbiddenException(
+      'Approval token does not match the requested workflow, stage, actor, or target version.',
+    );
+  }
+
+  return parsed as ApprovalTokenPayload;
+}
+
+function normalizeUserId(id: string): string {
+  return id.trim().toLowerCase();
+}
+
+/**
+ * Validates that a workflow stage graph is a valid, non-empty Directed Acyclic Graph (DAG):
+ * - Unique positive integer stageOrder and positive integer quorum.
+ * - Rejects self-loops (node -> node) and multi-node cycles via Kahn's algorithm.
+ * - Rejects dangling edge targets, orphan/unreachable nodes (when explicit edges exist),
+ *   missing terminal states, and self-referential `escalateToRef === approverRef`.
+ */
+export function validateWorkflowDagGraph(
+  stages: readonly WorkflowStageNodeInput[],
+): void {
+  if (!stages || stages.length === 0) {
+    throw new BadRequestException(
+      'Workflow policy must define at least one approval stage.',
+    );
+  }
+
+  const nodes = new Set<number>();
+  for (const stage of stages) {
+    if (!Number.isInteger(stage.stageOrder) || stage.stageOrder < 1) {
+      throw new BadRequestException(
+        `Invalid stageOrder "${String(stage.stageOrder)}". Must be a positive integer.`,
+      );
+    }
+    if (nodes.has(stage.stageOrder)) {
+      throw new BadRequestException(
+        `Duplicate stageOrder ${stage.stageOrder} detected in workflow DAG.`,
+      );
+    }
+    if (!Number.isInteger(stage.quorum) || stage.quorum < 1) {
+      throw new BadRequestException(
+        `Invalid quorum "${String(stage.quorum)}" at stage ${stage.stageOrder}. Must be a positive integer.`,
+      );
+    }
+    if (
+      stage.escalateToRef &&
+      stage.approverRef &&
+      stage.escalateToRef.trim().toUpperCase() ===
+        stage.approverRef.trim().toUpperCase()
+    ) {
+      throw new BadRequestException(
+        `Self-referential escalation loop detected at stage ${stage.stageOrder}: escalateToRef cannot equal approverRef.`,
+      );
+    }
+    nodes.add(stage.stageOrder);
+  }
+
+  const adjacency = new Map<number, Set<number>>();
+  const inDegree = new Map<number, number>();
+  const outDegree = new Map<number, number>();
+  for (const order of nodes) {
+    adjacency.set(order, new Set());
+    inDegree.set(order, 0);
+    outDegree.set(order, 0);
+  }
+
+  let hasExplicitEdges = false;
+  const addEdge = (from: number, to: number): void => {
+    hasExplicitEdges = true;
+    if (from === to) {
+      throw new BadRequestException(
+        `DAG self-loop detected at stage ${from}.`,
+      );
+    }
+    if (!nodes.has(to)) {
+      throw new BadRequestException(
+        `Workflow DAG edge from stage ${from} references missing target stage ${to}.`,
+      );
+    }
+    const targets = adjacency.get(from)!;
+    if (!targets.has(to)) {
+      targets.add(to);
+      inDegree.set(to, (inDegree.get(to) ?? 0) + 1);
+      outDegree.set(from, (outDegree.get(from) ?? 0) + 1);
+    }
+  };
+
+  for (const stage of stages) {
+    if (stage.nextStageOrder !== undefined && stage.nextStageOrder !== null) {
+      addEdge(stage.stageOrder, stage.nextStageOrder);
+    }
+    if (
+      stage.escalateToStageOrder !== undefined &&
+      stage.escalateToStageOrder !== null
+    ) {
+      addEdge(stage.stageOrder, stage.escalateToStageOrder);
+    }
+    if (Array.isArray(stage.dependsOn)) {
+      for (const dep of stage.dependsOn) {
+        if (!nodes.has(dep)) {
+          throw new BadRequestException(
+            `Workflow DAG stage ${stage.stageOrder} dependsOn missing stage ${dep}.`,
+          );
+        }
+        addEdge(dep, stage.stageOrder);
+      }
+    }
+  }
+
+  if (!hasExplicitEdges) {
+    // Implicit sequential DAG ordered ascending by stageOrder
+    const sorted = [...nodes].sort((a, b) => a - b);
+    for (let i = 0; i < sorted.length - 1; i += 1) {
+      addEdge(sorted[i], sorted[i + 1]);
+    }
+  }
+
+  // Kahn's topological sort for multi-node cycle detection
+  const queue: number[] = [];
+  for (const [order, deg] of inDegree.entries()) {
+    if (deg === 0) {
+      queue.push(order);
+    }
+  }
+
+  const visited: number[] = [];
+  const workingInDegree = new Map(inDegree);
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    visited.push(current);
+    for (const next of adjacency.get(current) ?? []) {
+      const nextDeg = (workingInDegree.get(next) ?? 0) - 1;
+      workingInDegree.set(next, nextDeg);
+      if (nextDeg === 0) {
+        queue.push(next);
+      }
+    }
+  }
+
+  if (visited.length !== nodes.size) {
+    throw new BadRequestException(
+      'Cycle detected in approval workflow DAG; stages must form a directed acyclic graph.',
+    );
+  }
+
+  // Terminal state check (at least one stage with out-degree 0)
+  let terminalCount = 0;
+  for (const deg of outDegree.values()) {
+    if (deg === 0) {
+      terminalCount += 1;
+    }
+  }
+  if (terminalCount === 0) {
+    throw new BadRequestException(
+      'Workflow DAG must contain at least one terminal stage.',
+    );
+  }
+
+  // Reachability check from primary root (lowest stageOrder) when explicit edges exist
+  const root = Math.min(...nodes);
+  const reachable = new Set<number>([root]);
+  const bfs: number[] = [root];
+  while (bfs.length > 0) {
+    const cur = bfs.shift()!;
+    for (const next of adjacency.get(cur) ?? []) {
+      if (!reachable.has(next)) {
+        reachable.add(next);
+        bfs.push(next);
+      }
+    }
+  }
+  if (reachable.size !== nodes.size) {
+    const orphans = [...nodes]
+      .filter((order) => !reachable.has(order))
+      .sort((a, b) => a - b);
+    throw new BadRequestException(
+      `Unreachable orphan stage(s) detected in workflow DAG: ${orphans.join(', ')}.`,
+    );
+  }
+}
 
 export type UnifiedWorkflowState =
   | 'DRAFT'
@@ -47,6 +392,9 @@ export interface EvaluateStageTransitionInput {
   votedOnBehalfOfIds?: readonly string[];
   preloadedDag?: WorkflowDagRecord | null;
   resolveUserRoles?: (userId: string) => Promise<ActorApprovalRoles>;
+  effectiveDate?: Date | string | null;
+  referenceDate?: Date | string | null;
+  extraBackdateApproved?: boolean;
 }
 
 export interface DecideApprovalInput {
@@ -57,6 +405,9 @@ export interface DecideApprovalInput {
   actualTargetVersion: number;
   comment?: string | null;
   channel?: string;
+  approvalToken?: string;
+  effectiveDate?: Date | string | null;
+  referenceDate?: Date | string | null;
 }
 
 export interface StageTransitionResult {
@@ -66,7 +417,12 @@ export interface StageTransitionResult {
   escalateToRef: string | null;
   reason: string;
   actedOnBehalfOfId: string | null;
-  denialKind?: 'FOUR_EYES' | 'DUPLICATE_VOTE' | 'FORBIDDEN' | 'STALE_VERSION';
+  denialKind?:
+    | 'FOUR_EYES'
+    | 'DUPLICATE_VOTE'
+    | 'FORBIDDEN'
+    | 'STALE_VERSION'
+    | 'BACKDATE_EXTRA_STAGE';
 }
 
 export interface DecideApprovalResult {
@@ -85,6 +441,12 @@ const DECISION_TO_ENUM: Record<
 };
 
 const CANCEL_ADMIN_ROLES = new Set(['OWNER', 'HR_ADMIN']);
+const TERMINAL_STATES: ReadonlySet<UnifiedWorkflowState> = new Set([
+  'APPROVED',
+  'REJECTED',
+  'CANCELLED',
+  'INVALIDATED',
+]);
 
 function matchesStageApprover(
   userId: string,
@@ -99,7 +461,7 @@ function matchesStageApprover(
   }
 
   if (approverType === 'USER') {
-    return userId === approverRef;
+    return normalizeUserId(userId) === normalizeUserId(approverRef);
   }
 
   const normalizedRef = approverRef.toUpperCase();
@@ -107,6 +469,47 @@ function matchesStageApprover(
     roles.roleNames.some((r) => r.trim().toUpperCase() === normalizedRef) ||
     roles.roleIds.includes(approverRef)
   );
+}
+
+function isDelegationEligibleNow(
+  delegation: WorkflowDagRecord['activeDelegations'][number],
+  actionKey: string,
+  requesterNorm: string,
+  actorNorm: string,
+  nowMs: number,
+): boolean {
+  if (!delegation.isActive) {
+    return false;
+  }
+  const fromNorm = normalizeUserId(delegation.fromUserId);
+  const toNorm = normalizeUserId(delegation.toUserId);
+  if (toNorm !== actorNorm || fromNorm === requesterNorm || fromNorm === toNorm) {
+    return false;
+  }
+  const validFromMs =
+    delegation.validFrom instanceof Date
+      ? delegation.validFrom.getTime()
+      : Date.parse(String(delegation.validFrom));
+  const validToMs =
+    delegation.validTo instanceof Date
+      ? delegation.validTo.getTime()
+      : Date.parse(String(delegation.validTo));
+  if (
+    Number.isFinite(validFromMs) &&
+    Number.isFinite(validToMs) &&
+    (nowMs < validFromMs || nowMs > validToMs)
+  ) {
+    return false;
+  }
+  if (
+    Array.isArray(delegation.actionKeys) &&
+    delegation.actionKeys.length > 0 &&
+    !delegation.actionKeys.includes('*') &&
+    !delegation.actionKeys.includes(actionKey)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 @Injectable()
@@ -133,22 +536,7 @@ export class ApprovalWorkflowDagService {
   async upsertWorkflowPolicy(
     input: UpsertWorkflowPolicyInput,
   ): Promise<WorkflowDagRecord> {
-    if (input.stages.length === 0) {
-      throw new BadRequestException(
-        'Workflow policy must define at least one approval stage.',
-      );
-    }
-
-    const seen = new Set<number>();
-    for (const stage of input.stages) {
-      if (seen.has(stage.stageOrder)) {
-        throw new BadRequestException(
-          `Duplicate stageOrder ${stage.stageOrder} in workflow policy.`,
-        );
-      }
-      seen.add(stage.stageOrder);
-    }
-
+    validateWorkflowDagGraph(input.stages);
     return this.repository.upsertWorkflowPolicy(input);
   }
 
@@ -162,12 +550,40 @@ export class ApprovalWorkflowDagService {
   createWorkflowInstance(
     input: CreateWorkflowInstanceInput,
   ): Promise<ApprovalWorkflowInstanceRecord> {
+    if (!input.requesterId?.trim()) {
+      throw new BadRequestException('requesterId is required.');
+    }
+    if (!Number.isInteger(input.totalStages) || input.totalStages < 1) {
+      throw new BadRequestException(
+        'Workflow totalStages must be a positive integer.',
+      );
+    }
+    if (!Number.isInteger(input.targetVersion) || input.targetVersion < 1) {
+      throw new BadRequestException(
+        'Workflow targetVersion must be a positive integer.',
+      );
+    }
     return this.repository.createWorkflowInstance(input);
   }
 
   async evaluateStageTransition(
     input: EvaluateStageTransitionInput,
   ): Promise<StageTransitionResult> {
+    if (TERMINAL_STATES.has(input.currentState)) {
+      return {
+        allowed: false,
+        nextState: input.currentState,
+        nextStageOrder: null,
+        escalateToRef: null,
+        reason: `Workflow is already in terminal state "${input.currentState}".`,
+        actedOnBehalfOfId: null,
+        denialKind: 'FORBIDDEN',
+      };
+    }
+
+    const actorNorm = normalizeUserId(input.actorUserId);
+    const requesterNorm = normalizeUserId(input.requesterId);
+
     const actorRoles = await this.loadActorRoles(
       input.tenantId,
       input.actorUserId,
@@ -176,7 +592,7 @@ export class ApprovalWorkflowDagService {
 
     // 1. CANCEL is strictly restricted to requesterId or OWNER / HR_ADMIN
     if (input.decision === 'CANCEL') {
-      const isRequester = input.actorUserId === input.requesterId;
+      const isRequester = actorNorm === requesterNorm;
       const isAdmin =
         actorRoles !== undefined &&
         actorRoles.roleNames.some((role) =>
@@ -219,7 +635,7 @@ export class ApprovalWorkflowDagService {
     }
 
     // 2. Strict Four-Eyes Segregation of Duties (D18): requester cannot decide their own submission
-    if (input.actorUserId === input.requesterId) {
+    if (actorNorm === requesterNorm) {
       return {
         allowed: false,
         nextState: input.currentState,
@@ -245,11 +661,15 @@ export class ApprovalWorkflowDagService {
       };
     }
 
-    // 4. Sybil duplicate-vote check on the current stage
-    const votedActors = new Set(input.votedActorIds ?? []);
-    const votedDelegators = new Set(input.votedOnBehalfOfIds ?? []);
+    // 4. Sybil duplicate-vote check on the current stage (normalized IDs)
+    const votedActors = new Set(
+      (input.votedActorIds ?? []).map(normalizeUserId),
+    );
+    const votedDelegators = new Set(
+      (input.votedOnBehalfOfIds ?? []).map(normalizeUserId),
+    );
 
-    if (votedActors.has(input.actorUserId)) {
+    if (votedActors.has(actorNorm)) {
       return {
         allowed: false,
         nextState: input.currentState,
@@ -262,7 +682,7 @@ export class ApprovalWorkflowDagService {
       };
     }
 
-    if (votedDelegators.has(input.actorUserId)) {
+    if (votedDelegators.has(actorNorm)) {
       return {
         allowed: false,
         nextState: input.currentState,
@@ -299,6 +719,7 @@ export class ApprovalWorkflowDagService {
     }
 
     const currentStage = orderedStages[currentIndex];
+    const nowMs = Date.now();
 
     // 5. Verify actor holds currentStage.approverRef directly, OR holds an active eligible delegation
     //    where fromUserId holds currentStage.approverRef and fromUserId has NOT also voted on this stage.
@@ -311,10 +732,14 @@ export class ApprovalWorkflowDagService {
       );
 
       if (!holdsDirectRole) {
-        const candidateDelegations = dag.activeDelegations.filter(
-          (entry) =>
-            entry.toUserId === input.actorUserId &&
-            entry.fromUserId !== input.requesterId,
+        const candidateDelegations = dag.activeDelegations.filter((entry) =>
+          isDelegationEligibleNow(
+            entry,
+            input.actionKey,
+            requesterNorm,
+            actorNorm,
+            nowMs,
+          ),
         );
 
         let matchedDelegationFromId: string | null = null;
@@ -337,9 +762,10 @@ export class ApprovalWorkflowDagService {
             continue;
           }
 
+          const delegatorNorm = normalizeUserId(delegation.fromUserId);
           if (
-            votedActors.has(delegation.fromUserId) ||
-            votedDelegators.has(delegation.fromUserId)
+            votedActors.has(delegatorNorm) ||
+            votedDelegators.has(delegatorNorm)
           ) {
             blockedBecauseDelegatorVoted = true;
             continue;
@@ -377,13 +803,34 @@ export class ApprovalWorkflowDagService {
         actedOnBehalfOfId = matchedDelegationFromId;
       }
     } else {
-      const delegation = dag.activeDelegations.find(
-        (entry) =>
-          entry.toUserId === input.actorUserId &&
-          entry.fromUserId !== input.requesterId &&
-          !votedActors.has(entry.fromUserId) &&
-          !votedDelegators.has(entry.fromUserId),
-      );
+      const isAnyStage =
+        currentStage.approverRef.trim() === '*' ||
+        currentStage.approverType.trim().toUpperCase() === 'ANY';
+      if (!isAnyStage) {
+        return {
+          allowed: false,
+          nextState: input.currentState,
+          nextStageOrder: input.currentStageOrder,
+          escalateToRef: null,
+          reason: `Actor role context unavailable; cannot authorize stage ${currentStage.stageOrder} requiring "${currentStage.approverRef}".`,
+          actedOnBehalfOfId: null,
+          denialKind: 'FORBIDDEN',
+        };
+      }
+      const delegation = dag.activeDelegations.find((entry) => {
+        const delegatorNorm = normalizeUserId(entry.fromUserId);
+        return (
+          isDelegationEligibleNow(
+            entry,
+            input.actionKey,
+            requesterNorm,
+            actorNorm,
+            nowMs,
+          ) &&
+          !votedActors.has(delegatorNorm) &&
+          !votedDelegators.has(delegatorNorm)
+        );
+      });
       actedOnBehalfOfId = delegation ? delegation.fromUserId : null;
     }
 
@@ -427,6 +874,34 @@ export class ApprovalWorkflowDagService {
 
     const nextStage = orderedStages[currentIndex + 1];
     if (!nextStage) {
+      // Backdate > BACKDATE_EXTRA_STAGE_DAYS (default 31d) extra approval stage enforcement
+      const rawEffectiveDate =
+        input.effectiveDate ??
+        (typeof dag.policy.conditionsJson?.effectiveDate === 'string'
+          ? dag.policy.conditionsJson.effectiveDate
+          : null);
+      if (rawEffectiveDate && !input.extraBackdateApproved) {
+        const thresholdDays = resolveBackdateExtraStageDays();
+        if (
+          isBackdateBeyondThreshold(
+            rawEffectiveDate,
+            input.referenceDate ?? new Date(),
+            thresholdDays,
+          ) &&
+          orderedStages.length < 2
+        ) {
+          return {
+            allowed: false,
+            nextState: input.currentState,
+            nextStageOrder: currentStage.stageOrder,
+            escalateToRef: currentStage.escalateToRef,
+            reason: `Action is backdated beyond ${thresholdDays} days and requires an additional approval stage.`,
+            actedOnBehalfOfId,
+            denialKind: 'BACKDATE_EXTRA_STAGE',
+          };
+        }
+      }
+
       return {
         allowed: true,
         nextState: 'APPROVED',
@@ -542,6 +1017,15 @@ export class ApprovalWorkflowDagService {
       );
     }
 
+    if (input.approvalToken !== undefined) {
+      verifyApprovalToken(input.approvalToken, {
+        workflowId: instance.workflowId,
+        stageOrder: instance.currentStage,
+        approverUserId: input.actorUserId,
+        targetVersion: input.actualTargetVersion,
+      });
+    }
+
     const actionKey =
       typeof instance.stepsSnapshot?.actionKey === 'string'
         ? instance.stepsSnapshot.actionKey
@@ -550,7 +1034,8 @@ export class ApprovalWorkflowDagService {
     const voteSummary = await port.getStageVoteSummary(instance.currentStage);
     const needsDag =
       input.decision !== 'CANCEL' &&
-      input.actorUserId !== instance.requesterId &&
+      normalizeUserId(input.actorUserId) !==
+        normalizeUserId(instance.requesterId) &&
       instance.targetVersion === input.actualTargetVersion;
     const preloadedDag = needsDag
       ? await port.findWorkflowDag(actionKey)
@@ -572,13 +1057,18 @@ export class ApprovalWorkflowDagService {
       votedOnBehalfOfIds: voteSummary.votedOnBehalfOfIds,
       preloadedDag,
       resolveUserRoles: (userId) => port.getUserRoles(userId),
+      effectiveDate: input.effectiveDate,
+      referenceDate: input.referenceDate,
     });
 
     if (!transition.allowed && transition.nextState !== 'INVALIDATED') {
       if (transition.denialKind === 'DUPLICATE_VOTE') {
         throw new ConflictException(transition.reason);
       }
-      if (transition.denialKind === 'FORBIDDEN') {
+      if (
+        transition.denialKind === 'FORBIDDEN' ||
+        transition.denialKind === 'BACKDATE_EXTRA_STAGE'
+      ) {
         throw new ForbiddenException(transition.reason);
       }
       throw new BadRequestException(transition.reason);
@@ -654,14 +1144,6 @@ export class ApprovalWorkflowDagService {
   }
 
   private assertAcyclicStageOrder(stages: ApprovalStageRecord[]): void {
-    const seen = new Set<number>();
-    for (const stage of stages) {
-      if (seen.has(stage.stageOrder)) {
-        throw new BadRequestException(
-          `Duplicate stageOrder ${stage.stageOrder} detected in workflow DAG.`,
-        );
-      }
-      seen.add(stage.stageOrder);
-    }
+    validateWorkflowDagGraph(stages);
   }
 }

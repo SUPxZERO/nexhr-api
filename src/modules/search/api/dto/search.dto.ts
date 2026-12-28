@@ -31,11 +31,13 @@ export class SearchQueryDto {
 
   @ApiPropertyOptional({
     type: String,
+    maxLength: 200,
     description: `Optional CSV allowlist of entity types: ${SEARCH_ENTITY_TYPES.join(',')}`,
     example: 'employees,departments',
   })
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   types?: string;
 
   @ApiPropertyOptional({

@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import {
   decodeCursor,
   encodeCursor,
@@ -105,6 +105,7 @@ interface DynamicConfigTxClient {
   savedFilterView: PrismaDelegate;
   featureFlag: PrismaDelegate;
   roleLayoutPreference: PrismaDelegate;
+  branch?: PrismaDelegate;
   $queryRaw<T = unknown>(
     query: TemplateStringsArray,
     ...values: unknown[]
@@ -339,6 +340,16 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
   ): Promise<CustomFieldDefinitionRecord> {
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
+      const existing = await client.customFieldDefinition.findFirst({
+        where: { tenantId: input.tenantId, fieldDefId: input.fieldDefId },
+        select: { fieldDefId: true },
+      });
+      if (!existing) {
+        throw new NotFoundException(
+          `Custom field definition "${input.fieldDefId}" not found.`,
+        );
+      }
+
       const data: Record<string, unknown> = {
         version: { increment: 1 },
       };
@@ -1089,18 +1100,56 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
   async executeReadOnlyReportQuery(
     input: ReadOnlyReportQueryInput,
   ): Promise<ReadOnlyReportQueryResult> {
+    if (!Object.prototype.hasOwnProperty.call(REPORT_ENTITY_TO_DELEGATE, input.entity)) {
+      throw new BadRequestException(
+        `Report entity "${String(input.entity)}" is not allowlisted.`,
+      );
+    }
     const delegateKey = REPORT_ENTITY_TO_DELEGATE[input.entity];
     const select = input.selectFields.reduce<Record<string, boolean>>(
       (acc, field) => {
+        if (
+          field === '__proto__' ||
+          field === 'constructor' ||
+          field === 'prototype'
+        ) {
+          throw new BadRequestException(`Disallowed report field "${field}".`);
+        }
         acc[field] = true;
         return acc;
       },
       {},
     );
 
+    const boundedLimit = Math.min(Math.max(1, input.limit), 500);
+    const boundedOffset = Math.max(0, input.offset);
+
+    if (
+      input.orderBy &&
+      (input.orderBy.direction !== 'asc' &&
+        input.orderBy.direction !== 'desc')
+    ) {
+      throw new BadRequestException('orderBy.direction must be asc or desc.');
+    }
+    if (
+      input.orderBy &&
+      (input.orderBy.field === '__proto__' ||
+        input.orderBy.field === 'constructor' ||
+        input.orderBy.field === 'prototype')
+    ) {
+      throw new BadRequestException(
+        `Disallowed orderBy field "${input.orderBy.field}".`,
+      );
+    }
+
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
       const delegate = client[delegateKey];
+      if (!delegate) {
+        throw new BadRequestException(
+          `Report entity "${String(input.entity)}" delegate is not available.`,
+        );
+      }
 
       const scopeWhere = await this.resolveReportScopeWhereInTx(
         client,
@@ -1128,8 +1177,8 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         ...(input.orderBy
           ? { orderBy: { [input.orderBy.field]: input.orderBy.direction } }
           : {}),
-        take: input.limit,
-        skip: input.offset,
+        take: boundedLimit,
+        skip: boundedOffset,
       });
 
       const rows = rawRows.map(
@@ -1139,8 +1188,8 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
       return {
         entity: input.entity,
         rows,
-        limit: input.limit,
-        offset: input.offset,
+        limit: boundedLimit,
+        offset: boundedOffset,
         returnedCount: rows.length,
       };
     }, input.tenantId);
@@ -1216,21 +1265,25 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
   ): Promise<SavedFilterViewRecord> {
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
-      if (input.isDefault) {
-        const current = await client.savedFilterView.findFirst({
-          where: { tenantId: input.tenantId, viewId: input.viewId },
+      const current = await client.savedFilterView.findFirst({
+        where: { tenantId: input.tenantId, viewId: input.viewId },
+      });
+      if (!current) {
+        throw new NotFoundException(
+          `Saved filter view "${input.viewId}" not found.`,
+        );
+      }
+
+      if (input.isDefault && typeof client.savedFilterView.updateMany === 'function') {
+        await client.savedFilterView.updateMany({
+          where: {
+            tenantId: input.tenantId,
+            entityKey: input.entityKey ?? String(current.entityKey),
+            ownerUserId: String(current.ownerUserId),
+            isDefault: true,
+          },
+          data: { isDefault: false },
         });
-        if (current && typeof client.savedFilterView.updateMany === 'function') {
-          await client.savedFilterView.updateMany({
-            where: {
-              tenantId: input.tenantId,
-              entityKey: input.entityKey ?? String(current.entityKey),
-              ownerUserId: String(current.ownerUserId),
-              isDefault: true,
-            },
-            data: { isDefault: false },
-          });
-        }
       }
 
       const data: Record<string, unknown> = {};
@@ -1287,6 +1340,20 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
     const normalizedBranchId = input.branchId ?? null;
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
+
+      // Reject cross-tenant branchId references before creating/updating flag overrides.
+      if (normalizedBranchId !== null && client.branch) {
+        const branch = await client.branch.findFirst({
+          where: { tenantId: input.tenantId, branchId: normalizedBranchId },
+          select: { branchId: true },
+        });
+        if (!branch) {
+          throw new NotFoundException(
+            `Branch "${normalizedBranchId}" not found in active tenant.`,
+          );
+        }
+      }
+
       const existing = await client.featureFlag.findFirst({
         where: {
           tenantId: input.tenantId,
@@ -1371,6 +1438,14 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
   ): Promise<RoleLayoutPreferenceRecord> {
     const normalizedRoleId = input.roleId ?? null;
     const normalizedUserId = input.userId ?? null;
+    if (
+      (normalizedRoleId !== null && normalizedUserId !== null) ||
+      (normalizedRoleId === null && normalizedUserId === null)
+    ) {
+      throw new BadRequestException(
+        'RoleLayoutPreference requires exactly one of roleId or userId (mutually exclusive).',
+      );
+    }
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
       const existing = await client.roleLayoutPreference.findFirst({

@@ -181,8 +181,9 @@ export class SandboxRollbackGovernanceService {
           (!creatorId || wf.approverId !== creatorId),
       ) ?? null;
 
-    // Four-Eyes SoD: frozenBy !== createdBy OR an APPROVED ApprovalWorkflowInstance for rule.publish
-    if (creatorId && actorUserId === creatorId && !approvedWorkflow) {
+    // Four-Eyes SoD: frozenBy !== createdBy OR an APPROVED ApprovalWorkflowInstance for rule.publish.
+    // Fail closed if creatorId is missing and no APPROVED rule.publish workflow exists.
+    if ((!creatorId || actorUserId === creatorId) && !approvedWorkflow) {
       throw new ForbiddenException(
         'Four-Eyes SoD violation: snapshot creator cannot freeze their own snapshot without an APPROVED rule.publish workflow instance.',
       );
@@ -214,11 +215,30 @@ export class SandboxRollbackGovernanceService {
     input: PrepareRollbackInput,
   ): Promise<SandboxPreviewResult> {
     // Forward-only rollback (D18): never deletes or mutates prior frozen snapshots.
+    const targetSnapshot = await this.repository.findSnapshotById(
+      input.tenantId,
+      input.targetSnapshotId,
+    );
+    if (!targetSnapshot) {
+      throw new NotFoundException(
+        `Target rollback snapshot "${input.targetSnapshotId}" not found.`,
+      );
+    }
+
+    if (targetSnapshot.moduleKey !== input.moduleKey) {
+      throw new BadRequestException(
+        `Target rollback snapshot moduleKey "${targetSnapshot.moduleKey}" does not match requested moduleKey "${input.moduleKey}".`,
+      );
+    }
+
+    // Use the immutable stored rulePayload of the target snapshot when rolling back
+    // so callers cannot spoof an arbitrary rollback target payload.
+    const authoritativeRollbackPayload = targetSnapshot.rulePayload;
     const changes = this.computeDiff(
       input.currentPayload,
-      input.rollbackTargetPayload,
+      authoritativeRollbackPayload,
     );
-    const frozenHash = this.computeFrozenHash(input.rollbackTargetPayload);
+    const frozenHash = this.computeFrozenHash(authoritativeRollbackPayload);
 
     const persisted = await this.repository.saveSnapshotAndDiff({
       tenantId: input.tenantId,
@@ -227,8 +247,8 @@ export class SandboxRollbackGovernanceService {
       entityId: input.entityId ?? null,
       versionTag: input.newVersionTag,
       baseVersion: input.baseVersion,
-      rulePayload: input.rollbackTargetPayload,
-      proposedJson: input.rollbackTargetPayload,
+      rulePayload: authoritativeRollbackPayload,
+      proposedJson: authoritativeRollbackPayload,
       diffJson: changes,
       impactJson: {
         rollbackTargetSnapshotId: input.targetSnapshotId,

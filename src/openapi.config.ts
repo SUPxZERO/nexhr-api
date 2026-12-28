@@ -1,4 +1,4 @@
-import type { INestApplication } from '@nestjs/common';
+import { Logger, type INestApplication } from '@nestjs/common';
 import { ModulesContainer, Reflector } from '@nestjs/core';
 import {
   DocumentBuilder,
@@ -21,6 +21,15 @@ const HTTP_METHODS = [
   'patch',
   'trace',
 ] as const;
+
+const STATE_CHANGING_METHODS = new Set<string>([
+  'post',
+  'put',
+  'patch',
+  'delete',
+]);
+
+const openApiLogger = new Logger('OpenApiConfig');
 
 type MutableRecord = Record<string, unknown>;
 
@@ -70,6 +79,7 @@ export function createOpenApiConfig(): Omit<OpenAPIObject, 'paths'> {
     )
     .addTag('audit-logs', 'Audit log querying and inspection')
     .addTag('integrations', 'Biometric devices, Telegram, and webhooks')
+    .addTag('search', 'Global omnibox search across RBAC-authorized entities')
     .build();
 }
 
@@ -364,10 +374,14 @@ export function normalizeOpenApi31Document(
           (opId !== undefined && publicOperationIds?.has(opId) === true) ||
           (Array.isArray(operation.security) && operation.security.length === 0);
 
+        const cookieSecurity = STATE_CHANGING_METHODS.has(method)
+          ? { cookieAuth: [], csrfHeader: [] }
+          : { cookieAuth: [] };
+
         if (isPublicOp) {
           operation.security = [];
         } else if (!Array.isArray(operation.security)) {
-          operation.security = [{ cookieAuth: [] }, { bearer: [] }];
+          operation.security = [cookieSecurity, { bearer: [] }];
         } else {
           const hasCookieAuth = operation.security.some(
             (req) => isPlainObject(req) && 'cookieAuth' in req,
@@ -376,7 +390,7 @@ export function normalizeOpenApi31Document(
             (req) => isPlainObject(req) && 'bearer' in req,
           );
           if (hasBearerAuth && !hasCookieAuth) {
-            operation.security = [{ cookieAuth: [] }, ...operation.security];
+            operation.security = [cookieSecurity, ...operation.security];
           }
         }
       }
@@ -423,8 +437,12 @@ function collectPublicOperationIds(app: INestApplication): Set<string> {
         }
       }
     }
-  } catch {
+  } catch (err) {
     // Fallback gracefully if called with a minimal mock INestApplication in unit tests
+    const detail = err instanceof Error ? err.message : String(err);
+    openApiLogger.warn(
+      `Unable to inspect controller @Public() metadata: ${detail}`,
+    );
   }
   return publicIds;
 }

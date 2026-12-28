@@ -884,7 +884,25 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
       ).rejects.toThrow(BadRequestException);
     });
 
-    it('prepares a forward-only rollback referencing revertOfId', async () => {
+    it('prepares a forward-only rollback referencing revertOfId and using stored snapshot rulePayload', async () => {
+      repo.findSnapshotById.mockResolvedValue({
+        snapshotId: SNAPSHOT_ID,
+        tenantId: TENANT_ID,
+        moduleKey: 'PAYROLL',
+        entityType: 'payroll_rule',
+        versionTag: 'v1',
+        rulePayload: { otRate: 1.5 },
+        validFrom: new Date('2026-01-01T00:00:00Z'),
+        validTo: null,
+        frozenHash: 'a'.repeat(64),
+        isStatutoryOverride: false,
+        status: 'PUBLISHED',
+        supersedesId: null,
+        revertOfId: null,
+        sandboxDiffJson: [],
+        version: 1,
+        createdAt: new Date('2026-01-01T00:00:00Z'),
+      });
       repo.saveSnapshotAndDiff.mockImplementation(async (input) => ({
         changeRequest: {
           changeRequestId: 'cr-rb',
@@ -911,7 +929,7 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
         newVersionTag: 'v3-rollback',
         baseVersion: 2,
         currentPayload: { otRate: 2.0 },
-        rollbackTargetPayload: { otRate: 1.5 },
+        rollbackTargetPayload: { otRate: 999.0 }, // spoofed payload must be ignored
         summaryEn: 'Rollback OT multiplier',
         summaryKh: 'ត្រឡប់អត្រាថែមម៉ោង',
         validFrom: new Date('2026-03-01T00:00:00Z'),
@@ -920,8 +938,65 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
 
       expect(result.hasChanges).toBe(true);
       expect(repo.saveSnapshotAndDiff).toHaveBeenCalledWith(
-        expect.objectContaining({ revertOfId: SNAPSHOT_ID }),
+        expect.objectContaining({
+          revertOfId: SNAPSHOT_ID,
+          rulePayload: { otRate: 1.5 },
+        }),
       );
+    });
+
+    it('rejects rollback when targetSnapshotId does not exist or moduleKey mismatches', async () => {
+      repo.findSnapshotById.mockResolvedValueOnce(null);
+      await expect(
+        service.prepareRollbackSnapshot({
+          tenantId: TENANT_ID,
+          moduleKey: 'PAYROLL',
+          entityType: 'payroll_rule',
+          targetSnapshotId: SNAPSHOT_ID,
+          newVersionTag: 'v3-rollback',
+          baseVersion: 2,
+          currentPayload: { otRate: 2.0 },
+          rollbackTargetPayload: { otRate: 1.5 },
+          summaryEn: 'Missing target',
+          summaryKh: 'បាត់គោលដៅ',
+          validFrom: new Date('2026-03-01T00:00:00Z'),
+          requestedById: APPROVER_ID,
+        }),
+      ).rejects.toThrow(/not found/i);
+
+      repo.findSnapshotById.mockResolvedValueOnce({
+        snapshotId: SNAPSHOT_ID,
+        tenantId: TENANT_ID,
+        moduleKey: 'LEAVE_POLICY',
+        versionTag: 'v1',
+        rulePayload: { days: 18 },
+        validFrom: new Date('2026-01-01T00:00:00Z'),
+        validTo: null,
+        frozenHash: 'a'.repeat(64),
+        isStatutoryOverride: false,
+        status: 'PUBLISHED',
+        supersedesId: null,
+        revertOfId: null,
+        sandboxDiffJson: [],
+        version: 1,
+        createdAt: new Date('2026-01-01T00:00:00Z'),
+      });
+      await expect(
+        service.prepareRollbackSnapshot({
+          tenantId: TENANT_ID,
+          moduleKey: 'PAYROLL',
+          entityType: 'payroll_rule',
+          targetSnapshotId: SNAPSHOT_ID,
+          newVersionTag: 'v3-rollback',
+          baseVersion: 2,
+          currentPayload: { otRate: 2.0 },
+          rollbackTargetPayload: { otRate: 1.5 },
+          summaryEn: 'Mismatch',
+          summaryKh: 'ខុសគ្នា',
+          validFrom: new Date('2026-03-01T00:00:00Z'),
+          requestedById: APPROVER_ID,
+        }),
+      ).rejects.toThrow(BadRequestException);
     });
 
     it('enforces Four-Eyes SoD on freezeSnapshotById unless an APPROVED rule.publish workflow exists, and promotes atomically', async () => {
@@ -1102,6 +1177,50 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
 
       expect(result.valid).toBe(false);
       expect(result.brokenAtId).toBe('audit-1');
+    });
+
+    it('detects sequence gaps and missing genesis entry in verifyChainLinks', () => {
+      const h1 = '1'.repeat(64);
+      const h2 = '2'.repeat(64);
+      const gap = service.verifyWormChainLinks([
+        makeAuditRow('1', 'audit-1', GENESIS, h1),
+        makeAuditRow('3', 'audit-3', h1, h2),
+      ]);
+      expect(gap.valid).toBe(false);
+      expect(gap.brokenAtId).toBe('audit-3');
+      expect(gap.reason).toContain('Sequence gap');
+
+      const missingGenesis = service.verifyWormChainLinks([
+        makeAuditRow('2', 'audit-2', h1, h2),
+      ]);
+      expect(missingGenesis.valid).toBe(false);
+      expect(missingGenesis.brokenAtId).toBe('audit-2');
+      expect(missingGenesis.reason).toContain('Missing genesis');
+    });
+
+    it('fails closed on freezeSnapshotById when createdByUserId is missing and no APPROVED rule.publish workflow exists', async () => {
+      repo.findSnapshotById.mockResolvedValueOnce({
+        snapshotId: SNAPSHOT_ID,
+        tenantId: TENANT_ID,
+        moduleKey: 'PAYROLL',
+        versionTag: 'v-legacy',
+        rulePayload: { rate: 1.5 },
+        validFrom: new Date('2026-01-01T00:00:00Z'),
+        validTo: null,
+        frozenHash: 'd'.repeat(64),
+        isStatutoryOverride: false,
+        status: 'SANDBOXED',
+        supersedesId: null,
+        revertOfId: null,
+        sandboxDiffJson: [],
+        version: 1,
+        createdAt: new Date('2026-01-01T00:00:00Z'),
+        createdByUserId: null,
+      });
+
+      await expect(
+        service.freezeSnapshotById(TENANT_ID, SNAPSHOT_ID, APPROVER_ID),
+      ).rejects.toThrow(ForbiddenException);
     });
   });
 
@@ -1383,6 +1502,8 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
       expect(escapeCsvCell('+1')).toBe("'+1");
       expect(escapeCsvCell('-1')).toBe("'-1");
       expect(escapeCsvCell('@user')).toBe("'@user");
+      expect(escapeCsvCell('\t=1+1')).toBe("'\t=1+1");
+      expect(escapeCsvCell('\r=1+1')).toBe("\"'\\r=1+1\"".replace('\\r', '\r'));
     });
   });
 
@@ -1505,7 +1626,7 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
       ).rejects.toThrow(ForbiddenException);
     });
 
-    it('delegates FeatureFlag upsert with audit to repository', async () => {
+    it('delegates FeatureFlag upsert with audit to repository and applies branch override precedence on list', async () => {
       const flag = {
         flagId: 'flag-1',
         tenantId: TENANT_ID,
@@ -1529,6 +1650,53 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
       });
       expect(saved.enabled).toBe(true);
       expect(repo.upsertFeatureFlagWithAudit).toHaveBeenCalledTimes(1);
+
+      repo.listFeatureFlags.mockResolvedValueOnce([
+        { ...flag, flagId: 'flag-default', branchId: null, enabled: false },
+        flag,
+      ]);
+      const effective = await metaConfig.listFeatureFlags(
+        TENANT_ID,
+        BRANCH_A_ID,
+      );
+      expect(effective).toHaveLength(1);
+      expect(effective[0].enabled).toBe(true);
+      expect(effective[0].branchId).toBe(BRANCH_A_ID);
+
+      await expect(
+        metaConfig.listFeatureFlags(TENANT_ID, 'not-a-uuid'),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('rejects invalid layout surface and strips prototype keys from layoutJson', async () => {
+      await expect(
+        metaConfig.getLayoutPreference(
+          TENANT_ID,
+          'constructor' as 'sidebar',
+          REQUESTER_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      repo.upsertRoleLayoutPreference.mockImplementationOnce(async (input) => ({
+        layoutId: 'l-1',
+        ...input,
+        updatedAt: new Date(),
+      }));
+      const badLayout = JSON.parse(
+        '{"collapsed":true,"__proto__":{"polluted":true},"nested":{"constructor":"bad"}}',
+      ) as Record<string, unknown>;
+      await metaConfig.upsertLayoutPreference({
+        tenantId: TENANT_ID,
+        surface: 'sidebar',
+        actorUserId: REQUESTER_ID,
+        layoutJson: badLayout,
+      });
+      const persisted = repo.upsertRoleLayoutPreference.mock.calls[0][0]
+        .layoutJson as Record<string, unknown>;
+      expect(Object.hasOwn(persisted, '__proto__')).toBe(false);
+      expect(
+        Object.hasOwn(persisted.nested as Record<string, unknown>, 'constructor'),
+      ).toBe(false);
     });
   });
 });

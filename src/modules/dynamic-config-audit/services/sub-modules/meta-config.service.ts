@@ -20,6 +20,39 @@ import {
 } from '../../data-access/interfaces/dynamic-config.repository.interface';
 
 const ADMIN_ROLE_NAMES = new Set(['OWNER', 'HR_ADMIN']);
+const ALLOWED_LAYOUT_SURFACES = new Set<string>(['sidebar', 'dashboard']);
+const DANGEROUS_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertValidLayoutSurface(surface: string): asserts surface is LayoutSurface {
+  if (!ALLOWED_LAYOUT_SURFACES.has(surface)) {
+    throw new BadRequestException(
+      `Invalid layout surface "${surface}". Allowed surfaces: sidebar, dashboard.`,
+    );
+  }
+}
+
+function stripDangerousProtoKeys(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripDangerousProtoKeys(item));
+  }
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    !(value instanceof Date)
+  ) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (DANGEROUS_PROTO_KEYS.has(k)) {
+        continue;
+      }
+      out[k] = stripDangerousProtoKeys(v);
+    }
+    return out;
+  }
+  return value;
+}
 
 const DEFAULT_LAYOUTS: Readonly<Record<LayoutSurface, Record<string, unknown>>> = {
   sidebar: {
@@ -144,14 +177,36 @@ export class MetaConfigService {
     return { deleted: true, viewId };
   }
 
-  listFeatureFlags(
+  async listFeatureFlags(
     tenantId: string,
     branchId?: string,
   ): Promise<FeatureFlagRecord[]> {
     if (!this.repository.listFeatureFlags) {
       throw new BadRequestException('Feature flags repository is not configured.');
     }
-    return this.repository.listFeatureFlags(tenantId, branchId);
+    if (branchId !== undefined && !UUID_RE.test(branchId)) {
+      throw new BadRequestException('branchId must be a valid UUID.');
+    }
+    const rows = await this.repository.listFeatureFlags(tenantId, branchId);
+    if (!branchId) {
+      return rows;
+    }
+
+    // Precedence: branch-specific override wins over tenant default (branchId === null)
+    const effective = new Map<string, FeatureFlagRecord>();
+    for (const row of rows) {
+      if (row.branchId === null) {
+        effective.set(row.flagKey, row);
+      }
+    }
+    for (const row of rows) {
+      if (row.branchId === branchId) {
+        effective.set(row.flagKey, row);
+      }
+    }
+    return Array.from(effective.values()).sort((a, b) =>
+      a.flagKey.localeCompare(b.flagKey),
+    );
   }
 
   upsertFeatureFlag(input: UpsertFeatureFlagInput): Promise<FeatureFlagRecord> {
@@ -161,6 +216,13 @@ export class MetaConfigService {
     if (!input.flagKey.trim()) {
       throw new BadRequestException('flagKey must be non-empty.');
     }
+    if (
+      input.branchId !== undefined &&
+      input.branchId !== null &&
+      !UUID_RE.test(input.branchId)
+    ) {
+      throw new BadRequestException('branchId must be a valid UUID.');
+    }
     return this.repository.upsertFeatureFlagWithAudit(input);
   }
 
@@ -169,6 +231,7 @@ export class MetaConfigService {
     surface: LayoutSurface,
     userId: string,
   ): Promise<MergedLayoutPreferenceResult> {
+    assertValidLayoutSurface(surface);
     if (!this.repository.findRoleLayoutPreferences) {
       throw new BadRequestException('Layout preferences repository is not configured.');
     }
@@ -188,10 +251,17 @@ export class MetaConfigService {
     const userPref = records.find((r) => r.userId === userId);
     const baseDefault = DEFAULT_LAYOUTS[surface];
 
+    const sanitizedRoleLayout = rolePref
+      ? (stripDangerousProtoKeys(rolePref.layoutJson) as Record<string, unknown>)
+      : {};
+    const sanitizedUserLayout = userPref
+      ? (stripDangerousProtoKeys(userPref.layoutJson) as Record<string, unknown>)
+      : {};
+
     const mergedLayout: Record<string, unknown> = {
       ...baseDefault,
-      ...(rolePref ? rolePref.layoutJson : {}),
-      ...(userPref ? userPref.layoutJson : {}),
+      ...sanitizedRoleLayout,
+      ...sanitizedUserLayout,
     };
 
     const source: 'user' | 'role' | 'default' = userPref
@@ -213,9 +283,14 @@ export class MetaConfigService {
   async upsertLayoutPreference(
     input: UpsertLayoutInput,
   ): Promise<RoleLayoutPreferenceRecord> {
+    assertValidLayoutSurface(input.surface);
     if (!this.repository.upsertRoleLayoutPreference) {
       throw new BadRequestException('Layout preferences repository is not configured.');
     }
+
+    const sanitizedLayout = stripDangerousProtoKeys(
+      input.layoutJson,
+    ) as Record<string, unknown>;
 
     if (input.roleId) {
       const canWriteConfig = await this.hasConfigWriteAccess(
@@ -234,7 +309,7 @@ export class MetaConfigService {
         surface: input.surface,
         roleId: input.roleId,
         userId: null,
-        layoutJson: input.layoutJson,
+        layoutJson: sanitizedLayout,
       });
     }
 
@@ -243,7 +318,7 @@ export class MetaConfigService {
       surface: input.surface,
       roleId: null,
       userId: input.actorUserId,
-      layoutJson: input.layoutJson,
+      layoutJson: sanitizedLayout,
     });
   }
 
