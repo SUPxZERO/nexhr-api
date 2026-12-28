@@ -58,6 +58,56 @@ export const BULLMQ_QUEUE_CONCURRENCY: Readonly<Record<BullmqQueueName, number>>
     ),
   );
 
+export const CANONICAL_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Validates that a job payload carries a canonical UUID `tenantId` before any
+ * RLS-scoped DB transaction or tenant-prefixed object storage call runs.
+ */
+export function assertCanonicalTenantId(
+  tenantId: unknown,
+  context: string,
+): string {
+  if (typeof tenantId !== 'string') {
+    throw new Error(`[${context}] Invalid job payload: tenantId must be a UUID string.`);
+  }
+  const normalized = tenantId.trim().toLowerCase();
+  if (!CANONICAL_UUID_RE.test(normalized)) {
+    throw new Error(`[${context}] Invalid job payload: tenantId is not a canonical UUID.`);
+  }
+  return normalized;
+}
+
+/**
+ * Validates a required non-empty string field on a BullMQ job payload.
+ */
+export function assertNonEmptyString(
+  value: unknown,
+  fieldName: string,
+  context: string,
+): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new Error(
+      `[${context}] Invalid job payload: "${fieldName}" must be a non-empty string.`,
+    );
+  }
+  return value.trim();
+}
+
+/**
+ * Validates that a BullMQ job payload is a non-null plain object.
+ */
+export function assertJobPayloadObject(
+  data: unknown,
+  context: string,
+): Record<string, unknown> {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error(`[${context}] Invalid job payload: expected an object.`);
+  }
+  return data as Record<string, unknown>;
+}
+
 /**
  * Parses REDIS_URL into explicit BullMQ v5 ConnectionOptions.
  * BullMQ v5 requires an explicit connection object rather than relying on implicit defaults.
@@ -69,6 +119,9 @@ export function parseRedisConnectionOptions(
   const isTls = parsed.protocol === 'rediss:';
   const dbPath = parsed.pathname.replace(/^\//, '').trim();
   const db = dbPath.length > 0 ? Number.parseInt(dbPath, 10) : undefined;
+  if (dbPath.length > 0 && (!/^\d+$/.test(dbPath) || !Number.isFinite(db) || (db as number) < 0)) {
+    throw new Error(`Invalid Redis db index in REDIS_URL: "${dbPath}"`);
+  }
   const port = parsed.port ? Number.parseInt(parsed.port, 10) : 6379;
 
   if (!Number.isFinite(port) || port <= 0 || port > 65535) {
@@ -80,7 +133,7 @@ export function parseRedisConnectionOptions(
     port,
     ...(parsed.username ? { username: decodeURIComponent(parsed.username) } : {}),
     ...(parsed.password ? { password: decodeURIComponent(parsed.password) } : {}),
-    ...(db !== undefined && Number.isFinite(db) ? { db } : {}),
+    ...(db !== undefined ? { db } : {}),
     ...(isTls ? { tls: {} } : {}),
     maxRetriesPerRequest: null,
     enableReadyCheck: false,

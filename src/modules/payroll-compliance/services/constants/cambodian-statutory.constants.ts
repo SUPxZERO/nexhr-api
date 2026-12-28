@@ -108,8 +108,14 @@ export const DEFAULT_PAY_GROUP_DIVISOR = new Decimal('26');
 /** Default variance threshold for microdiff anomaly flagging (15%). */
 export const PAYROLL_VARIANCE_FLAG_RATIO = new Decimal('0.15');
 
-/** Helper to clamp a Decimal within [min, max]. */
+/** Helper to clamp a finite Decimal within [min, max]. */
 export function clampDecimal(value: Decimal, min: Decimal, max: Decimal): Decimal {
+  if (!value.isFinite() || !min.isFinite() || !max.isFinite()) {
+    throw new RangeError('clampDecimal requires finite Decimal arguments');
+  }
+  if (min.gt(max)) {
+    throw new RangeError(`clampDecimal invalid range: min (${min.toString()}) > max (${max.toString()})`);
+  }
   if (value.lt(min)) {
     return min;
   }
@@ -124,6 +130,12 @@ export function roundToNearest100Khr(
   amountKhr: Decimal,
   quantum: Decimal = NET_PAY_ROUNDING_KHR,
 ): Decimal {
+  if (!amountKhr.isFinite()) {
+    throw new RangeError('roundToNearest100Khr requires a finite amount');
+  }
+  if (!quantum.isFinite()) {
+    throw new RangeError('roundToNearest100Khr requires a finite quantum');
+  }
   const safeQuantum = quantum.gt(0) ? quantum : NET_PAY_ROUNDING_KHR;
   return amountKhr
     .div(safeQuantum)

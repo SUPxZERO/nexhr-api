@@ -1,3 +1,9 @@
+import { assertTenantKeyPrefix } from '../../core/storage/r2-storage.service';
+import {
+  assertCanonicalTenantId,
+  assertJobPayloadObject,
+  assertNonEmptyString,
+} from '../worker-queues';
 import type { ObjectStoragePort } from './payroll-pdf-generate.processor';
 
 export interface ReportExportJobData {
@@ -52,17 +58,32 @@ export async function processReportExportsJob(
   job: { id?: string; data: ReportExportJobData },
   storage: ObjectStoragePort,
 ): Promise<ReportExportResult> {
-  const { tenantId, exportId, reportType, columns, rows } = job.data;
+  const raw = assertJobPayloadObject(job?.data, 'report-exports');
+  const tenantId = assertCanonicalTenantId(raw.tenantId, 'report-exports');
+  const exportId = assertNonEmptyString(raw.exportId, 'exportId', 'report-exports');
+  const reportType = assertNonEmptyString(raw.reportType, 'reportType', 'report-exports');
+  if (!Array.isArray(raw.columns) || !raw.columns.every((c) => typeof c === 'string')) {
+    throw new Error('[report-exports] Invalid job payload: "columns" must be a string array.');
+  }
+  if (!Array.isArray(raw.rows)) {
+    throw new Error('[report-exports] Invalid job payload: "rows" must be an array.');
+  }
+  const columns = raw.columns;
+  const rows = raw.rows as Array<Record<string, unknown>>;
+
   const csvBuffer = buildCsvBuffer(columns, rows);
   const safeType = reportType.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const objectKey =
-    job.data.objectKey ??
-    `tenants/${tenantId}/exports/${safeType}-${exportId}.csv`;
+  const rawObjectKey =
+    typeof raw.objectKey === 'string' && raw.objectKey.trim().length > 0
+      ? raw.objectKey
+      : `tenants/${tenantId}/exports/${safeType}-${exportId}.csv`;
+  const objectKey = assertTenantKeyPrefix(tenantId, rawObjectKey);
 
   const stored = await storage.putObject({
     key: objectKey,
     body: csvBuffer,
     contentType: 'text/csv; charset=utf-8',
+    tenantId,
   });
 
   return {

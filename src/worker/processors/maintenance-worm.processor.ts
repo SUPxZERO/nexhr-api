@@ -1,4 +1,9 @@
 import { createHash, createHmac } from 'node:crypto';
+import { assertTenantKeyPrefix } from '../../core/storage/r2-storage.service';
+import {
+  assertCanonicalTenantId,
+  assertJobPayloadObject,
+} from '../worker-queues';
 import type { ObjectStoragePort } from './payroll-pdf-generate.processor';
 
 export interface MaintenanceWormJobData {
@@ -228,8 +233,10 @@ export async function processMaintenanceWormJob(
   job: { id?: string; data: MaintenanceWormJobData },
   port: MaintenanceWormPort,
 ): Promise<MaintenanceWormResult> {
-  const { tenantId } = job.data;
-  const maxRows = Math.min(Math.max(1, job.data.maxRows ?? 10000), 100000);
+  const raw = assertJobPayloadObject(job?.data, 'maintenance-worm');
+  const tenantId = assertCanonicalTenantId(raw.tenantId, 'maintenance-worm');
+  const rawMaxRows = typeof raw.maxRows === 'number' && Number.isFinite(raw.maxRows) ? raw.maxRows : 10000;
+  const maxRows = Math.min(Math.max(1, Math.floor(rawMaxRows)), 100000);
   const rows = await port.listAuditChainRows(tenantId, maxRows);
   const merkleRoot = computeWormMerkleRoot(rows.map((r) => r.rowHash));
   const lastRowHash =
@@ -293,7 +300,8 @@ export async function processMaintenanceWormJob(
 
   let anchorObjectKey: string | undefined;
   if (port.storage) {
-    const targetKey = `tenants/${tenantId}/worm-anchors/${anchorDate}.json`;
+    const rawTargetKey = `tenants/${tenantId}/worm-anchors/${anchorDate}.json`;
+    const targetKey = assertTenantKeyPrefix(tenantId, rawTargetKey);
     const stored = await port.storage.putObject({
       key: targetKey,
       body: Buffer.from(JSON.stringify(artifact, null, 2), 'utf8'),

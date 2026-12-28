@@ -238,6 +238,7 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
       'JL-SEED-V1-PARITY',
       true,
       {
+        overrideReason: 'JL-SEED-V1 frozen parity baseline verification',
         statutory_parameters: {
           ...manifest.statutory_parameters,
           nssf: {
@@ -397,6 +398,7 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
         moduleKey: 'PAYROLL',
         versionTag: 'JL-SEED-V1-PARITY',
         rulePayload: {
+          overrideReason: 'JL-SEED-V1 frozen parity baseline verification',
           parity_baseline_total_net_khr: 118390525,
           statutory_parameters: {
             ...manifest.statutory_parameters,
@@ -1244,5 +1246,159 @@ describe('JL-SEED-V1 Parity & Cambodian Statutory Compliance Suite', () => {
         { period: '2026-07', grossWageKhr: '1300000' },
       ]),
     ).toEqual(['1200000', '1300000']);
+  });
+
+  it('rejects NaN, Infinity, negative statutory inputs, division-by-zero, and uncovered GDT brackets', () => {
+    const policy = inheritance.resolveEffectivePolicy(null, null, false);
+
+    // NSSF rejects NaN, Infinity, negative gross wages
+    expect(() => engine.calculateNssf(new Decimal('NaN'), policy)).toThrow(UnprocessableEntityException);
+    expect(() => engine.calculateNssf(new Decimal('Infinity'), policy)).toThrow(UnprocessableEntityException);
+    expect(() => engine.calculateNssf(new Decimal('-1'), policy)).toThrow(UnprocessableEntityException);
+
+    // GDT ToS rejects negative dependents, negative gross, negative FBT, empty/uncovered brackets
+    expect(() =>
+      engine.calculateGdtTosAndFbt(new Decimal('1000000'), new Decimal('0'), -1, 'RESIDENT', new Decimal('0'), true, policy),
+    ).toThrow(UnprocessableEntityException);
+    expect(() =>
+      engine.calculateGdtTosAndFbt(new Decimal('-100'), new Decimal('0'), 0, 'RESIDENT', new Decimal('0'), true, policy),
+    ).toThrow(UnprocessableEntityException);
+    expect(() =>
+      engine.calculateGdtTosAndFbt(new Decimal('1000000'), new Decimal('0'), 0, 'RESIDENT', new Decimal('-5'), true, policy),
+    ).toThrow(UnprocessableEntityException);
+    expect(() =>
+      engine.calculateGdtTosAndFbt(
+        new Decimal('5000000'),
+        new Decimal('0'),
+        0,
+        'RESIDENT',
+        new Decimal('0'),
+        true,
+        { ...policy, gdtTosBrackets: [] },
+      ),
+    ).toThrow(UnprocessableEntityException);
+    expect(() =>
+      engine.calculateGdtTosAndFbt(
+        new Decimal('5000000'),
+        new Decimal('0'),
+        0,
+        'RESIDENT',
+        new Decimal('0'),
+        true,
+        {
+          ...policy,
+          gdtTosBrackets: [
+            {
+              minInclusiveKhr: new Decimal('0'),
+              maxInclusiveKhr: new Decimal('1500000'),
+              rate: new Decimal('0'),
+              deductionKhr: new Decimal('0'),
+            },
+          ],
+        },
+      ),
+    ).toThrow(UnprocessableEntityException);
+
+    // Prakas 443 rejects divisor <= 0 and negative worked days / wages
+    expect(() =>
+      engine.calculatePrakas443Seniority(
+        'UDC',
+        true,
+        true,
+        156,
+        [new Decimal('1000000')],
+        { ...policy, prakas443Divisor: new Decimal('0') },
+        12,
+      ),
+    ).toThrow(UnprocessableEntityException);
+    expect(() =>
+      engine.calculatePrakas443UdcTerminationSeniority(
+        true,
+        60,
+        [new Decimal('1000000')],
+        { ...policy, prakas443Divisor: new Decimal('0') },
+      ),
+    ).toThrow(UnprocessableEntityException);
+    expect(() =>
+      engine.calculatePrakas443Seniority('UDC', true, true, -10, [new Decimal('1000000')], policy, 12),
+    ).toThrow(UnprocessableEntityException);
+
+    // FDC severance rejects negative prior/current wages
+    expect(() =>
+      engine.calculateFdcSeverance('FDC', true, new Decimal('-100'), new Decimal('0'), policy),
+    ).toThrow(UnprocessableEntityException);
+  });
+
+  it('enforces statutory override governance, rejects invalid override params, and blocks AST bypasses', () => {
+    // Deviation with isStatutoryOverride = false -> rejected
+    expect(() =>
+      inheritance.resolveEffectivePolicy('snap-bad-1', 'CUSTOM-1', false, {
+        nssf: { pension_min_khr: 200000 },
+      }),
+    ).toThrow(UnprocessableEntityException);
+
+    // Deviation with isStatutoryOverride = true but missing/blank overrideReason -> rejected
+    expect(() =>
+      inheritance.resolveEffectivePolicy('snap-bad-2', 'CUSTOM-2', true, {
+        nssf: { pension_min_khr: 200000 },
+      }),
+    ).toThrow(UnprocessableEntityException);
+    expect(() =>
+      inheritance.resolveEffectivePolicy('snap-bad-3', 'CUSTOM-3', true, {
+        overrideReason: '   ',
+        nssf: { pension_min_khr: 200000 },
+      }),
+    ).toThrow(UnprocessableEntityException);
+
+    // Valid deviation with isStatutoryOverride = true and non-empty overrideReason -> accepted
+    const validOverride = inheritance.resolveEffectivePolicy(
+      'snap-ok',
+      'CUSTOM-OK',
+      true,
+      { nssf: { pension_min_khr: 200000 } },
+      'Advisor-approved transitional policy',
+    );
+    expect(validOverride.nssfPensionMinKhr.toNumber()).toBe(200000);
+    expect(validOverride.overrideReason).toBe('Advisor-approved transitional policy');
+
+    // Invalid clamp range (min > max) & negative rate -> rejected
+    expect(() =>
+      inheritance.resolveEffectivePolicy('snap-clamp', 'CLAMP', true, {
+        overrideReason: 'test',
+        nssf: { risk_health_min_khr: 2000000, risk_health_max_khr: 1200000 },
+      }),
+    ).toThrow(UnprocessableEntityException);
+    expect(() =>
+      inheritance.resolveEffectivePolicy('snap-neg', 'NEG', true, {
+        overrideReason: 'test',
+        nssf: { occupational_risk_employer: -0.01 },
+      }),
+    ).toThrow(UnprocessableEntityException);
+    expect(() =>
+      inheritance.resolveEffectivePolicy('snap-nan', 'NAN', true, {
+        overrideReason: 'test',
+        gdt_tos: { fbt_employer_rate: 'NaN' },
+      }),
+    ).toThrow(UnprocessableEntityException);
+
+    // Formula AST safety: div-by-zero, prototype pollution, non-array args, empty ADD/MUL, DAG dupes
+    expect(() =>
+      inheritance.evaluateFormulaAst(
+        { op: 'DIV', args: [{ op: 'CONST', value: '100' }, { op: 'CONST', value: '0' }] },
+        {},
+      ),
+    ).toThrow(/Division by zero/);
+    expect(inheritance.validateFormulaAst({ op: 'VAR', name: '__proto__' }).valid).toBe(false);
+    expect(inheritance.validateFormulaAst({ op: 'VAR', name: 'prototype' }).valid).toBe(false);
+    expect(inheritance.validateFormulaAst({ op: 'ADD', args: 'bad' as unknown as FormulaNode[] }).valid).toBe(false);
+    expect(() => inheritance.evaluateFormulaAst({ op: 'ADD', args: [] }, {})).toThrow(/at least 1 argument/);
+    expect(() => inheritance.evaluateFormulaAst({ op: 'MUL', args: [] }, {})).toThrow(/at least 1 argument/);
+    expect(inheritance.validateFormulaAst({ op: 'CONST', value: '1e10abc' }).valid).toBe(false);
+    expect(
+      inheritance.validateAndSortComponentsDag([
+        { code: 'DUP', dependsOnCodes: [] },
+        { code: 'dup', dependsOnCodes: [] },
+      ]).valid,
+    ).toBe(false);
   });
 });

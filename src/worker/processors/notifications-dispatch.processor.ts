@@ -1,4 +1,8 @@
 import { createHmac } from 'node:crypto';
+import {
+  assertCanonicalTenantId,
+  assertJobPayloadObject,
+} from '../worker-queues';
 
 export interface NotificationDispatchJobData {
   tenantId: string;
@@ -89,15 +93,20 @@ export interface NotificationDispatchResult {
 export const MAX_OUTBOX_RETRIES = 5;
 
 const TELEGRAM_TOKEN_RE = /bot\d+:[A-Za-z0-9_-]+/gi;
+const BEARER_TOKEN_RE = /Bearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const SECRET_KV_RE = /\b(password|passwd|secret|webhookSecret|signingSecret|api[_-]?key|access[_-]?token|refresh[_-]?token)\s*([:=])\s*[^\s,;]+/gi;
 const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
 const BLOCKED_HOST_RE =
-  /^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0|\[::1\]|172\.(1[6-9]|2\d|3[01])\.)/i;
+  /^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0|\[?::1\]?|\[?(fc|fd|fe80)[0-9a-f:]*\]?|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/i;
 
 /**
- * Redacts Telegram bot tokens from error messages and logs (OWASP A09 / CWE-532).
+ * Redacts Telegram bot tokens, Bearer tokens, and secret key-value pairs from error messages and logs (OWASP A09 / CWE-532).
  */
 export function redactSecrets(message: string): string {
-  return message.replace(TELEGRAM_TOKEN_RE, 'bot[REDACTED]');
+  return message
+    .replace(TELEGRAM_TOKEN_RE, 'bot[REDACTED]')
+    .replace(BEARER_TOKEN_RE, 'Bearer [REDACTED]')
+    .replace(SECRET_KV_RE, '$1$2[REDACTED]');
 }
 
 /**
@@ -248,8 +257,14 @@ export async function processNotificationsDispatchJob(
   job: { id?: string; data: NotificationDispatchJobData },
   port: NotificationDispatchPort,
 ): Promise<NotificationDispatchResult> {
-  const { tenantId, outboxId } = job.data;
-  const limit = Math.min(Math.max(1, job.data.batchSize ?? 25), 100);
+  const raw = assertJobPayloadObject(job?.data, 'notifications-dispatch');
+  const tenantId = assertCanonicalTenantId(raw.tenantId, 'notifications-dispatch');
+  const outboxId =
+    typeof raw.outboxId === 'string' && raw.outboxId.trim().length > 0
+      ? raw.outboxId.trim()
+      : undefined;
+  const rawBatchSize = typeof raw.batchSize === 'number' && Number.isFinite(raw.batchSize) ? raw.batchSize : 25;
+  const limit = Math.min(Math.max(1, Math.floor(rawBatchSize)), 100);
   const rows = await port.claimPendingOutbox(tenantId, limit, outboxId);
 
   let sent = 0;

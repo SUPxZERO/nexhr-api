@@ -4,6 +4,11 @@ import {
   type CandidateRankTier,
   type EducationTier,
 } from '../../modules/recruitment/services/sub-modules/hybrid-scoring-taxonomy.service';
+import {
+  assertCanonicalTenantId,
+  assertJobPayloadObject,
+  assertNonEmptyString,
+} from '../worker-queues';
 
 export type CanonicalRankTier = CandidateRankTier;
 
@@ -134,7 +139,14 @@ export async function processCvEvalLocalJob(
   job: { id?: string; data: CvEvalLocalJobData },
   port: CvEvalPersistencePort,
 ): Promise<CvEvalLocalResult> {
-  const { tenantId, applicationId, jobId, cvText } = job.data;
+  const raw = assertJobPayloadObject(job?.data, 'cv-eval-local');
+  const tenantId = assertCanonicalTenantId(raw.tenantId, 'cv-eval-local');
+  const applicationId = assertNonEmptyString(raw.applicationId, 'applicationId', 'cv-eval-local');
+  const jobId = assertNonEmptyString(raw.jobId, 'jobId', 'cv-eval-local');
+  if (typeof raw.cvText !== 'string') {
+    throw new Error('[cv-eval-local] Invalid job payload: "cvText" must be a string.');
+  }
+  const cvText = raw.cvText;
 
   const jobContext = port.loadJobContext
     ? await port.loadJobContext(tenantId, jobId)

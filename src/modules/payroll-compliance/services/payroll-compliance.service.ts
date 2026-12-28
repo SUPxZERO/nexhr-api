@@ -678,12 +678,15 @@ export class PayrollComplianceService {
     if (payslip.employeeUserId && payslip.employeeUserId === actor.userId) {
       return;
     }
-    if (actor.hasTenantScope) {
+    if (actor.hasTenantScope === true) {
       return;
     }
-    const roleKeys = actor.roleKeys ?? [];
-    if (roleKeys.some((r) => TENANT_PAYSLIP_ROLES.has(r.toUpperCase()))) {
-      return;
+    // Only fall back to roleKeys when the caller did not supply an explicit RBAC effectiveScope decision.
+    if (actor.hasTenantScope === undefined) {
+      const roleKeys = actor.roleKeys ?? [];
+      if (roleKeys.some((r) => TENANT_PAYSLIP_ROLES.has(r.toUpperCase()))) {
+        return;
+      }
     }
     throw new ForbiddenException(
       'Access denied: you can only access your own payslip under SELF scope.',
@@ -834,7 +837,7 @@ export class PayrollComplianceService {
       return rows;
     }
     const q = normalizeBilingualQuery(query.q);
-    let filtered = q
+    const filtered = q
       ? rows.filter((pg) =>
           matchesBilingual(q, [pg.code, pg.nameEn, pg.nameKh, pg.cycleType, pg.divisorMode]),
         )
@@ -863,7 +866,7 @@ export class PayrollComplianceService {
       return rows;
     }
     const q = normalizeBilingualQuery(query.q);
-    let filtered = q
+    const filtered = q
       ? rows.filter((c) =>
           matchesBilingual(q, [c.code, c.nameEn, c.nameKh, c.phase, c.calcMode]),
         )
@@ -2619,7 +2622,7 @@ export class PayrollComplianceService {
       return rows;
     }
     const q = normalizeBilingualQuery(query.q);
-    let filtered = q
+    const filtered = q
       ? rows.filter((p) =>
           matchesBilingual(q, [
             p.periodMonth,

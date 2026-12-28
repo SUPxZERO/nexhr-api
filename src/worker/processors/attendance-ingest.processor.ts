@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import { AttendanceModeRegistry } from '../../modules/attendance-leave/services/attendance-mode.registry';
 import type { AttendanceModeKey } from '../../modules/attendance-leave/services/constants/statutory-attendance.constants';
+import {
+  assertCanonicalTenantId,
+  assertJobPayloadObject,
+  assertNonEmptyString,
+} from '../worker-queues';
 
 export type WorkerFsmState =
   | 'CHECKED_IN'
@@ -288,9 +293,24 @@ export async function processAttendanceIngestJob(
   job: { id?: string; data: AttendanceIngestJobData },
   port: AttendanceIngestPort,
 ): Promise<AttendanceIngestResult> {
-  const { tenantId, rawLogId, deviceId, deviceSn, enrollId, deviceTime, inoutFlag } =
-    job.data;
-  const source = job.data.source ?? 'DEVICE_WS';
+  const raw = assertJobPayloadObject(job?.data, 'attendance-ingest');
+  const tenantId = assertCanonicalTenantId(raw.tenantId, 'attendance-ingest');
+  const rawLogId = assertNonEmptyString(raw.rawLogId, 'rawLogId', 'attendance-ingest');
+  const deviceId = assertNonEmptyString(raw.deviceId, 'deviceId', 'attendance-ingest');
+  const deviceSn = assertNonEmptyString(raw.deviceSn, 'deviceSn', 'attendance-ingest');
+  const deviceTime = assertNonEmptyString(raw.deviceTime, 'deviceTime', 'attendance-ingest');
+  const enrollId = raw.enrollId;
+  if (typeof enrollId !== 'number' || !Number.isInteger(enrollId)) {
+    throw new Error(
+      '[attendance-ingest] Invalid job payload: "enrollId" must be an integer.',
+    );
+  }
+  const inoutFlag =
+    typeof raw.inoutFlag === 'number' || raw.inoutFlag === null
+      ? raw.inoutFlag
+      : undefined;
+  const source: 'DEVICE_WS' | 'ADMS' | 'TCP' =
+    raw.source === 'ADMS' || raw.source === 'TCP' ? raw.source : 'DEVICE_WS';
   const parsedTime = new Date(deviceTime);
   const enrollment = await port.resolveEnrollment(tenantId, deviceId, enrollId);
 

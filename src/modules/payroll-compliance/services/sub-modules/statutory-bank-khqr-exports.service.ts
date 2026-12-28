@@ -116,7 +116,17 @@ export class StatutoryBankKhqrExportsService {
     );
 
     const lines = payableItems.map((item) => {
-      const amt = new Decimal(item.netPayRoundedKhr || '0');
+      const amt = new Decimal(item.netPayRoundedKhr || '0').toDecimalPlaces(
+        0,
+        Decimal.ROUND_HALF_EVEN,
+      );
+      if (!amt.isFinite() || amt.lte(0)) {
+        throw new UnprocessableEntityException({
+          title: 'Invalid Disbursement Amount',
+          detail: `Employee ${item.employeeCode} has an invalid disbursement amount for ${bankCode} export.`,
+          code: 'PAYROLL_EXPORT_AMOUNT_INVALID',
+        });
+      }
       const accountPlain = (item.bankAccountNumber ?? '').trim();
       if (!accountPlain || accountPlain.includes('*')) {
         throw new UnprocessableEntityException({

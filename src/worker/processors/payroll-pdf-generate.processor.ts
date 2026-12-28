@@ -1,6 +1,11 @@
 import Decimal from 'decimal.js';
 import { assertTenantKeyPrefix } from '../../core/storage/r2-storage.service';
 import type { PayslipRenderInput } from '../../core/typst/typst-payslip.service';
+import {
+  assertCanonicalTenantId,
+  assertJobPayloadObject,
+  assertNonEmptyString,
+} from '../worker-queues';
 
 export interface PayrollPdfGenerateJobData {
   tenantId: string;
@@ -337,10 +342,20 @@ export async function processPayrollPdfGenerateJob(
     payslips: PayslipRepositoryPort;
   },
 ): Promise<PayrollPdfGenerateResult> {
-  const { tenantId, cycleId, payslipSeq, employeeId } = job.data;
+  const raw = assertJobPayloadObject(job?.data, 'payroll-pdf-generate');
+  const tenantId = assertCanonicalTenantId(raw.tenantId, 'payroll-pdf-generate');
+  const cycleId = assertNonEmptyString(raw.cycleId, 'cycleId', 'payroll-pdf-generate');
+  const employeeId = assertNonEmptyString(raw.employeeId, 'employeeId', 'payroll-pdf-generate');
+  const payslipSeq = raw.payslipSeq;
+  if (typeof payslipSeq !== 'number' || !Number.isInteger(payslipSeq) || payslipSeq <= 0) {
+    throw new Error(
+      '[payroll-pdf-generate] Invalid job payload: "payslipSeq" must be a positive integer.',
+    );
+  }
   const rawObjectKey =
-    job.data.objectKey ??
-    `tenants/${tenantId}/payslips/${cycleId}/payslip-${payslipSeq}.pdf`;
+    typeof raw.objectKey === 'string' && raw.objectKey.trim().length > 0
+      ? raw.objectKey
+      : `tenants/${tenantId}/payslips/${cycleId}/payslip-${payslipSeq}.pdf`;
   const objectKey = assertTenantKeyPrefix(tenantId, rawObjectKey);
 
   const lockedPayslip = await deps.payslips.findLockedPayslip({

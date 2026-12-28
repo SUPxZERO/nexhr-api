@@ -38,8 +38,11 @@ import {
   type StructuredWorkerFailureEvent,
 } from '../worker.main';
 
+const TEST_TENANT_ID = '11111111-1111-4111-8111-111111111111';
+const OTHER_TENANT_ID = '99999999-9999-4999-8999-999999999999';
+
 const SAMPLE_LOCKED_PAYSLIP: LockedPayslipSnapshot = {
-  tenantId: '11111111-1111-4111-8111-111111111111',
+  tenantId: TEST_TENANT_ID,
   cycleId: '22222222-2222-4222-8222-222222222222',
   payslipSeq: 7,
   employeeId: '33333333-3333-4333-8333-333333333333',
@@ -123,6 +126,15 @@ describe('BullMQ Worker Queue Specs & Connection Parsing', () => {
     expect(conn.maxRetriesPerRequest).toBeNull();
   });
 
+  it('rejects invalid Redis db indexes in REDIS_URL', () => {
+    expect(() => parseRedisConnectionOptions('redis://localhost:6379/abc')).toThrow(
+      'Invalid Redis db index',
+    );
+    expect(() => parseRedisConnectionOptions('redis://localhost:6379/-1')).toThrow(
+      'Invalid Redis db index',
+    );
+  });
+
   it('routes jobs to the matching queue handler and rejects unknown queues', async () => {
     const registry: QueueProcessorRegistry = {
       'attendance-ingest': vi.fn(async () => ({ handled: 'attendance-ingest' })),
@@ -164,7 +176,7 @@ describe('Worker Queue Processors', () => {
         {
           id: 'att-1',
           data: {
-            tenantId: 't-1',
+            tenantId: TEST_TENANT_ID,
             rawLogId: 'raw-1',
             deviceId: 'dev-1',
             deviceSn: 'SN-001',
@@ -183,7 +195,7 @@ describe('Worker Queue Processors', () => {
       expect(result.status).toBe('UNMAPPED_ENROLL_ID');
       expect(createIdempotentPunch).not.toHaveBeenCalled();
       expect(markRawLogStatus).toHaveBeenCalledWith(
-        't-1',
+        TEST_TENANT_ID,
         'raw-1',
         'UNMAPPED_ENROLL_ID',
         null,
@@ -191,7 +203,7 @@ describe('Worker Queue Processors', () => {
       );
       expect(createAttendanceException).toHaveBeenCalledWith(
         expect.objectContaining({
-          tenantId: 't-1',
+          tenantId: TEST_TENANT_ID,
           employeeId: null,
           rawLogId: 'raw-1',
           exceptionType: 'UNMAPPED_ENROLL_ID',
@@ -218,7 +230,7 @@ describe('Worker Queue Processors', () => {
         {
           id: 'att-out',
           data: {
-            tenantId: 't-1',
+            tenantId: TEST_TENANT_ID,
             rawLogId: 'raw-out',
             deviceId: 'dev-1',
             deviceSn: 'SN-001',
@@ -274,7 +286,7 @@ describe('Worker Queue Processors', () => {
       );
       expect(upsertDailyAttendanceSummary).toHaveBeenCalledWith(
         expect.objectContaining({
-          tenantId: 't-1',
+          tenantId: TEST_TENANT_ID,
           employeeId: 'emp-1',
           attendanceMode: 'FIXED_SHIFT',
           scanCount: 2,
@@ -414,7 +426,7 @@ describe('Worker Queue Processors', () => {
         {
           id: 'cv-1',
           data: {
-            tenantId: 't-1',
+            tenantId: TEST_TENANT_ID,
             applicationId: 'app-1',
             jobId: 'job-1',
             requiredSkills: ['TypeScript', 'PostgreSQL', 'NestJS', 'Kubernetes'],
@@ -473,29 +485,52 @@ describe('Worker Queue Processors', () => {
     expect(csv).toContain("'=SUM(A1:A2)");
     expect(csv).toContain('សួស្តី');
 
+    const putObject = vi.fn(async ({ key, body }: { key: string; body: Buffer }) => ({
+      objectKey: key,
+      sizeBytes: body.byteLength,
+    }));
+
     const result = await processReportExportsJob(
       {
         id: 'exp-1',
         data: {
-          tenantId: 't-1',
+          tenantId: TEST_TENANT_ID,
           exportId: 'e-1',
           reportType: 'payroll summary',
           columns: ['name'],
           rows: [{ name: 'Alice' }],
         },
       },
-      {
-        putObject: async ({ key, body }) => ({
-          objectKey: key,
-          sizeBytes: body.byteLength,
-        }),
-      },
+      { putObject },
     );
 
     expect(result.objectKey).toBe(
-      'tenants/t-1/exports/payroll_summary-e-1.csv',
+      `tenants/${TEST_TENANT_ID}/exports/payroll_summary-e-1.csv`,
+    );
+    expect(putObject).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId: TEST_TENANT_ID,
+        key: `tenants/${TEST_TENANT_ID}/exports/payroll_summary-e-1.csv`,
+      }),
     );
     expect(result.rowCount).toBe(1);
+
+    await expect(
+      processReportExportsJob(
+        {
+          id: 'exp-cross-tenant',
+          data: {
+            tenantId: TEST_TENANT_ID,
+            exportId: 'e-2',
+            reportType: 'payroll',
+            columns: ['name'],
+            rows: [{ name: 'Eve' }],
+            objectKey: `tenants/${OTHER_TENANT_ID}/exports/stolen.csv`,
+          },
+        },
+        { putObject },
+      ),
+    ).rejects.toThrow();
   });
 
   describe('notifications-dispatch (#240 #2, #241 #1, #6, #12)', () => {
@@ -554,12 +589,12 @@ describe('Worker Queue Processors', () => {
       const validateOutboundUrl = vi.fn(async () => ({ allowed: true }));
 
       const res = await processNotificationsDispatchJob(
-        { id: 'ntf-ok', data: { tenantId: 't-1' } },
+        { id: 'ntf-ok', data: { tenantId: TEST_TENANT_ID } },
         {
           claimPendingOutbox: async () => [
             {
               outboxId: 'out-otp',
-              tenantId: 't-1',
+              tenantId: TEST_TENANT_ID,
               chatId: '998877',
               messageType: 'PASSWORD_RESET_OTP',
               payloadJson: { otp: '654321', expiresInSeconds: 300 },
@@ -567,7 +602,7 @@ describe('Worker Queue Processors', () => {
             },
             {
               outboxId: 'out-hook',
-              tenantId: 't-1',
+              tenantId: TEST_TENANT_ID,
               chatId: 'https://hooks.example.com/payroll',
               messageType: 'WEBHOOK:PAYROLL_LOCKED',
               payloadJson: {
@@ -620,6 +655,9 @@ describe('Worker Queue Processors', () => {
         assertSafeOutboundUrl('https://169.254.169.254/latest/meta-data'),
       ).toThrow();
       expect(() => assertSafeOutboundUrl('https://127.0.0.1/hook')).toThrow();
+      expect(() => assertSafeOutboundUrl('https://[::1]/hook')).toThrow();
+      expect(() => assertSafeOutboundUrl('https://[fe80::1]/hook')).toThrow();
+      expect(() => assertSafeOutboundUrl('https://100.64.0.1/hook')).toThrow();
       expect(
         redactSecrets(
           'failed calling https://api.telegram.org/bot123456:ABCdef_99/sendMessage',
@@ -627,17 +665,20 @@ describe('Worker Queue Processors', () => {
       ).toBe(
         'failed calling https://api.telegram.org/bot[REDACTED]/sendMessage',
       );
+      expect(
+        redactSecrets('Authorization: Bearer eyJhbGciOi.abc.def secret=shhh123'),
+      ).toBe('Authorization: Bearer [REDACTED] secret=[REDACTED]');
 
       const markRetryOrFailed = vi.fn(async () => undefined);
       const scheduleRetryJob = vi.fn(async () => undefined);
 
       const res = await processNotificationsDispatchJob(
-        { id: 'ntf-fail', data: { tenantId: 't-1' } },
+        { id: 'ntf-fail', data: { tenantId: TEST_TENANT_ID } },
         {
           claimPendingOutbox: async () => [
             {
               outboxId: 'out-retry',
-              tenantId: 't-1',
+              tenantId: TEST_TENANT_ID,
               chatId: '12345',
               messageType: 'PAYSLIP',
               payloadJson: { text: 'ready' },
@@ -646,7 +687,7 @@ describe('Worker Queue Processors', () => {
             },
             {
               outboxId: 'out-dlq',
-              tenantId: 't-1',
+              tenantId: TEST_TENANT_ID,
               chatId: '12345',
               messageType: 'PAYSLIP',
               payloadJson: { text: 'exhausted' },
@@ -668,7 +709,7 @@ describe('Worker Queue Processors', () => {
 
       expect(markRetryOrFailed).toHaveBeenNthCalledWith(
         1,
-        't-1',
+        TEST_TENANT_ID,
         'out-retry',
         1,
         expect.stringContaining('Blocked SSRF target host'),
@@ -678,7 +719,7 @@ describe('Worker Queue Processors', () => {
       expect(scheduleRetryJob).toHaveBeenCalledTimes(1);
       expect(scheduleRetryJob).toHaveBeenCalledWith(
         expect.objectContaining({
-          tenantId: 't-1',
+          tenantId: TEST_TENANT_ID,
           outboxId: 'out-retry',
           retryCount: 1,
           delayMs: computeOutboxBackoffMs(1),
@@ -687,7 +728,7 @@ describe('Worker Queue Processors', () => {
 
       expect(markRetryOrFailed).toHaveBeenNthCalledWith(
         2,
-        't-1',
+        TEST_TENANT_ID,
         'out-dlq',
         5,
         expect.stringContaining('Blocked SSRF target host'),
@@ -769,7 +810,7 @@ describe('Worker Queue Processors', () => {
         {
           id: 'job-99',
           name: 'outbox-retry',
-          data: { tenantId: 't-1' },
+          data: { tenantId: TEST_TENANT_ID },
           attemptsMade: 5,
           opts: { attempts: 5 },
         },
@@ -781,7 +822,7 @@ describe('Worker Queue Processors', () => {
         event: 'bullmq.job.failed',
         queue: 'notifications-dispatch',
         jobId: 'job-99',
-        tenantId: 't-1',
+        tenantId: TEST_TENANT_ID,
         exhausted: true,
         error: 'POST https://api.telegram.org/bot[REDACTED]/sendMessage 502',
       });
@@ -802,6 +843,159 @@ describe('Worker Queue Processors', () => {
       );
       await liveness.stop();
       expect(quitMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('RLS canonical tenantId & poison payload guards (all 6 processors)', () => {
+    it('rejects non-UUID tenantId across all 6 BullMQ processors', async () => {
+      await expect(
+        processAttendanceIngestJob(
+          {
+            id: 'bad-1',
+            data: {
+              tenantId: 'not-a-uuid',
+              rawLogId: 'r1',
+              deviceId: 'd1',
+              deviceSn: 'sn1',
+              enrollId: 1,
+              deviceTime: '2026-12-23T08:00:00Z',
+            },
+          },
+          {
+            resolveEnrollment: vi.fn(),
+            createIdempotentPunch: vi.fn(),
+            markRawLogStatus: vi.fn(),
+          },
+        ),
+      ).rejects.toThrow(/canonical UUID/i);
+
+      await expect(
+        processPayrollPdfGenerateJob(
+          {
+            id: 'bad-2',
+            data: {
+              tenantId: 'not-a-uuid',
+              cycleId: 'c1',
+              employeeId: 'e1',
+              payslipSeq: 1,
+            },
+          },
+          {
+            renderer: { renderPayslipPdf: vi.fn() },
+            storage: { putObject: vi.fn() },
+            payslips: { findLockedPayslip: vi.fn(), updatePdfObjectKey: vi.fn() },
+          },
+        ),
+      ).rejects.toThrow(/canonical UUID/i);
+
+      await expect(
+        processCvEvalLocalJob(
+          {
+            id: 'bad-3',
+            data: {
+              tenantId: 'not-a-uuid',
+              applicationId: 'a1',
+              jobId: 'j1',
+              requiredSkills: [],
+              cvText: 'text',
+            },
+          },
+          { saveScore: vi.fn() },
+        ),
+      ).rejects.toThrow(/canonical UUID/i);
+
+      await expect(
+        processReportExportsJob(
+          {
+            id: 'bad-4',
+            data: {
+              tenantId: 'not-a-uuid',
+              exportId: 'e1',
+              reportType: 'payroll',
+              columns: ['a'],
+              rows: [],
+            },
+          },
+          { putObject: vi.fn() },
+        ),
+      ).rejects.toThrow(/canonical UUID/i);
+
+      await expect(
+        processNotificationsDispatchJob(
+          { id: 'bad-5', data: { tenantId: 'not-a-uuid' } },
+          {
+            claimPendingOutbox: vi.fn(),
+            markSent: vi.fn(),
+            markRetryOrFailed: vi.fn(),
+            sendTelegramMessage: vi.fn(),
+          },
+        ),
+      ).rejects.toThrow(/canonical UUID/i);
+
+      await expect(
+        processMaintenanceWormJob(
+          { id: 'bad-6', data: { tenantId: 'not-a-uuid' } },
+          { listAuditChainRows: vi.fn(), recordCheckpoint: vi.fn() },
+        ),
+      ).rejects.toThrow(/canonical UUID/i);
+    });
+
+    it('rejects malformed poison payloads cleanly', async () => {
+      await expect(
+        processAttendanceIngestJob(
+          {
+            id: 'poison-1',
+            data: {
+              tenantId: TEST_TENANT_ID,
+              rawLogId: 'r1',
+              deviceId: 'd1',
+              deviceSn: 'sn1',
+              enrollId: 1.5,
+              deviceTime: '2026-12-23T08:00:00Z',
+            },
+          },
+          {
+            resolveEnrollment: vi.fn(),
+            createIdempotentPunch: vi.fn(),
+            markRawLogStatus: vi.fn(),
+          },
+        ),
+      ).rejects.toThrow(/enrollId/);
+
+      await expect(
+        processPayrollPdfGenerateJob(
+          {
+            id: 'poison-2',
+            data: {
+              tenantId: TEST_TENANT_ID,
+              cycleId: 'c1',
+              employeeId: 'e1',
+              payslipSeq: 0,
+            },
+          },
+          {
+            renderer: { renderPayslipPdf: vi.fn() },
+            storage: { putObject: vi.fn() },
+            payslips: { findLockedPayslip: vi.fn(), updatePdfObjectKey: vi.fn() },
+          },
+        ),
+      ).rejects.toThrow(/payslipSeq/);
+
+      await expect(
+        processReportExportsJob(
+          {
+            id: 'poison-3',
+            data: {
+              tenantId: TEST_TENANT_ID,
+              exportId: 'e1',
+              reportType: 'payroll',
+              columns: 'not-an-array' as unknown as string[],
+              rows: [],
+            },
+          },
+          { putObject: vi.fn() },
+        ),
+      ).rejects.toThrow(/columns/);
     });
   });
 });

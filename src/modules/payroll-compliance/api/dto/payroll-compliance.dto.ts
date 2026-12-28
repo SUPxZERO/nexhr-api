@@ -40,6 +40,10 @@ const STRICT_POSITIVE_DECIMAL_RE = /^(?:0\.\d*[1-9]\d*|[1-9]\d*(?:\.\d{1,6})?)$/
 const SIGNED_DECIMAL_RE = /^-?\d+(\.\d{1,6})?$/;
 const PERIOD_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const ISO_DATE_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+const SAFE_VAR_NAME_RE =
+  /^(?!__(?:proto|defineGetter|defineSetter|lookupGetter|lookupSetter)__$)(?!constructor$)(?!prototype$)[A-Za-z_][A-Za-z0-9_]*$/;
+const SAFE_COMPONENT_CODE_RE =
+  /^(?!__(?:proto|defineGetter|defineSetter|lookupGetter|lookupSetter)__$)(?!constructor$)(?!prototype$)[A-Za-z][A-Za-z0-9_]*$/;
 
 // ---------------------------------------------------------------------------
 // Formula AST Recursive Sub-DTO (replaces bare `Object` on formulaAst & ast)
@@ -65,7 +69,10 @@ export class FormulaAstNodeDto implements FormulaNode {
   @ApiPropertyOptional({ type: String, example: 'BASE_SALARY' })
   @IsOptional()
   @IsString()
-  @Matches(/^[A-Za-z_][A-Za-z0-9_]*$/)
+  @MaxLength(64)
+  @Matches(SAFE_VAR_NAME_RE, {
+    message: 'Formula VAR name must be a safe identifier (no prototype keys)',
+  })
   name?: string;
 
   @ApiPropertyOptional({ type: () => [FormulaAstNodeDto] })
@@ -336,7 +343,9 @@ export class ApprovePayrollCycleDto {
   })
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(100)
   @IsString({ each: true })
+  @MaxLength(500, { each: true })
   blockingErrors?: string[];
 }
 
@@ -518,7 +527,9 @@ export class CreatePayrollComponentDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(64)
-  @Matches(/^[A-Za-z][A-Za-z0-9_]*$/)
+  @Matches(SAFE_COMPONENT_CODE_RE, {
+    message: 'Component code must be a safe identifier (no prototype keys)',
+  })
   code!: string;
 
   @ApiProperty({ type: String, example: 'Attendance Bonus' })
@@ -589,7 +600,13 @@ export class CreatePayrollComponentDto {
   @ApiPropertyOptional({ type: [String], default: [] })
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(64)
   @IsString({ each: true })
+  @MaxLength(64, { each: true })
+  @Matches(SAFE_COMPONENT_CODE_RE, {
+    each: true,
+    message: 'dependsOnCodes entries must be safe identifiers (no prototype keys)',
+  })
   dependsOnCodes?: string[];
 
   @ApiPropertyOptional({ type: String, example: 'KHR', default: 'KHR' })
@@ -1590,6 +1607,7 @@ export class PayslipListQueryDto extends ListQueryDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(32)
   status?: string;
 
   @ApiPropertyOptional({
@@ -1611,6 +1629,7 @@ export class PayrollAdditiveListQueryDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(128)
   q?: string;
 
   @ApiPropertyOptional({
@@ -1619,6 +1638,7 @@ export class PayrollAdditiveListQueryDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   sortBy?: string;
 
   @ApiPropertyOptional({
@@ -1669,6 +1689,7 @@ export class PayrollCycleListQueryDto extends PayrollAdditiveListQueryDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(32)
   status?: string;
 
   @ApiPropertyOptional({

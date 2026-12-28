@@ -13,7 +13,7 @@ import {
 import { Queue, Worker, type ConnectionOptions } from 'bullmq';
 import Redis from 'ioredis';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { AppModule } from './app.module';
 import {
   setActiveServiceProfile,
@@ -39,6 +39,7 @@ import type { AttendanceModeKey } from './modules/attendance-leave/services/cons
 import {
   BULLMQ_QUEUE_CONCURRENCY,
   BULLMQ_QUEUE_SPECS,
+  CANONICAL_UUID_RE,
   parseRedisConnectionOptions,
   routeQueueJob,
   type QueueProcessorRegistry,
@@ -81,6 +82,8 @@ export const WORKER_LIVENESS_KEY = 'worker:liveness';
 export const WORKER_LIVENESS_TTL_SECONDS = 60;
 export const WORKER_LIVENESS_INTERVAL_MS = 20_000;
 
+const workerLogger = new Logger('Worker');
+
 export interface StructuredWorkerFailureEvent {
   level: 'error';
   event: 'bullmq.job.failed' | 'bullmq.worker.error';
@@ -113,9 +116,10 @@ function asPrismaTx(rawTx: unknown): Prisma.TransactionClient {
 function extractTenantIdFromJobData(data: unknown): string | null {
   if (!data || typeof data !== 'object') return null;
   const tenantId = (data as Record<string, unknown>).tenantId;
-  return typeof tenantId === 'string' && tenantId.trim().length > 0
-    ? tenantId
-    : null;
+  if (typeof tenantId !== 'string') return null;
+  const trimmed = tenantId.trim();
+  if (!trimmed) return null;
+  return CANONICAL_UUID_RE.test(trimmed) ? trimmed.toLowerCase() : redactSecrets(trimmed).slice(0, 64);
 }
 
 /**
@@ -125,7 +129,7 @@ function extractTenantIdFromJobData(data: unknown): string | null {
 export function attachWorkerFailureHandlers(
   workers: ReadonlyArray<Pick<Worker, 'name' | 'on'>>,
   emit: (payload: StructuredWorkerFailureEvent) => void = (payload) =>
-    console.error(JSON.stringify(payload)),
+    workerLogger.error(JSON.stringify(payload)),
 ): void {
   for (const worker of workers) {
     worker.on('failed', (job, err) => {
@@ -194,7 +198,7 @@ export async function startWorkerLivenessHeartbeat(
 
   const timer = setInterval(() => {
     void writeHeartbeat().catch((err) => {
-      console.error(
+      workerLogger.error(
         JSON.stringify({
           level: 'error',
           event: 'worker.liveness.write_failed',
@@ -226,8 +230,9 @@ function createLocalStorageFallback(): ObjectStoragePort {
       const safeKey = tenantId
         ? assertTenantKeyPrefix(tenantId, key)
         : key.replace(/\.\./g, '_').replace(/^\/+/, '');
-      const fullPath = join(baseDir, safeKey);
-      if (!fullPath.startsWith(baseDir)) {
+      const fullPath = resolve(join(baseDir, safeKey));
+      const rel = relative(baseDir, fullPath);
+      if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
         throw new Error(`Invalid storage object key: "${key}"`);
       }
       await mkdir(dirname(fullPath), { recursive: true });
@@ -1117,24 +1122,37 @@ export async function bootstrapWorkers(): Promise<{
     maxRetriesPerRequest: 2,
     enableReadyCheck: false,
   });
-  livenessRedis.on('error', () => {
-    // Handled inside periodic heartbeat logger
+  livenessRedis.on('error', (err) => {
+    workerLogger.warn(
+      `Redis liveness client error: ${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200)}`,
+    );
   });
   const liveness = await startWorkerLivenessHeartbeat(
     livenessRedis,
     BULLMQ_QUEUE_SPECS.map((s) => s.name),
   );
 
-  const shutdown = async () => {
-    await liveness.stop();
-    await Promise.allSettled(workers.map((w) => w.close()));
-    await app.close();
+  let shuttingDown = false;
+  const shutdown = async (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    workerLogger.log(`Received ${signal}; draining ${workers.length} BullMQ workers...`);
+    try {
+      await Promise.allSettled(workers.map((w) => w.close()));
+      await liveness.stop();
+      await app.close();
+      workerLogger.log('nexhr-worker shutdown complete.');
+    } catch (err) {
+      workerLogger.error(
+        `Error during worker shutdown: ${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500)}`,
+      );
+    }
   };
 
-  process.on('SIGINT', () => void shutdown().finally(() => process.exit(0)));
-  process.on('SIGTERM', () => void shutdown().finally(() => process.exit(0)));
+  process.once('SIGINT', () => void shutdown('SIGINT').finally(() => process.exit(0)));
+  process.once('SIGTERM', () => void shutdown('SIGTERM').finally(() => process.exit(0)));
 
-  new Logger('Worker').log(
+  workerLogger.log(
     `nexhr-worker started ${workers.length} BullMQ queues with Redis liveness key "${WORKER_LIVENESS_KEY}" (EX ${WORKER_LIVENESS_TTL_SECONDS}s) on ${(connection as { host?: string }).host}:${(connection as { port?: number }).port}`,
   );
 
@@ -1143,7 +1161,9 @@ export async function bootstrapWorkers(): Promise<{
 
 if (require.main === module) {
   bootstrapWorkers().catch((err) => {
-    console.error('Worker bootstrap failed:', err);
+    workerLogger.error(
+      `Worker bootstrap failed: ${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500)}`,
+    );
     process.exit(1);
   });
 }

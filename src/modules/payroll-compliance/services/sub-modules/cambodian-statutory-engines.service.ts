@@ -1,12 +1,44 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, UnprocessableEntityException } from '@nestjs/common';
 import Decimal from 'decimal.js';
 import {
+  FDC_SEVERANCE_RATE,
   GDT_TOS_BRACKETS_KHR,
+  NSSF_HEALTH_EMPLOYEE_RATE,
   NSSF_HEALTH_EMPLOYER_CAP_KHR,
   clampDecimal,
   roundToNearest100Khr,
 } from '../constants/cambodian-statutory.constants';
 import type { EffectiveStatutoryPolicy } from './statutory-inheritance-formula.service';
+
+function assertFiniteDecimal(value: Decimal, label: string): Decimal {
+  if (!(value instanceof Decimal) || !value.isFinite()) {
+    throw new UnprocessableEntityException(`${label} must be a finite Decimal`);
+  }
+  return value;
+}
+
+function assertNonNegativeDecimal(value: Decimal, label: string): Decimal {
+  assertFiniteDecimal(value, label);
+  if (value.lt(0)) {
+    throw new UnprocessableEntityException(`${label} cannot be negative`);
+  }
+  return value;
+}
+
+function assertPositiveDecimal(value: Decimal, label: string): Decimal {
+  assertFiniteDecimal(value, label);
+  if (value.lte(0)) {
+    throw new UnprocessableEntityException(`${label} must be greater than zero`);
+  }
+  return value;
+}
+
+function assertNonNegativeInt(value: number, label: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
+    throw new UnprocessableEntityException(`${label} must be a non-negative integer`);
+  }
+  return value;
+}
 
 export interface NssfResult {
   riskHealthBaseKhr: Decimal;
@@ -78,6 +110,21 @@ export interface EmployeePayrollCalculation {
 @Injectable()
 export class CambodianStatutoryEnginesService {
   calculateNssf(grossWageKhr: Decimal, policy: EffectiveStatutoryPolicy): NssfResult {
+    assertNonNegativeDecimal(grossWageKhr, 'grossWageKhr');
+    assertNonNegativeDecimal(policy.nssfRiskHealthMinKhr, 'policy.nssfRiskHealthMinKhr');
+    assertNonNegativeDecimal(policy.nssfRiskHealthMaxKhr, 'policy.nssfRiskHealthMaxKhr');
+    assertNonNegativeDecimal(policy.nssfPensionMinKhr, 'policy.nssfPensionMinKhr');
+    assertNonNegativeDecimal(policy.nssfPensionMaxKhr, 'policy.nssfPensionMaxKhr');
+    assertNonNegativeDecimal(policy.nssfRiskEmployerRate, 'policy.nssfRiskEmployerRate');
+    assertNonNegativeDecimal(policy.nssfHealthEmployerRate, 'policy.nssfHealthEmployerRate');
+    assertNonNegativeDecimal(policy.nssfPensionEmployeeRate, 'policy.nssfPensionEmployeeRate');
+    assertNonNegativeDecimal(policy.nssfPensionEmployerRate, 'policy.nssfPensionEmployerRate');
+
+    const healthCapKhr = assertNonNegativeDecimal(
+      policy.nssfHealthEmployerCapKhr ?? NSSF_HEALTH_EMPLOYER_CAP_KHR,
+      'policy.nssfHealthEmployerCapKhr',
+    );
+
     const riskHealthBaseKhr = clampDecimal(
       grossWageKhr,
       policy.nssfRiskHealthMinKhr,
@@ -95,9 +142,10 @@ export class CambodianStatutoryEnginesService {
     const rawHealthEmployer = riskHealthBaseKhr
       .mul(policy.nssfHealthEmployerRate)
       .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
-    const healthCapKhr = policy.nssfHealthEmployerCapKhr ?? NSSF_HEALTH_EMPLOYER_CAP_KHR;
     const healthEmployerKhr = Decimal.min(rawHealthEmployer, healthCapKhr);
-    const healthEmployeeKhr = new Decimal('0');
+    const healthEmployeeKhr = riskHealthBaseKhr
+      .mul(NSSF_HEALTH_EMPLOYEE_RATE)
+      .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
 
     const pensionEmployeeKhr = pensionBaseKhr
       .mul(policy.nssfPensionEmployeeRate)
@@ -128,6 +176,14 @@ export class CambodianStatutoryEnginesService {
     enableSalaryTax: boolean,
     policy: EffectiveStatutoryPolicy,
   ): GdtTosResult {
+    assertNonNegativeDecimal(taxableGrossKhr, 'taxableGrossKhr');
+    assertNonNegativeDecimal(nssfEmployeeKhr, 'nssfEmployeeKhr');
+    assertNonNegativeInt(dependentsCount, 'dependentsCount');
+    assertNonNegativeDecimal(fringeBenefitAmountKhr, 'fringeBenefitAmountKhr');
+    assertNonNegativeDecimal(policy.gdtFbtRate, 'policy.gdtFbtRate');
+    assertNonNegativeDecimal(policy.gdtNonResidentRate, 'policy.gdtNonResidentRate');
+    assertNonNegativeDecimal(policy.gdtDependentReliefKhr, 'policy.gdtDependentReliefKhr');
+
     const fbtEmployerTaxKhr = fringeBenefitAmountKhr
       .mul(policy.gdtFbtRate)
       .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
@@ -155,7 +211,7 @@ export class CambodianStatutoryEnginesService {
       };
     }
 
-    const dependentReliefKhr = policy.gdtDependentReliefKhr.mul(Math.max(0, dependentsCount));
+    const dependentReliefKhr = policy.gdtDependentReliefKhr.mul(new Decimal(dependentsCount));
     const taxableIncomeKhr = Decimal.max(
       new Decimal('0'),
       policy.deductNssfFromTaxableSalary
@@ -166,7 +222,10 @@ export class CambodianStatutoryEnginesService {
     // Contiguous bracket matching: eliminates fractional KHR gaps (e.g. 1,500,000.50)
     // while keeping 100% identical behavior on every integer KHR value.
     const brackets = policy.gdtTosBrackets ?? GDT_TOS_BRACKETS_KHR;
-    let matchedBracket = brackets[0];
+    if (brackets.length === 0) {
+      throw new UnprocessableEntityException('GDT ToS bracket schedule cannot be empty');
+    }
+    let matchedBracket = null as (typeof brackets)[number] | null;
     for (let idx = 0; idx < brackets.length; idx += 1) {
       const bracket = brackets[idx];
       const prevMax = idx > 0 ? brackets[idx - 1].maxInclusiveKhr : null;
@@ -182,6 +241,11 @@ export class CambodianStatutoryEnginesService {
         matchedBracket = bracket;
         break;
       }
+    }
+    if (!matchedBracket) {
+      throw new UnprocessableEntityException(
+        `Taxable income ${taxableIncomeKhr.toFixed(2)} KHR did not match any configured GDT ToS bracket`,
+      );
     }
 
     const taxOnSalaryKhr = Decimal.max(
@@ -210,6 +274,16 @@ export class CambodianStatutoryEnginesService {
     policy: EffectiveStatutoryPolicy,
     tenureMonths?: number,
   ): Prakas443Result {
+    assertNonNegativeInt(workedDaysInSemester, 'workedDaysInSemester');
+    if (tenureMonths !== undefined) {
+      assertNonNegativeInt(tenureMonths, 'tenureMonths');
+    }
+    assertPositiveDecimal(policy.prakas443Divisor, 'policy.prakas443Divisor');
+    assertNonNegativeDecimal(policy.prakas443AnnualExemptionCapKhr, 'policy.prakas443AnnualExemptionCapKhr');
+    for (const wage of opening6mWageHistoryKhr) {
+      assertNonNegativeDecimal(wage, 'opening6mWageHistoryKhr[]');
+    }
+
     const zero = new Decimal('0');
     if (
       contractType !== 'UDC' ||
@@ -268,6 +342,14 @@ export class CambodianStatutoryEnginesService {
     departureReason?: string | null,
     pre2019BackPayDays: Decimal = new Decimal('0'),
   ): Prakas443Result {
+    assertNonNegativeInt(workedDaysInSemester, 'workedDaysInSemester');
+    assertNonNegativeDecimal(pre2019BackPayDays, 'pre2019BackPayDays');
+    assertPositiveDecimal(policy.prakas443Divisor, 'policy.prakas443Divisor');
+    assertNonNegativeDecimal(policy.prakas443AnnualExemptionCapKhr, 'policy.prakas443AnnualExemptionCapKhr');
+    for (const wage of opening6mWageHistoryKhr) {
+      assertNonNegativeDecimal(wage, 'opening6mWageHistoryKhr[]');
+    }
+
     const zero = new Decimal('0');
     const exitMinDays = policy.prakas443UdcExitMinWorkedDays;
     if (
@@ -318,10 +400,15 @@ export class CambodianStatutoryEnginesService {
     currentFdcGrossWagesTotalKhr: Decimal,
     policy?: EffectiveStatutoryPolicy,
   ): Decimal {
+    assertNonNegativeDecimal(priorFdcGrossWagesTotalKhr, 'priorFdcGrossWagesTotalKhr');
+    assertNonNegativeDecimal(currentFdcGrossWagesTotalKhr, 'currentFdcGrossWagesTotalKhr');
+    const rate = assertNonNegativeDecimal(
+      policy?.fdcSeveranceRate ?? FDC_SEVERANCE_RATE,
+      'policy.fdcSeveranceRate',
+    );
     if (contractType !== 'FDC' || !isFinalSettlement) {
       return new Decimal('0');
     }
-    const rate = policy?.fdcSeveranceRate ?? new Decimal('0.05');
     return priorFdcGrossWagesTotalKhr
       .plus(currentFdcGrossWagesTotalKhr)
       .mul(rate)
@@ -332,10 +419,27 @@ export class CambodianStatutoryEnginesService {
     input: EmployeePayrollInput,
     policy: EffectiveStatutoryPolicy,
   ): EmployeePayrollCalculation {
+    assertNonNegativeDecimal(input.baseSalaryKhr, 'baseSalaryKhr');
+    assertNonNegativeDecimal(input.allowancesKhr, 'allowancesKhr');
+    // `overtimePayKhr` may carry signed net adjustments (OT minus unpaid/sick leave deductions)
+    assertFiniteDecimal(input.overtimePayKhr, 'overtimePayKhr');
+    assertNonNegativeDecimal(input.bonusKhr, 'bonusKhr');
+    assertNonNegativeDecimal(input.fringeBenefitAmountKhr, 'fringeBenefitAmountKhr');
+    assertNonNegativeDecimal(input.loanDeductionKhr, 'loanDeductionKhr');
+    assertNonNegativeDecimal(input.advanceDeductionKhr, 'advanceDeductionKhr');
+    assertNonNegativeDecimal(input.priorFdcGrossWagesTotalKhr, 'priorFdcGrossWagesTotalKhr');
+    assertNonNegativeDecimal(input.currentFdcGrossWagesTotalKhr, 'currentFdcGrossWagesTotalKhr');
+    assertNonNegativeInt(input.dependentsCount, 'dependentsCount');
+    assertNonNegativeInt(input.workedDaysInSemester, 'workedDaysInSemester');
+    if (input.tenureMonths !== undefined) {
+      assertNonNegativeInt(input.tenureMonths, 'tenureMonths');
+    }
+
     const grossSalaryKhr = input.baseSalaryKhr
       .plus(input.allowancesKhr)
       .plus(input.overtimePayKhr)
       .plus(input.bonusKhr);
+    assertNonNegativeDecimal(grossSalaryKhr, 'grossSalaryKhr');
 
     const nssf = this.calculateNssf(grossSalaryKhr, policy);
     const prakas443 = this.calculatePrakas443Seniority(

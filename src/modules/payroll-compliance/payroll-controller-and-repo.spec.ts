@@ -318,7 +318,7 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
     });
     expect(mockTx.glExportBatch.upsert).toHaveBeenCalledOnce();
     expect(mockTx.payrollCycle.update).toHaveBeenCalledWith({
-      where: { cycleId },
+      where: { cycleId, tenantId },
       data: { glExportBatchId: 'GL-2026-12-00000000' },
     });
 
@@ -332,7 +332,7 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
     expect(paidRes.cycleStatus).toBe('PAID');
     expect(queryRawCalls.some((q) => q.includes('FOR UPDATE'))).toBe(true);
     expect(mockTx.payrollCycle.update).toHaveBeenLastCalledWith({
-      where: { cycleId },
+      where: { cycleId, tenantId },
       data: { cycleStatus: 'PAID' },
     });
   });
@@ -345,6 +345,7 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
         moduleKey: 'PAYROLL',
         versionTag: 'CUSTOM-TENANT-2026.2',
         rulePayload: {
+          overrideReason: 'Approved tenant policy override for unit test',
           statutory_parameters: {
             gdt_tos: { dependent_relief_khr: 250000 },
           },
@@ -952,6 +953,7 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
       'CUSTOM-2026.9',
       true,
       {
+        overrideReason: 'Approved statutory parameter override for unit test',
         prakas_443: {
           udc_exit_min_worked_days: 20,
           udc_exit_unfinished_days: 8,
@@ -1179,5 +1181,239 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
     });
     expect(cycleRes).toHaveLength(1);
     expect(cycleRes[0].cycleId).toBe(cycleNov);
+  });
+
+  it('enforces SELF ownership even if roleKeys contains HR_ADMIN when hasTenantScope is explicitly false', async () => {
+    const repo = createLocalMockRepo({
+      findPayslipDetail: vi.fn().mockResolvedValue({
+        payslipId: 'cycle-1:1',
+        cycleId: 'cycle-1',
+        payslipSeq: 1,
+        tenantId: 'tenant-1',
+        companyNameEn: 'JL',
+        companyNameKh: 'ជេអិល',
+        employeeId: 'emp-owner',
+        employeeUserId: 'user-owner',
+        employeeCode: 'JL-001',
+        fullNameEn: 'Owner',
+        fullNameKh: 'ម្ចាស់',
+        departmentName: null,
+        positionTitle: null,
+        contractType: 'UDC',
+        nssfId: null,
+        bankCode: 'ABA',
+        bankAccountMasked: '****0001',
+        periodMonth: '2026-12',
+        nbcUsdKhrRate: '4050.00',
+        currency: 'KHR',
+        grossPayKhr: '2000000',
+        nssfContributions: {},
+        gdtTosTax: '0',
+        fbtEmployerTax: '0',
+        seniorityIndemnity: '0',
+        fdcSeverance: '0',
+        loanDeduction: '0',
+        advanceDeduction: '0',
+        netPay: '2000000',
+        netPayRoundedKhr: '2000000',
+        snapshotSetHash: 'a'.repeat(64),
+        status: 'LOCKED',
+        pdfObjectKey: null,
+        isReversed: false,
+        createdAt: new Date(),
+        lineItems: [],
+      }),
+    });
+    const controller = new PayrollComplianceController(buildLocalService(repo));
+
+    await expect(
+      controller.getPayslipExplain(
+        'tenant-1',
+        {
+          userId: 'other-user',
+          sessionId: 'sess-2',
+          tenantId: 'tenant-1',
+          email: 'hr@jl.kh',
+          roleKeys: ['HR_ADMIN'],
+          tokenVersion: 1,
+        },
+        'cycle-1:1',
+        {
+          rbacContext: {
+            effectiveScope: 'SELF',
+            actorUserId: 'other-user',
+            actorEmployeeId: 'emp-other',
+            actorBranchId: null,
+            actorDepartmentId: null,
+          },
+        },
+      ),
+    ).rejects.toThrow('Access denied');
+
+    await expect(
+      controller.getPayslipPdf(
+        'tenant-1',
+        {
+          userId: 'other-user',
+          sessionId: 'sess-2',
+          tenantId: 'tenant-1',
+          email: 'hr@jl.kh',
+          roleKeys: ['HR_ADMIN'],
+          tokenVersion: 1,
+        },
+        'cycle-1:1',
+      ),
+    ).rejects.toThrow('Access denied');
+  });
+
+  it('enforces approveCycleAndAudit fallback status/SoD guards and explicit tenantId, and prevents cross-cycle trace leaks', async () => {
+    const encryption = new FieldEncryptionService({
+      piiKey: TEST_HEX_KEY_32,
+      telegramKey: TEST_TG_KEY_32,
+    });
+    const tenantId = '00000000-0000-0000-0000-000000000001';
+    const cycleId = '00000000-0000-0000-0000-000000000010';
+    const mockTx = {
+      payrollCycle: {
+        findFirst: vi.fn().mockResolvedValue({
+          cycleId,
+          tenantId,
+          cycleStatus: 'CALCULATED',
+          preparerId: 'prep-1',
+        }),
+        update: vi.fn().mockResolvedValue({}),
+      },
+      payslip: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
+      wormAuditLog: {
+        create: vi.fn().mockResolvedValue({ auditId: 'audit-1' }),
+      },
+      ruleExecutionTrace: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            snapshotId: 'snap-1',
+            traceSeq: 1,
+            targetRecordId: 'emp-1',
+            factsSummary: { cycleId: 'other-cycle-999' },
+            filterVerdict: 'ELIGIBLE',
+            rankPosition: 1,
+            explainJson: {},
+            executedAt: new Date(),
+          },
+        ]),
+      },
+    };
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(async (cb: (tx: unknown) => Promise<unknown>) =>
+        cb(mockTx),
+      ),
+    } as unknown as TenantPrismaService;
+    const repo = new PrismaPayrollRepository(tenantPrisma, encryption);
+
+    // Same preparer/approver MUST fail even without $queryRaw
+    await expect(
+      repo.approveCycleAndAudit({
+        tenantId,
+        cycleId,
+        preparerId: 'prep-1',
+        approverId: 'prep-1',
+        summaryEn: 'Self approve attempt',
+      }),
+    ).rejects.toThrow('Four-Eyes Segregation of Duties');
+
+    // Different approver succeeds with explicit tenantId in WHERE
+    const res = await repo.approveCycleAndAudit({
+      tenantId,
+      cycleId,
+      preparerId: 'prep-1',
+      approverId: 'approver-2',
+      summaryEn: 'Approved',
+    });
+    expect(res.cycleStatus).toBe('LOCKED');
+    expect(mockTx.payrollCycle.update).toHaveBeenCalledWith({
+      where: { cycleId, tenantId },
+      data: expect.objectContaining({ cycleStatus: 'LOCKED', approverId: 'approver-2' }),
+    });
+
+    // findPayslipTrace must NOT leak trace from another cycleId
+    const trace = await repo.findPayslipTrace(tenantId, 'snap-1', 'emp-1', cycleId);
+    expect(trace).toBeNull();
+  });
+
+  it('neutralizes CSV formula injection across ABA/NSSF/GDT exports and validates KHQR CRC-16/CCITT-FALSE', () => {
+    const exportsSvc = new StatutoryBankKhqrExportsService();
+    const evilItem = {
+      employeeCode: '=CMD|"/C calc"!A0',
+      fullNameEn: '+HYPERLINK("http://evil")',
+      fullNameKh: '-SUM(A1:A2)',
+      nssfId: '@NSSF',
+      bankCode: 'ABA',
+      bankAccountMasked: '****1234',
+      bankAccountNumber: '\t001234567',
+      grossPayKhr: '2000000',
+      netPayRoundedKhr: '1800000',
+      gdtTosTaxKhr: '100000',
+      fbtEmployerTaxKhr: '50000',
+      nssfEmployeeKhr: '24000',
+      nssfEmployerKhr: '64800',
+    };
+
+    for (const art of [
+      exportsSvc.buildBankCsvExport('cycle-1234', '2026-12', 'ABA', [evilItem]),
+      exportsSvc.buildNssfPortalCsv('cycle-1234', '2026-12', [evilItem]),
+      exportsSvc.buildGdtEtaxCsv('cycle-1234', '2026-12', [evilItem]),
+    ]) {
+      const dataLine = art.content.split('\n')[1];
+      expect(dataLine).toContain("'=CMD");
+      expect(dataLine).toContain("'+HYPERLINK");
+      if (art.exportType === 'NSSF_PORTAL' || art.exportType === 'GDT_ETAX') {
+        expect(dataLine).toContain("'-SUM");
+      }
+      if (art.exportType === 'NSSF_PORTAL') {
+        expect(dataLine).toContain("'@NSSF");
+      }
+    }
+    expect(exportsSvc.csvEscape('\t=1+1')).toBe("'\t=1+1");
+    expect(exportsSvc.csvEscape('\r=1+1')).toBe("\"'\\r=1+1\"".replace('\\r', '\r'));
+
+    const gl = exportsSvc.buildGlJournalSummary('cycle-1234', '2026-12', [
+      { ...evilItem, employeeCode: 'JL-001', fullNameEn: 'Sok Dara', bankAccountNumber: '001234567' },
+    ]);
+    const glParsed = JSON.parse(gl.content) as { totalDebitKhr: string; totalCreditKhr: string };
+    expect(glParsed.totalDebitKhr).toBe(glParsed.totalCreditKhr);
+
+    const khqr = exportsSvc.buildBakongKhqrBatch(
+      'cycle-1234',
+      '2026-12',
+      [{ ...evilItem, employeeCode: 'JL-001', fullNameEn: 'Sok Dara', bankAccountNumber: '001234567' }],
+      1700000000000,
+    );
+    const khqrParsed = JSON.parse(khqr.content) as {
+      entries: Array<{ crc16: string; khqrPayload: string }>;
+    };
+    const payload = khqrParsed.entries[0].khqrPayload;
+    expect(payload.slice(-4)).toBe(
+      exportsSvc.computeCrc16CcittFalse(payload.slice(0, -4)),
+    );
+    expect(payload.slice(-4)).toBe(khqrParsed.entries[0].crc16);
+  });
+
+  it('rejects prototype keys in FormulaAstNodeDto and CreatePayrollComponentDto via class-validator', async () => {
+    const { validate } = await import('class-validator');
+    const astDto = new PayrollDtos.FormulaAstNodeDto();
+    astDto.op = 'VAR';
+    astDto.name = '__proto__';
+    const astErrs = await validate(astDto);
+    expect(astErrs.length).toBeGreaterThan(0);
+
+    const compDto = new PayrollDtos.CreatePayrollComponentDto();
+    compDto.code = 'constructor';
+    compDto.nameEn = 'Bad';
+    compDto.nameKh = 'ខូច';
+    compDto.phase = 'EARNING';
+    compDto.calcMode = 'FIXED';
+    const compErrs = await validate(compDto);
+    expect(compErrs.length).toBeGreaterThan(0);
   });
 });

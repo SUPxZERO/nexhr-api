@@ -1308,7 +1308,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
 
     for (const [advId, nextRemaining] of remainingByAdvId.entries()) {
       await db.staffAdvance.update({
-        where: { advanceId: advId },
+        where: { advanceId: advId, tenantId },
         data: {
           remainingAmt: nextRemaining.toFixed(2),
           status: nextRemaining.gt(0) ? 'ACTIVE' : 'SETTLED',
@@ -1384,7 +1384,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
 
         const newRemNative = Decimal.max(new Decimal('0'), advRemNative.minus(allocNative));
         await db.staffAdvance.update({
-          where: { advanceId: advId },
+          where: { advanceId: advId, tenantId },
           data: {
             remainingAmt: newRemNative.toFixed(2),
             status: newRemNative.lte(0) ? 'SETTLED' : 'ACTIVE',
@@ -1584,7 +1584,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           : { count: 0 };
 
       await db.payrollCycle.update({
-        where: { cycleId: input.cycleId },
+        where: { cycleId: input.cycleId, tenantId: input.tenantId },
         data: {
           cycleStatus: input.cycleStatus,
           totalDisbursement: input.totalDisbursement,
@@ -1763,7 +1763,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       );
 
       await db.payrollCycle.update({
-        where: { cycleId: input.cycleId },
+        where: { cycleId: input.cycleId, tenantId: input.tenantId },
         data: {
           cycleStatus: 'CALCULATED',
           totalDisbursement: totalDisbursement.toFixed(2),
@@ -1914,7 +1914,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           });
         }
         await db.payrollCycle.update({
-          where: { cycleId: input.cycleId },
+          where: { cycleId: input.cycleId, tenantId: input.tenantId },
           data: { glExportBatchId: input.batchId },
         });
       }
@@ -2128,10 +2128,32 @@ export class PrismaPayrollRepository implements IPayrollRepository {
             'Four-Eyes Segregation of Duties violation: preparer cannot approve their own payroll cycle',
           );
         }
+      } else {
+        const existing = await db.payrollCycle.findFirst({
+          where: { tenantId: input.tenantId, cycleId: input.cycleId },
+        });
+        if (!existing) {
+          throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
+        }
+        const status = String(existing.cycleStatus);
+        if (
+          status !== 'CALCULATED' &&
+          status !== 'RECONCILED' &&
+          status !== 'APPROVED'
+        ) {
+          throw new ConflictException(
+            `Invalid payroll cycle transition from ${status} to LOCKED`,
+          );
+        }
+        if (String(existing.preparerId) === input.approverId) {
+          throw new ForbiddenException(
+            'Four-Eyes Segregation of Duties violation: preparer cannot approve their own payroll cycle',
+          );
+        }
       }
 
       await db.payrollCycle.update({
-        where: { cycleId: input.cycleId },
+        where: { cycleId: input.cycleId, tenantId: input.tenantId },
         data: {
           cycleStatus: 'LOCKED',
           approverId: input.approverId,
@@ -2231,7 +2253,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
 
       // Strictly mutate ONLY cycleStatus -> 'PAID' (respecting migration 0004 trigger!)
       await db.payrollCycle.update({
-        where: { cycleId: input.cycleId },
+        where: { cycleId: input.cycleId, tenantId: input.tenantId },
         data: {
           cycleStatus: 'PAID',
         },
@@ -2468,7 +2490,11 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           candidates.find((r) => {
             const fs = (r.factsSummary as Record<string, unknown> | undefined) ?? {};
             return fs.cycleId === cycleId;
-          }) ?? candidates[0];
+          }) ??
+          candidates.find((r) => {
+            const fs = (r.factsSummary as Record<string, unknown> | undefined) ?? {};
+            return fs.cycleId === undefined || fs.cycleId === null;
+          });
         if (!matched) {
           return null;
         }
@@ -2524,7 +2550,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     await this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as PrismaLikeClient;
       await db.payslip.update({
-        where: { cycleId_payslipSeq: { cycleId, payslipSeq } },
+        where: { cycleId_payslipSeq: { cycleId, payslipSeq }, tenantId },
         data: { pdfObjectKey },
       });
     }, tenantId);
