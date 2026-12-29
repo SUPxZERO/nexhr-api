@@ -2,8 +2,7 @@
   {
     "AllowedOrigins": [
       "https://app.nexhr.io",
-      "https://maps.nexhr.io",
-      "http://localhost:3000"
+      "https://maps.nexhr.io"
     ],
     "AllowedMethods": ["GET", "HEAD"],
     "AllowedHeaders": ["Range", "If-Match", "If-None-Match"],

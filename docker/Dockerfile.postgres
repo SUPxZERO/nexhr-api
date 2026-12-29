@@ -1,8 +1,9 @@
+# syntax=docker/dockerfile:1
 # NEXHR Custom PostgreSQL 16 + PostGIS + pgvector for Railway & Local Dev (Loophole #2)
 # Deploy as a dedicated Railway service with a persistent Railway Volume mounted at /var/lib/postgresql/data.
-# Base: pgvector/pgvector:pg16 (Debian Bookworm) + postgresql-16-postgis-3.
+# Base: pinned pgvector/pgvector:1.0.0-pg16-bookworm (Debian Bookworm, multi-arch amd64/arm64) + postgresql-16-postgis-3.
 # Avoids Debian Bullseye EOL apt 404s seen in postgis/postgis:16-3.4.
-FROM pgvector/pgvector:pg16
+FROM pgvector/pgvector:1.0.0-pg16-bookworm@sha256:074426f828739ebf16d1f67451d784117337662be1b699f255346cfbfbb7f281
 
 ENV PGDATA=/var/lib/postgresql/data/pgdata
 
@@ -11,4 +12,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY initdb/01_create_roles.sh /docker-entrypoint-initdb.d/01_create_roles.sh
-RUN chmod +x /docker-entrypoint-initdb.d/01_create_roles.sh
+RUN chmod 0755 /docker-entrypoint-initdb.d/01_create_roles.sh
+
+HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=5 \
+  CMD ["sh", "-c", "pg_isready -U \"${POSTGRES_USER:-postgres}\" -d \"${POSTGRES_DB:-${POSTGRES_USER:-postgres}}\""]

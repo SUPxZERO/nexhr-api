@@ -18,15 +18,15 @@ Canonical references: `thesis/architecture/MODULE_AND_SUBMODULE_BLUEPRINT.md` an
 **Production Custom Root Domain (Loophole #1):** Deploy under a shared root domain (`app.<domain>` on Vercel, `api.<domain>` on Railway, `maps.<domain>` on Cloudflare R2) with `COOKIE_DOMAIN=.<domain>` so `SameSite=Lax; HttpOnly; Secure` session cookies work natively on Safari/iOS PWA without cross-site blocking.
 
 `nexhr-api` is a standalone 100% TypeScript NestJS Modular Monolith (`node:22-bookworm-slim` LTS, `pnpm` — never Node 20 EOL) deployed from a single `Dockerfile` (including **Typst CLI + `fontconfig` + `fonts-noto-core`** for `Noto Sans Khmer` / `Battambang` PDF rendering — Loophole #4) + `railway.toml` into **three isolated Railway services**:
-1. **`nexhr-api`** (`src/main.ts` -> `node dist/main.js`, binds `0.0.0.0:${PORT:-4000}`): OpenAPI 3.1 REST (`/api/v1/*`), health check (`/api/v1/health` and `/health`), Socket.IO (`@socket.io/redis-adapter`), and Lean Self-Hosted NestJS Auth (`Argon2id` on Linux prod image + `RS256/EdDSA` JWT + `UserSession`/`token_version` + `@simplewebauthn/server` + `otplib` TOTP + Telegram OTP recovery). CORS allows the Vercel `nexhr-web` origin with `credentials: true`.
-2. **`nexhr-worker`** (`src/worker.main.ts` -> `node dist/worker.main.js`): BullMQ queues on Railway Managed Redis (`REDIS_URL`) at strict concurrencies:
+1. **`nexhr-api`** (`src/main.ts` -> `node dist/main.js`, `railway.toml`, `NEXHR_PROCESS_ROLE=api`, binds `0.0.0.0:${PORT:-4000}`): OpenAPI 3.1 REST (`/api/v1/*`), health check (`/api/v1/health`), Socket.IO (`@socket.io/redis-adapter`), and Lean Self-Hosted NestJS Auth (`Argon2id` on Linux prod image + `RS256/EdDSA` JWT + `UserSession`/`token_version` + `@simplewebauthn/server` + `otplib` TOTP + Telegram OTP recovery). CORS allows the Vercel `nexhr-web` origin with `credentials: true`.
+2. **`nexhr-worker`** (`src/worker.main.ts` -> `node dist/worker.main.js`, `railway.worker.toml`, `NEXHR_PROCESS_ROLE=worker`, Redis `worker:liveness` healthcheck): BullMQ queues on Railway Managed Redis (`REDIS_URL`) at strict concurrencies:
    - `attendance-ingest`: **20**
    - `payroll-pdf-generate`: **4** (**Typst** CLI baked into `Dockerfile`, `Noto Sans Khmer` + `Battambang`, searchable PDF uploaded to Cloudflare R2 + Telegram PNG)
    - `cv-eval-local`: **8** (`unpdf` / `mammoth.js` / conditional `$0` `tesseract.js` with local `TESSERACT_LANG_PATH` / INT8 `onnxruntime-node`)
    - `report-exports`: **2**
    - `notifications-dispatch`: **10** (PostgreSQL `telegram_outbox` `FOR UPDATE SKIP LOCKED` + auto-VAPID Web Push)
    - `maintenance-worm`: **1** (sequential WORM SHA-256 chain check & JIT expiry)
-3. **`nexhr-device-gateway`** (`src/tcp-relay.main.ts` -> `node dist/tcp-relay.main.js`, `0.0.0.0:${PORT:-7788}`): Dual-transport Timmy AiFace gateway (Loophole #5):
+3. **`nexhr-device-gateway`** (`src/device-gateway.main.ts` -> `node dist/device-gateway.main.js`, `railway.gateway.toml`, `NEXHR_PROCESS_ROLE=device-gateway`, `0.0.0.0:${PORT:-${DEVICE_GATEWAY_PORT:-7788}}`, healthcheck `/api/v1/health` + `/health` alias; `src/tcp-relay.main.ts` -> `dist/tcp-relay.main.js` retained as an optional backward-compatible local relay alias): Dual-transport Timmy AiFace gateway (Loophole #5):
    - Railway public **WSS `:443`** for TLS-capable firmware
    - Railway **TCP Proxy (plain `ws://`)** for legacy firmware
    - Both enforce SN + `hwFingerprint` pinning (`DEVICE_ALLOWED_PINS`) and optional `DEVICE_ALLOWED_IPS` allowlist.
@@ -54,7 +54,7 @@ src/modules/<module-name>/
 ---
 
 ## 3. Custom Railway PostgreSQL 16 (PostGIS + pgvector) & RLS Security Rules
-- **Custom Postgres Image (Loophole #2)**: Deploy `docker/Dockerfile.postgres` (`pgvector/pgvector:pg16` + `postgresql-16-postgis-3` + `docker/initdb/01_create_roles.sh` — NOT EOL `postgis/postgis:16-3.4`) as a dedicated Railway service with a persistent **Railway Volume** mounted at `/var/lib/postgresql/data`.
+- **Custom Postgres Image (Loophole #2)**: Deploy `docker/Dockerfile.postgres` (pinned `pgvector/pgvector:1.0.0-pg16-bookworm` + `postgresql-16-postgis-3` + `docker/initdb/01_create_roles.sh` + `pg_isready` healthcheck — NOT EOL `postgis/postgis:16-3.4`) as a dedicated Railway service with a persistent **Railway Volume** mounted at `/var/lib/postgresql/data`.
 - **Least-Privilege Role Separation (Loophole #3)**:
   - `DATABASE_URL` MUST connect as **`nexhr_app`** (`NOSUPERUSER NOBYPASSRLS`) for runtime requests.
   - `DIRECT_URL` connects as **`postgres`** superuser ONLY for `pnpm prisma migrate deploy` — never `prisma db push` in production.
@@ -64,7 +64,7 @@ src/modules/<module-name>/
   SELECT set_config('app.current_tenant_id', $1, true);
   ```
   Global IAM/lookup tables (`tenants`, `user_accounts`, `user_sessions`, `scheduler_leases`, `web_push_config`) intentionally omit `FORCE RLS` so login and cross-tenant switching never deadlock. Never call raw `this.prisma.<model>` directly in application services.
-- **Object Storage (Cloudflare R2)**: Store payslip PDFs, uploaded CVs, biometric snapshots, and Cambodia `.pmtiles` vector maps in Cloudflare R2 via AWS S3 SDK (`R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`). Configure Range + CORS rules for `R2_PUBLIC_MAPS_URL`.
+- **Object Storage (Cloudflare R2)**: Store payslip PDFs, uploaded CVs, biometric snapshots, and Cambodia `.pmtiles` vector maps in Cloudflare R2 via AWS S3 SDK (`R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`). Configure Range + CORS rules for `R2_PUBLIC_MAPS_URL` using `infra/r2-maps-cors.json` in production (and `infra/r2-maps-cors.dev.json` for local dev).
 - **Schema Integrity & Sensitivity Guard (`ADM-15`)**: Every column in `prisma/schema.prisma` MUST carry `/// @sensitivity Basic | Personal | Sensitive`. Wildcards (`*`) in RBAC never include `Sensitive` fields.
 
 ---

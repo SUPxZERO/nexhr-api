@@ -1,13 +1,15 @@
 # NEXHR Device Gateway — Railway Service Configuration (3 of 3)
 # Dual-transport TM-AI06F (Timmy AiFace JSON WebSocket) gateway: public WSS :443 + TCP Proxy plain ws://.
+# Container HEALTHCHECK probes http://127.0.0.1:${PORT:-${DEVICE_GATEWAY_PORT:-7788}}/api/v1/health
+# (also set NEXHR_PROCESS_ROLE=device-gateway and DEVICE_GATEWAY_PORT=7788 in Railway Variables).
 
 [build]
 builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
 
 [deploy]
-startCommand = "node dist/device-gateway.main.js"
-healthcheckPath = "/health"
+startCommand = "env NEXHR_PROCESS_ROLE=device-gateway node dist/device-gateway.main.js"
+healthcheckPath = "/api/v1/health"
 healthcheckTimeout = 60
 restartPolicyType = "ON_FAILURE"
 restartPolicyMaxRetries = 5

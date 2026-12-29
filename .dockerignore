@@ -28,8 +28,12 @@ tmp/
 logs/
 *.log
 
-# Documentation, local infra & tests
+# Documentation, agent metadata, local infra, contracts & tests
+.agents/
+contracts/
+docker/
 *.md
+**/*.md
 docs/
 infra/
 compose.yaml
