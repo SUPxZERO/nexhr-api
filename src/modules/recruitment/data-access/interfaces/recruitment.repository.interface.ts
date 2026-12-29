@@ -219,6 +219,11 @@ export interface IRecruitmentRepository {
     filter?: RecruitmentJobStatus | ListJobsFilter,
   ): Promise<JobWithRubricRecord[]>;
 
+  countCandidatesByJobIds?(
+    tenantId: string,
+    jobIds: string[],
+  ): Promise<Record<string, number>>;
+
   getJobStatusCounts(tenantId: string): Promise<JobStatusCountsRecord>;
 
   createJob(input: CreateJobInput, tenantId: string): Promise<JobWithRubricRecord>;

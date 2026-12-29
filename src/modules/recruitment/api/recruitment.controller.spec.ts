@@ -5,7 +5,6 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import {
-  HEADERS_METADATA,
   HTTP_CODE_METADATA,
   PATH_METADATA,
   ROUTE_ARGS_METADATA,
@@ -15,6 +14,11 @@ import { validate } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { REQUIRE_PERMISSION_KEY } from '../../../common/decorators';
 import { BulkItemStatus } from '../../../common/dto/bulk-action.dto';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import type { DynamicRbacEngineService } from '../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import type { RecruitmentService } from '../services/recruitment.service';
@@ -464,38 +468,36 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
       Reflect.getMetadata(HTTP_CODE_METADATA, proto.bulkTransitionCandidateStages),
     ).toBe(HttpStatus.OK);
 
-    const jobsHeaders = Reflect.getMetadata(HEADERS_METADATA, proto.exportJobs) as Array<{
-      name: string;
-      value: string;
-    }>;
-    expect(jobsHeaders).toEqual(
-      expect.arrayContaining([
-        { name: 'Content-Type', value: 'text/csv; charset=utf-8' },
-        { name: 'Cache-Control', value: 'no-store' },
-        { name: 'X-Content-Type-Options', value: 'nosniff' },
-      ]),
-    );
-    expect(
-      jobsHeaders.find((h) => h.name === 'Content-Disposition')?.value,
-    ).toContain('nexhr-recruitment-jobs.csv');
+    const jobsProduces = Reflect.getMetadata(
+      'swagger/apiProduces',
+      proto.exportJobs,
+    ) as string[] | undefined;
+    expect(jobsProduces).toEqual([XLSX_MIME_TYPE, CSV_MIME_TYPE]);
 
-    const candHeaders = Reflect.getMetadata(
-      HEADERS_METADATA,
+    const candProduces = Reflect.getMetadata(
+      'swagger/apiProduces',
       proto.exportCandidatesForJob,
-    ) as Array<{ name: string; value: string }>;
-    expect(candHeaders).toEqual(
-      expect.arrayContaining([
-        { name: 'Content-Type', value: 'text/csv; charset=utf-8' },
-        { name: 'Cache-Control', value: 'no-store' },
-        { name: 'X-Content-Type-Options', value: 'nosniff' },
-      ]),
+    ) as string[] | undefined;
+    expect(candProduces).toEqual([XLSX_MIME_TYPE, CSV_MIME_TYPE]);
+
+    const jobsResponses = Reflect.getMetadata(
+      'swagger/apiResponse',
+      proto.exportJobs,
+    ) as Record<string, { content?: Record<string, unknown> }> | undefined;
+    expect(Object.keys(jobsResponses?.['200']?.content ?? {})).toEqual(
+      expect.arrayContaining([XLSX_MIME_TYPE, CSV_MIME_TYPE]),
     );
-    expect(
-      candHeaders.find((h) => h.name === 'Content-Disposition')?.value,
-    ).toContain('nexhr-recruitment-candidates.csv');
+
+    const candResponses = Reflect.getMetadata(
+      'swagger/apiResponse',
+      proto.exportCandidatesForJob,
+    ) as Record<string, { content?: Record<string, unknown> }> | undefined;
+    expect(Object.keys(candResponses?.['200']?.content ?? {})).toEqual(
+      expect.arrayContaining([XLSX_MIME_TYPE, CSV_MIME_TYPE]),
+    );
   });
 
-  it('enforces ADM-15 rbacContext.hasPiiUnmask on listCandidatesForJob and blind-mode-safe exportCandidatesForJob, and delegates exportJobs and bulkTransitionCandidateStages', async () => {
+  it('enforces ADM-15 rbacContext.hasPiiUnmask on listCandidatesForJob and blind-mode-safe exportCandidatesForJob (.xlsx default + ?format=csv), and delegates exportJobs and bulkTransitionCandidateStages', async () => {
     const emptyEnvelope = {
       items: [],
       pageInfo: { nextCursor: null, hasNextPage: false, limit: 25, total: 0 },
@@ -521,14 +523,31 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
         },
       ],
     };
+    const fakeXlsxBuffer = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
     const service = {
       listCandidatesForJob: vi.fn(async () => emptyEnvelope),
+      exportJobsXlsx: vi.fn(async () => fakeXlsxBuffer),
       exportJobsCsv: vi.fn(async () => '\uFEFFjobId,jobTitle\r\n'),
+      exportCandidatesXlsx: vi.fn(async () => fakeXlsxBuffer),
       exportCandidatesCsv: vi.fn(
         async () => '\uFEFFapplicationId,anonymizedCode,candidateName\r\n',
       ),
       bulkTransitionCandidateStages: vi.fn(async () => bulkResult),
     } as unknown as RecruitmentService;
+
+    const createMockRes = () => {
+      const headers = new Map<string, string>();
+      let body: Buffer | string | undefined;
+      const res: SpreadsheetHttpResponseLike = {
+        setHeader: vi.fn((name: string, value: string) => {
+          headers.set(name, value);
+        }),
+        send: vi.fn((payload: Buffer | string) => {
+          body = payload;
+        }),
+      };
+      return { res, headers, getBody: () => body };
+    };
 
     const controller = new RecruitmentController(service);
     const jobId = '11111111-1111-1111-1111-111111111111';
@@ -558,30 +577,80 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
       expect.objectContaining({ blindMode: false, hasPiiUnmask: true }),
     );
 
-    // 2. exportJobs delegates filtered params
-    const jobsCsv = await controller.exportJobs('tenant-jl-001', {
+    // 2a. exportJobs defaults to styled .xlsx with hardened download headers
+    const jobsXlsxMock = createMockRes();
+    await controller.exportJobs(
+      'tenant-jl-001',
+      {
+        status: 'OPEN',
+        q: 'HR',
+        sortBy: 'jobTitle',
+        sortDir: 'asc' as never,
+      },
+      jobsXlsxMock.res,
+    );
+    expect(service.exportJobsXlsx).toHaveBeenCalledWith('tenant-jl-001', {
       status: 'OPEN',
       q: 'HR',
       sortBy: 'jobTitle',
-      sortDir: 'asc' as never,
+      sortDir: 'asc',
     });
-    expect(jobsCsv.startsWith('\uFEFF')).toBe(true);
+    expect(jobsXlsxMock.headers.get('Content-Type')).toBe(XLSX_MIME_TYPE);
+    expect(jobsXlsxMock.headers.get('Content-Disposition')).toContain(
+      'nexhr-recruitment-jobs.xlsx',
+    );
+    expect(jobsXlsxMock.headers.get('Cache-Control')).toBe('no-store');
+    expect(jobsXlsxMock.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(Buffer.isBuffer(jobsXlsxMock.getBody())).toBe(true);
+    expect((jobsXlsxMock.getBody() as Buffer).subarray(0, 4)).toEqual(
+      Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+    );
+
+    // 2b. exportJobs supports ?format=csv fallback
+    const jobsCsvMock = createMockRes();
+    await controller.exportJobs(
+      'tenant-jl-001',
+      {
+        format: 'csv',
+        status: 'OPEN',
+        q: 'HR',
+        sortBy: 'jobTitle',
+        sortDir: 'asc' as never,
+      },
+      jobsCsvMock.res,
+    );
     expect(service.exportJobsCsv).toHaveBeenCalledWith('tenant-jl-001', {
       status: 'OPEN',
       q: 'HR',
       sortBy: 'jobTitle',
       sortDir: 'asc',
     });
+    expect(jobsCsvMock.headers.get('Content-Type')).toBe(CSV_MIME_TYPE);
+    expect(jobsCsvMock.headers.get('Content-Disposition')).toContain(
+      'nexhr-recruitment-jobs.csv',
+    );
+    expect(String(jobsCsvMock.getBody()).startsWith('\uFEFF')).toBe(true);
 
-    // 3. exportCandidatesForJob: blindMode=false WITHOUT hasPiiUnmask forces hasPiiUnmask=false (blind-safe!)
+    // 2c. exportJobs rejects invalid format fail-closed
+    await expect(
+      controller.exportJobs(
+        'tenant-jl-001',
+        { format: 'pdf' as never },
+        createMockRes().res,
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    // 3. exportCandidatesForJob (.xlsx default): blindMode=false WITHOUT hasPiiUnmask forces hasPiiUnmask=false (blind-safe!)
+    const candBlindXlsxMock = createMockRes();
     await controller.exportCandidatesForJob(
       'tenant-jl-001',
       user,
       jobId,
       { blindMode: false, stage: 'SCREENING' } as RecruitmentDtos.ExportCandidatesQueryDto,
+      candBlindXlsxMock.res,
       { rbacContext: { hasPiiUnmask: false } },
     );
-    expect(service.exportCandidatesCsv).toHaveBeenLastCalledWith(
+    expect(service.exportCandidatesXlsx).toHaveBeenLastCalledWith(
       jobId,
       'tenant-jl-001',
       expect.objectContaining({
@@ -590,33 +659,46 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
         stage: 'SCREENING',
       }),
     );
+    expect(candBlindXlsxMock.headers.get('Content-Type')).toBe(XLSX_MIME_TYPE);
+    expect(candBlindXlsxMock.headers.get('Content-Disposition')).toContain(
+      'nexhr-recruitment-candidates.xlsx',
+    );
+    expect(candBlindXlsxMock.headers.get('Cache-Control')).toBe('no-store');
+    expect(candBlindXlsxMock.headers.get('X-Content-Type-Options')).toBe('nosniff');
 
-    // 4. exportCandidatesForJob: blindMode=false WITH hasPiiUnmask=true passes hasPiiUnmask=true
+    // 4. exportCandidatesForJob (.xlsx): blindMode=false WITH hasPiiUnmask=true passes hasPiiUnmask=true
     await controller.exportCandidatesForJob(
       'tenant-jl-001',
       user,
       jobId,
       { blindMode: false } as RecruitmentDtos.ExportCandidatesQueryDto,
+      createMockRes().res,
       { rbacContext: { hasPiiUnmask: true } },
     );
-    expect(service.exportCandidatesCsv).toHaveBeenLastCalledWith(
+    expect(service.exportCandidatesXlsx).toHaveBeenLastCalledWith(
       jobId,
       'tenant-jl-001',
       expect.objectContaining({ blindMode: false, hasPiiUnmask: true }),
     );
 
-    // 5. exportCandidatesForJob: default blindMode=true forces hasPiiUnmask=false even when actor has grant
+    // 5. exportCandidatesForJob (?format=csv): default blindMode=true forces hasPiiUnmask=false even when actor has grant
+    const candCsvMock = createMockRes();
     await controller.exportCandidatesForJob(
       'tenant-jl-001',
       user,
       jobId,
-      {} as RecruitmentDtos.ExportCandidatesQueryDto,
+      { format: 'csv' } as RecruitmentDtos.ExportCandidatesQueryDto,
+      candCsvMock.res,
       { rbacContext: { hasPiiUnmask: true } },
     );
     expect(service.exportCandidatesCsv).toHaveBeenLastCalledWith(
       jobId,
       'tenant-jl-001',
       expect.objectContaining({ blindMode: true, hasPiiUnmask: false }),
+    );
+    expect(candCsvMock.headers.get('Content-Type')).toBe(CSV_MIME_TYPE);
+    expect(candCsvMock.headers.get('Content-Disposition')).toContain(
+      'nexhr-recruitment-candidates.csv',
     );
 
     // 6. bulkTransitionCandidateStages delegates strictly
@@ -681,19 +763,38 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
     expect(await validate(validBulk)).toHaveLength(0);
     expect(validBulk.targetStage).toBe('SHORTLISTED');
 
-    // ExportJobsQueryDto rejects non-allowlisted sortBy
+    // ExportJobsQueryDto validates format enum and rejects non-allowlisted sortBy
+    const validJobsFormat = plainToInstance(RecruitmentDtos.ExportJobsQueryDto, {
+      format: '  XLSX  ',
+      sortBy: 'jobTitle',
+    });
+    expect(await validate(validJobsFormat)).toHaveLength(0);
+    expect(validJobsFormat.format).toBe('xlsx');
+
+    const badFormatJobs = plainToInstance(RecruitmentDtos.ExportJobsQueryDto, {
+      format: 'xls',
+    });
+    expect((await validate(badFormatJobs)).length).toBeGreaterThan(0);
+
     const badSortJobs = plainToInstance(RecruitmentDtos.ExportJobsQueryDto, {
       sortBy: 'sql_injection; DROP TABLE',
     });
     expect((await validate(badSortJobs)).length).toBeGreaterThan(0);
 
-    // ExportCandidatesQueryDto parses 'false' -> false and rejects non-boolean strings
+    // ExportCandidatesQueryDto parses 'false' -> false, format enum, and rejects non-boolean strings
     const validBlindFalse = plainToInstance(
       RecruitmentDtos.ExportCandidatesQueryDto,
-      { blindMode: 'false', sortBy: 'compositeScore' },
+      { blindMode: 'false', format: 'CSV', sortBy: 'compositeScore' },
     );
     expect(await validate(validBlindFalse)).toHaveLength(0);
     expect(validBlindFalse.blindMode).toBe(false);
+    expect(validBlindFalse.format).toBe('csv');
+
+    const badFormatCand = plainToInstance(
+      RecruitmentDtos.ExportCandidatesQueryDto,
+      { format: 'json' },
+    );
+    expect((await validate(badFormatCand)).length).toBeGreaterThan(0);
 
     const invalidBlind = plainToInstance(
       RecruitmentDtos.ExportCandidatesQueryDto,

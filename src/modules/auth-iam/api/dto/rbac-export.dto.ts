@@ -2,11 +2,17 @@ import {
   buildContentDispositionHeader,
   buildUtf8BomCsv,
 } from '../../../../common/utils/csv-export.util';
+import {
+  buildStyledExcelWorkbook,
+  type ExcelColumnDef,
+} from '../../../../common/utils/excel-workbook.util';
 import { FORBIDDEN_PROTOTYPE_KEYS } from '../../../../common/utils/prototype-pollution.util';
 import type { RoleGrantRecord } from '../../data-access/interfaces/auth-rbac.repository.interface';
 import type { RoleWithGrantsView } from '../../services/auth-iam.service';
 
-export const ROLES_EXPORT_FILENAME = 'nexhr-roles-grants.csv';
+export const ROLES_EXPORT_FILENAME_BASE = 'nexhr-roles-grants';
+export const ROLES_EXPORT_FILENAME = `${ROLES_EXPORT_FILENAME_BASE}.csv`;
+export const ROLES_EXPORT_XLSX_FILENAME = `${ROLES_EXPORT_FILENAME_BASE}.xlsx`;
 
 export const ROLES_EXPORT_CONTENT_DISPOSITION = buildContentDispositionHeader(
   ROLES_EXPORT_FILENAME,
@@ -22,6 +28,28 @@ export const ROLES_EXPORT_CSV_HEADERS = [
   'abacConditionSummary',
   'updatedAt',
 ] as const;
+
+const ROLES_EXPORT_EXCEL_COLUMNS: readonly ExcelColumnDef[] = [
+  { key: 'roleKey', header: 'Role Key', type: 'text' },
+  { key: 'roleName', header: 'Role Name', type: 'text' },
+  { key: 'isSystemRole', header: 'System Role', align: 'center' },
+  { key: 'permissionTarget', header: 'Permission Target', type: 'text' },
+  { key: 'effect', header: 'Effect', type: 'text', align: 'center' },
+  { key: 'scopeTier', header: 'Scope Tier', type: 'text', align: 'center' },
+  { key: 'abacConditionSummary', header: 'ABAC Conditions', type: 'text' },
+  { key: 'updatedAt', header: 'Updated At (UTC)', type: 'datetime' },
+];
+
+interface RolesGrantsExportRow {
+  roleKey: string;
+  roleName: string;
+  isSystemRole: boolean;
+  permissionTarget: string;
+  effect: string;
+  scopeTier: string;
+  abacConditionSummary: string;
+  updatedAt: string;
+}
 
 export interface RoleGrantExportSource extends RoleGrantRecord {
   updatedAt?: Date | string | null;
@@ -102,24 +130,20 @@ export function summarizeAbacConditions(
     .join('; ');
 }
 
-/**
- * Serializes tenant roles and permission grants into a UTF-8 BOM, CWE-1236-safe
- * RFC 4180 CSV string with defense-in-depth tenant filtering and deterministic sorting.
- */
-export function buildRolesGrantsExportCsv(
+function buildRolesGrantsExportRows(
   tenantId: string,
   roles: readonly RoleExportSource[],
-): string {
+): RolesGrantsExportRow[] {
   const tenantRoles = roles
     .filter((role) => role.tenantId === tenantId)
     .slice()
     .sort((a, b) => a.roleName.localeCompare(b.roleName));
 
-  const rows: Array<readonly unknown[]> = [];
+  const rows: RolesGrantsExportRow[] = [];
 
   for (const role of tenantRoles) {
     const roleKey = formatRoleKey(role.roleName);
-    const isSystemRole = role.isSystemDefault ? 'true' : 'false';
+    const isSystemRole = Boolean(role.isSystemDefault);
     const roleUpdatedAt = formatExportTimestamp(
       role.updatedAt ?? role.createdAt,
     );
@@ -140,16 +164,16 @@ export function buildRolesGrantsExportCsv(
         const updatedAt =
           formatExportTimestamp(grant.updatedAt ?? grant.createdAt) ||
           roleUpdatedAt;
-        rows.push([
+        rows.push({
           roleKey,
-          role.roleName,
+          roleName: role.roleName,
           isSystemRole,
-          grant.permissionTarget,
-          grant.effect,
-          grant.scopeTier,
-          summarizeAbacConditions(grant.conditionsJson),
+          permissionTarget: grant.permissionTarget,
+          effect: grant.effect,
+          scopeTier: grant.scopeTier,
+          abacConditionSummary: summarizeAbacConditions(grant.conditionsJson),
           updatedAt,
-        ]);
+        });
       }
       continue;
     }
@@ -164,32 +188,76 @@ export function buildRolesGrantsExportCsv(
       for (const raw of legacyPermissions) {
         const isDeny = raw.startsWith('!');
         const permissionTarget = isDeny ? raw.slice(1).trim() : raw;
-        rows.push([
+        rows.push({
           roleKey,
-          role.roleName,
+          roleName: role.roleName,
           isSystemRole,
           permissionTarget,
-          isDeny ? 'DENY' : 'ALLOW',
-          'TENANT',
-          '',
-          roleUpdatedAt,
-        ]);
+          effect: isDeny ? 'DENY' : 'ALLOW',
+          scopeTier: 'TENANT',
+          abacConditionSummary: '',
+          updatedAt: roleUpdatedAt,
+        });
       }
       continue;
     }
 
     // Preserve roles that currently have zero grants so they are not silently omitted.
-    rows.push([
+    rows.push({
       roleKey,
-      role.roleName,
+      roleName: role.roleName,
       isSystemRole,
-      '',
-      '',
-      '',
-      '',
-      roleUpdatedAt,
-    ]);
+      permissionTarget: '',
+      effect: '',
+      scopeTier: '',
+      abacConditionSummary: '',
+      updatedAt: roleUpdatedAt,
+    });
   }
 
+  return rows;
+}
+
+/**
+ * Serializes tenant roles and permission grants into a UTF-8 BOM, CWE-1236-safe
+ * RFC 4180 CSV string with defense-in-depth tenant filtering and deterministic sorting.
+ */
+export function buildRolesGrantsExportCsv(
+  tenantId: string,
+  roles: readonly RoleExportSource[],
+): string {
+  const rows = buildRolesGrantsExportRows(tenantId, roles).map((row) => [
+    row.roleKey,
+    row.roleName,
+    row.isSystemRole ? 'true' : 'false',
+    row.permissionTarget,
+    row.effect,
+    row.scopeTier,
+    row.abacConditionSummary,
+    row.updatedAt,
+  ]);
+
   return buildUtf8BomCsv(ROLES_EXPORT_CSV_HEADERS, rows);
+}
+
+/**
+ * Serializes tenant roles and permission grants into an executive styled Excel (`.xlsx`)
+ * workbook with Nordic Pine headers, frozen header pane, AutoFilter, Khmer-safe widths,
+ * and CWE-1236 formula neutralization.
+ */
+export function buildRolesGrantsExportXlsx(
+  tenantId: string,
+  roles: readonly RoleExportSource[],
+): Promise<Buffer> {
+  const rows = buildRolesGrantsExportRows(tenantId, roles).map((row) => ({
+    ...row,
+  }));
+
+  return buildStyledExcelWorkbook({
+    sheetName: 'Roles & Grants',
+    title: 'NEXHR Roles & Permission Grants',
+    subtitle: 'RBAC Roles, Permission Targets, Scope Tiers & ABAC Conditions',
+    columns: ROLES_EXPORT_EXCEL_COLUMNS,
+    rows,
+  });
 }

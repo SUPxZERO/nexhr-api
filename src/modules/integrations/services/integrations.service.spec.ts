@@ -5,7 +5,12 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
+import { inflateRawSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
+import {
+  inspectZipSafety,
+  parseSpreadsheetUpload,
+} from '../../../common/utils/excel-workbook.util';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import { NOTIFICATIONS_QUEUE } from '../../../core/queues/queues.tokens';
 import type { IIntegrationsRepository } from '../data-access/interfaces/integrations.repository.interface';
@@ -1523,6 +1528,357 @@ describe('IntegrationsService', () => {
           actorId,
         }),
       );
+    });
+  });
+
+  describe('Wave 11: Executive Excel (.xlsx) Exports, 2-Sheet Enrollment Template & .xlsx Upload Round-Trip', () => {
+    const extractAllZipEntries = (
+      zipBuf: Buffer,
+    ): Array<{ name: string; content: string }> => {
+      let eocd = -1;
+      for (let i = zipBuf.byteLength - 22; i >= 0; i -= 1) {
+        if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+          eocd = i;
+          break;
+        }
+      }
+      expect(eocd).toBeGreaterThan(0);
+      const total = zipBuf.readUInt16LE(eocd + 10);
+      const cdSize = zipBuf.readUInt32LE(eocd + 12);
+      const cdOffset = zipBuf.readUInt32LE(eocd + 16);
+      const out: Array<{ name: string; content: string }> = [];
+      let cur = cdOffset;
+      for (let i = 0; i < total && cur + 46 <= cdOffset + cdSize; i += 1) {
+        const method = zipBuf.readUInt16LE(cur + 10);
+        const compSize = zipBuf.readUInt32LE(cur + 20);
+        const nameLen = zipBuf.readUInt16LE(cur + 28);
+        const extraLen = zipBuf.readUInt16LE(cur + 30);
+        const commentLen = zipBuf.readUInt16LE(cur + 32);
+        const localOffset = zipBuf.readUInt32LE(cur + 42);
+        const name = zipBuf.toString('utf8', cur + 46, cur + 46 + nameLen);
+        const lNameLen = zipBuf.readUInt16LE(localOffset + 26);
+        const lExtraLen = zipBuf.readUInt16LE(localOffset + 28);
+        const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+        const raw = zipBuf.subarray(dataStart, dataStart + compSize);
+        const inflated = method === 8 ? inflateRawSync(raw) : raw;
+        out.push({ name, content: inflated.toString('utf8') });
+        cur += 46 + nameLen + extraLen + commentLen;
+      }
+      return out;
+    };
+
+    it('exports biometric devices .xlsx with PK\\x03\\x04 magic bytes, CWE-1236 neutralization, and ZERO raw secrets/fingerprints anywhere in inflated XML', async () => {
+      const { service, repository } = createHarness();
+      vi.mocked(repository.exportDevices!).mockResolvedValueOnce([
+        {
+          deviceId: DEVICE_ID,
+          tenantId: TENANT_ID,
+          branchId: '44444444-4444-4444-8444-444444444444',
+          serialNumber: 'TM-AI06F-0001',
+          modelName: '=CMD|calc',
+          protocol: 'TIMMY_AIFACE_WS',
+          deviceStatus: 'ACTIVE',
+          syncMode: 'MANUAL_ON_DEMAND',
+          fieldMapProfile: 'TIMMY_V1',
+          hwFingerprint: 'SUPER_SECRET_HW_FINGERPRINT_RAW',
+          allowedCidrs: ['203.0.113.10/32'],
+          firmwareVersion: ' +1.2.3',
+          lastSeenIp: '203.0.113.10',
+          lastHeartbeatAt: new Date('2026-12-24T00:00:00.000Z'),
+          isActive: true,
+        },
+      ]);
+
+      const xlsx = await service.exportDevicesXlsx(TENANT_ID);
+      expect(xlsx.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+      inspectZipSafety(xlsx);
+
+      const parsed = await parseSpreadsheetUpload(
+        { buffer: xlsx, fileName: 'nexhr-biometric-devices.xlsx' },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(parsed.rows).toHaveLength(1);
+      expect(parsed.rows[0].values.Model).toBe("'=CMD|calc");
+      expect(parsed.rows[0].values['Firmware Version']).toBe("' +1.2.3");
+      expect(parsed.rows[0].values['HW Fingerprint Pinned']).toBe('true');
+
+      const allXml = extractAllZipEntries(xlsx)
+        .map((e) => e.content)
+        .join('\n');
+      expect(allXml).not.toContain('SUPER_SECRET_HW_FINGERPRINT_RAW');
+    });
+
+    it('exports device raw logs .xlsx with typed numeric enrollId and fails 404 for missing/cross-tenant device', async () => {
+      const { service, repository } = createHarness();
+      vi.mocked(repository.exportDeviceRawLogs!).mockResolvedValueOnce([
+        {
+          rawLogId: 'raw-1',
+          tenantId: TENANT_ID,
+          deviceId: DEVICE_ID,
+          deviceSn: '=TM-SN',
+          enrollId: 101,
+          deviceTime: new Date('2026-12-24T01:00:00.000Z'),
+          verifyMode: 15,
+          inoutFlag: 0,
+          clockSuspect: false,
+          mapStatus: 'MAPPED',
+          receivedAt: new Date('2026-12-24T01:00:02.000Z'),
+        },
+      ]);
+
+      const xlsx = await service.exportDeviceRawLogsXlsx(TENANT_ID, DEVICE_ID);
+      expect(xlsx.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+      inspectZipSafety(xlsx);
+
+      const parsed = await parseSpreadsheetUpload(
+        { buffer: xlsx, fileName: 'nexhr-device-raw-logs.xlsx' },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(parsed.rows).toHaveLength(1);
+      expect(parsed.rows[0].values['Device Serial']).toBe("'=TM-SN");
+      expect(parsed.rows[0].values['Enroll ID']).toBe('101');
+      expect(parsed.rows[0].values['Map Status']).toBe('MAPPED');
+
+      vi.mocked(repository.findDeviceById).mockResolvedValueOnce(null);
+      await expect(
+        service.exportDeviceRawLogsXlsx(TENANT_ID, DEVICE_ID),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('exports Telegram outbox .xlsx preserving W6-RT-INT-01 OTP, bot token, JWT, Bearer & webhook secret redaction across ALL inflated XML', async () => {
+      const { service, repository } = createHarness();
+      vi.mocked(repository.exportTelegramOutbox!).mockResolvedValueOnce([
+        {
+          outboxId: 'out-1',
+          tenantId: TENANT_ID,
+          chatId: '-100123456',
+          messageType: 'TELEGRAM:LOGIN_OTP',
+          payloadJson: { text: 'Your OTP is 987654' },
+          dedupeKey: 'otp:bot123456789:ABCDEFGH_SECRET_TOKEN_XYZ',
+          status: 'SENT',
+          retryCount: 0,
+          lastError:
+            'Failed https://api.telegram.org/bot123456789:ABCDEFGH_SECRET_TOKEN_XYZ/sendMessage',
+          createdAt: new Date('2026-12-24T01:00:00.000Z'),
+          updatedAt: new Date('2026-12-24T01:00:01.000Z'),
+        },
+        {
+          outboxId: 'out-2',
+          tenantId: TENANT_ID,
+          chatId: '-100123456',
+          messageType: 'WEBHOOK:ALERT',
+          payloadJson: {
+            text: '=HYPERLINK("evil") verification code 445566 Bearer opaque_secret_token_9999 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijk whsec_super_secret_key_123456',
+          },
+          dedupeKey: 'alert:otp 445566',
+          status: 'FAILED',
+          retryCount: 2,
+          lastError: 'Bearer opaque_secret_token_9999 rejected',
+          createdAt: new Date('2026-12-24T02:00:00.000Z'),
+          updatedAt: new Date('2026-12-24T02:00:01.000Z'),
+        },
+      ]);
+
+      const xlsx = await service.exportTelegramOutboxXlsx(TENANT_ID);
+      expect(xlsx.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+      inspectZipSafety(xlsx);
+
+      const parsed = await parseSpreadsheetUpload(
+        { buffer: xlsx, fileName: 'nexhr-telegram-outbox.xlsx' },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(parsed.rows).toHaveLength(2);
+      expect(parsed.rows[0].values['Message Preview (Redacted)']).toBe(
+        '[REDACTED_OTP_MESSAGE]',
+      );
+      expect(parsed.rows[0].values['Dedupe Key (Redacted)']).toBe(
+        'otp:[REDACTED_BOT_TOKEN]',
+      );
+      expect(parsed.rows[0].values['Last Error (Redacted)']).toContain(
+        '[REDACTED_BOT_TOKEN]',
+      );
+      expect(parsed.rows[1].values['Message Preview (Redacted)']).toContain(
+        '\'=HYPERLINK("evil") [REDACTED_OTP]',
+      );
+      expect(parsed.rows[1].values['Message Preview (Redacted)']).toContain(
+        'Bearer [REDACTED]',
+      );
+      expect(parsed.rows[1].values['Message Preview (Redacted)']).toContain(
+        '[REDACTED_JWT]',
+      );
+      expect(parsed.rows[1].values['Message Preview (Redacted)']).toContain(
+        '[REDACTED_SECRET]',
+      );
+
+      // Red-team check over EVERY inflated XML entry inside the .xlsx archive
+      const allXml = extractAllZipEntries(xlsx)
+        .map((e) => e.content)
+        .join('\n');
+      expect(allXml).not.toContain('987654');
+      expect(allXml).not.toContain('445566');
+      expect(allXml).not.toContain('ABCDEFGH_SECRET_TOKEN_XYZ');
+      expect(allXml).not.toContain('opaque_secret_token_9999');
+      expect(allXml).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+      expect(allXml).not.toContain('whsec_super_secret_key_123456');
+    });
+
+    it('generates 2-sheet enrollment .xlsx template (with biometricMethod dropdown + bilingual Instructions) and round-trips .xlsx upload through importDeviceEnrollmentsCsv', async () => {
+      const knowledgePrepMock = {
+        appendWormRecord: vi.fn().mockResolvedValue({
+          entryId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeee99',
+          entryHash: 'hash-xlsx',
+        }),
+      };
+      const { service, repository } = createHarness(
+        undefined,
+        knowledgePrepMock,
+      );
+      const actorId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+      // 1. Download 2-sheet .xlsx template
+      const templateXlsx = await service.getDeviceEnrollmentImportTemplateXlsx(
+        TENANT_ID,
+        DEVICE_ID,
+      );
+      expect(templateXlsx.subarray(0, 4)).toEqual(
+        Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      );
+      const zipReport = inspectZipSafety(templateXlsx);
+      expect(zipReport.entries).toEqual(
+        expect.arrayContaining([
+          'xl/worksheets/sheet1.xml',
+          'xl/worksheets/sheet2.xml',
+        ]),
+      );
+
+      // Verify biometricMethod Data Validation dropdown exists on Sheet 1 XML
+      const entries = extractAllZipEntries(templateXlsx);
+      const sheet1Xml =
+        entries.find((e) => e.name === 'xl/worksheets/sheet1.xml')?.content ??
+        '';
+      expect(sheet1Xml).toContain('dataValidations');
+      expect(sheet1Xml).toContain('FACE,FINGERPRINT,CARD,PIN,PALM');
+
+      // Verify bilingual EN + KH Instructions sheet parses cleanly
+      const instParsed = await parseSpreadsheetUpload(
+        {
+          buffer: templateXlsx,
+          fileName: 'nexhr-device-enrollments-import-template.xlsx',
+        },
+        { maxRows: 50, sheetName: 'Instructions', headerRowNumber: 3 },
+      );
+      expect(instParsed.rows).toHaveLength(3);
+      expect(instParsed.rows[0].values['Field Key']).toBe('employeeCode');
+      expect(instParsed.rows[2].values['Field Key']).toBe('biometricMethod');
+      expect(instParsed.rows[2].values['ការពិពណ៌នា (ខ្មែរ)']).toContain(
+        'វិធីសាស្ត្រផ្ទៀងផ្ទាត់ជីវមាត្រ',
+      );
+
+      // 2. Round-trip the exact 2-sheet .xlsx template buffer into importDeviceEnrollmentsCsv (dryRun + commit)
+      const fileBase64 = templateXlsx.toString('base64');
+      vi.mocked(repository.findEmployeesByCodes!).mockResolvedValueOnce([
+        {
+          employeeId: '33333333-3333-4333-8333-333333333331',
+          employeeCode: 'EMP-001',
+          fullNameEn: 'Sokha Chan',
+          fullNameKh: 'សុខា ចាន់',
+          status: 'ACTIVE',
+        },
+      ]);
+      vi.mocked(
+        repository.listActiveEnrollmentsForDevice!,
+      ).mockResolvedValueOnce([]);
+
+      const dryRunRes = await service.importDeviceEnrollmentsCsv(
+        TENANT_ID,
+        DEVICE_ID,
+        {
+          fileBase64,
+          fileName: 'nexhr-device-enrollments-import-template.xlsx',
+          dryRun: true,
+        },
+        actorId,
+      );
+      expect(dryRunRes.dryRun).toBe(true);
+      expect(dryRunRes.valid).toBe(true);
+      expect(dryRunRes.totalRows).toBe(1);
+      expect(dryRunRes.rows[0]).toMatchObject({
+        employeeCode: 'EMP-001',
+        deviceUserId: 101,
+        biometricMethod: 'FACE',
+        action: 'CREATE',
+        valid: true,
+      });
+
+      vi.mocked(repository.findEmployeesByCodes!).mockResolvedValueOnce([
+        {
+          employeeId: '33333333-3333-4333-8333-333333333331',
+          employeeCode: 'EMP-001',
+          fullNameEn: 'Sokha Chan',
+          fullNameKh: 'សុខា ចាន់',
+          status: 'ACTIVE',
+        },
+      ]);
+      vi.mocked(
+        repository.listActiveEnrollmentsForDevice!,
+      ).mockResolvedValueOnce([]);
+      vi.mocked(repository.upsertDeviceEnrollmentsBatch!).mockResolvedValueOnce(
+        {
+          createdCount: 1,
+          updatedCount: 0,
+          skippedCount: 0,
+        },
+      );
+
+      const commitRes = await service.importDeviceEnrollmentsCsv(
+        TENANT_ID,
+        DEVICE_ID,
+        {
+          fileBase64,
+          fileName: 'nexhr-device-enrollments-import-template.xlsx',
+          dryRun: false,
+        },
+        actorId,
+      );
+      expect(commitRes.valid).toBe(true);
+      expect(commitRes.createdCount).toBe(1);
+      expect(commitRes.auditId).toBe('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeee99');
+      expect(repository.upsertDeviceEnrollmentsBatch).toHaveBeenCalledWith(
+        TENANT_ID,
+        DEVICE_ID,
+        [
+          {
+            employeeId: '33333333-3333-4333-8333-333333333331',
+            enrollId: 101,
+            syncSource: 'CSV_IMPORT:FACE',
+          },
+        ],
+      );
+
+      // 3. Rejects macro-enabled .xlsm and corrupt non-ZIP .xlsx fail-closed
+      await expect(
+        service.importDeviceEnrollmentsCsv(TENANT_ID, DEVICE_ID, {
+          fileBase64,
+          fileName: 'macro-evil.xlsm',
+          dryRun: true,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.importDeviceEnrollmentsCsv(TENANT_ID, DEVICE_ID, {
+          fileBase64: Buffer.from('NOT_A_ZIP_ARCHIVE', 'utf8').toString(
+            'base64',
+          ),
+          fileName: 'spoofed.xlsx',
+          dryRun: true,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      // 4. Template download fails 404 for missing/cross-tenant device
+      vi.mocked(repository.findDeviceById).mockResolvedValueOnce(null);
+      await expect(
+        service.getDeviceEnrollmentImportTemplateXlsx(TENANT_ID, DEVICE_ID),
+      ).rejects.toThrow(NotFoundException);
     });
   });
 });

@@ -15,6 +15,11 @@ import {
 } from '../../../common/dto/bulk-action.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { UTF8_BOM } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import {
   createOpenApiConfig,
@@ -32,6 +37,7 @@ import {
   ChainVerificationResponseDto,
   CreateSavedFilterViewDto,
   DecideApprovalDto,
+  ExportReportRequestDto,
   RegisterCustomFieldDto,
   WormVerifyResponseDto,
   appendWormAuditSchema,
@@ -41,6 +47,8 @@ import {
   decideApprovalSchema,
   evaluateWorkflowSchema,
   exportCustomFieldsQuerySchema,
+  exportReportQuerySchema,
+  exportSnapshotQuerySchema,
   exportWormAuditLogsQuerySchema,
   listCustomFieldsQuerySchema,
   listFilterSortQuerySchema,
@@ -91,6 +99,7 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
   it('emits zero bare type:object nodes across all DynamicConfigAudit & AuditLogs OpenAPI 3.1 schemas and exposes entityType + headHash', async () => {
     const mockService = {
       listCustomFields: vi.fn(),
+      exportCustomFields: vi.fn(),
       exportCustomFieldsCsv: vi.fn(),
       registerCustomField: vi.fn(),
       updateCustomField: vi.fn(),
@@ -102,11 +111,13 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
       decideApproval: vi.fn(),
       bulkDecideApprovals: vi.fn(),
       listSnapshots: vi.fn(),
+      exportSnapshot: vi.fn(),
       exportSnapshotCsv: vi.fn(),
       runSandboxAndSaveSnapshot: vi.fn(),
       freezeSnapshotById: vi.fn(),
       prepareRollbackSnapshot: vi.fn(),
       runReadOnlyReportQuery: vi.fn(),
+      exportReport: vi.fn(),
       exportReportCsv: vi.fn(),
       listSavedViews: vi.fn(),
       createSavedView: vi.fn(),
@@ -117,6 +128,7 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
       getLayoutPreference: vi.fn(),
       upsertLayoutPreference: vi.fn(),
       listWormAuditLogs: vi.fn(),
+      exportWormAuditLogs: vi.fn(),
       exportWormAuditLogsCsv: vi.fn(),
       verifyTenantWormChain: vi.fn(),
       appendWormAuditEntry: vi.fn(),
@@ -199,8 +211,24 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
       >) ?? {};
     expect(verifyProps.headHash).toBeDefined();
 
-    // Verify all 4 new Wave 7 Perspective 2 routes are present in OpenAPI paths
-    const paths = (doc.paths ?? {}) as Record<string, Record<string, { operationId?: string }>>;
+    // Verify all Wave 7 + Wave 11 routes, dual xlsx/csv content maps, and format query params in OpenAPI
+    const paths = (doc.paths ?? {}) as Record<
+      string,
+      Record<
+        string,
+        {
+          operationId?: string;
+          parameters?: Array<{ name: string; in: string; schema?: Record<string, unknown> }>;
+          responses?: Record<
+            string,
+            {
+              headers?: Record<string, unknown>;
+              content?: Record<string, { schema?: Record<string, unknown> }>;
+            }
+          >;
+        }
+      >
+    >;
     expect(paths['/api/v1/audit-logs/export']?.get?.operationId).toBe(
       'AuditLogsController_exportAuditLogs',
     );
@@ -210,11 +238,57 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
     expect(paths['/api/v1/config/snapshots/{id}/export']?.get?.operationId).toBe(
       'DynamicConfigAuditController_exportSnapshot',
     );
+    expect(paths['/api/v1/config/reports/export']?.post?.operationId).toBe(
+      'DynamicConfigAuditController_exportReportCsv',
+    );
     expect(paths['/api/v1/config/approvals/bulk-decide']?.post?.operationId).toBe(
       'DynamicConfigAuditController_bulkDecideApprovals',
     );
     expect(schemas.BulkDecideApprovalsDto).toBeDefined();
     expect(schemas.BulkActionResponseDto).toBeDefined();
+    expect(schemas.ExportReportRequestDto).toBeDefined();
+
+    for (const exportPath of [
+      '/api/v1/audit-logs/export',
+      '/api/v1/config/custom-fields/export',
+      '/api/v1/config/snapshots/{id}/export',
+    ]) {
+      const op = paths[exportPath]?.get;
+      const formatParams = (op?.parameters ?? []).filter(
+        (p) => p.name === 'format' && p.in === 'query',
+      );
+      expect(formatParams).toHaveLength(1);
+      expect(formatParams[0]?.schema?.enum).toEqual(['xlsx', 'csv']);
+
+      const okContent = op?.responses?.['200']?.content ?? {};
+      expect(okContent[XLSX_MIME_TYPE]?.schema).toEqual({
+        type: 'string',
+        format: 'binary',
+      });
+      expect(okContent[CSV_MIME_TYPE]?.schema).toEqual({
+        type: 'string',
+      });
+    }
+
+    expect(
+      paths['/api/v1/audit-logs/export']?.get?.responses?.['200']?.headers?.[
+        'X-WORM-Chain-Head'
+      ],
+    ).toBeDefined();
+    expect(
+      paths['/api/v1/config/snapshots/{id}/export']?.get?.responses?.['200']
+        ?.headers?.['X-Snapshot-Frozen-Hash'],
+    ).toBeDefined();
+
+    const reportExportRespProps =
+      (schemas.ReportCsvExportResponseDto?.properties as Record<
+        string,
+        unknown
+      >) ?? {};
+    expect(reportExportRespProps.format).toBeDefined();
+    expect(reportExportRespProps.contentEncoding).toBeDefined();
+    expect(reportExportRespProps.contentBase64).toBeDefined();
+    expect(reportExportRespProps.csv).toBeDefined();
   });
 
   it('registers all static routes before parameterized :id/:actionKey routes on DynamicConfigAuditController', () => {
@@ -548,6 +622,13 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
         .success,
     ).toBe(false);
     expect(
+      exportWormAuditLogsQuerySchema.parse({ action: 'X', format: ' XLSX ' })
+        .format,
+    ).toBe('xlsx');
+    expect(
+      exportWormAuditLogsQuerySchema.safeParse({ format: 'pdf' }).success,
+    ).toBe(false);
+    expect(
       listFilterSortQuerySchema.safeParse({ q: 'ok', evil: '1' }).success,
     ).toBe(false);
     expect(
@@ -561,6 +642,21 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
         entityType: 'employees',
         limit: '10',
       }).success,
+    ).toBe(false);
+    expect(
+      exportCustomFieldsQuerySchema.parse({ format: 'CSV' }).format,
+    ).toBe('csv');
+    expect(
+      exportCustomFieldsQuerySchema.safeParse({ format: 'xlsm' }).success,
+    ).toBe(false);
+    expect(
+      exportSnapshotQuerySchema.parse({ format: 'xlsx' }).format,
+    ).toBe('xlsx');
+    expect(
+      exportSnapshotQuerySchema.safeParse({ format: 'xls' }).success,
+    ).toBe(false);
+    expect(
+      exportSnapshotQuerySchema.safeParse({ extra: '1' }).success,
     ).toBe(false);
     expect(
       listSnapshotsQuerySchema.safeParse({ moduleKey: 'PAYROLL', evil: '1' })
@@ -593,6 +689,34 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
         entity: 'employees',
         selectFields: ['employeeId'],
         orderBy: { field: 'createdAt', direction: 'desc', extra: 1 },
+      }).success,
+    ).toBe(false);
+    expect(
+      readOnlyReportQuerySchema.safeParse({
+        entity: 'employees',
+        selectFields: ['employeeId'],
+        format: 'xlsx',
+      }).success,
+    ).toBe(false);
+    expect(
+      exportReportQuerySchema.parse({
+        entity: 'employees',
+        selectFields: ['employeeId'],
+        format: ' CSV ',
+      }).format,
+    ).toBe('csv');
+    expect(
+      exportReportQuerySchema.safeParse({
+        entity: 'employees',
+        selectFields: ['employeeId'],
+        format: 'pdf',
+      }).success,
+    ).toBe(false);
+    expect(
+      exportReportQuerySchema.safeParse({
+        entity: 'employees',
+        selectFields: ['employeeId'],
+        extra: true,
       }).success,
     ).toBe(false);
   });
@@ -667,6 +791,39 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
       { type: 'body', metatype: DecideApprovalDto },
     );
     expect(validDecide).toBeInstanceOf(DecideApprovalDto);
+
+    const validReportExport = await pipe.transform(
+      {
+        entity: 'employees',
+        selectFields: ['employeeId'],
+        format: ' XLSX ',
+      },
+      { type: 'body', metatype: ExportReportRequestDto },
+    );
+    expect(validReportExport).toBeInstanceOf(ExportReportRequestDto);
+    expect((validReportExport as ExportReportRequestDto).format).toBe('xlsx');
+
+    await expect(
+      pipe.transform(
+        {
+          entity: 'employees',
+          selectFields: ['employeeId'],
+          format: 'pdf',
+        },
+        { type: 'body', metatype: ExportReportRequestDto },
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      pipe.transform(
+        {
+          entity: 'employees',
+          selectFields: ['employeeId'],
+          injectedKey: true,
+        },
+        { type: 'body', metatype: ExportReportRequestDto },
+      ),
+    ).rejects.toThrow(BadRequestException);
   });
 
   it('rejects prototype-pollution keys in JSON payloads and enforces StrictUuidPipe on :id/:viewId/branchId params (DCA-03)', () => {
@@ -836,101 +993,294 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
     );
   });
 
-  it('serves UTF-8 BOM CSV with security headers on GET /audit-logs/export, GET /config/custom-fields/export, and GET /config/snapshots/:id/export', async () => {
+  it('serves executive .xlsx by default (PK\\x03\\x04) and ?format=csv fallback with security & digest headers across all 4 export endpoints', async () => {
     const chainHead = 'f'.repeat(64);
     const frozenHash = 'a'.repeat(64);
-    const mockService = {
-      exportWormAuditLogsCsv: vi.fn().mockResolvedValue({
-        filename: 'nexhr-worm-audit-logs.csv',
-        mimeType: 'text/csv; charset=utf-8',
-        rowCount: 1,
-        chainHeadHash: chainHead,
-        csv: `${UTF8_BOM}tenantSeq,action\r\n1,SNAPSHOT_FROZEN`,
-      }),
-      exportCustomFieldsCsv: vi
-        .fn()
-        .mockResolvedValue(`${UTF8_BOM}fieldDefId,fieldKey\r\nf1,shirt_size`),
-      exportSnapshotCsv: vi.fn().mockResolvedValue({
-        filename: 'nexhr-snapshot-payroll-v2.csv',
-        frozenHash,
-        rowCount: 2,
-        csv: `${UTF8_BOM}snapshotId,entryKey,entryValue\r\n${SNAPSHOT_ID},otRate,1.5`,
-      }),
+    const fakeXlsx = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x06, 0x00]);
+
+    const makeMockRes = () => {
+      const headers: Record<string, string> = {};
+      let sentBody: Buffer | string | undefined;
+      const res: SpreadsheetHttpResponseLike = {
+        setHeader: (k: string, v: string) => {
+          headers[k] = v;
+        },
+        send: (body: Buffer | string) => {
+          sentBody = body;
+        },
+      };
+      return { res, headers, getSent: () => sentBody };
     };
 
+    const mockService = {
+      exportWormAuditLogs: vi.fn().mockImplementation(async (_q, format: 'xlsx' | 'csv') =>
+        format === 'xlsx'
+          ? {
+              format: 'xlsx',
+              filenameBase: 'nexhr-worm-audit-logs',
+              filename: 'nexhr-worm-audit-logs.xlsx',
+              mimeType: XLSX_MIME_TYPE,
+              rowCount: 1,
+              chainHeadHash: chainHead,
+              xlsxBuffer: fakeXlsx,
+            }
+          : {
+              format: 'csv',
+              filenameBase: 'nexhr-worm-audit-logs',
+              filename: 'nexhr-worm-audit-logs.csv',
+              mimeType: CSV_MIME_TYPE,
+              rowCount: 1,
+              chainHeadHash: chainHead,
+              csv: `${UTF8_BOM}tenantSeq,action\r\n1,SNAPSHOT_FROZEN`,
+            },
+      ),
+      exportCustomFields: vi
+        .fn()
+        .mockImplementation(async (_t, _e, _o, format: 'xlsx' | 'csv') =>
+          format === 'xlsx'
+            ? {
+                format: 'xlsx',
+                filenameBase: 'nexhr-custom-fields',
+                filename: 'nexhr-custom-fields.xlsx',
+                mimeType: XLSX_MIME_TYPE,
+                rowCount: 1,
+                xlsxBuffer: fakeXlsx,
+              }
+            : {
+                format: 'csv',
+                filenameBase: 'nexhr-custom-fields',
+                filename: 'nexhr-custom-fields.csv',
+                mimeType: CSV_MIME_TYPE,
+                rowCount: 1,
+                csv: `${UTF8_BOM}fieldDefId,fieldKey\r\nf1,shirt_size`,
+              },
+        ),
+      exportSnapshot: vi
+        .fn()
+        .mockImplementation(async (_t, _id, format: 'xlsx' | 'csv') =>
+          format === 'xlsx'
+            ? {
+                format: 'xlsx',
+                filenameBase: 'nexhr-snapshot-payroll-v2',
+                filename: 'nexhr-snapshot-payroll-v2.xlsx',
+                mimeType: XLSX_MIME_TYPE,
+                frozenHash,
+                rowCount: 2,
+                xlsxBuffer: fakeXlsx,
+              }
+            : {
+                format: 'csv',
+                filenameBase: 'nexhr-snapshot-payroll-v2',
+                filename: 'nexhr-snapshot-payroll-v2.csv',
+                mimeType: CSV_MIME_TYPE,
+                frozenHash,
+                rowCount: 2,
+                csv: `${UTF8_BOM}snapshotId,entryKey,entryValue\r\n${SNAPSHOT_ID},otRate,1.5`,
+              },
+        ),
+      exportReport: vi.fn().mockImplementation(async (_input, format: 'xlsx' | 'csv') =>
+        format === 'xlsx'
+          ? {
+              filename: 'employees_export_20261229.xlsx',
+              mimeType: XLSX_MIME_TYPE,
+              format: 'xlsx',
+              contentEncoding: 'base64',
+              rowCount: 1,
+              csv: '',
+              contentBase64: fakeXlsx.toString('base64'),
+            }
+          : {
+              filename: 'employees_export_20261229.csv',
+              mimeType: CSV_MIME_TYPE,
+              format: 'csv',
+              contentEncoding: 'utf-8',
+              rowCount: 1,
+              csv: `${UTF8_BOM}employeeCode\r\nEMP-001`,
+            },
+      ),
+    };
+
+    // 1. GET /audit-logs/export — default xlsx + ?format=csv
     const auditController = new AuditLogsController(
       mockService as unknown as DynamicConfigAuditService,
     );
-    const auditHeaders: Record<string, string> = {};
-    const auditCsv = await auditController.exportAuditLogs(
+    const auditXlsxRes = makeMockRes();
+    await auditController.exportAuditLogs(
       TENANT_ID,
+      undefined,
       { action: 'SNAPSHOT_FROZEN', entityType: 'PAYROLL' },
-      { setHeader: (k, v) => { auditHeaders[k] = v; } },
+      auditXlsxRes.res,
     );
-    expect(auditCsv.startsWith(UTF8_BOM)).toBe(true);
-    expect(auditHeaders['X-WORM-Chain-Head']).toBe(chainHead);
-    expect(mockService.exportWormAuditLogsCsv).toHaveBeenCalledWith(
+    const auditBuf = auditXlsxRes.getSent();
+    expect(Buffer.isBuffer(auditBuf)).toBe(true);
+    expect((auditBuf as Buffer).subarray(0, 4)).toEqual(
+      Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+    );
+    expect(auditXlsxRes.headers['Content-Type']).toBe(XLSX_MIME_TYPE);
+    expect(auditXlsxRes.headers['Content-Disposition']).toContain(
+      'filename="nexhr-worm-audit-logs.xlsx"',
+    );
+    expect(auditXlsxRes.headers['Cache-Control']).toBe('no-store');
+    expect(auditXlsxRes.headers['X-Content-Type-Options']).toBe('nosniff');
+    expect(auditXlsxRes.headers['X-WORM-Chain-Head']).toBe(chainHead);
+    expect(mockService.exportWormAuditLogs).toHaveBeenCalledWith(
       expect.objectContaining({
         tenantId: TENANT_ID,
         action: 'SNAPSHOT_FROZEN',
         entityType: 'PAYROLL',
       }),
+      'xlsx',
     );
 
+    const auditCsvRes = makeMockRes();
+    await auditController.exportAuditLogs(
+      TENANT_ID,
+      'csv',
+      { action: 'SNAPSHOT_FROZEN', format: 'csv' },
+      auditCsvRes.res,
+    );
+    expect(String(auditCsvRes.getSent()).startsWith(UTF8_BOM)).toBe(true);
+    expect(auditCsvRes.headers['Content-Type']).toBe(CSV_MIME_TYPE);
+    expect(auditCsvRes.headers['Content-Disposition']).toContain(
+      'filename="nexhr-worm-audit-logs.csv"',
+    );
+    expect(auditCsvRes.headers['X-WORM-Chain-Head']).toBe(chainHead);
+
+    await expect(
+      auditController.exportAuditLogs(
+        TENANT_ID,
+        'pdf',
+        { format: 'pdf' },
+        makeMockRes().res,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // 2. GET /config/custom-fields/export — default xlsx + ?format=csv
     const cfgController = new DynamicConfigAuditController(
       mockService as unknown as DynamicConfigAuditService,
     );
-    const cfCsv = await cfgController.exportCustomFields(
+    const cfXlsxRes = makeMockRes();
+    await cfgController.exportCustomFields(
       TENANT_ID,
       'employees',
+      undefined,
       { q: 'shirt' },
+      cfXlsxRes.res,
     );
-    expect(cfCsv.startsWith(UTF8_BOM)).toBe(true);
-    expect(mockService.exportCustomFieldsCsv).toHaveBeenCalledWith(
+    expect(Buffer.isBuffer(cfXlsxRes.getSent())).toBe(true);
+    expect(cfXlsxRes.headers['Content-Type']).toBe(XLSX_MIME_TYPE);
+    expect(cfXlsxRes.headers['Content-Disposition']).toContain(
+      'filename="nexhr-custom-fields.xlsx"',
+    );
+    expect(cfXlsxRes.headers['Cache-Control']).toBe('no-store');
+    expect(cfXlsxRes.headers['X-Content-Type-Options']).toBe('nosniff');
+    expect(mockService.exportCustomFields).toHaveBeenCalledWith(
       TENANT_ID,
       'employees',
       { q: 'shirt' },
+      'xlsx',
     );
 
-    const snapHeaders: Record<string, string> = {};
-    const snapCsv = await cfgController.exportSnapshot(
+    const cfCsvRes = makeMockRes();
+    await cfgController.exportCustomFields(
+      TENANT_ID,
+      'employees',
+      'csv',
+      { q: 'shirt', format: 'csv' },
+      cfCsvRes.res,
+    );
+    expect(String(cfCsvRes.getSent()).startsWith(UTF8_BOM)).toBe(true);
+    expect(cfCsvRes.headers['Content-Type']).toBe(CSV_MIME_TYPE);
+    expect(cfCsvRes.headers['Content-Disposition']).toContain(
+      'filename="nexhr-custom-fields.csv"',
+    );
+
+    // 3. GET /config/snapshots/:id/export — default xlsx + ?format=csv
+    const snapXlsxRes = makeMockRes();
+    await cfgController.exportSnapshot(
       TENANT_ID,
       SNAPSHOT_ID,
-      { setHeader: (k, v) => { snapHeaders[k] = v; } },
+      undefined,
+      {},
+      snapXlsxRes.res,
     );
-    expect(snapCsv.startsWith(UTF8_BOM)).toBe(true);
-    expect(snapHeaders['X-Snapshot-Frozen-Hash']).toBe(frozenHash);
-    expect(snapHeaders['Content-Disposition']).toContain(
+    expect(Buffer.isBuffer(snapXlsxRes.getSent())).toBe(true);
+    expect(snapXlsxRes.headers['Content-Type']).toBe(XLSX_MIME_TYPE);
+    expect(snapXlsxRes.headers['X-Snapshot-Frozen-Hash']).toBe(frozenHash);
+    expect(snapXlsxRes.headers['Content-Disposition']).toContain(
+      'filename="nexhr-snapshot-payroll-v2.xlsx"',
+    );
+    expect(snapXlsxRes.headers['Cache-Control']).toBe('no-store');
+    expect(snapXlsxRes.headers['X-Content-Type-Options']).toBe('nosniff');
+
+    const snapCsvRes = makeMockRes();
+    await cfgController.exportSnapshot(
+      TENANT_ID,
+      SNAPSHOT_ID,
+      'csv',
+      { format: 'csv' },
+      snapCsvRes.res,
+    );
+    expect(String(snapCsvRes.getSent()).startsWith(UTF8_BOM)).toBe(true);
+    expect(snapCsvRes.headers['Content-Type']).toBe(CSV_MIME_TYPE);
+    expect(snapCsvRes.headers['X-Snapshot-Frozen-Hash']).toBe(frozenHash);
+    expect(snapCsvRes.headers['Content-Disposition']).toContain(
       'filename="nexhr-snapshot-payroll-v2.csv"',
     );
 
-    // Verify static @Header security headers on export handlers
-    const checkHeaders = (target: object, method: string) => {
-      const handler = (target as Record<string, unknown>)[method] as object;
-      return (Reflect.getMetadata('__headers__', handler) ?? []) as Array<{
-        name: string;
-        value: string;
-      }>;
+    await expect(
+      cfgController.exportSnapshot(
+        TENANT_ID,
+        SNAPSHOT_ID,
+        undefined,
+        { evil: '1' },
+        makeMockRes().res,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // 4. POST /config/reports/export — default xlsx base64 + format='csv' fallback
+    const user = makeAuthUser(['HR_ADMIN']);
+    const req = {
+      rbacContext: {
+        effectiveScope: 'TENANT' as const,
+        actorUserId: USER_ID,
+        actorEmployeeId: EMP_ID,
+        actorBranchId: BRANCH_ID,
+        actorDepartmentId: null,
+      },
     };
-    for (const [proto, method] of [
-      [AuditLogsController.prototype, 'exportAuditLogs'],
-      [DynamicConfigAuditController.prototype, 'exportCustomFields'],
-      [DynamicConfigAuditController.prototype, 'exportSnapshot'],
-    ] as const) {
-      const headers = checkHeaders(proto, method);
-      expect(headers).toContainEqual({
-        name: 'Cache-Control',
-        value: 'no-store',
-      });
-      expect(headers).toContainEqual({
-        name: 'X-Content-Type-Options',
-        value: 'nosniff',
-      });
-      expect(headers).toContainEqual({
-        name: 'Content-Type',
-        value: 'text/csv; charset=utf-8',
-      });
-    }
+    const reportXlsx = await cfgController.exportReportCsv(
+      TENANT_ID,
+      user,
+      req,
+      {
+        entity: 'employees',
+        selectFields: ['employeeCode'],
+      },
+    );
+    expect(reportXlsx.format).toBe('xlsx');
+    expect(reportXlsx.mimeType).toBe(XLSX_MIME_TYPE);
+    expect(reportXlsx.contentEncoding).toBe('base64');
+    expect(reportXlsx.csv).toBe('');
+    expect(
+      Buffer.from(reportXlsx.contentBase64 ?? '', 'base64').subarray(0, 4),
+    ).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+
+    const reportCsv = await cfgController.exportReportCsv(
+      TENANT_ID,
+      user,
+      req,
+      {
+        entity: 'employees',
+        selectFields: ['employeeCode'],
+        format: 'csv',
+      },
+    );
+    expect(reportCsv.format).toBe('csv');
+    expect(reportCsv.mimeType).toBe(CSV_MIME_TYPE);
+    expect(reportCsv.contentEncoding).toBe('utf-8');
+    expect(reportCsv.csv.startsWith(UTF8_BOM)).toBe(true);
+    expect(reportCsv.contentBase64).toBeUndefined();
 
     // Verify > MAX_BULK_ITEMS fails closed
     const tooManyIds = Array.from({ length: MAX_BULK_ITEMS + 1 }, (_, i) =>

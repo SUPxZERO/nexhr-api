@@ -31,6 +31,12 @@ import {
   type ListEnvelope,
 } from '../../../../common/dto/list-query.dto';
 import {
+  SpreadsheetImportRequestDto,
+  spreadsheetFormatQuerySchema,
+  spreadsheetImportBaseSchema,
+  spreadsheetImportRequestSchema,
+} from '../../../../common/dto/spreadsheet-io.dto';
+import {
   BULK_EMPLOYEE_ACTIONS,
   CONTRACT_STATUSES,
   CONTRACT_TYPES,
@@ -951,6 +957,7 @@ export const exportEmployeesQuerySchema = z
     search: z.string().max(120).optional(),
     sortBy: z.enum(EMPLOYEE_SORT_FIELDS).optional(),
     sortDir: z.enum(['asc', 'desc']).optional(),
+    format: spreadsheetFormatQuerySchema.shape.format,
   })
   .strict();
 
@@ -1739,43 +1746,12 @@ export class OrgTreeResponseDto extends OrgTreeStatusSummaryDto {
 }
 
 // ---------------------------------------------------------------------------
-// CSV Bulk Import (PEO-05: POST /api/v1/employees/import-csv)
+// Excel (.xlsx) & CSV Bulk Import (PEO-05: POST /api/v1/employees/import-csv)
 // ---------------------------------------------------------------------------
 
-export const importEmployeesCsvSchema = z
-  .object({
-    csvText: z
-      .string()
-      .min(1)
-      .max(2_000_000)
-      .refine(
-        (val) => Buffer.byteLength(val, 'utf8') <= 2_000_000,
-        'CSV payload cannot exceed 2,000,000 UTF-8 bytes.',
-      ),
-    dryRun: z.boolean().optional(),
-  })
-  .strict();
+export const importEmployeesCsvSchema = spreadsheetImportRequestSchema;
 
-export class ImportEmployeesCsvDto {
-  @ApiProperty({
-    type: String,
-    minLength: 1,
-    maxLength: 2_000_000,
-    description:
-      'UTF-8 CSV text with header: employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency',
-    example:
-      'employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency\nJL-101,សុខ ដារ៉ា,Sok Dara,M,2026-01-01,JL-PP-HQ,CC-PRODUCTION,FDC,2026-01-01,2026-12-31,450.00,USD',
-  })
-  @IsString()
-  @MinLength(1)
-  @MaxLength(2_000_000)
-  csvText!: string;
-
-  @ApiPropertyOptional({ type: Boolean, default: false })
-  @IsOptional()
-  @IsBoolean()
-  dryRun?: boolean;
-}
+export class ImportEmployeesCsvDto extends SpreadsheetImportRequestDto {}
 
 export class CsvImportRowPreviewDto {
   @ApiProperty({ example: 2 })
@@ -1923,11 +1899,34 @@ export const importOpeningBalanceItemSchema = saveOpeningBalancesSchema
     },
   );
 
-export const importOpeningBalancesSchema = z
-  .object({
-    items: z.array(importOpeningBalanceItemSchema).min(1).max(500),
+export const importOpeningBalancesSchema = spreadsheetImportBaseSchema
+  .extend({
+    items: z.array(importOpeningBalanceItemSchema).min(1).max(500).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((input, ctx) => {
+    const hasItems = Array.isArray(input.items) && input.items.length > 0;
+    const hasFile =
+      typeof input.fileBase64 === 'string' &&
+      input.fileBase64.trim().length > 0;
+    const hasCsv =
+      typeof input.csvText === 'string' && input.csvText.trim().length > 0;
+
+    if (!hasItems && !hasFile && !hasCsv) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          'Provide either items (non-empty array), fileBase64 (.xlsx/.csv), or csvText.',
+      });
+    }
+    if (hasItems && (hasFile || hasCsv)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          'Provide either structured items OR a spreadsheet payload (fileBase64/csvText), not both.',
+      });
+    }
+  });
 
 export class OpeningWageHistoryEntryDto {
   @ApiProperty({ type: String, example: '2025-12' })
@@ -2047,46 +2046,55 @@ export class ImportOpeningBalanceItemDto extends SaveOpeningBalancesDto {
   employeeCode?: string;
 }
 
-export class ImportOpeningBalancesDto {
-  @ApiProperty({
+export class ImportOpeningBalancesDto extends SpreadsheetImportRequestDto {
+  @ApiPropertyOptional({
     type: [ImportOpeningBalanceItemDto],
     minItems: 1,
     maxItems: 500,
+    description:
+      'Structured JSON batch of opening balances (optional when uploading fileBase64 or csvText).',
   })
+  @IsOptional()
   @IsArray()
   @ArrayMinSize(1)
   @ArrayMaxSize(500)
   @ValidateNested({ each: true })
   @Type(() => ImportOpeningBalanceItemDto)
-  items!: ImportOpeningBalanceItemDto[];
+  items?: ImportOpeningBalanceItemDto[];
 }
 
 export class ImportOpeningBalanceResultItemDto {
-  @ApiProperty({ format: 'uuid' })
+  @ApiProperty({ type: String, format: 'uuid' })
   employeeId!: string;
 
-  @ApiPropertyOptional({ example: 'JL-001' })
+  @ApiPropertyOptional({ type: String, example: 'JL-001' })
   employeeCode?: string;
 
-  @ApiProperty()
+  @ApiPropertyOptional({ type: Number, example: 2 })
+  rowNumber?: number;
+
+  @ApiProperty({ type: Boolean })
   ok!: boolean;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String })
   error?: string;
 }
 
 export class ImportOpeningBalancesResponseDto {
-  @ApiProperty()
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  dryRun?: boolean;
+
+  @ApiProperty({ type: Number })
   total!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   succeeded!: number;
 
-  @ApiProperty()
+  @ApiProperty({ type: Number })
   failed!: number;
 
-  @ApiProperty({ format: 'uuid' })
-  auditId!: string;
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  auditId!: string | null;
 
   @ApiProperty({ type: [ImportOpeningBalanceResultItemDto] })
   results!: ImportOpeningBalanceResultItemDto[];

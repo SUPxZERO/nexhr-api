@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   Allow,
   ArrayMaxSize,
@@ -29,7 +29,12 @@ import {
   FacetBucketDto,
   PageInfoDto,
 } from '../../../../common/dto/list-query.dto';
+import {
+  SPREADSHEET_FORMATS,
+  type SpreadsheetFormat,
+} from '../../../../common/dto/spreadsheet-io.dto';
 import { buildContentDispositionHeader } from '../../../../common/utils/csv-export.util';
+import { XLSX_MIME_TYPE } from '../../../../common/utils/excel-workbook.util';
 import { inspectPrototypePollution } from '../../../../common/utils/prototype-pollution.util';
 import { UUID_REGEX } from '../../../../common/utils/uuid.util';
 
@@ -39,6 +44,24 @@ export const CUSTOM_FIELDS_EXPORT_CONTENT_DISPOSITION =
   buildContentDispositionHeader('nexhr-custom-fields.csv');
 export const SNAPSHOT_EXPORT_CONTENT_DISPOSITION =
   buildContentDispositionHeader('nexhr-snapshot-export.csv');
+
+function normalizeOptionalSpreadsheetFormat(value: unknown): unknown {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+    return trimmed.length === 0 ? undefined : trimmed;
+  }
+  return value;
+}
+
+const optionalSpreadsheetFormatSchema = z
+  .preprocess(
+    (raw) => normalizeOptionalSpreadsheetFormat(raw),
+    z.enum(SPREADSHEET_FORMATS).optional(),
+  )
+  .optional();
 
 const MAX_JSON_DEPTH = 16;
 const FIELD_KEY_RE = /^[a-z][a-z0-9_]{1,63}$/;
@@ -396,6 +419,7 @@ export const exportWormAuditLogsQuerySchema = z
     actorId: strictUuidSchema.optional(),
     sortBy: z.string().max(64).optional(),
     sortDir: z.enum(['asc', 'desc']).optional(),
+    format: optionalSpreadsheetFormatSchema,
   })
   .strict();
 
@@ -424,6 +448,13 @@ export const exportCustomFieldsQuerySchema = z
     q: z.string().max(200).optional(),
     sortBy: z.string().max(64).optional(),
     sortDir: z.enum(['asc', 'desc']).optional(),
+    format: optionalSpreadsheetFormatSchema,
+  })
+  .strict();
+
+export const exportSnapshotQuerySchema = z
+  .object({
+    format: optionalSpreadsheetFormatSchema,
   })
   .strict();
 
@@ -498,6 +529,12 @@ export const readOnlyReportQuerySchema = z
       .optional(),
     limit: z.number().int().min(1).max(500).default(50),
     offset: z.number().int().min(0).default(0),
+  })
+  .strict();
+
+export const exportReportQuerySchema = readOnlyReportQuerySchema
+  .extend({
+    format: optionalSpreadsheetFormatSchema,
   })
   .strict();
 
@@ -1203,6 +1240,23 @@ export class ReadOnlyReportQueryDto {
   offset?: number;
 }
 
+export class ExportReportRequestDto extends ReadOnlyReportQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    enum: [...SPREADSHEET_FORMATS],
+    default: 'xlsx',
+    description:
+      'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM RFC 4180 CSV (.csv fallback).',
+    example: 'xlsx',
+  })
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    normalizeOptionalSpreadsheetFormat(value),
+  )
+  @IsIn(SPREADSHEET_FORMATS)
+  format?: SpreadsheetFormat;
+}
+
 // ============================================================================
 // Typed OpenAPI Response DTOs (Zero bare `type: object` properties)
 // ============================================================================
@@ -1785,14 +1839,46 @@ export class RoleLayoutPreferenceResponseDto {
 }
 
 export class ReportCsvExportResponseDto {
-  @ApiProperty({ type: String, example: 'employees_export_20261225.csv' })
+  @ApiProperty({ type: String, example: 'employees_export_20261229.xlsx' })
   filename!: string;
-  @ApiProperty({ type: String, example: 'text/csv; charset=utf-8' })
+
+  @ApiProperty({ type: String, example: XLSX_MIME_TYPE })
   mimeType!: string;
+
+  @ApiProperty({
+    type: String,
+    enum: [...SPREADSHEET_FORMATS],
+    example: 'xlsx',
+    description:
+      'Resolved spreadsheet format ("xlsx" executive workbook default, or "csv" UTF-8 BOM fallback).',
+  })
+  format!: SpreadsheetFormat;
+
+  @ApiProperty({
+    type: String,
+    enum: ['base64', 'utf-8'],
+    example: 'base64',
+    description:
+      'Payload encoding: "base64" (see contentBase64) for ".xlsx" workbooks, or "utf-8" (see csv) for ".csv" exports.',
+  })
+  contentEncoding!: 'base64' | 'utf-8';
+
   @ApiProperty({ type: Number, example: 42 })
   rowCount!: number;
-  @ApiProperty({ type: String })
+
+  @ApiProperty({
+    type: String,
+    description:
+      'UTF-8 BOM RFC 4180 CSV payload (populated when format is "csv"; empty string when format is "xlsx").',
+  })
   csv!: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description:
+      'Base64-encoded executive styled .xlsx workbook bytes (PK\\x03\\x04) populated when format is "xlsx".',
+  })
+  contentBase64?: string;
 }
 
 export class ChainVerificationResponseDto {

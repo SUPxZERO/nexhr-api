@@ -20,8 +20,15 @@ import type { ListEnvelope } from '../../../common/dto/list-query.dto';
 import {
   buildUtf8BomCsv,
   DEFAULT_MAX_EXPORT_ROWS,
-  parseCsvText,
 } from '../../../common/utils/csv-export.util';
+import {
+  buildStyledExcelWorkbook,
+  buildTwoSheetTemplateWorkbook,
+  DEFAULT_MAX_XLSX_UPLOAD_BYTES,
+  parseSpreadsheetUpload,
+  type ExcelColumnDef,
+  type TemplateColumnSpec,
+} from '../../../common/utils/excel-workbook.util';
 import type { FrozenRuleContext } from '../../../core/rule-engine/rule-engine.interfaces';
 import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
 import {
@@ -112,6 +119,12 @@ const MAX_HOLIDAY_IMPORT_BYTES = 500_000;
 const MAX_HOLIDAY_IMPORT_ROWS = 500;
 const STRICT_YMD_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 const VALID_HOLIDAY_CALENDAR_MODES = new Set(['FOLLOW', 'MIX', 'OWN']);
+export const HOLIDAY_TYPES = [
+  'PUBLIC_STATUTORY',
+  'ROYAL_OBSERVANCE',
+  'COMPANY_CUSTOM',
+] as const;
+const VALID_HOLIDAY_TYPES = new Set<string>(HOLIDAY_TYPES);
 
 export const LEAVE_REQUESTS_EXPORT_CSV_HEADERS = [
   'leaveId',
@@ -215,7 +228,9 @@ function parseOptionalCsvBoolean(
 }
 
 export interface ImportHolidaysCsvCommand {
-  csvText: string;
+  fileBase64?: string;
+  fileName?: string;
+  csvText?: string;
   dryRun?: boolean;
 }
 
@@ -1300,6 +1315,73 @@ export class AttendanceLeaveService {
     });
   }
 
+  async exportHolidaysExcel(
+    tenantId: string,
+    year: number,
+    options?: Omit<HolidayCalendarListQuery, 'tenantId' | 'year'>,
+  ): Promise<Buffer> {
+    const holidays = (
+      await this.holidayClash.getTenantHolidayCalendar(tenantId, year, {
+        ...options,
+        limit: DEFAULT_MAX_EXPORT_ROWS + 1,
+        forExport: true,
+      })
+    ).filter((h) => h.tenantId === tenantId);
+
+    const columns: readonly ExcelColumnDef[] = [
+      { key: 'holidayId', header: 'Holiday ID', type: 'text' },
+      { key: 'year', header: 'Year', type: 'integer', align: 'center' },
+      { key: 'officialKhDate', header: 'Official KH Date', type: 'date' },
+      { key: 'observedDate', header: 'Observed Date', type: 'date' },
+      {
+        key: 'holidayNameKh',
+        header: 'ឈ្មោះថ្ងៃឈប់សម្រាក (ខ្មែរ)',
+        type: 'text',
+      },
+      { key: 'holidayNameEn', header: 'Holiday Name (EN)', type: 'text' },
+      {
+        key: 'calendarMode',
+        header: 'Calendar Mode',
+        type: 'text',
+        align: 'center',
+      },
+      { key: 'clashCase', header: 'Clash Case', type: 'text' },
+      {
+        key: 'compensationAction',
+        header: 'Compensation Action',
+        type: 'text',
+      },
+    ];
+
+    const rows = holidays.map((h) => {
+      const rules = (h.clashRules ?? {}) as Record<string, unknown>;
+      return {
+        holidayId: h.holidayId,
+        year: h.year,
+        officialKhDate: toUtcDateString(new Date(h.officialKhDate)),
+        observedDate: toUtcDateString(new Date(h.observedDate)),
+        holidayNameKh: h.holidayNameKh,
+        holidayNameEn: h.holidayNameEn,
+        calendarMode: h.calendarMode,
+        clashCase: typeof rules.clashCase === 'string' ? rules.clashCase : '',
+        compensationAction:
+          typeof rules.compensationAction === 'string'
+            ? rules.compensationAction
+            : '',
+      };
+    });
+
+    return buildStyledExcelWorkbook({
+      sheetName: 'Public Holidays',
+      title: 'NEXHR Public Holiday Calendar — ប្រតិទិនថ្ងៃឈប់សម្រាក',
+      subtitle: 'Tenant Statutory & Observed Holiday Calendar',
+      periodLabel: `Year ${year}`,
+      columns,
+      rows,
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
   getHolidayImportTemplateCsv(): string {
     return buildUtf8BomCsv(HOLIDAY_IMPORT_TEMPLATE_CSV_HEADERS, [
       [
@@ -1315,21 +1397,185 @@ export class AttendanceLeaveService {
     ]);
   }
 
+  async getHolidayImportTemplateExcel(): Promise<Buffer> {
+    const columns: readonly TemplateColumnSpec[] = [
+      {
+        key: 'officialKhDate',
+        header: 'officialKhDate',
+        type: 'date',
+        required: true,
+        formatHint: 'YYYY-MM-DD (1970–2100)',
+        descriptionEn:
+          'Official Cambodia calendar date in YYYY-MM-DD format (no duplicate dates in batch).',
+        descriptionKh:
+          'កាលបរិច្ឆេទថ្ងៃឈប់សម្រាកផ្លូវការជាទម្រង់ YYYY-MM-DD (ហាមស្ទួនកាលបរិច្ឆេទក្នុងឯកសារតែមួយ)។',
+      },
+      {
+        key: 'holidayNameKh',
+        header: 'holidayNameKh',
+        type: 'text',
+        required: true,
+        formatHint: 'Khmer text (1–200 chars)',
+        descriptionEn: 'Official holiday name in Khmer Unicode.',
+        descriptionKh: 'ឈ្មោះថ្ងៃឈប់សម្រាកផ្លូវការជាភាសាខ្មែរ។',
+      },
+      {
+        key: 'holidayNameEn',
+        header: 'holidayNameEn',
+        type: 'text',
+        required: true,
+        formatHint: 'English text (1–200 chars)',
+        descriptionEn: 'Official holiday name in English.',
+        descriptionKh: 'ឈ្មោះថ្ងៃឈប់សម្រាកផ្លូវការជាភាសាអង់គ្លេស។',
+      },
+      {
+        key: 'calendarMode',
+        header: 'calendarMode',
+        type: 'text',
+        required: false,
+        allowedValues: ['FOLLOW', 'MIX', 'OWN'],
+        formatHint: 'Default: FOLLOW',
+        descriptionEn:
+          'Tenant holiday calendar inheritance mode (FOLLOW national, MIX, or OWN custom).',
+        descriptionKh:
+          'របៀបអនុវត្តប្រតិទិនថ្ងៃឈប់សម្រាក (FOLLOW តាមជាតិ, MIX លាយ, ឬ OWN ផ្ទាល់ខ្លួន)។',
+      },
+      {
+        key: 'holidayType',
+        header: 'holidayType',
+        type: 'text',
+        required: false,
+        allowedValues: [...HOLIDAY_TYPES],
+        formatHint: 'Optional holiday classification',
+        descriptionEn:
+          'Classification of holiday (PUBLIC_STATUTORY, ROYAL_OBSERVANCE, or COMPANY_CUSTOM).',
+        descriptionKh:
+          'ប្រភេទថ្ងៃឈប់សម្រាក (PUBLIC_STATUTORY ផ្លូវការ, ROYAL_OBSERVANCE ព្រះរាជពិធី, ឬ COMPANY_CUSTOM ក្រុមហ៊ុន)។',
+      },
+      {
+        key: 'isRecurring',
+        header: 'isRecurring',
+        type: 'text',
+        required: false,
+        allowedValues: ['true', 'false'],
+        formatHint: 'Boolean (true / false)',
+        descriptionEn:
+          'Indicates whether this holiday recurs annually on the statutory calendar.',
+        descriptionKh:
+          'បញ្ជាក់ថាតើថ្ងៃឈប់សម្រាកនេះកើតឡើងដដែលៗរៀងរាល់ឆ្នាំឬអត់ (true / false)។',
+      },
+      {
+        key: 'isAnnualLeaveOverlap',
+        header: 'isAnnualLeaveOverlap',
+        type: 'text',
+        required: false,
+        allowedValues: ['true', 'false'],
+        formatHint: 'Default: false',
+        descriptionEn:
+          'Set true if holiday overlaps scheduled annual leave and triggers restoration rule.',
+        descriptionKh:
+          'ដាក់ true ប្រសិនបើថ្ងៃឈប់សម្រាកប៉ះចំច្បាប់ឈប់សម្រាកប្រចាំឆ្នាំ។',
+      },
+      {
+        key: 'isConsecutiveHoliday',
+        header: 'isConsecutiveHoliday',
+        type: 'text',
+        required: false,
+        allowedValues: ['true', 'false'],
+        formatHint: 'Default: false',
+        descriptionEn:
+          'Set true when part of a multi-day consecutive holiday block (e.g. Khmer New Year / Pchum Ben).',
+        descriptionKh:
+          'ដាក់ true ប្រសិនបើជាថ្ងៃឈប់សម្រាកជាប់គ្នាច្រើនថ្ងៃ (ឧ. ចូលឆ្នាំខ្មែរ / ភ្ជុំបិណ្ឌ)។',
+      },
+      {
+        key: 'hasRestDaySwap',
+        header: 'hasRestDaySwap',
+        type: 'text',
+        required: false,
+        allowedValues: ['true', 'false'],
+        formatHint: 'Default: false',
+        descriptionEn:
+          'Set true if tenant approved a rest-day swap for this holiday.',
+        descriptionKh:
+          'ដាក់ true ប្រសិនបើក្រុមហ៊ុនមានការប្តូរថ្ងៃឈប់សម្រាកប្រចាំសប្តាហ៍។',
+      },
+      {
+        key: 'isCustomTenantOverride',
+        header: 'isCustomTenantOverride',
+        type: 'text',
+        required: false,
+        allowedValues: ['true', 'false'],
+        formatHint: 'Default: false',
+        descriptionEn:
+          'Set true for a tenant-specific override bypassing standard weekend rollover rules.',
+        descriptionKh:
+          'ដាក់ true សម្រាប់ការកំណត់ពិសេសផ្ទាល់របស់ស្ថាប័ន។',
+      },
+    ];
+
+    return buildTwoSheetTemplateWorkbook({
+      title: 'NEXHR Cambodia Public Holiday Import Template',
+      titleKh: 'ទម្រង់នាំចូលប្រតិទិនថ្ងៃឈប់សម្រាក NEXHR',
+      subtitle:
+        'Fill holidays starting on Row 2 of "Template" without renaming Row 1 headers. Upload this .xlsx directly to POST /holidays/import.',
+      columns,
+      sampleRows: [
+        {
+          officialKhDate: '2026-04-14',
+          holidayNameKh: 'ពិធីបុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ',
+          holidayNameEn: 'Khmer New Year Day 1',
+          calendarMode: 'FOLLOW',
+          holidayType: 'PUBLIC_STATUTORY',
+          isRecurring: 'true',
+          isAnnualLeaveOverlap: 'false',
+          isConsecutiveHoliday: 'false',
+          hasRestDaySwap: 'false',
+          isCustomTenantOverride: 'false',
+        },
+        {
+          officialKhDate: '2026-10-10',
+          holidayNameKh: 'ពិធីបុណ្យភ្ជុំបិណ្ឌ',
+          holidayNameEn: 'Pchum Ben Day 1',
+          calendarMode: 'FOLLOW',
+          holidayType: 'PUBLIC_STATUTORY',
+          isRecurring: 'true',
+          isAnnualLeaveOverlap: 'false',
+          isConsecutiveHoliday: 'true',
+          hasRestDaySwap: 'false',
+          isCustomTenantOverride: 'false',
+        },
+      ],
+    });
+  }
+
   async importHolidaysCsv(
     tenantId: string,
     actorUserId: string,
     command: ImportHolidaysCsvCommand,
   ): Promise<ImportHolidaysCsvResult> {
     const dryRun = Boolean(command.dryRun);
-    const parsed = parseCsvText(command.csvText, {
-      maxBytes: MAX_HOLIDAY_IMPORT_BYTES,
-      maxRows: MAX_HOLIDAY_IMPORT_ROWS,
-      requiredHeaders: ['officialKhDate', 'holidayNameKh', 'holidayNameEn'],
-    });
+    const hasBase64 =
+      typeof command.fileBase64 === 'string' &&
+      command.fileBase64.trim().length > 0;
+    const parsed = await parseSpreadsheetUpload(
+      {
+        base64: hasBase64 ? command.fileBase64 : undefined,
+        fileName: command.fileName,
+        csvText: !hasBase64 ? command.csvText : undefined,
+      },
+      {
+        maxBytes: hasBase64
+          ? DEFAULT_MAX_XLSX_UPLOAD_BYTES
+          : MAX_HOLIDAY_IMPORT_BYTES,
+        maxRows: MAX_HOLIDAY_IMPORT_ROWS,
+        requiredHeaders: ['officialKhDate', 'holidayNameKh', 'holidayNameEn'],
+      },
+    );
 
     if (!dryRun && parsed.rows.length === 0) {
       throw new BadRequestException(
-        'CSV payload contains no holiday rows to import.',
+        'Spreadsheet payload contains no holiday rows to import.',
       );
     }
 
@@ -1342,6 +1588,12 @@ export class AttendanceLeaveService {
       const holidayNameEn = (row.values.holidayNameEn ?? '').trim();
       const rawMode = (row.values.calendarMode ?? '').trim().toUpperCase();
       const calendarMode = rawMode || 'FOLLOW';
+      const rawHolidayType = (row.values.holidayType ?? '')
+        .trim()
+        .toUpperCase();
+      const hasIsRecurring =
+        row.values.isRecurring !== undefined &&
+        row.values.isRecurring.trim() !== '';
 
       const parsedDate = parseStrictYmdCalendarDate(rawDate);
       if (!parsedDate) {
@@ -1351,7 +1603,7 @@ export class AttendanceLeaveService {
       } else {
         if (seenDates.has(parsedDate.ymd)) {
           errors.push(
-            `Duplicate officialKhDate "${parsedDate.ymd}" in CSV batch.`,
+            `Duplicate officialKhDate "${parsedDate.ymd}" in spreadsheet batch.`,
           );
         } else {
           seenDates.add(parsedDate.ymd);
@@ -1370,7 +1622,19 @@ export class AttendanceLeaveService {
           `calendarMode "${calendarMode}" must be one of FOLLOW, MIX, OWN.`,
         );
       }
+      if (rawHolidayType && !VALID_HOLIDAY_TYPES.has(rawHolidayType)) {
+        errors.push(
+          `holidayType "${rawHolidayType}" must be one of ${HOLIDAY_TYPES.join(', ')}.`,
+        );
+      }
 
+      const isRecurring = hasIsRecurring
+        ? parseOptionalCsvBoolean(
+            row.values.isRecurring,
+            'isRecurring',
+            errors,
+          )
+        : undefined;
       const isAnnualLeaveOverlap = parseOptionalCsvBoolean(
         row.values.isAnnualLeaveOverlap,
         'isAnnualLeaveOverlap',
@@ -1410,6 +1674,8 @@ export class AttendanceLeaveService {
         holidayNameKh,
         holidayNameEn,
         calendarMode,
+        holidayType: rawHolidayType || undefined,
+        isRecurring,
         clashResolution,
         errors,
       };
@@ -1469,6 +1735,10 @@ export class AttendanceLeaveService {
             clashCase: row.clashResolution.clashCase,
             compensationAction: row.clashResolution.compensationAction,
             weekendRestDayIndexes: [0],
+            ...(row.holidayType ? { holidayType: row.holidayType } : {}),
+            ...(row.isRecurring !== undefined
+              ? { isRecurring: row.isRecurring }
+              : {}),
           },
           year: row.parsedDate.year,
         });
@@ -1642,15 +1912,216 @@ export class AttendanceLeaveService {
     });
   }
 
+  async exportLeaveBalancesExcel(
+    query: LeaveBalanceListQuery,
+  ): Promise<Buffer> {
+    const balances = (
+      await this.attendanceRepo.listLeaveBalances({
+        ...query,
+        limit: DEFAULT_MAX_EXPORT_ROWS + 1,
+        forExport: true,
+      })
+    ).filter((b) => b.tenantId === query.tenantId);
+
+    const pendingByTypeId = new Map<string, Decimal>();
+    const pendingByCode = new Map<string, Decimal>();
+    if (
+      balances.length > 0 &&
+      typeof this.attendanceRepo.listLeaveRequests === 'function'
+    ) {
+      const pendingRequests = await this.collectLeaveRequestsForExport({
+        tenantId: query.tenantId,
+        employeeId: query.employeeId,
+        branchId: query.branchId,
+        departmentId: query.departmentId,
+        managerEmployeeId: query.managerEmployeeId,
+        status: 'PENDING',
+        ...(query.year !== undefined
+          ? {
+              dateFrom: new Date(Date.UTC(query.year, 0, 1)),
+              dateTo: new Date(Date.UTC(query.year, 11, 31, 23, 59, 59, 999)),
+            }
+          : {}),
+      });
+
+      for (const req of pendingRequests) {
+        if (req.tenantId !== query.tenantId || req.status !== 'PENDING') {
+          continue;
+        }
+        const reqYear = new Date(req.startDate).getUTCFullYear();
+        let reqDays: Decimal;
+        try {
+          reqDays = new Decimal(req.totalDays || '0');
+          if (!reqDays.isFinite() || reqDays.lte(0)) continue;
+        } catch {
+          continue;
+        }
+        if (req.leaveTypeId) {
+          const typeKey = `${req.employeeId.toLowerCase()}:${req.leaveTypeId.toLowerCase()}:${reqYear}`;
+          pendingByTypeId.set(
+            typeKey,
+            (pendingByTypeId.get(typeKey) ?? new Decimal(0)).plus(reqDays),
+          );
+        } else {
+          const codeKey = `${req.employeeId.toLowerCase()}:${normalizeLeaveTypeCode(req.leaveType)}:${reqYear}`;
+          pendingByCode.set(
+            codeKey,
+            (pendingByCode.get(codeKey) ?? new Decimal(0)).plus(reqDays),
+          );
+        }
+      }
+    }
+
+    const toSafeDecimal = (raw: string | undefined): Decimal => {
+      if (!raw) return new Decimal(0);
+      try {
+        const d = new Decimal(raw);
+        return d.isFinite() ? d : new Decimal(0);
+      } catch {
+        return new Decimal(0);
+      }
+    };
+
+    const columns: readonly ExcelColumnDef[] = [
+      { key: 'balanceId', header: 'Balance ID', type: 'text' },
+      { key: 'employeeCode', header: 'Employee Code', type: 'text' },
+      { key: 'employeeNameEn', header: 'Full Name (EN)', type: 'text' },
+      { key: 'employeeNameKh', header: 'ឈ្មោះ (ខ្មែរ)', type: 'text' },
+      { key: 'leaveTypeCode', header: 'Leave Code', type: 'text' },
+      { key: 'leaveTypeNameEn', header: 'Leave Type (EN)', type: 'text' },
+      { key: 'leaveTypeNameKh', header: 'ប្រភេទច្បាប់ (ខ្មែរ)', type: 'text' },
+      { key: 'year', header: 'Year', type: 'integer', align: 'center' },
+      { key: 'openingDays', header: 'Opening Days', type: 'decimal' },
+      { key: 'accruedDays', header: 'Accrued Days', type: 'decimal' },
+      { key: 'carriedDays', header: 'Carried Days', type: 'decimal' },
+      { key: 'entitled', header: 'Entitled Days', type: 'decimal' },
+      { key: 'used', header: 'Used Days', type: 'decimal' },
+      { key: 'pending', header: 'Pending Days', type: 'decimal' },
+      { key: 'available', header: 'Available Days', type: 'decimal' },
+    ];
+
+    let sumOpening = new Decimal(0);
+    let sumAccrued = new Decimal(0);
+    let sumCarried = new Decimal(0);
+    let sumEntitled = new Decimal(0);
+    let sumUsed = new Decimal(0);
+    let sumPending = new Decimal(0);
+    let sumAvailable = new Decimal(0);
+
+    const rows = balances.map((b) => {
+      const opening = toSafeDecimal(b.openingDays);
+      const accrued = toSafeDecimal(b.accruedDays);
+      const carried = toSafeDecimal(b.carriedDays);
+      const entitled = opening.plus(accrued).plus(carried);
+      const used = toSafeDecimal(b.usedDays);
+      const ledgerRemaining =
+        b.remainingDays !== undefined && b.remainingDays !== ''
+          ? toSafeDecimal(b.remainingDays)
+          : entitled.minus(used);
+
+      let pending: Decimal;
+      if (b.pendingDays !== undefined) {
+        pending = toSafeDecimal(b.pendingDays);
+      } else {
+        const byId =
+          pendingByTypeId.get(
+            `${b.employeeId.toLowerCase()}:${b.leaveTypeId.toLowerCase()}:${b.year}`,
+          ) ?? new Decimal(0);
+        const byCode = b.leaveTypeCode
+          ? (pendingByCode.get(
+              `${b.employeeId.toLowerCase()}:${normalizeLeaveTypeCode(b.leaveTypeCode)}:${b.year}`,
+            ) ?? new Decimal(0))
+          : new Decimal(0);
+        pending = byId.plus(byCode);
+      }
+
+      const available = ledgerRemaining.minus(pending);
+
+      sumOpening = sumOpening.plus(opening);
+      sumAccrued = sumAccrued.plus(accrued);
+      sumCarried = sumCarried.plus(carried);
+      sumEntitled = sumEntitled.plus(entitled);
+      sumUsed = sumUsed.plus(used);
+      sumPending = sumPending.plus(pending);
+      sumAvailable = sumAvailable.plus(available);
+
+      return {
+        balanceId: b.balanceId,
+        employeeCode: b.employeeCode ?? '',
+        employeeNameEn: b.employeeNameEn ?? '',
+        employeeNameKh: b.employeeNameKh ?? '',
+        leaveTypeCode: b.leaveTypeCode ?? '',
+        leaveTypeNameEn: b.leaveTypeNameEn ?? '',
+        leaveTypeNameKh: b.leaveTypeNameKh ?? '',
+        year: b.year,
+        openingDays: opening
+          .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+          .toNumber(),
+        accruedDays: accrued
+          .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+          .toNumber(),
+        carriedDays: carried
+          .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+          .toNumber(),
+        entitled: entitled
+          .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+          .toNumber(),
+        used: used.toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toNumber(),
+        pending: pending.toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toNumber(),
+        available: available
+          .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+          .toNumber(),
+      };
+    });
+
+    const totalsRow: Record<string, string | number> = {
+      balanceId: 'TOTAL / សរុប',
+      employeeCode: `${balances.length} record(s)`,
+      openingDays: sumOpening
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+        .toNumber(),
+      accruedDays: sumAccrued
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+        .toNumber(),
+      carriedDays: sumCarried
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+        .toNumber(),
+      entitled: sumEntitled
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+        .toNumber(),
+      used: sumUsed.toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toNumber(),
+      pending: sumPending
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+        .toNumber(),
+      available: sumAvailable
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+        .toNumber(),
+    };
+
+    return buildStyledExcelWorkbook({
+      sheetName: 'Leave Balances',
+      title: 'NEXHR Leave Balance Ledger — សមតុល្យច្បាប់ឈប់សម្រាក',
+      subtitle:
+        'RBAC-Scoped Leave Entitlement, Usage, Pending Requests & Available Balances',
+      periodLabel: query.year ? `Year ${query.year}` : undefined,
+      columns,
+      rows,
+      totalsRow,
+      footerNote:
+        'Entitled = Opening + Accrued + Carried. Available = Entitled − Used − Pending. All balances computed via exact Decimal arithmetic (ROUND_HALF_EVEN).',
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
   listLeaveRequests(
     query: LeaveRequestListQuery,
   ): Promise<ListEnvelope<LeaveRequestRecord>> {
     return this.attendanceRepo.listLeaveRequests(query);
   }
 
-  async exportLeaveRequestsCsv(
+  private async collectLeaveRequestsForExport(
     query: LeaveRequestListQuery,
-  ): Promise<string> {
+  ): Promise<LeaveRequestRecord[]> {
     const collected: LeaveRequestRecord[] = [];
     let cursor: string | undefined = undefined;
     const seenCursors = new Set<string>();
@@ -1663,10 +2134,13 @@ export class AttendanceLeaveService {
         limit: pageLimit,
         includeFacets: false,
       });
+      if (!page || !Array.isArray(page.items)) {
+        break;
+      }
       collected.push(...page.items);
       if (
-        !page.pageInfo.hasNextPage ||
-        !page.pageInfo.nextCursor ||
+        !page.pageInfo?.hasNextPage ||
+        !page.pageInfo?.nextCursor ||
         seenCursors.has(page.pageInfo.nextCursor)
       ) {
         break;
@@ -1674,6 +2148,14 @@ export class AttendanceLeaveService {
       seenCursors.add(page.pageInfo.nextCursor);
       cursor = page.pageInfo.nextCursor;
     }
+
+    return collected;
+  }
+
+  async exportLeaveRequestsCsv(
+    query: LeaveRequestListQuery,
+  ): Promise<string> {
+    const collected = await this.collectLeaveRequestsForExport(query);
 
     const rows = collected.map((r) => [
       r.leaveId,
@@ -1690,6 +2172,86 @@ export class AttendanceLeaveService {
     ]);
 
     return buildUtf8BomCsv(LEAVE_REQUESTS_EXPORT_CSV_HEADERS, rows, {
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
+  async exportLeaveRequestsExcel(
+    query: LeaveRequestListQuery,
+  ): Promise<Buffer> {
+    const collected = (
+      await this.collectLeaveRequestsForExport(query)
+    ).filter((r) => r.tenantId === query.tenantId);
+
+    const columns: readonly ExcelColumnDef[] = [
+      { key: 'leaveId', header: 'Leave Request ID', type: 'text' },
+      { key: 'employeeId', header: 'Employee ID', type: 'text' },
+      { key: 'leaveTypeId', header: 'Leave Type ID', type: 'text' },
+      { key: 'leaveType', header: 'Leave Type', type: 'text' },
+      { key: 'startDate', header: 'Start Date', type: 'date' },
+      { key: 'endDate', header: 'End Date', type: 'date' },
+      { key: 'totalDays', header: 'Total Days', type: 'decimal' },
+      { key: 'sickMonthTier', header: 'Sick Tier', type: 'integer' },
+      { key: 'status', header: 'Status', type: 'text' },
+      { key: 'reason', header: 'Reason / មូលហេតុ', type: 'text' },
+      { key: 'createdAt', header: 'Submitted At (UTC)', type: 'datetime' },
+    ];
+
+    let totalDaysSum = new Decimal(0);
+    const rows = collected.map((r) => {
+      let daysDec = new Decimal(0);
+      try {
+        const parsed = new Decimal(r.totalDays || '0');
+        if (parsed.isFinite()) daysDec = parsed;
+      } catch {
+        daysDec = new Decimal(0);
+      }
+      totalDaysSum = totalDaysSum.plus(daysDec);
+
+      return {
+        leaveId: r.leaveId,
+        employeeId: r.employeeId,
+        leaveTypeId: r.leaveTypeId ?? '',
+        leaveType: r.leaveType,
+        startDate: toUtcDateString(new Date(r.startDate)),
+        endDate: toUtcDateString(new Date(r.endDate)),
+        totalDays: daysDec
+          .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+          .toNumber(),
+        sickMonthTier: r.sickMonthTier ?? '',
+        status: r.status,
+        reason: r.reason ?? '',
+        createdAt: new Date(r.createdAt),
+      };
+    });
+
+    const fromStr = query.dateFrom
+      ? toUtcDateString(new Date(query.dateFrom))
+      : '';
+    const toStr = query.dateTo ? toUtcDateString(new Date(query.dateTo)) : '';
+    const periodLabel =
+      fromStr && toStr
+        ? `${fromStr} to ${toStr}`
+        : fromStr
+          ? `From ${fromStr}`
+          : toStr
+            ? `Up to ${toStr}`
+            : undefined;
+
+    return buildStyledExcelWorkbook({
+      sheetName: 'Leave Requests',
+      title: 'NEXHR Leave Requests — សំណើច្បាប់ឈប់សម្រាក',
+      subtitle: 'RBAC-Scoped Leave Request Register',
+      periodLabel,
+      columns,
+      rows,
+      totalsRow: {
+        leaveId: 'TOTAL / សរុប',
+        leaveType: `${collected.length} request(s)`,
+        totalDays: totalDaysSum
+          .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+          .toNumber(),
+      },
       maxRows: DEFAULT_MAX_EXPORT_ROWS,
     });
   }

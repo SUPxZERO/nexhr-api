@@ -203,9 +203,9 @@ interface RecruitmentTxClient {
   };
   candidateApplication: {
     findMany: (args: {
-      where: { tenantId: string; jobId?: string };
+      where: { tenantId: string; jobId?: string | { in: string[] } };
       orderBy?: Array<{ compositeScore: 'desc' } | { createdAt: 'desc' }>;
-      select?: { sourceChannel: true; stage: true };
+      select?: { sourceChannel: true; stage: true } | { jobId: true };
     }) => Promise<PrismaCandidateRow[]>;
     findFirst: (args: {
       where: { applicationId: string; tenantId: string };
@@ -1131,6 +1131,31 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         sourceChannel: row.sourceChannel,
         stage: row.stage,
       }));
+    }, resolvedTenantId);
+  }
+
+  async countCandidatesByJobIds(
+    tenantId: string,
+    jobIds: string[],
+  ): Promise<Record<string, number>> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const uniqueJobIds = Array.from(
+      new Set(jobIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+    );
+    if (uniqueJobIds.length === 0) {
+      return {};
+    }
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const rows = await tx.candidateApplication.findMany({
+        where: { tenantId: resolvedTenantId, jobId: { in: uniqueJobIds } },
+        select: { jobId: true },
+      });
+      const counts: Record<string, number> = {};
+      for (const row of rows) {
+        counts[row.jobId] = (counts[row.jobId] ?? 0) + 1;
+      }
+      return counts;
     }, resolvedTenantId);
   }
 }

@@ -10,8 +10,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import { join, resolve } from 'node:path';
+import { inflateRawSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 import { BulkItemStatus } from '../../../common/dto/bulk-action.dto';
+import {
+  inspectZipSafety,
+  parseSpreadsheetUpload,
+} from '../../../common/utils/excel-workbook.util';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import { CV_EVAL_QUEUE } from '../../../core/queues/queues.tokens';
 import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
@@ -164,6 +169,13 @@ function createHarness() {
 
   const repo: IRecruitmentRepository = {
     listJobs: vi.fn(async () => [defaultJob]),
+    countCandidatesByJobIds: vi.fn(async (_tenantId, jobIds) => {
+      const counts: Record<string, number> = {};
+      for (const id of jobIds) {
+        counts[id] = savedCandidates.filter((c) => c.jobId === id).length;
+      }
+      return counts;
+    }),
     getJobStatusCounts: vi.fn(async () => ({
       DRAFT: defaultJob.status === 'DRAFT' ? 1 : 0,
       OPEN: defaultJob.status === 'OPEN' ? 1 : 0,
@@ -1910,5 +1922,202 @@ describe('RecruitmentModule', () => {
       before: { status: 'OPEN' },
       after: { status: 'CLOSED' },
     });
+  });
+
+  it('W11-RI: exports real PK\\x03\\x04 styled .xlsx for jobs & blind-mode-safe candidates with zero PII leaks anywhere in inflated workbook XML', async () => {
+    const extractAllZipXmlText = (zipBuf: Buffer): string => {
+      let pos = 0;
+      const texts: string[] = [];
+      while (pos + 30 <= zipBuf.byteLength) {
+        const sig = zipBuf.readUInt32LE(pos);
+        if (sig !== 0x04034b50) break;
+        const flags = zipBuf.readUInt16LE(pos + 6);
+        const method = zipBuf.readUInt16LE(pos + 8);
+        const compSize = zipBuf.readUInt32LE(pos + 18);
+        const nameLen = zipBuf.readUInt16LE(pos + 26);
+        const extraLen = zipBuf.readUInt16LE(pos + 28);
+        const dataStart = pos + 30 + nameLen + extraLen;
+        if ((flags & 0x0008) !== 0) {
+          // Use central directory for entries with data descriptor
+          break;
+        }
+        const dataEnd = dataStart + compSize;
+        const raw = zipBuf.subarray(dataStart, dataEnd);
+        const inflated = method === 8 ? inflateRawSync(raw) : raw;
+        texts.push(inflated.toString('utf8'));
+        pos = dataEnd;
+      }
+      if (texts.length === 0) {
+        // Fallback: walk central directory records
+        let eocd = -1;
+        for (let i = zipBuf.byteLength - 22; i >= 0; i -= 1) {
+          if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+            eocd = i;
+            break;
+          }
+        }
+        expect(eocd).toBeGreaterThan(0);
+        const total = zipBuf.readUInt16LE(eocd + 10);
+        const cdSize = zipBuf.readUInt32LE(eocd + 12);
+        const cdOffset = zipBuf.readUInt32LE(eocd + 16);
+        let cur = cdOffset;
+        for (let i = 0; i < total && cur + 46 <= cdOffset + cdSize; i += 1) {
+          const method = zipBuf.readUInt16LE(cur + 10);
+          const compSize = zipBuf.readUInt32LE(cur + 20);
+          const nameLen = zipBuf.readUInt16LE(cur + 28);
+          const extraLen = zipBuf.readUInt16LE(cur + 30);
+          const commentLen = zipBuf.readUInt16LE(cur + 32);
+          const localOffset = zipBuf.readUInt32LE(cur + 42);
+          const lNameLen = zipBuf.readUInt16LE(localOffset + 26);
+          const lExtraLen = zipBuf.readUInt16LE(localOffset + 28);
+          const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+          const raw = zipBuf.subarray(dataStart, dataStart + compSize);
+          const inflated = method === 8 ? inflateRawSync(raw) : raw;
+          texts.push(inflated.toString('utf8'));
+          cur += 46 + nameLen + extraLen + commentLen;
+        }
+      }
+      return texts.join('\n');
+    };
+
+    const { service, savedCandidates, defaultJob, fieldEncryption } =
+      createHarness();
+
+    const piiAad = FieldEncryptionService.formatAad(
+      defaultJob.tenantId,
+      CANDIDATE_APPLICATIONS_TABLE,
+      CANDIDATE_PII_ENC_COLUMN,
+    );
+    savedCandidates.push({
+      applicationId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1',
+      tenantId: defaultJob.tenantId,
+      jobId: defaultJob.jobId,
+      candidatePiiEnc: fieldEncryption.encrypt(
+        JSON.stringify({
+          name: '=HYPERLINK("http://evil") Sokha',
+          email: 'sokha.secret@example.kh',
+          phone: '+855 12 777 888',
+          photo: 'https://cdn.example.kh/face.jpg',
+          gender: 'Female',
+          nationalId: 'KH-SECRET-999',
+          address: '#99 St 271 Phnom Penh',
+        }),
+        piiAad,
+      ),
+      sourceChannel: 'TELEGRAM',
+      cvObjectKey: `tenants/${defaultJob.tenantId}/cvs/sokha-secret.pdf`,
+      detScore: 88,
+      bm25Score: 82,
+      semanticScore: 80,
+      compositeScore: 84.2,
+      rankTier: 'A',
+      knockoutPassed: true,
+      stage: 'SHORTLISTED',
+      convertedEmployeeId: null,
+      createdAt: new Date('2026-06-01T00:00:00Z'),
+      updatedAt: new Date('2026-06-01T00:00:00Z'),
+    });
+
+    // 1. Jobs styled .xlsx export: PK\x03\x04 magic bytes, Khmer title, CWE-1236 neutralization, candidate count & totals row
+    defaultJob.jobTitle = '  =cmd|"/C calc"!A0 ជំនួយការ HR';
+    const jobsXlsx = await service.exportJobsXlsx(defaultJob.tenantId);
+    expect(jobsXlsx.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    const jobsZipReport = inspectZipSafety(jobsXlsx);
+    expect(jobsZipReport.entryCount).toBeGreaterThan(0);
+
+    const parsedJobs = await parseSpreadsheetUpload(
+      { buffer: jobsXlsx, fileName: 'nexhr-recruitment-jobs.xlsx' },
+      { maxRows: 50, headerRowNumber: 3 },
+    );
+    expect(parsedJobs.rows).toHaveLength(2); // 1 job row + 1 TOTAL footer row
+    expect(parsedJobs.rows[0].values['Job Title / ចំណងជើងការងារ']).toBe(
+      '\'  =cmd|"/C calc"!A0 ជំនួយការ HR',
+    );
+    expect(parsedJobs.rows[0].values.Headcount).toBe('1');
+    expect(parsedJobs.rows[0].values.Candidates).toBe('1');
+    expect(parsedJobs.rows[0].values['Deterministic Weight']).toBe('0.45');
+    expect(parsedJobs.rows[1].values['Job Title / ចំណងជើងការងារ']).toBe('TOTAL');
+    expect(parsedJobs.rows[1].values.Candidates).toBe('1');
+
+    // 2. Candidates blind-mode .xlsx: NEVER invokes decrypt and leaks ZERO PII anywhere in inflated XML
+    const decryptSpy = vi.spyOn(fieldEncryption, 'decrypt');
+    const blindXlsx = await service.exportCandidatesXlsx(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: true, hasPiiUnmask: true },
+    );
+    expect(decryptSpy).not.toHaveBeenCalled();
+    expect(blindXlsx.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    inspectZipSafety(blindXlsx);
+
+    const blindParsed = await parseSpreadsheetUpload(
+      { buffer: blindXlsx, fileName: 'nexhr-recruitment-candidates.xlsx' },
+      { maxRows: 50, headerRowNumber: 3 },
+    );
+    expect(blindParsed.rows).toHaveLength(1);
+    expect(blindParsed.rows[0].values['Blind Code']).toBe('ANON-BBBBBBBB');
+    expect(blindParsed.rows[0].values['Candidate Name / ឈ្មោះបេក្ខជន']).toBe(
+      'ANON-BBBBBBBB',
+    );
+    expect(blindParsed.rows[0].values.Email).toBe('ANON-BBBBBBBB');
+    expect(blindParsed.rows[0].values.Phone).toBe('ANON-BBBBBBBB');
+    expect(blindParsed.rows[0].values['Composite Score']).toBe('84.2');
+    expect(blindParsed.rows[0].values['Match %']).toBe('0.842');
+    expect(blindParsed.rows[0].values['ATS Stage']).toBe('SHORTLISTED');
+
+    const blindRawXml = extractAllZipXmlText(blindXlsx);
+    expect(blindRawXml).toContain('ANON-BBBBBBBB');
+    expect(blindRawXml).not.toContain('sokha.secret@example.kh');
+    expect(blindRawXml).not.toContain('+855 12 777 888');
+    expect(blindRawXml).not.toContain('HYPERLINK');
+    expect(blindRawXml).not.toContain('KH-SECRET-999');
+    expect(blindRawXml).not.toContain('face.jpg');
+    expect(blindRawXml).not.toContain('St 271');
+
+    // 3. blindMode=false WITHOUT hasPiiUnmask STILL fails closed to blind mode (zero decrypt calls!)
+    const bypassXlsx = await service.exportCandidatesXlsx(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: false, hasPiiUnmask: false },
+    );
+    expect(decryptSpy).not.toHaveBeenCalled();
+    const bypassRawXml = extractAllZipXmlText(bypassXlsx);
+    expect(bypassRawXml).toContain('ANON-BBBBBBBB');
+    expect(bypassRawXml).not.toContain('sokha.secret@example.kh');
+    expect(bypassRawXml).not.toContain('+855 12 777 888');
+
+    // 4. Blind search oracle blocked on .xlsx export
+    const blindSearchXlsx = await service.exportCandidatesXlsx(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: false, hasPiiUnmask: false, q: 'sokha.secret' },
+    );
+    const blindSearchParsed = await parseSpreadsheetUpload(
+      { buffer: blindSearchXlsx, fileName: 'search.xlsx' },
+      { maxRows: 50, headerRowNumber: 3 },
+    );
+    expect(blindSearchParsed.rows).toHaveLength(0);
+
+    // 5. Authorized unmask (blindMode=false && hasPiiUnmask=true) unmasks name/email/phone with CWE-1236 safety and still omits photo/nationalId/address
+    const unmaskedXlsx = await service.exportCandidatesXlsx(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: false, hasPiiUnmask: true },
+    );
+    expect(decryptSpy).toHaveBeenCalledTimes(1);
+    const unmaskedParsed = await parseSpreadsheetUpload(
+      { buffer: unmaskedXlsx, fileName: 'unmasked.xlsx' },
+      { maxRows: 50, headerRowNumber: 3 },
+    );
+    expect(unmaskedParsed.rows[0].values['Candidate Name / ឈ្មោះបេក្ខជន']).toBe(
+      '\'=HYPERLINK("http://evil") Sokha',
+    );
+    expect(unmaskedParsed.rows[0].values.Email).toBe('sokha.secret@example.kh');
+    expect(unmaskedParsed.rows[0].values.Phone).toBe("'+855 12 777 888");
+    const unmaskedRawXml = extractAllZipXmlText(unmaskedXlsx);
+    expect(unmaskedRawXml).not.toContain('face.jpg');
+    expect(unmaskedRawXml).not.toContain('KH-SECRET-999');
+    expect(unmaskedRawXml).not.toContain('St 271');
+    decryptSpy.mockRestore();
   });
 });

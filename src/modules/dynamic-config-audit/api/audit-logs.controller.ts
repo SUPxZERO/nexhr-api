@@ -3,7 +3,6 @@ import {
   Body,
   Controller,
   Get,
-  Header,
   Post,
   Query,
   Res,
@@ -32,9 +31,16 @@ import {
 } from '../../../common/decorators';
 import { parseListQuery } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  parseSpreadsheetFormat,
+  sendSpreadsheetResponse,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import { DynamicConfigAuditService } from '../services/dynamic-config-audit.service';
 import {
-  AUDIT_LOGS_EXPORT_CONTENT_DISPOSITION,
   AppendWormAuditDto,
   ChainVerificationResponseDto,
   PaginatedWormAuditLogsResponseDto,
@@ -43,10 +49,6 @@ import {
   exportWormAuditLogsQuerySchema,
   listWormAuditLogsQuerySchema,
 } from './dto/dynamic-config-audit.dto';
-
-interface HeaderSetterResponseLike {
-  setHeader?: (name: string, value: string) => void;
-}
 
 function parseOrThrow<T>(schema: ZodType<T>, input: unknown): T {
   const result = schema.safeParse(input);
@@ -168,15 +170,19 @@ export class AuditLogsController {
 
   @Get('export')
   @RequirePermission('audit:worm:read', 'TENANT', 'Sensitive')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', AUDIT_LOGS_EXPORT_CONTENT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export filtered tenant WORM audit logs as UTF-8 BOM CWE-1236-safe CSV with X-WORM-Chain-Head digest header',
+      'Export filtered tenant WORM audit logs as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) with X-WORM-Chain-Head digest header',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    type: String,
+    enum: [...SPREADSHEET_FORMATS],
+    description:
+      'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+  })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'dateFrom', required: false, type: String })
   @ApiQuery({ name: 'dateTo', required: false, type: String })
@@ -203,7 +209,7 @@ export class AuditLogsController {
   })
   @ApiOkResponse({
     description:
-      'UTF-8 BOM CWE-1236-safe CSV export of WORM audit logs with X-WORM-Chain-Head digest header',
+      'Executive styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv) export of WORM audit logs with X-WORM-Chain-Head digest header',
     headers: {
       'X-WORM-Chain-Head': {
         description:
@@ -215,38 +221,68 @@ export class AuditLogsController {
         schema: { type: 'string' },
       },
     },
-    schema: { type: 'string' },
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
   async exportAuditLogs(
     @CurrentTenant() tenantId: string | null,
+    @Query('format') format?: string,
     @Query() query: Record<string, unknown> = {},
-    @Res({ passthrough: true }) res?: HeaderSetterResponseLike,
-  ): Promise<string> {
-    const parsedFilters = parseOrThrow(exportWormAuditLogsQuerySchema, query);
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string | void> {
+    const parsedFilters = parseOrThrow(exportWormAuditLogsQuerySchema, {
+      ...query,
+      ...(format !== undefined ? { format } : {}),
+    });
+    const resolvedFormat = parseSpreadsheetFormat(parsedFilters.format, 'xlsx');
     const listQuery = parseListQuery(query);
     const resolvedActorUserId =
       parsedFilters.actorUserId ?? parsedFilters.actorId;
-    const exported = await this.service.exportWormAuditLogsCsv({
-      tenantId: requireTenant(tenantId),
-      ...(listQuery.q !== undefined ? { q: listQuery.q } : {}),
-      ...(listQuery.dateFrom !== undefined
-        ? { dateFrom: listQuery.dateFrom }
-        : {}),
-      ...(listQuery.dateTo !== undefined ? { dateTo: listQuery.dateTo } : {}),
-      ...(parsedFilters.entityType !== undefined
-        ? { entityType: parsedFilters.entityType }
-        : {}),
-      ...(parsedFilters.action !== undefined
-        ? { action: parsedFilters.action }
-        : {}),
-      ...(resolvedActorUserId !== undefined
-        ? { actorUserId: resolvedActorUserId }
-        : {}),
-      ...(listQuery.sortBy !== undefined ? { sortBy: listQuery.sortBy } : {}),
-      sortDir: listQuery.sortDir,
-    });
-    res?.setHeader?.('X-WORM-Chain-Head', exported.chainHeadHash);
-    return exported.csv;
+    const exported = await this.service.exportWormAuditLogs(
+      {
+        tenantId: requireTenant(tenantId),
+        ...(listQuery.q !== undefined ? { q: listQuery.q } : {}),
+        ...(listQuery.dateFrom !== undefined
+          ? { dateFrom: listQuery.dateFrom }
+          : {}),
+        ...(listQuery.dateTo !== undefined ? { dateTo: listQuery.dateTo } : {}),
+        ...(parsedFilters.entityType !== undefined
+          ? { entityType: parsedFilters.entityType }
+          : {}),
+        ...(parsedFilters.action !== undefined
+          ? { action: parsedFilters.action }
+          : {}),
+        ...(resolvedActorUserId !== undefined
+          ? { actorUserId: resolvedActorUserId }
+          : {}),
+        ...(listQuery.sortBy !== undefined ? { sortBy: listQuery.sortBy } : {}),
+        sortDir: listQuery.sortDir,
+      },
+      resolvedFormat,
+    );
+
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: resolvedFormat,
+        filenameBase: exported.filenameBase,
+        xlsxBuffer: exported.xlsxBuffer,
+        csvText: exported.csv,
+        extraHeaders: {
+          'X-WORM-Chain-Head': exported.chainHeadHash,
+        },
+      });
+      return;
+    }
+
+    return resolvedFormat === 'xlsx'
+      ? (exported.xlsxBuffer ?? Buffer.alloc(0))
+      : (exported.csv ?? '');
   }
 
   @Get('verify')

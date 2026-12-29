@@ -3,7 +3,6 @@ import {
   Controller,
   ForbiddenException,
   Get,
-  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -11,6 +10,7 @@ import {
   Post,
   Query,
   Req,
+  Res,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
@@ -33,10 +33,18 @@ import {
   type AuthenticatedUser,
 } from '../../../common/decorators';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
 import {
   normalizeBilingualQuery,
   resolveSortField,
 } from '../../../common/utils/bilingual-search.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  parseSpreadsheetFormat,
+  sendSpreadsheetResponse,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import {
   StrictUuidPipe,
   assertUuid,
@@ -55,8 +63,9 @@ import {
   type CoreHrRequestLike,
 } from './core-hr-context.util';
 import {
-  DEPARTMENTS_EXPORT_CONTENT_DISPOSITION,
+  DEPARTMENTS_EXPORT_FILENAME_BASE,
   buildDepartmentsExportCsv,
+  buildDepartmentsExportXlsx,
 } from './dto/core-hr-export.dto';
 import {
   CreateDepartmentDto,
@@ -203,12 +212,9 @@ export class DepartmentsController {
 
   @Get('export')
   @RequirePermission('core-hr:departments:read', 'SELF')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', DEPARTMENTS_EXPORT_CONTENT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
-    summary: 'Export visible departments as a UTF-8 BOM CWE-1236-safe CSV',
+    summary:
+      'Export visible departments as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)',
   })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'branchId', required: false, type: String })
@@ -225,24 +231,39 @@ export class DepartmentsController {
     enum: ['asc', 'desc'],
     type: String,
   })
-  @ApiProduces('text/csv')
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    type: String,
+    description:
+      'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+  })
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of departments visible to caller scope',
-    schema: { type: 'string' },
+    description:
+      'Executive styled .xlsx workbook (default) or UTF-8 BOM CSV export of departments visible to caller scope',
+    content: {
+      [XLSX_MIME_TYPE]: { schema: { type: 'string', format: 'binary' } },
+      [CSV_MIME_TYPE]: { schema: { type: 'string' } },
+    },
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   async exportDepartments(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: CoreHrRequestLike,
+    @Res() res: SpreadsheetHttpResponseLike,
     @Query('q') rawQ?: string,
     @Query('branchId') rawBranchId?: string,
     @Query('parentDeptId') rawParentDeptId?: string,
     @Query('sortBy') sortBy?: string,
     @Query('sortDir') sortDir?: string,
-  ): Promise<string> {
+    @Query('format') format?: string,
+  ): Promise<void> {
     const resolvedTenantId = requireTenant(tenantId);
     const rbac = resolveRbacContext(req, user);
+    const resolvedFormat = parseSpreadsheetFormat(format, 'xlsx');
     const visible = await this.loadVisibleDepartments(
       resolvedTenantId,
       rbac,
@@ -252,7 +273,25 @@ export class DepartmentsController {
       sortBy,
       sortDir,
     );
-    return buildDepartmentsExportCsv(resolvedTenantId, visible);
+
+    if (resolvedFormat === 'csv') {
+      sendSpreadsheetResponse(res, {
+        format: 'csv',
+        filenameBase: DEPARTMENTS_EXPORT_FILENAME_BASE,
+        csvText: buildDepartmentsExportCsv(resolvedTenantId, visible),
+      });
+      return;
+    }
+
+    const xlsxBuffer = await buildDepartmentsExportXlsx(
+      resolvedTenantId,
+      visible,
+    );
+    sendSpreadsheetResponse(res, {
+      format: 'xlsx',
+      filenameBase: DEPARTMENTS_EXPORT_FILENAME_BASE,
+      xlsxBuffer,
+    });
   }
 
   @Post()

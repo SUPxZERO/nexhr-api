@@ -4,7 +4,6 @@ import {
   Controller,
   Delete,
   Get,
-  Header,
   HttpCode,
   HttpStatus,
   NotFoundException,
@@ -44,8 +43,15 @@ import {
 } from '../../../common/decorators';
 import { BulkActionResponseDto } from '../../../common/dto/bulk-action.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
 import type { RbacContext } from '../../../common/guards/rbac.guard';
-import { buildContentDispositionHeader } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  parseSpreadsheetFormat,
+  sendSpreadsheetResponse,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import {
   OptionalUuidPipe,
   StrictUuidPipe,
@@ -60,7 +66,6 @@ import { DynamicConfigAuditService } from '../services/dynamic-config-audit.serv
 import {
   ApprovalWorkflowInstanceResponseDto,
   BulkDecideApprovalsDto,
-  CUSTOM_FIELDS_EXPORT_CONTENT_DISPOSITION,
   CreateSavedFilterViewDto,
   CustomFieldDefinitionResponseDto,
   CustomFieldValidationResponseDto,
@@ -69,6 +74,7 @@ import {
   DeleteSavedFilterViewResponseDto,
   EvaluateWorkflowDto,
   EvaluateWorkflowResponseDto,
+  ExportReportRequestDto,
   FeatureFlagResponseDto,
   FrozenSnapshotResponseDto,
   MergedLayoutPreferenceResponseDto,
@@ -80,7 +86,6 @@ import {
   RoleLayoutPreferenceResponseDto,
   RuleSnapshotResponseDto,
   RunSandboxDraftDto,
-  SNAPSHOT_EXPORT_CONTENT_DISPOSITION,
   SandboxPreviewResponseDto,
   SavedFilterViewResponseDto,
   UpdateCustomFieldDto,
@@ -95,6 +100,8 @@ import {
   decideApprovalSchema,
   evaluateWorkflowSchema,
   exportCustomFieldsQuerySchema,
+  exportReportQuerySchema,
+  exportSnapshotQuerySchema,
   layoutSurfaceSchema,
   listCustomFieldsQuerySchema,
   listFilterSortQuerySchema,
@@ -113,10 +120,6 @@ import {
 
 interface RbacRequestEnvelope {
   rbacContext?: RbacContext;
-}
-
-interface HeaderSetterResponseLike {
-  setHeader?: (name: string, value: string) => void;
 }
 
 function parseOrThrow<T>(schema: ZodType<T>, input: unknown): T {
@@ -216,15 +219,19 @@ export class DynamicConfigAuditController {
 
   @Get('custom-fields/export')
   @RequirePermission('config:custom-fields:read')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', CUSTOM_FIELDS_EXPORT_CONTENT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export tenant custom field definitions as UTF-8 BOM CWE-1236-safe CSV',
+      'Export tenant custom field definitions as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    type: String,
+    enum: [...SPREADSHEET_FORMATS],
+    description:
+      'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+  })
   @ApiQuery({ name: 'entityType', required: false, type: String })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'sortBy', required: false, type: String })
@@ -235,24 +242,61 @@ export class DynamicConfigAuditController {
     enum: ['asc', 'desc'],
   })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CWE-1236-safe CSV export of custom field definitions',
-    schema: { type: 'string' },
+    description:
+      'Executive styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv) export of custom field definitions',
+    headers: {
+      'Content-Disposition': {
+        description: 'Sanitized attachment filename header',
+        schema: { type: 'string' },
+      },
+    },
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
-  exportCustomFields(
+  async exportCustomFields(
     @CurrentTenant() tenantId: string | null,
     @Query('entityType') entityType?: string,
+    @Query('format') format?: string,
     @Query() query: Record<string, unknown> = {},
-  ): Promise<string> {
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string | void> {
     const parsed = parseOrThrow(exportCustomFieldsQuerySchema, {
       ...query,
       ...(entityType !== undefined ? { entityType } : {}),
+      ...(format !== undefined ? { format } : {}),
     });
-    const { entityType: parsedEntityType, ...options } = parsed;
-    return this.service.exportCustomFieldsCsv(
+    const {
+      entityType: parsedEntityType,
+      format: parsedFormat,
+      ...options
+    } = parsed;
+    const resolvedFormat = parseSpreadsheetFormat(parsedFormat, 'xlsx');
+    const exported = await this.service.exportCustomFields(
       requireTenant(tenantId),
       parsedEntityType,
       options,
+      resolvedFormat,
     );
+
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: resolvedFormat,
+        filenameBase: exported.filenameBase,
+        xlsxBuffer: exported.xlsxBuffer,
+        csvText: exported.csv,
+      });
+      return;
+    }
+
+    return resolvedFormat === 'xlsx'
+      ? (exported.xlsxBuffer ?? Buffer.alloc(0))
+      : (exported.csv ?? '');
   }
 
   @Post('custom-fields')
@@ -630,22 +674,27 @@ export class DynamicConfigAuditController {
 
   @Get('snapshots/:id/export')
   @RequirePermission('config:snapshots:read')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', SNAPSHOT_EXPORT_CONTENT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export a single knowledge rule snapshot and its flattened policy entries as UTF-8 BOM CWE-1236-safe CSV',
+      'Export a single knowledge rule snapshot and its flattened policy entries as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)',
   })
   @ApiParam({
     name: 'id',
     format: 'uuid',
     description: 'Knowledge rule snapshot UUID',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    type: String,
+    enum: [...SPREADSHEET_FORMATS],
+    description:
+      'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+  })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CWE-1236-safe CSV export of snapshot policy entries',
+    description:
+      'Executive styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv) export of snapshot policy entries',
     headers: {
       'Content-Disposition': {
         description: 'Sanitized attachment filename header',
@@ -656,7 +705,14 @@ export class DynamicConfigAuditController {
         schema: { type: 'string' },
       },
     },
-    schema: { type: 'string' },
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
   @ApiNotFoundResponse({
     type: ProblemDetailsDto,
@@ -665,22 +721,38 @@ export class DynamicConfigAuditController {
   async exportSnapshot(
     @CurrentTenant() tenantId: string | null,
     @Param('id', new StrictUuidPipe('id')) id: string,
-    @Res({ passthrough: true }) res?: HeaderSetterResponseLike,
-  ): Promise<string> {
+    @Query('format') format?: string,
+    @Query() query: Record<string, unknown> = {},
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string | void> {
     const validatedId = assertUuid(id, 'id');
-    const exported = await this.service.exportSnapshotCsv(
+    const parsedQuery = parseOrThrow(exportSnapshotQuerySchema, {
+      ...query,
+      ...(format !== undefined ? { format } : {}),
+    });
+    const resolvedFormat = parseSpreadsheetFormat(parsedQuery.format, 'xlsx');
+    const exported = await this.service.exportSnapshot(
       requireTenant(tenantId),
       validatedId,
+      resolvedFormat,
     );
-    res?.setHeader?.(
-      'Content-Disposition',
-      buildContentDispositionHeader(
-        exported.filename,
-        'nexhr-snapshot-export.csv',
-      ),
-    );
-    res?.setHeader?.('X-Snapshot-Frozen-Hash', exported.frozenHash);
-    return exported.csv;
+
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: resolvedFormat,
+        filenameBase: exported.filenameBase,
+        xlsxBuffer: exported.xlsxBuffer,
+        csvText: exported.csv,
+        extraHeaders: {
+          'X-Snapshot-Frozen-Hash': exported.frozenHash,
+        },
+      });
+      return;
+    }
+
+    return resolvedFormat === 'xlsx'
+      ? (exported.xlsxBuffer ?? Buffer.alloc(0))
+      : (exported.csv ?? '');
   }
 
   @Post('snapshots/:id/freeze')
@@ -753,28 +825,34 @@ export class DynamicConfigAuditController {
   @RequirePermission('reports:read', 'SELF')
   @ApiOperation({
     summary:
-      'Export an allowlisted read-only dynamic report query as UTF-8 BOM RFC 4180 CSV with CWE-1236 formula-injection neutralization',
+      'Export an allowlisted read-only dynamic report query as executive styled Excel (.xlsx, default via contentBase64) or UTF-8 BOM RFC 4180 CSV (format="csv") with CWE-1236 neutralization',
   })
-  @ApiBody({ type: ReadOnlyReportQueryDto })
+  @ApiBody({ type: ExportReportRequestDto })
   @ApiOkResponse({
     type: ReportCsvExportResponseDto,
-    description: 'UTF-8 BOM RFC 4180 CSV export payload',
+    description:
+      'Executive Excel (.xlsx base64 default) or UTF-8 BOM RFC 4180 CSV export payload',
   })
   exportReportCsv(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: RbacRequestEnvelope | undefined,
-    @Body() body: ReadOnlyReportQueryDto,
+    @Body() body: ExportReportRequestDto,
   ) {
-    const dto = parseOrThrow(readOnlyReportQuerySchema, body);
+    const dto = parseOrThrow(exportReportQuerySchema, body);
+    const { format, ...queryInput } = dto;
+    const resolvedFormat = parseSpreadsheetFormat(format, 'xlsx');
     const scopeContext = extractScopeContext(req, user);
-    return this.service.exportReportCsv({
-      ...dto,
-      tenantId: requireTenant(tenantId),
-      limit: dto.limit ?? 50,
-      offset: dto.offset ?? 0,
-      scopeContext,
-    });
+    return this.service.exportReport(
+      {
+        ...queryInput,
+        tenantId: requireTenant(tenantId),
+        limit: queryInput.limit ?? 50,
+        offset: queryInput.offset ?? 0,
+        scopeContext,
+      },
+      resolvedFormat,
+    );
   }
 
   @Get('saved-views')

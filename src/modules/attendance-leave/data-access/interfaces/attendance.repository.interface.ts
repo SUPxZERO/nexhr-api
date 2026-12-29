@@ -216,6 +216,9 @@ export interface AttendancePunchRecord {
   riskScore: number;
   clientRequestId: string | null;
   idempotencyKey: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  accuracyMeters?: number | null;
 }
 
 export interface PunchListQuery {
@@ -441,6 +444,7 @@ export interface LeaveBalanceRecord {
   usedDays: string;
   carriedDays: string;
   remainingDays: string;
+  pendingDays?: string;
 }
 
 export interface LeaveBalanceListQuery {

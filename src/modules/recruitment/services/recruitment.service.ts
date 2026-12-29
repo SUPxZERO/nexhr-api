@@ -31,6 +31,10 @@ import {
   DEFAULT_MAX_EXPORT_ROWS,
   buildUtf8BomCsv,
 } from '../../../common/utils/csv-export.util';
+import {
+  buildStyledExcelWorkbook,
+  type ExcelColumnDef,
+} from '../../../common/utils/excel-workbook.util';
 import { assertUuid, assertUuidArray } from '../../../common/utils/uuid.util';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import { CV_EVAL_QUEUE } from '../../../core/queues/queues.tokens';
@@ -249,6 +253,51 @@ export const CANDIDATES_EXPORT_CSV_HEADERS = [
   'createdAt',
   'updatedAt',
 ] as const;
+
+const JOBS_EXPORT_XLSX_COLUMNS: readonly ExcelColumnDef[] = [
+  { key: 'jobId', header: 'Job ID', type: 'text' },
+  { key: 'jobTitle', header: 'Job Title / ចំណងជើងការងារ', type: 'text' },
+  { key: 'status', header: 'Status', type: 'text', align: 'center' },
+  { key: 'headcount', header: 'Headcount', type: 'integer' },
+  { key: 'candidateCount', header: 'Candidates', type: 'integer' },
+  { key: 'departmentId', header: 'Department ID', type: 'text' },
+  { key: 'snapshotId', header: 'Rule Snapshot ID', type: 'text' },
+  { key: 'requiredSkills', header: 'Required Skills', type: 'text' },
+  { key: 'detWeight', header: 'Deterministic Weight', type: 'percent' },
+  { key: 'bm25Weight', header: 'BM25 Weight', type: 'percent' },
+  { key: 'semanticWeight', header: 'Semantic Weight', type: 'percent' },
+  { key: 'knockoutSkills', header: 'Knockout Skills', type: 'text' },
+  { key: 'createdAt', header: 'Created At', type: 'datetime' },
+  { key: 'updatedAt', header: 'Updated At', type: 'datetime' },
+];
+
+const CANDIDATES_EXPORT_XLSX_COLUMNS: readonly ExcelColumnDef[] = [
+  { key: 'applicationId', header: 'Application ID', type: 'text' },
+  { key: 'anonymizedCode', header: 'Blind Code', type: 'text', align: 'center' },
+  { key: 'blindMode', header: 'Blind Mode', type: 'text', align: 'center' },
+  { key: 'candidateName', header: 'Candidate Name / ឈ្មោះបេក្ខជន', type: 'text' },
+  { key: 'email', header: 'Email', type: 'text' },
+  { key: 'phone', header: 'Phone', type: 'text' },
+  { key: 'sourceChannel', header: 'Source Channel', type: 'text', align: 'center' },
+  { key: 'stage', header: 'ATS Stage', type: 'text', align: 'center' },
+  { key: 'rankTier', header: 'Rank Tier', type: 'text', align: 'center' },
+  { key: 'compositeScore', header: 'Composite Score', type: 'decimal' },
+  { key: 'compositePercent', header: 'Match %', type: 'percent' },
+  { key: 'detScore', header: 'Deterministic Score', type: 'decimal' },
+  { key: 'bm25Score', header: 'BM25 Score', type: 'decimal' },
+  { key: 'semanticScore', header: 'Semantic Score', type: 'decimal' },
+  { key: 'knockoutPassed', header: 'Knockout Passed', type: 'text', align: 'center' },
+  { key: 'convertedEmployeeId', header: 'Converted Employee ID', type: 'text' },
+  { key: 'createdAt', header: 'Applied At', type: 'datetime' },
+  { key: 'updatedAt', header: 'Updated At', type: 'datetime' },
+];
+
+function normalizeRubricWeightRatio(weight?: number): number | '' {
+  if (typeof weight !== 'number' || !Number.isFinite(weight)) {
+    return '';
+  }
+  return weight > 1 ? Number((weight / 100).toFixed(6)) : weight;
+}
 
 export const CANDIDATE_APPLICATIONS_TABLE = 'candidate_applications';
 export const CANDIDATE_PII_ENC_COLUMN = 'candidate_pii_enc';
@@ -892,11 +941,89 @@ export class RecruitmentService {
     });
   }
 
-  async exportCandidatesCsv(
+  async exportJobsXlsx(
+    tenantId: string,
+    filter?: ListJobsFilter,
+  ): Promise<Buffer> {
+    const jobs = await this.recruitmentRepo.listJobs(tenantId, {
+      ...(filter?.status !== undefined ? { status: filter.status } : {}),
+      ...(filter?.q !== undefined ? { q: filter.q } : {}),
+      ...(filter?.sortBy !== undefined ? { sortBy: filter.sortBy } : {}),
+      ...(filter?.sortDir !== undefined ? { sortDir: filter.sortDir } : {}),
+    });
+
+    const candidateCounts =
+      jobs.length > 0 &&
+      typeof this.recruitmentRepo.countCandidatesByJobIds === 'function'
+        ? await this.recruitmentRepo.countCandidatesByJobIds(
+            tenantId,
+            jobs.map((job) => job.jobId),
+          )
+        : {};
+
+    let totalHeadcount = 0;
+    let totalCandidates = 0;
+
+    const rows = jobs.map((job) => {
+      const candidateCount = candidateCounts[job.jobId] ?? 0;
+      totalHeadcount += Number.isFinite(job.headcount) ? job.headcount : 0;
+      totalCandidates += candidateCount;
+      return {
+        jobId: job.jobId,
+        jobTitle: job.jobTitle,
+        status: job.status,
+        headcount: job.headcount,
+        candidateCount,
+        departmentId: job.departmentId,
+        snapshotId: job.snapshotId,
+        requiredSkills: (job.requiredSkills ?? []).join('; '),
+        detWeight: normalizeRubricWeightRatio(job.rubricWeights?.detWeight),
+        bm25Weight: normalizeRubricWeightRatio(job.rubricWeights?.bm25Weight),
+        semanticWeight: normalizeRubricWeightRatio(
+          job.rubricWeights?.semanticWeight,
+        ),
+        knockoutSkills: (job.rubricWeights?.knockoutSkills ?? []).join('; '),
+        createdAt: job.createdAt,
+        updatedAt: job.updatedAt,
+      };
+    });
+
+    return buildStyledExcelWorkbook({
+      sheetName: 'Job Requisitions',
+      title: 'NEXHR Recruitment Job Requisitions',
+      subtitle:
+        'Filtered tenant job requisitions, hybrid scoring rubric weights & candidate counts',
+      columns: JOBS_EXPORT_XLSX_COLUMNS,
+      rows,
+      ...(rows.length > 0
+        ? {
+            totalsRow: {
+              jobTitle: 'TOTAL',
+              headcount: totalHeadcount,
+              candidateCount: totalCandidates,
+            },
+          }
+        : {}),
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
+  private async prepareCandidatesForExport(
     jobId: string,
     tenantId: string,
     options: ExportCandidatesOptions = {},
-  ): Promise<string> {
+  ): Promise<{
+    job: JobWithRubricRecord;
+    effectiveBlindMode: boolean;
+    rows: Array<{
+      item: CandidateShortlistItem;
+      exportIdentity: {
+        candidateName: string;
+        email: string;
+        phone: string;
+      };
+    }>;
+  }> {
     const job = await this.getJobWithRubric(jobId, tenantId);
     const requestedBlindMode = options.blindMode ?? true;
     const hasPiiUnmask = options.hasPiiUnmask === true;
@@ -1014,6 +1141,20 @@ export class RecruitmentService {
       return a.item.applicationId.localeCompare(b.item.applicationId) * dirMultiplier;
     });
 
+    return { job, effectiveBlindMode, rows: filtered };
+  }
+
+  async exportCandidatesCsv(
+    jobId: string,
+    tenantId: string,
+    options: ExportCandidatesOptions = {},
+  ): Promise<string> {
+    const { rows: filtered } = await this.prepareCandidatesForExport(
+      jobId,
+      tenantId,
+      options,
+    );
+
     const csvRows = filtered.map(({ item, exportIdentity }) => [
       item.applicationId,
       item.anonymizedCode,
@@ -1035,6 +1176,50 @@ export class RecruitmentService {
     ]);
 
     return buildUtf8BomCsv(CANDIDATES_EXPORT_CSV_HEADERS, csvRows, {
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
+  async exportCandidatesXlsx(
+    jobId: string,
+    tenantId: string,
+    options: ExportCandidatesOptions = {},
+  ): Promise<Buffer> {
+    const { job, effectiveBlindMode, rows: filtered } =
+      await this.prepareCandidatesForExport(jobId, tenantId, options);
+
+    const excelRows = filtered.map(({ item, exportIdentity }) => ({
+      applicationId: item.applicationId,
+      anonymizedCode: item.anonymizedCode,
+      blindMode: item.blindMode,
+      candidateName: exportIdentity.candidateName,
+      email: exportIdentity.email,
+      phone: exportIdentity.phone,
+      sourceChannel: item.sourceChannel,
+      stage: item.stage,
+      rankTier: item.rankTier ?? '',
+      compositeScore: item.compositeScore ?? '',
+      compositePercent:
+        item.compositeScore !== null
+          ? Number((item.compositeScore / 100).toFixed(6))
+          : '',
+      detScore: item.detScore ?? '',
+      bm25Score: item.bm25Score ?? '',
+      semanticScore: item.semanticScore ?? '',
+      knockoutPassed: item.knockoutPassed,
+      convertedEmployeeId: item.convertedEmployeeId ?? '',
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+    }));
+
+    return buildStyledExcelWorkbook({
+      sheetName: 'Candidates',
+      title: `NEXHR Candidate Shortlist — ${job.jobTitle}`,
+      subtitle: effectiveBlindMode
+        ? 'Blind Screening Mode: ACTIVE (BR-22 PII Masked — ANON Codes Only)'
+        : 'Authorized Unmasked Candidate Shortlist (recruitment:pii:unmask)',
+      columns: CANDIDATES_EXPORT_XLSX_COLUMNS,
+      rows: excelRows,
       maxRows: DEFAULT_MAX_EXPORT_ROWS,
     });
   }

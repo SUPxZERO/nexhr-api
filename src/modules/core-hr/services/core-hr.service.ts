@@ -47,6 +47,7 @@ import {
   MigrationOpeningBalancesService,
   type ImportOpeningBalanceItem,
   type ImportOpeningBalancesResult,
+  type ImportOpeningBalancesSpreadsheetCommand,
 } from './sub-modules/migration-opening-balances.service';
 import { TenantOrgHierarchyService } from './sub-modules/tenant-org-hierarchy.service';
 
@@ -147,12 +148,28 @@ export class CoreHrService {
     return this.employeeLifecycle.exportEmployeesCsv(tenantId, query, options);
   }
 
+  exportEmployeesXlsx(
+    tenantId: string,
+    query: ListEmployeesQuery,
+    options?: { includeSensitive?: boolean },
+  ): Promise<Buffer> {
+    return this.employeeLifecycle.exportEmployeesXlsx(tenantId, query, options);
+  }
+
   getEmployeesImportTemplateCsv(): string {
     return this.employeeLifecycle.getEmployeesImportTemplateCsv();
   }
 
+  getEmployeesImportTemplateXlsx(): Promise<Buffer> {
+    return this.employeeLifecycle.getEmployeesImportTemplateXlsx();
+  }
+
   getOpeningBalancesTemplateCsv(): string {
     return this.employeeLifecycle.getOpeningBalancesTemplateCsv();
+  }
+
+  getOpeningBalancesTemplateXlsx(): Promise<Buffer> {
+    return this.employeeLifecycle.getOpeningBalancesTemplateXlsx();
   }
 
   bulkUpdateEmployees(
@@ -267,10 +284,24 @@ export class CoreHrService {
     tenantId: string,
     items: ImportOpeningBalanceItem[],
     actorUserId: string,
+    options?: { dryRun?: boolean },
   ): Promise<ImportOpeningBalancesResult> {
     return this.migrationOpeningBalances.importOpeningBalances(
       tenantId,
       items,
+      actorUserId,
+      options,
+    );
+  }
+
+  importOpeningBalancesSpreadsheet(
+    tenantId: string,
+    command: ImportOpeningBalancesSpreadsheetCommand,
+    actorUserId: string,
+  ): Promise<ImportOpeningBalancesResult> {
+    return this.migrationOpeningBalances.importOpeningBalancesSpreadsheet(
+      tenantId,
+      command,
       actorUserId,
     );
   }

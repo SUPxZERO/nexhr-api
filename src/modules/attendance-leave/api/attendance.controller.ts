@@ -14,6 +14,7 @@ import {
   Post,
   Query,
   Req,
+  Res,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
@@ -47,7 +48,15 @@ import {
   SortDirection,
 } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
 import { DEFAULT_MAX_EXPORT_ROWS } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  parseSpreadsheetFormat,
+  sendSpreadsheetResponse,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import {
   StrictUuidPipe,
   assertUuid,
@@ -71,13 +80,17 @@ import {
 import {
   BulkExceptionResolutionStatus,
   BulkResolveAttendanceExceptionsDto,
-  EXCEPTIONS_EXPORT_CONTENT_DISPOSITION,
-  PUNCHES_EXPORT_CONTENT_DISPOSITION,
-  SUMMARIES_EXPORT_CONTENT_DISPOSITION,
+  EXCEPTIONS_EXPORT_FILENAME_BASE,
+  PUNCHES_EXPORT_FILENAME_BASE,
+  SUMMARIES_EXPORT_FILENAME_BASE,
   buildExceptionsExportCsv,
+  buildExceptionsExportExcel,
   buildPunchesExportCsv,
+  buildPunchesExportExcel,
   buildSummariesExportCsv,
+  buildSummariesExportExcel,
   bulkResolveAttendanceExceptionsSchema,
+  formatExportDateRangeLabel,
 } from './dto/attendance-export-bulk.dto';
 import {
   AttendanceExceptionListEnvelopeDto,
@@ -286,15 +299,13 @@ export class AttendanceController {
 
   @Get('punches/export')
   @RequirePermission('attendance:punches:read', 'SELF')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', PUNCHES_EXPORT_CONTENT_DISPOSITION)
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export RBAC-scoped and server-filtered attendance punches as a UTF-8 BOM CWE-1236-safe CSV',
+      'Export RBAC-scoped and server-filtered attendance punches as a styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiQuery({ name: 'employeeId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'branchId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'source', required: false, enum: PUNCH_SOURCES })
@@ -305,9 +316,23 @@ export class AttendanceController {
   @ApiQuery({ name: 'toDate', required: false, type: String, deprecated: true })
   @ApiQuery({ name: 'sortBy', required: false, type: String })
   @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    description: 'Export format: xlsx (default) or csv.',
+  })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of filtered attendance punches',
-    schema: { type: 'string' },
+    description:
+      'Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of filtered attendance punches',
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
@@ -316,8 +341,10 @@ export class AttendanceController {
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Query() rawQuery: Record<string, unknown> = {},
     @Req() req?: AttendanceRequestLike,
-  ): Promise<string> {
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string> {
     const resolvedTenantId = requireTenant(tenantId);
+    const format = parseSpreadsheetFormat(rawQuery.format, 'xlsx');
     const listQuery = parseListQuery(rawQuery);
     const employeeId = parseOptionalUuid(rawQuery.employeeId, 'employeeId');
     const branchId = parseOptionalUuid(rawQuery.branchId, 'branchId');
@@ -354,7 +381,29 @@ export class AttendanceController {
       }),
     );
 
-    return buildPunchesExportCsv(resolvedTenantId, rows);
+    if (format === 'csv') {
+      const csvText = buildPunchesExportCsv(resolvedTenantId, rows);
+      if (res) {
+        sendSpreadsheetResponse(res, {
+          format: 'csv',
+          filenameBase: PUNCHES_EXPORT_FILENAME_BASE,
+          csvText,
+        });
+      }
+      return csvText;
+    }
+
+    const xlsxBuffer = await buildPunchesExportExcel(resolvedTenantId, rows, {
+      periodLabel: formatExportDateRangeLabel(dateFrom, dateTo),
+    });
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: PUNCHES_EXPORT_FILENAME_BASE,
+        xlsxBuffer,
+      });
+    }
+    return xlsxBuffer;
   }
 
   @Post('punches')
@@ -599,15 +648,13 @@ export class AttendanceController {
 
   @Get('summaries/export')
   @RequirePermission('attendance:summaries:read', 'SELF')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', SUMMARIES_EXPORT_CONTENT_DISPOSITION)
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export RBAC-scoped and server-filtered daily attendance summaries as a UTF-8 BOM CWE-1236-safe CSV',
+      'Export RBAC-scoped and server-filtered daily attendance summaries as a styled Excel (.xlsx, default, with exact Decimal totals footer & Art. 144 22:00–05:00 hours) or UTF-8 BOM CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiQuery({ name: 'employeeId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'branchId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'status', required: false, type: String })
@@ -618,9 +665,23 @@ export class AttendanceController {
   @ApiQuery({ name: 'toDate', required: false, type: String, deprecated: true })
   @ApiQuery({ name: 'sortBy', required: false, type: String })
   @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    description: 'Export format: xlsx (default) or csv.',
+  })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of filtered daily attendance summaries',
-    schema: { type: 'string' },
+    description:
+      'Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of filtered daily attendance summaries',
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
@@ -629,8 +690,10 @@ export class AttendanceController {
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Query() rawQuery: Record<string, unknown> = {},
     @Req() req?: AttendanceRequestLike,
-  ): Promise<string> {
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string> {
     const resolvedTenantId = requireTenant(tenantId);
+    const format = parseSpreadsheetFormat(rawQuery.format, 'xlsx');
     const listQuery = parseListQuery(rawQuery);
     const employeeId = parseOptionalUuid(rawQuery.employeeId, 'employeeId');
     const branchId = parseOptionalUuid(rawQuery.branchId, 'branchId');
@@ -667,7 +730,29 @@ export class AttendanceController {
       }),
     );
 
-    return buildSummariesExportCsv(resolvedTenantId, rows);
+    if (format === 'csv') {
+      const csvText = buildSummariesExportCsv(resolvedTenantId, rows);
+      if (res) {
+        sendSpreadsheetResponse(res, {
+          format: 'csv',
+          filenameBase: SUMMARIES_EXPORT_FILENAME_BASE,
+          csvText,
+        });
+      }
+      return csvText;
+    }
+
+    const xlsxBuffer = await buildSummariesExportExcel(resolvedTenantId, rows, {
+      periodLabel: formatExportDateRangeLabel(dateFrom, dateTo),
+    });
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: SUMMARIES_EXPORT_FILENAME_BASE,
+        xlsxBuffer,
+      });
+    }
+    return xlsxBuffer;
   }
 
   @Get('exceptions')
@@ -745,15 +830,13 @@ export class AttendanceController {
 
   @Get('exceptions/export')
   @RequirePermission('attendance:exceptions:read', 'BRANCH')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', EXCEPTIONS_EXPORT_CONTENT_DISPOSITION)
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export RBAC-scoped and server-filtered attendance exceptions as a UTF-8 BOM CWE-1236-safe CSV',
+      'Export RBAC-scoped and server-filtered attendance exceptions as a styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiQuery({ name: 'employeeId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'branchId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'status', required: false, type: String })
@@ -765,9 +848,23 @@ export class AttendanceController {
   @ApiQuery({ name: 'toDate', required: false, type: String, deprecated: true })
   @ApiQuery({ name: 'sortBy', required: false, type: String })
   @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    description: 'Export format: xlsx (default) or csv.',
+  })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of filtered attendance exceptions',
-    schema: { type: 'string' },
+    description:
+      'Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of filtered attendance exceptions',
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
@@ -776,8 +873,10 @@ export class AttendanceController {
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Query() rawQuery: Record<string, unknown> = {},
     @Req() req?: AttendanceRequestLike,
-  ): Promise<string> {
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string> {
     const resolvedTenantId = requireTenant(tenantId);
+    const format = parseSpreadsheetFormat(rawQuery.format, 'xlsx');
     const listQuery = parseListQuery(rawQuery);
     const employeeId = parseOptionalUuid(rawQuery.employeeId, 'employeeId');
     const branchId = parseOptionalUuid(rawQuery.branchId, 'branchId');
@@ -820,7 +919,33 @@ export class AttendanceController {
       }),
     );
 
-    return buildExceptionsExportCsv(resolvedTenantId, rows);
+    if (format === 'csv') {
+      const csvText = buildExceptionsExportCsv(resolvedTenantId, rows);
+      if (res) {
+        sendSpreadsheetResponse(res, {
+          format: 'csv',
+          filenameBase: EXCEPTIONS_EXPORT_FILENAME_BASE,
+          csvText,
+        });
+      }
+      return csvText;
+    }
+
+    const xlsxBuffer = await buildExceptionsExportExcel(
+      resolvedTenantId,
+      rows,
+      {
+        periodLabel: formatExportDateRangeLabel(dateFrom, dateTo),
+      },
+    );
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: EXCEPTIONS_EXPORT_FILENAME_BASE,
+        xlsxBuffer,
+      });
+    }
+    return xlsxBuffer;
   }
 
   @Post('exceptions/bulk-resolve')

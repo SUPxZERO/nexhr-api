@@ -14,6 +14,13 @@ import {
 } from '../../../common/decorators';
 import { BulkItemStatus } from '../../../common/dto/bulk-action.dto';
 import { UTF8_BOM } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  inspectZipSafety,
+  parseSpreadsheetUpload,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import type { ShiftScheduleTemplateRecord } from '../data-access/interfaces/attendance.repository.interface';
 import type { AttendanceLeaveService } from '../services/attendance-leave.service';
 import {
@@ -26,6 +33,25 @@ import { SchedulesController } from './schedules.controller';
 
 const SWAGGER_MODEL_PROPERTIES_ARRAY = 'swagger/apiModelPropertiesArray';
 const SWAGGER_MODEL_PROPERTIES = 'swagger/apiModelProperties';
+const SWAGGER_API_PRODUCES = 'swagger/apiProduces';
+
+function createMockSpreadsheetRes() {
+  const headers = new Map<string, string>();
+  let sentBody: Buffer | string | undefined;
+  const res: SpreadsheetHttpResponseLike = {
+    setHeader(name: string, value: string) {
+      headers.set(name.toLowerCase(), value);
+    },
+    send(body: Buffer | string) {
+      sentBody = body;
+    },
+  };
+  return {
+    res,
+    headers,
+    getBody: () => sentBody,
+  };
+}
 
 describe('Wave 4: SchedulesController fail-closed, ATT-01/02/04 & Perspective 2 exports/bulk', () => {
   const TENANT_ID = '11111111-1111-4111-8111-111111111111';
@@ -388,7 +414,8 @@ describe('Wave 4: SchedulesController fail-closed, ATT-01/02/04 & Perspective 2 
       ]),
     });
 
-    const templatesCsv = await controller.exportTemplates(
+    const templatesCsvRes = createMockSpreadsheetRes();
+    const templatesCsv = (await controller.exportTemplates(
       TENANT_ID,
       branchUser,
       undefined,
@@ -402,17 +429,24 @@ describe('Wave 4: SchedulesController fail-closed, ATT-01/02/04 & Perspective 2 
           actorBranchId: BRANCH_A,
         },
       },
-    );
+      'csv',
+      templatesCsvRes.res,
+    )) as string;
     expect(templatesCsv.startsWith(UTF8_BOM)).toBe(true);
     expect(templatesCsv).toContain("'=HYPERLINK");
     expect(templatesCsv).not.toContain('foreign-shift');
+    expect(templatesCsvRes.headers.get('content-type')).toBe(CSV_MIME_TYPE);
+    expect(templatesCsvRes.headers.get('content-disposition')).toContain(
+      'nexhr-shift-templates.csv',
+    );
     expect(svc.listShiftTemplates).toHaveBeenCalledWith(
       TENANT_ID,
       BRANCH_A,
       expect.objectContaining({ forExport: true, includeTenantDefaults: true }),
     );
 
-    const dailyCsv = await controller.exportDailySchedules(
+    const dailyCsvRes = createMockSpreadsheetRes();
+    const dailyCsv = (await controller.exportDailySchedules(
       TENANT_ID,
       branchUser,
       undefined,
@@ -428,10 +462,14 @@ describe('Wave 4: SchedulesController fail-closed, ATT-01/02/04 & Perspective 2 
           actorBranchId: BRANCH_A,
         },
       },
-    );
+      undefined,
+      'csv',
+      dailyCsvRes.res,
+    )) as string;
     expect(dailyCsv.startsWith(UTF8_BOM)).toBe(true);
     expect(dailyCsv).toContain('ds-1');
     expect(dailyCsv).toContain('2026-12-28');
+    expect(dailyCsvRes.headers.get('content-type')).toBe(CSV_MIME_TYPE);
     expect(svc.listDailySchedules).toHaveBeenCalledWith(
       expect.objectContaining({
         tenantId: TENANT_ID,
@@ -440,17 +478,23 @@ describe('Wave 4: SchedulesController fail-closed, ATT-01/02/04 & Perspective 2 
       }),
     );
 
-    const importTemplateCsv = controller.downloadDailyImportTemplate(TENANT_ID);
+    const templateCsvRes = createMockSpreadsheetRes();
+    const importTemplateCsv = (await controller.downloadDailyImportTemplate(
+      TENANT_ID,
+      'csv',
+      templateCsvRes.res,
+    )) as string;
     expect(importTemplateCsv.startsWith(UTF8_BOM)).toBe(true);
     const lines = importTemplateCsv.slice(1).split('\r\n');
     expect(lines).toHaveLength(2);
     expect(lines[0]).toBe('employeeId,shiftTemplateId,workDate,branchId');
+    expect(templateCsvRes.headers.get('content-type')).toBe(CSV_MIME_TYPE);
 
-    expect(() => controller.downloadDailyImportTemplate(null)).toThrow(
+    await expect(controller.downloadDailyImportTemplate(null)).rejects.toThrow(
       ForbiddenException,
     );
 
-    // Verify security headers & permissions on all 3 CSV routes
+    // Verify security headers, Swagger @ApiProduces & permissions on all 3 export/template routes
     for (const methodName of [
       'exportTemplates',
       'exportDailySchedules',
@@ -462,10 +506,16 @@ describe('Wave 4: SchedulesController fail-closed, ATT-01/02/04 & Perspective 2 
           SchedulesController.prototype[methodName],
         ) as Array<{ name: string; value: string }>) ?? [];
       const headerMap = new Map(headers.map((h) => [h.name, h.value]));
-      expect(headerMap.get('Content-Type')).toBe('text/csv; charset=utf-8');
       expect(headerMap.get('Cache-Control')).toBe('no-store');
       expect(headerMap.get('X-Content-Type-Options')).toBe('nosniff');
-      expect(headerMap.get('Content-Disposition')).toContain('attachment;');
+
+      const produces =
+        (Reflect.getMetadata(
+          SWAGGER_API_PRODUCES,
+          SchedulesController.prototype[methodName],
+        ) as string[]) ?? [];
+      expect(produces).toContain(XLSX_MIME_TYPE);
+      expect(produces).toContain(CSV_MIME_TYPE);
     }
 
     expect(
@@ -486,6 +536,156 @@ describe('Wave 4: SchedulesController fail-closed, ATT-01/02/04 & Perspective 2 
         SchedulesController.prototype.downloadDailyImportTemplate,
       ),
     ).toEqual({ target: 'schedules:daily:read', scope: 'SELF' });
+  });
+
+  it('Wave 11: exports branch-scoped templates, employee/branch/group-scoped daily schedules, and 2-sheet daily import-template as default styled .xlsx workbooks', async () => {
+    const { controller } = makeController({
+      listShiftTemplates: vi.fn().mockResolvedValue([
+        { ...dayTemplate, shiftName: '=HYPERLINK("evil")' },
+        nightTemplate,
+        {
+          ...dayTemplate,
+          shiftId: 'foreign-shift',
+          tenantId: '99999999-9999-4999-8999-999999999999',
+        },
+      ]),
+      listDailySchedules: vi.fn().mockResolvedValue([
+        {
+          dailySchedId: 'ds-xlsx-1',
+          tenantId: TENANT_ID,
+          employeeId: EMP_A,
+          shiftId: SHIFT_NIGHT,
+          workDate: new Date('2026-12-28T00:00:00.000Z'),
+          attendanceMode: 'FIXED_SHIFT',
+          resolvedShiftSnap: { shiftName: 'Night Shift Art.144' },
+          isNight2205: true,
+          isLocked: false,
+        },
+      ]),
+    });
+
+    // 1. GET /schedules/templates/export (default .xlsx)
+    const tplRes = createMockSpreadsheetRes();
+    const tplBuf = (await controller.exportTemplates(
+      TENANT_ID,
+      branchUser,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        rbacContext: {
+          effectiveScope: 'BRANCH',
+          actorEmployeeId: EMP_A,
+          actorBranchId: BRANCH_A,
+        },
+      },
+      undefined,
+      tplRes.res,
+    )) as Buffer;
+    expect(Buffer.isBuffer(tplBuf)).toBe(true);
+    expect(tplBuf.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    expect(tplRes.headers.get('content-type')).toBe(XLSX_MIME_TYPE);
+    expect(tplRes.headers.get('content-disposition')).toContain(
+      'nexhr-shift-templates.xlsx',
+    );
+    const parsedTpl = await parseSpreadsheetUpload(
+      { buffer: tplBuf, fileName: 'templates.xlsx' },
+      { maxRows: 100, headerRowNumber: 3 },
+    );
+    expect(parsedTpl.rows[0].values['Shift Name']).toBe('\'=HYPERLINK("evil")');
+    expect(parsedTpl.rows[0].values['Art. 144 Night (22:00–05:00)']).toBe('false');
+    expect(parsedTpl.rows[1].values['Shift Name']).toBe('Night Shift Art.144');
+    expect(parsedTpl.rows[1].values['Art. 144 Night (22:00–05:00)']).toBe('true');
+
+    // 2. GET /schedules/daily/export (default .xlsx)
+    const dailyRes = createMockSpreadsheetRes();
+    const dailyBuf = (await controller.exportDailySchedules(
+      TENANT_ID,
+      groupUser,
+      undefined,
+      '2026-12-01',
+      '2026-12-31',
+      undefined,
+      undefined,
+      undefined,
+      {
+        rbacContext: {
+          effectiveScope: 'GROUP',
+          actorEmployeeId: EMP_A,
+          actorBranchId: BRANCH_A,
+          actorDepartmentId: 'dept-1',
+        },
+      },
+      undefined,
+      undefined,
+      dailyRes.res,
+    )) as Buffer;
+    expect(Buffer.isBuffer(dailyBuf)).toBe(true);
+    expect(dailyBuf.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    expect(dailyRes.headers.get('content-type')).toBe(XLSX_MIME_TYPE);
+    expect(dailyRes.headers.get('content-disposition')).toContain(
+      'nexhr-daily-schedules.xlsx',
+    );
+    const parsedDaily = await parseSpreadsheetUpload(
+      { buffer: dailyBuf, fileName: 'daily.xlsx' },
+      { maxRows: 100, headerRowNumber: 3 },
+    );
+    expect(parsedDaily.totalRows).toBe(1);
+    expect(parsedDaily.rows[0].values['Daily Schedule ID']).toBe('ds-xlsx-1');
+    expect(parsedDaily.rows[0].values['Work Date']).toBe('2026-12-28');
+    expect(parsedDaily.rows[0].values['Night 22:00–05:00']).toBe('true');
+
+    // 3. GET /schedules/daily/import-template (default 2-sheet .xlsx)
+    const importTplRes = createMockSpreadsheetRes();
+    const importTplBuf = (await controller.downloadDailyImportTemplate(
+      TENANT_ID,
+      undefined,
+      importTplRes.res,
+    )) as Buffer;
+    expect(Buffer.isBuffer(importTplBuf)).toBe(true);
+    expect(importTplBuf.subarray(0, 4)).toEqual(
+      Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+    );
+    expect(importTplRes.headers.get('content-type')).toBe(XLSX_MIME_TYPE);
+    expect(importTplRes.headers.get('content-disposition')).toContain(
+      'nexhr-daily-schedules-import-template.xlsx',
+    );
+
+    const zipSafety = inspectZipSafety(importTplBuf);
+    expect(
+      zipSafety.entries.some((e) => e.endsWith('worksheets/sheet1.xml')),
+    ).toBe(true);
+    expect(
+      zipSafety.entries.some((e) => e.endsWith('worksheets/sheet2.xml')),
+    ).toBe(true);
+
+    const sheet1 = await parseSpreadsheetUpload(
+      { buffer: importTplBuf, fileName: 'daily-template.xlsx' },
+      { maxRows: 50, sheetName: 'Template', headerRowNumber: 1 },
+    );
+    expect(sheet1.headers).toEqual([
+      'employeeId',
+      'shiftTemplateId',
+      'workDate',
+      'branchId',
+    ]);
+    expect(sheet1.totalRows).toBe(1);
+    expect(sheet1.rows[0].values.workDate).toBe('2026-12-28');
+
+    const sheet2 = await parseSpreadsheetUpload(
+      { buffer: importTplBuf, fileName: 'daily-template.xlsx' },
+      { maxRows: 50, sheetName: 'Instructions', headerRowNumber: 3 },
+    );
+    expect(sheet2.totalRows).toBe(4);
+    expect(sheet2.rows[1].values['Field Key']).toBe('shiftTemplateId');
+    expect(sheet2.rows[1].values['Description (EN)']).toContain('22:00–05:00');
+    expect(sheet2.rows[1].values['ការពិពណ៌នា (ខ្មែរ)']).toContain('22:00–05:00');
+
+    // Invalid format rejected fail-closed
+    await expect(
+      controller.downloadDailyImportTemplate(TENANT_ID, 'pdf'),
+    ).rejects.toThrow(BadRequestException);
   });
 
   it('Perspective 2: POST /schedules/daily/bulk-upsert enforces DTO bounds, Art. 144 22:00-05:00 night detection, and partial-failure scope isolation', async () => {

@@ -33,7 +33,9 @@ import {
   resolveTenantTelegramBotToken,
   scoreToRankTier,
   scrubOutboxPayload,
+  CSV_MIME_TYPE,
   UTF8_BOM,
+  XLSX_MIME_TYPE,
   verifyWormHashChain,
   type CvEvalSaveInput,
   type ExactKhrPayslipRenderInput,
@@ -517,7 +519,7 @@ describe('Worker Queue Processors', () => {
     });
   });
 
-  it('report-exports neutralizes CSV formula injection (including leading whitespace) with UTF-8 BOM and stores object', async () => {
+  it('report-exports defaults to executive styled .xlsx (PK\\x03\\x04) and supports format="csv" with UTF-8 BOM + CWE-1236 neutralization and cross-tenant isolation', async () => {
     const csvBuf = buildCsvBuffer(
       ['name', 'note'],
       [
@@ -535,12 +537,22 @@ describe('Worker Queue Processors', () => {
     expect(csv).toContain("'\t+1");
     expect(csv).toContain('សួស្តី');
 
-    const putObject = vi.fn(async ({ key, body }: { key: string; body: Buffer }) => ({
-      objectKey: key,
-      sizeBytes: body.byteLength,
-    }));
+    const putObject = vi.fn(
+      async ({
+        key,
+        body,
+      }: {
+        key: string;
+        body: Buffer;
+        contentType: string;
+        tenantId: string;
+      }) => ({
+        objectKey: key,
+        sizeBytes: body.byteLength,
+      }),
+    );
 
-    const result = await processReportExportsJob(
+    const xlsxResult = await processReportExportsJob(
       {
         id: 'exp-1',
         data: {
@@ -554,16 +566,43 @@ describe('Worker Queue Processors', () => {
       { putObject },
     );
 
-    expect(result.objectKey).toBe(
-      `tenants/${TEST_TENANT_ID}/exports/payroll_summary-e-1.csv`,
+    expect(xlsxResult.format).toBe('xlsx');
+    expect(xlsxResult.contentType).toBe(XLSX_MIME_TYPE);
+    expect(xlsxResult.objectKey).toBe(
+      `tenants/${TEST_TENANT_ID}/exports/payroll_summary-e-1.xlsx`,
     );
     expect(putObject).toHaveBeenCalledWith(
       expect.objectContaining({
         tenantId: TEST_TENANT_ID,
-        key: `tenants/${TEST_TENANT_ID}/exports/payroll_summary-e-1.csv`,
+        key: `tenants/${TEST_TENANT_ID}/exports/payroll_summary-e-1.xlsx`,
+        contentType: XLSX_MIME_TYPE,
       }),
     );
-    expect(result.rowCount).toBe(1);
+    const uploadedXlsx = putObject.mock.calls[0]?.[0]?.body as Buffer;
+    expect(
+      uploadedXlsx.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04])),
+    ).toBe(true);
+    expect(xlsxResult.rowCount).toBe(1);
+
+    const csvResult = await processReportExportsJob(
+      {
+        id: 'exp-1-csv',
+        data: {
+          tenantId: TEST_TENANT_ID,
+          exportId: 'e-1',
+          reportType: 'payroll summary',
+          format: 'csv',
+          columns: ['name'],
+          rows: [{ name: 'Alice' }],
+        },
+      },
+      { putObject },
+    );
+    expect(csvResult.format).toBe('csv');
+    expect(csvResult.contentType).toBe(CSV_MIME_TYPE);
+    expect(csvResult.objectKey).toBe(
+      `tenants/${TEST_TENANT_ID}/exports/payroll_summary-e-1.csv`,
+    );
 
     await expect(
       processReportExportsJob(
@@ -575,7 +614,7 @@ describe('Worker Queue Processors', () => {
             reportType: 'payroll',
             columns: ['name'],
             rows: [{ name: 'Eve' }],
-            objectKey: `tenants/${OTHER_TENANT_ID}/exports/stolen.csv`,
+            objectKey: `tenants/${OTHER_TENANT_ID}/exports/stolen.xlsx`,
           },
         },
         { putObject },

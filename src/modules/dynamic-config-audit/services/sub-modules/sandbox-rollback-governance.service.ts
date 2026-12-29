@@ -8,10 +8,17 @@ import {
 } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import diff, { type Difference } from 'microdiff';
+import type { SpreadsheetFormat } from '../../../../common/dto/spreadsheet-io.dto';
 import {
   DEFAULT_MAX_EXPORT_ROWS,
   buildUtf8BomCsv,
 } from '../../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  buildStyledExcelWorkbook,
+  type ExcelColumnDef,
+} from '../../../../common/utils/excel-workbook.util';
 import {
   FORBIDDEN_PROTOTYPE_KEYS,
   assertNoPrototypePollution,
@@ -41,6 +48,27 @@ export const SNAPSHOT_EXPORT_CSV_HEADERS = [
   'entryKey',
   'entryValue',
 ] as const;
+
+const SNAPSHOT_EXCEL_COLUMNS: readonly ExcelColumnDef[] = [
+  { key: 'snapshotId', header: 'Snapshot ID', type: 'text', width: 38 },
+  { key: 'moduleKey', header: 'Module Key', type: 'text', width: 22 },
+  { key: 'entityType', header: 'Entity Type', type: 'text', width: 22 },
+  { key: 'versionTag', header: 'Version Tag', type: 'text', width: 20 },
+  { key: 'version', header: 'Version', type: 'integer', align: 'right', width: 12 },
+  { key: 'status', header: 'Status', type: 'text', align: 'center', width: 16 },
+  { key: 'validFrom', header: 'Valid From (UTC)', type: 'datetime', width: 20 },
+  { key: 'validTo', header: 'Valid To (UTC)', type: 'datetime', width: 20 },
+  {
+    key: 'isStatutoryOverride',
+    header: 'Statutory Override',
+    type: 'text',
+    align: 'center',
+    width: 18,
+  },
+  { key: 'frozenHash', header: 'Frozen SHA-256 Hash', type: 'text', width: 42 },
+  { key: 'entryKey', header: 'Policy Entry Key', type: 'text', width: 32 },
+  { key: 'entryValue', header: 'Policy Entry Value', type: 'text', width: 42 },
+];
 
 const ROLLBACKABLE_SNAPSHOT_STATUSES = new Set(['PUBLISHED', 'SUPERSEDED']);
 const MAX_SNAPSHOT_FLATTEN_DEPTH = 16;
@@ -103,6 +131,17 @@ export interface SnapshotCsvExportResult {
   csv: string;
 }
 
+export interface SnapshotSpreadsheetExportResult {
+  format: SpreadsheetFormat;
+  filenameBase: string;
+  filename: string;
+  mimeType: string;
+  frozenHash: string;
+  rowCount: number;
+  xlsxBuffer?: Buffer;
+  csv?: string;
+}
+
 export interface RunSandboxDraftInput {
   tenantId: string;
   moduleKey: RuleModuleKeyValue;
@@ -162,10 +201,11 @@ export class SandboxRollbackGovernanceService {
     return this.repository.listSnapshots(tenantId, moduleKey, options);
   }
 
-  async exportSnapshotCsv(
+  async exportSnapshot(
     tenantId: string,
     snapshotId: string,
-  ): Promise<SnapshotCsvExportResult> {
+    format: SpreadsheetFormat = 'xlsx',
+  ): Promise<SnapshotSpreadsheetExportResult> {
     const snapshot = await this.repository.findSnapshotById(
       tenantId,
       snapshotId,
@@ -175,35 +215,101 @@ export class SandboxRollbackGovernanceService {
     }
 
     const entries = flattenPolicyPayload(snapshot.rulePayload);
-    const baseMeta = [
-      snapshot.snapshotId,
-      snapshot.moduleKey,
-      snapshot.entityType ?? '',
-      snapshot.versionTag,
-      snapshot.version,
-      snapshot.status,
-      snapshot.validFrom,
-      snapshot.validTo ?? '',
-      snapshot.isStatutoryOverride ? 'true' : 'false',
-      snapshot.frozenHash,
-    ] as const;
+    const safeModule = snapshot.moduleKey
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '_');
+    const safeTag = snapshot.versionTag
+      .replace(/[^A-Za-z0-9._-]/g, '_')
+      .slice(0, 64);
+    const filenameBase = `nexhr-snapshot-${safeModule}-${safeTag || snapshot.snapshotId}`;
 
-    const rows: Array<readonly unknown[]> =
+    if (format === 'csv') {
+      const baseMeta = [
+        snapshot.snapshotId,
+        snapshot.moduleKey,
+        snapshot.entityType ?? '',
+        snapshot.versionTag,
+        snapshot.version,
+        snapshot.status,
+        snapshot.validFrom,
+        snapshot.validTo ?? '',
+        snapshot.isStatutoryOverride ? 'true' : 'false',
+        snapshot.frozenHash,
+      ] as const;
+
+      const rows: Array<readonly unknown[]> =
+        entries.length > 0
+          ? entries.map(([k, v]) => [...baseMeta, k, v])
+          : [[...baseMeta, '', '']];
+
+      const csv = buildUtf8BomCsv(SNAPSHOT_EXPORT_CSV_HEADERS, rows, {
+        maxRows: DEFAULT_MAX_EXPORT_ROWS,
+      });
+
+      return {
+        format: 'csv',
+        filenameBase,
+        filename: `${filenameBase}.csv`,
+        mimeType: CSV_MIME_TYPE,
+        frozenHash: snapshot.frozenHash,
+        rowCount: rows.length,
+        csv,
+      };
+    }
+
+    const baseRow = {
+      snapshotId: snapshot.snapshotId,
+      moduleKey: snapshot.moduleKey,
+      entityType: snapshot.entityType ?? '',
+      versionTag: snapshot.versionTag,
+      version: snapshot.version,
+      status: snapshot.status,
+      validFrom: snapshot.validFrom,
+      validTo: snapshot.validTo ?? '',
+      isStatutoryOverride: snapshot.isStatutoryOverride ? 'Yes' : 'No',
+      frozenHash: snapshot.frozenHash,
+    };
+
+    const excelRows =
       entries.length > 0
-        ? entries.map(([k, v]) => [...baseMeta, k, v])
-        : [[...baseMeta, '', '']];
+        ? entries.map(([entryKey, entryValue]) => ({
+            ...baseRow,
+            entryKey,
+            entryValue,
+          }))
+        : [{ ...baseRow, entryKey: '', entryValue: '' }];
 
-    const csv = buildUtf8BomCsv(SNAPSHOT_EXPORT_CSV_HEADERS, rows, {
+    const xlsxBuffer = await buildStyledExcelWorkbook({
+      sheetName: 'Rule Snapshot',
+      title: `NEXHR Knowledge Rule Snapshot — ${snapshot.moduleKey}`,
+      subtitle: `Version: ${snapshot.versionTag} (v${snapshot.version}) | Status: ${snapshot.status} | Frozen SHA-256: ${snapshot.frozenHash.slice(0, 16)}…`,
+      columns: SNAPSHOT_EXCEL_COLUMNS,
+      rows: excelRows,
+      footerNote: `Snapshot Frozen SHA-256: ${snapshot.frozenHash}`,
       maxRows: DEFAULT_MAX_EXPORT_ROWS,
     });
-    const safeModule = snapshot.moduleKey.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
-    const safeTag = snapshot.versionTag.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64);
 
     return {
-      filename: `nexhr-snapshot-${safeModule}-${safeTag || snapshot.snapshotId}.csv`,
+      format: 'xlsx',
+      filenameBase,
+      filename: `${filenameBase}.xlsx`,
+      mimeType: XLSX_MIME_TYPE,
       frozenHash: snapshot.frozenHash,
-      rowCount: rows.length,
-      csv,
+      rowCount: excelRows.length,
+      xlsxBuffer,
+    };
+  }
+
+  async exportSnapshotCsv(
+    tenantId: string,
+    snapshotId: string,
+  ): Promise<SnapshotCsvExportResult> {
+    const exported = await this.exportSnapshot(tenantId, snapshotId, 'csv');
+    return {
+      filename: exported.filename,
+      frozenHash: exported.frozenHash,
+      rowCount: exported.rowCount,
+      csv: exported.csv ?? '',
     };
   }
 

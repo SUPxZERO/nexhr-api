@@ -7,6 +7,12 @@ import {
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BulkItemStatus } from '../../../common/dto/bulk-action.dto';
 import { UTF8_BOM } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  inspectZipSafety,
+  parseSpreadsheetUpload,
+} from '../../../common/utils/excel-workbook.util';
 import type { KnowledgePrepService } from '../../../core/knowledge-prep/knowledge-prep.service';
 import type { DynamicRbacEngineService } from '../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import type {
@@ -1937,6 +1943,233 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
       expect(cfCsv.startsWith(UTF8_BOM)).toBe(true);
       expect(cfCsv).toContain("'  =Shirt");
       expect(cfCsv).toContain('ទំហំអាវ');
+    });
+
+    it('exports WORM audit logs, custom fields, snapshots, and dynamic reports as executive styled .xlsx workbooks (PK\\x03\\x04, CWE-1236 safe, Khmer intact) + csv fallback', async () => {
+      const PK_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
+      const chainHead = 'd'.repeat(64);
+      const frozenHash = 'e'.repeat(64);
+
+      // 1. WORM Audit Logs .xlsx + .csv
+      repo.listWormAuditLogsForExport.mockResolvedValue({
+        chainHeadHash: chainHead,
+        items: [
+          {
+            auditId: 'a1',
+            tenantId: TENANT_ID,
+            tenantSeq: '42',
+            actorUserId: APPROVER_ID,
+            actorKind: 'HUMAN',
+            snapshotId: null,
+            changeRequestId: null,
+            workflowId: null,
+            action: 'SNAPSHOT_FROZEN',
+            entityType: 'PAYROLL',
+            entityId: SNAPSHOT_ID,
+            isStatutoryOverride: true,
+            summaryEn: '  =HYPERLINK("http://evil")',
+            summaryKh: 'សង្ខេបការអនុម័ត',
+            beforeAfterJson: {},
+            prevHash: GENESIS,
+            rowHash: chainHead,
+            createdAt: new Date('2026-06-01T00:00:00Z'),
+          },
+        ],
+      });
+
+      const auditXlsx = await service.exportWormAuditLogs({
+        tenantId: TENANT_ID,
+        action: 'SNAPSHOT_FROZEN',
+      });
+      expect(auditXlsx.format).toBe('xlsx');
+      expect(auditXlsx.mimeType).toBe(XLSX_MIME_TYPE);
+      expect(auditXlsx.filename).toBe('nexhr-worm-audit-logs.xlsx');
+      expect(auditXlsx.chainHeadHash).toBe(chainHead);
+      expect(Buffer.isBuffer(auditXlsx.xlsxBuffer)).toBe(true);
+      expect(auditXlsx.xlsxBuffer!.subarray(0, 4)).toEqual(PK_MAGIC);
+      const auditZip = inspectZipSafety(auditXlsx.xlsxBuffer!);
+      expect(auditZip.entries).toContain('xl/workbook.xml');
+      const parsedAudit = await parseSpreadsheetUpload(
+        { buffer: auditXlsx.xlsxBuffer!, fileName: auditXlsx.filename },
+        { maxRows: 100, headerRowNumber: 3 },
+      );
+      // 1 data row + 1 executive footerNote row carrying the full SHA-256 chain head digest
+      expect(parsedAudit.totalRows).toBe(2);
+      expect(parsedAudit.rows[0].values['Seq #']).toBe('42');
+      expect(parsedAudit.rows[0].values['Summary (EN)']).toBe(
+        `'  =HYPERLINK("http://evil")`,
+      );
+      expect(parsedAudit.rows[0].values['សង្ខេប (KH)']).toBe('សង្ខេបការអនុម័ត');
+      expect(parsedAudit.rows[0].values['Row SHA-256 Hash']).toBe(chainHead);
+      expect(parsedAudit.rows[1].values['Seq #']).toContain(chainHead);
+
+      const auditCsvFallback = await service.exportWormAuditLogs(
+        { tenantId: TENANT_ID, action: 'SNAPSHOT_FROZEN' },
+        'csv',
+      );
+      expect(auditCsvFallback.format).toBe('csv');
+      expect(auditCsvFallback.mimeType).toBe(CSV_MIME_TYPE);
+      expect(auditCsvFallback.csv?.startsWith(UTF8_BOM)).toBe(true);
+      expect(auditCsvFallback.chainHeadHash).toBe(chainHead);
+
+      // 2. Custom Fields .xlsx + .csv
+      repo.listCustomFieldDefinitions.mockResolvedValue([
+        {
+          fieldDefId: 'fd-1',
+          tenantId: TENANT_ID,
+          entityType: 'employees',
+          fieldKey: 'shirt_size',
+          labelEn: '  =Shirt',
+          labelKh: 'ទំហំអាវ',
+          dataType: 'STRING',
+          validationJson: { required: true },
+          sensitivity: 'Basic',
+          version: 3,
+          createdAt: new Date('2026-06-01T00:00:00Z'),
+        },
+      ]);
+      const cfXlsx = await service.exportCustomFields(TENANT_ID, 'employees');
+      expect(cfXlsx.format).toBe('xlsx');
+      expect(cfXlsx.mimeType).toBe(XLSX_MIME_TYPE);
+      expect(cfXlsx.filename).toBe('nexhr-custom-fields.xlsx');
+      expect(cfXlsx.xlsxBuffer!.subarray(0, 4)).toEqual(PK_MAGIC);
+      expect(inspectZipSafety(cfXlsx.xlsxBuffer!).entryCount).toBeGreaterThan(3);
+      const parsedCf = await parseSpreadsheetUpload(
+        { buffer: cfXlsx.xlsxBuffer!, fileName: cfXlsx.filename },
+        { maxRows: 100, headerRowNumber: 3 },
+      );
+      expect(parsedCf.totalRows).toBe(1);
+      expect(parsedCf.rows[0].values['Label (EN)']).toBe("'  =Shirt");
+      expect(parsedCf.rows[0].values['ស្លាក (KH)']).toBe('ទំហំអាវ');
+      expect(parsedCf.rows[0].values['Version']).toBe('3');
+
+      const cfCsvFallback = await service.exportCustomFields(
+        TENANT_ID,
+        'employees',
+        {},
+        'csv',
+      );
+      expect(cfCsvFallback.format).toBe('csv');
+      expect(cfCsvFallback.csv?.startsWith(UTF8_BOM)).toBe(true);
+
+      // 3. Knowledge Rule Snapshot .xlsx + .csv
+      repo.findSnapshotById.mockResolvedValueOnce({
+        snapshotId: SNAPSHOT_ID,
+        tenantId: TENANT_ID,
+        moduleKey: 'PAYROLL',
+        entityType: 'payroll_rule',
+        versionTag: 'v2026.1',
+        rulePayload: {
+          overtime: { nightWindow: '22:00-05:00', note: '=CMD()' },
+          nssfRate: 0.02,
+        },
+        validFrom: new Date('2026-01-01T00:00:00Z'),
+        validTo: null,
+        frozenHash,
+        isStatutoryOverride: false,
+        status: 'PUBLISHED',
+        supersedesId: null,
+        revertOfId: null,
+        sandboxDiffJson: null,
+        version: 2,
+        createdAt: new Date('2026-01-01T00:00:00Z'),
+      } satisfies RuleSnapshotRecord);
+
+      const snapXlsx = await service.exportSnapshot(TENANT_ID, SNAPSHOT_ID);
+      expect(snapXlsx.format).toBe('xlsx');
+      expect(snapXlsx.mimeType).toBe(XLSX_MIME_TYPE);
+      expect(snapXlsx.frozenHash).toBe(frozenHash);
+      expect(snapXlsx.filename).toBe('nexhr-snapshot-payroll-v2026.1.xlsx');
+      expect(snapXlsx.xlsxBuffer!.subarray(0, 4)).toEqual(PK_MAGIC);
+      expect(inspectZipSafety(snapXlsx.xlsxBuffer!).entries).toContain(
+        'xl/worksheets/sheet1.xml',
+      );
+      const parsedSnap = await parseSpreadsheetUpload(
+        { buffer: snapXlsx.xlsxBuffer!, fileName: snapXlsx.filename },
+        { maxRows: 100, headerRowNumber: 3 },
+      );
+      // 3 flattened policy entry rows + 1 executive footerNote row carrying the frozenHash digest
+      expect(parsedSnap.totalRows).toBe(4);
+      const noteRow = parsedSnap.rows.find(
+        (r) => r.values['Policy Entry Key'] === 'overtime.note',
+      );
+      expect(noteRow?.values['Policy Entry Value']).toBe("'=CMD()");
+      expect(noteRow?.values['Frozen SHA-256 Hash']).toBe(frozenHash);
+      expect(parsedSnap.rows[3].values['Snapshot ID']).toContain(frozenHash);
+
+      repo.findSnapshotById.mockResolvedValueOnce(null);
+      await expect(
+        service.exportSnapshot(TENANT_ID, SNAPSHOT_ID),
+      ).rejects.toThrow(NotFoundException);
+
+      // 4. Dynamic Report Builder POST /config/reports/export — .xlsx default (base64) + .csv fallback
+      repo.executeReadOnlyReportQuery.mockResolvedValue({
+        entity: 'employees',
+        rows: [
+          {
+            employeeCode: '-BAD',
+            fullNameEn: "=cmd|' /C calc'!A0",
+            fullNameKh: 'សុភា តេស្ត',
+            status: '+ACTIVE',
+          },
+          {
+            employeeCode: 'EMP-002',
+            fullNameEn: '@SUM(A1:A2)',
+            fullNameKh: 'ធម្មតា',
+            status: 'ACTIVE',
+          },
+        ],
+        limit: 50,
+        offset: 0,
+        returnedCount: 2,
+      });
+
+      const reportXlsx = await service.exportReport({
+        tenantId: TENANT_ID,
+        entity: 'employees',
+        selectFields: ['employeeCode', 'fullNameEn', 'fullNameKh', 'status'],
+        limit: 50,
+        offset: 0,
+      });
+      expect(reportXlsx.format).toBe('xlsx');
+      expect(reportXlsx.mimeType).toBe(XLSX_MIME_TYPE);
+      expect(reportXlsx.contentEncoding).toBe('base64');
+      expect(reportXlsx.filename).toMatch(/^employees_export_\d{8}\.xlsx$/);
+      expect(reportXlsx.rowCount).toBe(2);
+      expect(reportXlsx.csv).toBe('');
+      expect(typeof reportXlsx.contentBase64).toBe('string');
+
+      const reportBuf = Buffer.from(reportXlsx.contentBase64!, 'base64');
+      expect(reportBuf.subarray(0, 4)).toEqual(PK_MAGIC);
+      expect(inspectZipSafety(reportBuf).entries).toContain('xl/styles.xml');
+      const parsedReport = await parseSpreadsheetUpload(
+        { buffer: reportBuf, fileName: reportXlsx.filename },
+        { maxRows: 100, headerRowNumber: 3 },
+      );
+      expect(parsedReport.totalRows).toBe(2);
+      expect(parsedReport.rows[0].values['Employee Code']).toBe("'-BAD");
+      expect(parsedReport.rows[0].values['Full Name (EN)']).toBe(
+        "'=cmd|' /C calc'!A0",
+      );
+      expect(parsedReport.rows[0].values['Full Name (KH)']).toBe('សុភា តេស្ត');
+      expect(parsedReport.rows[0].values['Status']).toBe("'+ACTIVE");
+      expect(parsedReport.rows[1].values['Full Name (EN)']).toBe("'@SUM(A1:A2)");
+
+      const reportCsv = await service.exportReport(
+        {
+          tenantId: TENANT_ID,
+          entity: 'employees',
+          selectFields: ['employeeCode', 'fullNameEn', 'fullNameKh', 'status'],
+          limit: 50,
+          offset: 0,
+        },
+        'csv',
+      );
+      expect(reportCsv.format).toBe('csv');
+      expect(reportCsv.mimeType).toBe(CSV_MIME_TYPE);
+      expect(reportCsv.contentEncoding).toBe('utf-8');
+      expect(reportCsv.contentBase64).toBeUndefined();
+      expect(reportCsv.csv.startsWith(UTF8_BOM)).toBe(true);
     });
   });
 

@@ -3,7 +3,6 @@ import {
   Controller,
   ForbiddenException,
   Get,
-  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -12,6 +11,7 @@ import {
   Put,
   Query,
   Req,
+  Res,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
@@ -40,8 +40,15 @@ import {
   parseListQuery,
 } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
 import { normalizeBilingualQuery } from '../../../common/utils/bilingual-search.util';
-import { buildContentDispositionHeader } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  parseSpreadsheetFormat,
+  sendSpreadsheetResponse,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import { StrictUuidPipe, assertUuid } from '../../../common/utils/uuid.util';
 import { CoreHrService } from '../services/core-hr.service';
 import type {
@@ -94,15 +101,11 @@ import {
   updateEmployeeSchema,
 } from './dto/core-hr.dto';
 
-const EMPLOYEES_EXPORT_DISPOSITION = buildContentDispositionHeader(
-  'nexhr-employees.csv',
-);
-const EMPLOYEES_IMPORT_TEMPLATE_DISPOSITION = buildContentDispositionHeader(
-  'nexhr-employees-import-template.csv',
-);
-const OPENING_BALANCES_TEMPLATE_DISPOSITION = buildContentDispositionHeader(
-  'nexhr-opening-balances-template.csv',
-);
+const EMPLOYEES_EXPORT_FILENAME_BASE = 'nexhr-employees';
+const EMPLOYEES_IMPORT_TEMPLATE_FILENAME_BASE =
+  'nexhr-employees-import-template';
+const OPENING_BALANCES_TEMPLATE_FILENAME_BASE =
+  'nexhr-opening-balances-template';
 
 @ApiTags('employees')
 @ApiUnauthorizedResponse({ type: ProblemDetailsDto })
@@ -119,9 +122,26 @@ export class EmployeesController {
     const resolvedTenantId = requireTenant(tenantId);
     const actor = requireActorUser(user);
     const dto = parseBody(importOpeningBalancesSchema, body);
+
+    if (
+      (typeof dto.fileBase64 === 'string' && dto.fileBase64.trim().length > 0) ||
+      (typeof dto.csvText === 'string' && dto.csvText.trim().length > 0)
+    ) {
+      return this.coreHrService.importOpeningBalancesSpreadsheet(
+        resolvedTenantId,
+        {
+          fileBase64: dto.fileBase64,
+          fileName: dto.fileName,
+          csvText: dto.csvText,
+          dryRun: dto.dryRun,
+        },
+        actor.userId,
+      );
+    }
+
     return this.coreHrService.importOpeningBalances(
       resolvedTenantId,
-      dto.items.map((item) => ({
+      (dto.items ?? []).map((item) => ({
         employeeId: item.employeeId,
         employeeCode: item.employeeCode,
         opening6mWageHistory: item.opening6mWageHistory,
@@ -134,6 +154,7 @@ export class EmployeesController {
         priorFdcGrossWagesTotal: item.priorFdcGrossWagesTotal,
       })),
       actor.userId,
+      { dryRun: dto.dryRun },
     );
   }
 
@@ -288,15 +309,11 @@ export class EmployeesController {
 
   @Get('export')
   @RequirePermission('core-hr:employees:read', 'SELF', 'Personal')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', EMPLOYEES_EXPORT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export RBAC-scoped and server-filtered employees as a UTF-8 BOM CWE-1236-safe CSV',
+      'Export RBAC-scoped and server-filtered employees as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiQuery({ name: 'branchId', required: false, type: String })
   @ApiQuery({ name: 'departmentId', required: false, type: String })
   @ApiQuery({
@@ -342,21 +359,34 @@ export class EmployeesController {
     enum: ['asc', 'desc'],
     type: String,
   })
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    type: String,
+    description:
+      'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+  })
   @ApiOkResponse({
     description:
-      'UTF-8 BOM CSV export of RBAC-scoped and filtered employees (PII/salary masked unless authorized)',
-    schema: { type: 'string' },
+      'Executive styled .xlsx workbook (default) or UTF-8 BOM CSV export of RBAC-scoped and filtered employees (PII/salary masked unless authorized)',
+    content: {
+      [XLSX_MIME_TYPE]: { schema: { type: 'string', format: 'binary' } },
+      [CSV_MIME_TYPE]: { schema: { type: 'string' } },
+    },
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
-  exportEmployees(
+  async exportEmployees(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: CoreHrRequestLike,
     @Query() rawQuery: Record<string, unknown>,
-  ): Promise<string> {
+    @Res() res: SpreadsheetHttpResponseLike,
+  ): Promise<void> {
     const resolvedTenantId = requireTenant(tenantId);
     const rbac = resolveRbacContext(req, user);
     const query = parseBody(exportEmployeesQuerySchema, rawQuery);
+    const resolvedFormat = parseSpreadsheetFormat(query.format, 'xlsx');
     const includeSensitive = canViewSensitiveSalary(rbac, user);
 
     if (
@@ -397,55 +427,130 @@ export class EmployeesController {
         : {}),
     };
 
-    return this.coreHrService.exportEmployeesCsv(
+    if (resolvedFormat === 'csv') {
+      const csvText = await this.coreHrService.exportEmployeesCsv(
+        resolvedTenantId,
+        scopedQuery,
+        { includeSensitive },
+      );
+      sendSpreadsheetResponse(res, {
+        format: 'csv',
+        filenameBase: EMPLOYEES_EXPORT_FILENAME_BASE,
+        csvText,
+      });
+      return;
+    }
+
+    const xlsxBuffer = await this.coreHrService.exportEmployeesXlsx(
       resolvedTenantId,
       scopedQuery,
       { includeSensitive },
     );
+    sendSpreadsheetResponse(res, {
+      format: 'xlsx',
+      filenameBase: EMPLOYEES_EXPORT_FILENAME_BASE,
+      xlsxBuffer,
+    });
   }
 
   @Get('import-template')
   @RequirePermission('core-hr:employees:read', 'SELF')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', EMPLOYEES_IMPORT_TEMPLATE_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Download UTF-8 BOM CSV import template with exact 12 headers and 1 bilingual sample row',
+      'Download 2-sheet Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) employee bulk import template with exact 12 parser columns, dropdowns & bilingual EN+KH guide',
   })
-  @ApiProduces('text/csv')
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    type: String,
+    description:
+      'Template format: 2-sheet styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+  })
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiOkResponse({
     description:
-      'UTF-8 BOM CSV template matching POST /employees/import-csv parser columns',
-    schema: { type: 'string' },
+      '2-sheet .xlsx workbook (Template + Instructions) or UTF-8 BOM CSV template matching POST /employees/import-csv parser columns',
+    content: {
+      [XLSX_MIME_TYPE]: { schema: { type: 'string', format: 'binary' } },
+      [CSV_MIME_TYPE]: { schema: { type: 'string' } },
+    },
   })
-  downloadImportTemplate(@CurrentTenant() tenantId: string | null): string {
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  async downloadImportTemplate(
+    @CurrentTenant() tenantId: string | null,
+    @Res() res: SpreadsheetHttpResponseLike,
+    @Query('format') format?: string,
+  ): Promise<void> {
     requireTenant(tenantId);
-    return this.coreHrService.getEmployeesImportTemplateCsv();
+    const resolvedFormat = parseSpreadsheetFormat(format, 'xlsx');
+
+    if (resolvedFormat === 'csv') {
+      sendSpreadsheetResponse(res, {
+        format: 'csv',
+        filenameBase: EMPLOYEES_IMPORT_TEMPLATE_FILENAME_BASE,
+        csvText: this.coreHrService.getEmployeesImportTemplateCsv(),
+      });
+      return;
+    }
+
+    const xlsxBuffer =
+      await this.coreHrService.getEmployeesImportTemplateXlsx();
+    sendSpreadsheetResponse(res, {
+      format: 'xlsx',
+      filenameBase: EMPLOYEES_IMPORT_TEMPLATE_FILENAME_BASE,
+      xlsxBuffer,
+    });
   }
 
   @Get('opening-balances/template')
   @RequirePermission('core-hr:employees:read', 'SELF')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', OPENING_BALANCES_TEMPLATE_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Download UTF-8 BOM CSV template with expected columns and 1 sample row for Day-1 opening balances import',
+      'Download 2-sheet Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) template for Day-1 opening balances import with bilingual EN+KH guide',
   })
-  @ApiProduces('text/csv')
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    type: String,
+    description:
+      'Template format: 2-sheet styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+  })
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiOkResponse({
     description:
-      'UTF-8 BOM CSV template for Day-1 migration opening balances import',
-    schema: { type: 'string' },
+      '2-sheet .xlsx workbook (Template + Instructions) or UTF-8 BOM CSV template for Day-1 migration opening balances import',
+    content: {
+      [XLSX_MIME_TYPE]: { schema: { type: 'string', format: 'binary' } },
+      [CSV_MIME_TYPE]: { schema: { type: 'string' } },
+    },
   })
-  downloadOpeningBalancesTemplate(
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  async downloadOpeningBalancesTemplate(
     @CurrentTenant() tenantId: string | null,
-  ): string {
+    @Res() res: SpreadsheetHttpResponseLike,
+    @Query('format') format?: string,
+  ): Promise<void> {
     requireTenant(tenantId);
-    return this.coreHrService.getOpeningBalancesTemplateCsv();
+    const resolvedFormat = parseSpreadsheetFormat(format, 'xlsx');
+
+    if (resolvedFormat === 'csv') {
+      sendSpreadsheetResponse(res, {
+        format: 'csv',
+        filenameBase: OPENING_BALANCES_TEMPLATE_FILENAME_BASE,
+        csvText: this.coreHrService.getOpeningBalancesTemplateCsv(),
+      });
+      return;
+    }
+
+    const xlsxBuffer =
+      await this.coreHrService.getOpeningBalancesTemplateXlsx();
+    sendSpreadsheetResponse(res, {
+      format: 'xlsx',
+      filenameBase: OPENING_BALANCES_TEMPLATE_FILENAME_BASE,
+      xlsxBuffer,
+    });
   }
 
   @Post('bulk')
@@ -484,9 +589,13 @@ export class EmployeesController {
   @RequirePermission('core-hr:employees:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
-      'Bulk import employees and initial RUNNING contracts from UTF-8 CSV with dryRun preview (PEO-05)',
+      'Bulk import employees and initial RUNNING contracts from Excel (.xlsx) or UTF-8 CSV with dryRun preview & atomic commit (PEO-05)',
   })
-  @ApiBody({ type: ImportEmployeesCsvDto })
+  @ApiBody({
+    type: ImportEmployeesCsvDto,
+    description:
+      'Provide either fileBase64 (.xlsx recommended, or .csv) + optional fileName, or legacy csvText with 12 columns: employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency',
+  })
   @ApiOkResponse({ type: ImportEmployeesCsvResponseDto })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiConflictResponse({ type: ProblemDetailsDto })
@@ -510,7 +619,7 @@ export class EmployeesController {
   @RequirePermission('core-hr:employees:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
-      'Atomically batch import Day-1 migration opening balances keyed by employeeCode or employeeId',
+      'Atomically batch import Day-1 migration opening balances from Excel (.xlsx), CSV, or JSON items with dryRun preview',
   })
   @ApiBody({ type: ImportOpeningBalancesDto })
   @ApiOkResponse({ type: ImportOpeningBalancesResponseDto })

@@ -1,6 +1,7 @@
 import 'reflect-metadata';
+import { inflateRawSync } from 'node:zlib';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
-import { HEADERS_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
+import { ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   REQUIRE_PERMISSION_KEY,
@@ -8,6 +9,13 @@ import {
   type PermissionRequirement,
 } from '../../../common/decorators';
 import { UTF8_BOM } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  inspectZipSafety,
+  parseSpreadsheetUpload,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import type { AuthIamService } from '../services/auth-iam.service';
 import type { DynamicRbacEngineService } from '../services/sub-modules/dynamic-rbac-engine.service';
@@ -20,6 +28,57 @@ import { RbacController } from './rbac.controller';
 
 const SWAGGER_API_PRODUCES = 'swagger/apiProduces';
 const SWAGGER_API_RESPONSE = 'swagger/apiResponse';
+const SWAGGER_API_PARAMETERS = 'swagger/apiParameters';
+
+function createMockSpreadsheetResponse() {
+  const headers: Record<string, string> = {};
+  let body: Buffer | string | undefined;
+  const res: SpreadsheetHttpResponseLike = {
+    setHeader: (name, value) => {
+      headers[name] = value;
+    },
+    send: (payload) => {
+      body = payload;
+    },
+  };
+  return { res, headers, getBody: () => body };
+}
+
+function readZipXmlEntries(zipBuf: Buffer): Record<string, string> {
+  const out: Record<string, string> = {};
+  let eocdPos = -1;
+  for (
+    let pos = zipBuf.byteLength - 22;
+    pos >= Math.max(0, zipBuf.byteLength - 22 - 65535);
+    pos -= 1
+  ) {
+    if (zipBuf.readUInt32LE(pos) === 0x06054b50) {
+      eocdPos = pos;
+      break;
+    }
+  }
+  if (eocdPos < 0) return out;
+  const totalEntries = zipBuf.readUInt16LE(eocdPos + 10);
+  const cdOffset = zipBuf.readUInt32LE(eocdPos + 16);
+  let cursor = cdOffset;
+  for (let i = 0; i < totalEntries; i += 1) {
+    const method = zipBuf.readUInt16LE(cursor + 10);
+    const compSize = zipBuf.readUInt32LE(cursor + 20);
+    const nameLen = zipBuf.readUInt16LE(cursor + 28);
+    const extraLen = zipBuf.readUInt16LE(cursor + 30);
+    const commentLen = zipBuf.readUInt16LE(cursor + 32);
+    const localOffset = zipBuf.readUInt32LE(cursor + 42);
+    const name = zipBuf.toString('utf8', cursor + 46, cursor + 46 + nameLen);
+    cursor += 46 + nameLen + extraLen + commentLen;
+    if (!name.endsWith('.xml')) continue;
+    const localNameLen = zipBuf.readUInt16LE(localOffset + 26);
+    const localExtraLen = zipBuf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    const slice = zipBuf.subarray(dataStart, dataStart + compSize);
+    out[name] = (method === 8 ? inflateRawSync(slice) : slice).toString('utf8');
+  }
+  return out;
+}
 
 describe('RbacController (Wave 2 Hardening & Roles CSV Export)', () => {
   const tenantId = '00000000-0000-0000-0000-0000000000a1';
@@ -178,32 +237,42 @@ describe('RbacController (Wave 2 Hardening & Roles CSV Export)', () => {
       );
     }
 
-    // Verify GET /roles/export Swagger + CSV response headers
+    // Verify GET /roles/export Swagger dual XLSX+CSV metadata & format query param
     const exportProduces = Reflect.getMetadata(
       SWAGGER_API_PRODUCES,
       RbacController.prototype.exportRoles,
     ) as string[] | undefined;
-    expect(exportProduces).toEqual(['text/csv']);
+    expect(exportProduces).toEqual([XLSX_MIME_TYPE, CSV_MIME_TYPE]);
 
     const exportResponses = Reflect.getMetadata(
       SWAGGER_API_RESPONSE,
       RbacController.prototype.exportRoles,
-    ) as Record<string, { schema?: { type?: string } }> | undefined;
-    expect(exportResponses?.['200']?.schema).toEqual({ type: 'string' });
+    ) as
+      | Record<
+          string,
+          { content?: Record<string, { schema?: Record<string, unknown> }> }
+        >
+      | undefined;
+    expect(exportResponses?.['200']?.content?.[XLSX_MIME_TYPE]?.schema).toEqual(
+      { type: 'string', format: 'binary' },
+    );
+    expect(exportResponses?.['200']?.content?.[CSV_MIME_TYPE]?.schema).toEqual({
+      type: 'string',
+    });
 
-    const exportHeaders = Reflect.getMetadata(
-      HEADERS_METADATA,
+    const exportParams = Reflect.getMetadata(
+      SWAGGER_API_PARAMETERS,
       RbacController.prototype.exportRoles,
-    ) as Array<{ name: string; value: string }> | undefined;
-    expect(exportHeaders).toEqual(
+    ) as
+      | Array<{ name?: string; in?: string; schema?: { enum?: string[] } }>
+      | undefined;
+    expect(exportParams).toEqual(
       expect.arrayContaining([
-        { name: 'Content-Type', value: 'text/csv; charset=utf-8' },
-        {
-          name: 'Content-Disposition',
-          value: ROLES_EXPORT_CONTENT_DISPOSITION,
-        },
-        { name: 'Cache-Control', value: 'no-store' },
-        { name: 'X-Content-Type-Options', value: 'nosniff' },
+        expect.objectContaining({
+          name: 'format',
+          in: 'query',
+          schema: expect.objectContaining({ enum: ['xlsx', 'csv'] }),
+        }),
       ]),
     );
     expect(ROLES_EXPORT_CONTENT_DISPOSITION).toContain(
@@ -254,12 +323,17 @@ describe('RbacController (Wave 2 Hardening & Roles CSV Export)', () => {
   });
 
   it('fails closed when tenant or actor context is missing on exportRoles, evaluate, and break-glass endpoints', async () => {
-    await expect(controller.exportRoles(null)).rejects.toThrow(
+    const mockRes = createMockSpreadsheetResponse();
+    await expect(controller.exportRoles(null, mockRes.res)).rejects.toThrow(
       ForbiddenException,
     );
-    await expect(controller.exportRoles('   ')).rejects.toThrow(
+    await expect(controller.exportRoles('   ', mockRes.res)).rejects.toThrow(
       ForbiddenException,
     );
+    await expect(
+      controller.exportRoles(tenantId, mockRes.res, 'pdf'),
+    ).rejects.toThrow(BadRequestException);
+    expect(authIamService.listRoles).not.toHaveBeenCalled();
 
     await expect(
       controller.createRole('   ', actor, {
@@ -371,7 +445,7 @@ describe('RbacController (Wave 2 Hardening & Roles CSV Export)', () => {
     });
   });
 
-  it('exports UTF-8 BOM CWE-1236-safe CSV with strict tenant isolation, Khmer Unicode, ABAC summary, and empty/legacy role handling', async () => {
+  it('exports styled .xlsx by default (PK\\x03\\x04, frozen header, autoFilter, Khmer, CWE-1236, tenant isolation) AND supports ?format=csv fallback', async () => {
     const updatedAt = new Date('2026-12-29T04:00:00.000Z');
     authIamService.listRoles.mockResolvedValue([
       {
@@ -440,8 +514,66 @@ describe('RbacController (Wave 2 Hardening & Roles CSV Export)', () => {
       },
     ]);
 
-    const csv = await controller.exportRoles(tenantId);
+    // A) Default format -> styled .xlsx workbook
+    const xlsxRes = createMockSpreadsheetResponse();
+    await controller.exportRoles(tenantId, xlsxRes.res);
 
+    expect(xlsxRes.headers['Content-Type']).toBe(XLSX_MIME_TYPE);
+    expect(xlsxRes.headers['Content-Disposition']).toContain(
+      'nexhr-roles-grants.xlsx',
+    );
+    expect(xlsxRes.headers['Cache-Control']).toBe('no-store');
+    expect(xlsxRes.headers['X-Content-Type-Options']).toBe('nosniff');
+
+    const xlsxBuf = xlsxRes.getBody();
+    expect(Buffer.isBuffer(xlsxBuf)).toBe(true);
+    const buf = xlsxBuf as Buffer;
+    expect(buf[0]).toBe(0x50);
+    expect(buf[1]).toBe(0x4b);
+    expect(buf[2]).toBe(0x03);
+    expect(buf[3]).toBe(0x04);
+    expect(inspectZipSafety(buf).entryCount).toBeGreaterThan(3);
+
+    const parsedXlsx = await parseSpreadsheetUpload(
+      { buffer: buf, fileName: 'nexhr-roles-grants.xlsx' },
+      { maxRows: 100, headerRowNumber: 3 },
+    );
+    expect(parsedXlsx.headers).toEqual([
+      'Role Key',
+      'Role Name',
+      'System Role',
+      'Permission Target',
+      'Effect',
+      'Scope Tier',
+      'ABAC Conditions',
+      'Updated At (UTC)',
+    ]);
+    expect(parsedXlsx.totalRows).toBe(3);
+
+    const allXml = Object.values(readZipXmlEntries(buf)).join('\n');
+    expect(allXml).toContain('NEXHR Roles &amp; Permission Grants');
+    expect(allXml).toContain('ySplit="3"');
+    expect(allXml).toContain('<autoFilter');
+    expect(allXml).not.toContain('LEAKED_TENANT_B_ROLE');
+    expect(allXml).not.toContain('payroll:exports:read');
+
+    const roleNames = parsedXlsx.rows.map((r) => r.values['Role Name']);
+    expect(roleNames).toContain("'=Evil Role អ្នកគ្រប់គ្រង");
+    expect(roleNames).toContain("' +FormulaName");
+    expect(roleNames).toContain('EMPTY_CUSTOM_ROLE');
+
+    // B) ?format=csv fallback -> UTF-8 BOM CSV
+    const csvRes = createMockSpreadsheetResponse();
+    await controller.exportRoles(tenantId, csvRes.res, 'csv');
+
+    expect(csvRes.headers['Content-Type']).toBe(CSV_MIME_TYPE);
+    expect(csvRes.headers['Content-Disposition']).toContain(
+      'nexhr-roles-grants.csv',
+    );
+    expect(csvRes.headers['Cache-Control']).toBe('no-store');
+    expect(csvRes.headers['X-Content-Type-Options']).toBe('nosniff');
+
+    const csv = csvRes.getBody() as string;
     // 1. Starts with exact UTF-8 BOM for lossless Khmer Unicode in Excel
     expect(csv.startsWith(UTF8_BOM)).toBe(true);
     const lines = csv.slice(1).split('\r\n');
@@ -467,7 +599,9 @@ describe('RbacController (Wave 2 Hardening & Roles CSV Export)', () => {
     expect(csv).toContain('2026-12-28T10:30:00.000Z');
 
     // 6. Legacy permissionStrings fallback & empty custom role rows present
-    expect(csv).toContain('true,payroll:cycles:approve,DENY,TENANT,,2026-12-28T10:30:00.000Z');
+    expect(csv).toContain(
+      'true,payroll:cycles:approve,DENY,TENANT,,2026-12-28T10:30:00.000Z',
+    );
     expect(csv).toContain('EMPTY_CUSTOM_ROLE,EMPTY_CUSTOM_ROLE,false,,,,,');
   });
 

@@ -162,40 +162,85 @@ describe('integrations.dto validation hardening', () => {
     );
   });
 
-  it('validates ImportDeviceEnrollmentsCsvDto and export query DTOs', async () => {
+  it('validates ImportDeviceEnrollmentsCsvDto (.xlsx fileBase64 + legacy csvText) and export query DTOs with format enum', async () => {
     const validImport = plainToInstance(ImportDeviceEnrollmentsCsvDto, {
       csvText: 'employeeCode,deviceUserId,biometricMethod\nEMP-001,101,FACE',
       dryRun: true,
     });
     expect(await validate(validImport)).toHaveLength(0);
 
+    const validXlsxImport = plainToInstance(ImportDeviceEnrollmentsCsvDto, {
+      fileBase64: Buffer.from([0x50, 0x4b, 0x03, 0x04]).toString('base64'),
+      fileName: 'nexhr-device-enrollments-import-template.xlsx',
+      dryRun: true,
+    });
+    expect(await validate(validXlsxImport)).toHaveLength(0);
+
+    const validXlsxWithBlankCsv = plainToInstance(
+      ImportDeviceEnrollmentsCsvDto,
+      {
+        fileBase64: Buffer.from([0x50, 0x4b, 0x03, 0x04]).toString('base64'),
+        fileName: 'enrollments.xlsx',
+        csvText: '',
+      },
+    );
+    expect(await validate(validXlsxWithBlankCsv)).toHaveLength(0);
+
     const emptyImport = plainToInstance(ImportDeviceEnrollmentsCsvDto, {
       csvText: '',
     });
     expect((await validate(emptyImport)).length).toBeGreaterThan(0);
 
+    const neitherPayload = plainToInstance(ImportDeviceEnrollmentsCsvDto, {
+      dryRun: true,
+    });
+    expect((await validate(neitherPayload)).length).toBeGreaterThan(0);
+
+    const blankBase64 = plainToInstance(ImportDeviceEnrollmentsCsvDto, {
+      fileBase64: '   ',
+      fileName: 'bad\r\nname.xlsx',
+    });
+    expect((await validate(blankBase64)).length).toBeGreaterThan(0);
+
+    const validExportDevices = plainToInstance(ExportDevicesQueryDto, {
+      format: ' XLSX ',
+      sortBy: 'serialNumber',
+    });
+    expect(await validate(validExportDevices)).toHaveLength(0);
+    expect(validExportDevices.format).toBe('xlsx');
+
     const badExportDevices = plainToInstance(ExportDevicesQueryDto, {
+      format: 'pdf',
       sortBy: '__proto__',
       q: 'bad\x00query',
     });
     expect((await validate(badExportDevices)).map((e) => e.property)).toEqual(
-      expect.arrayContaining(['sortBy', 'q']),
+      expect.arrayContaining(['format', 'sortBy', 'q']),
     );
 
+    const validExportLogs = plainToInstance(ExportDeviceRawLogsQueryDto, {
+      format: 'CSV',
+      status: 'MAPPED',
+    });
+    expect(await validate(validExportLogs)).toHaveLength(0);
+    expect(validExportLogs.format).toBe('csv');
+
     const badExportLogs = plainToInstance(ExportDeviceRawLogsQueryDto, {
+      format: 'xls',
       status: 'INVALID',
       sortBy: 'rawPayload',
     });
     expect((await validate(badExportLogs)).map((e) => e.property)).toEqual(
-      expect.arrayContaining(['status', 'sortBy']),
+      expect.arrayContaining(['format', 'status', 'sortBy']),
     );
 
     const badExportOutbox = plainToInstance(ExportTelegramOutboxQueryDto, {
+      format: 'json',
       status: 'UNKNOWN',
       sortBy: 'payloadJson',
     });
     expect((await validate(badExportOutbox)).map((e) => e.property)).toEqual(
-      expect.arrayContaining(['status', 'sortBy']),
+      expect.arrayContaining(['format', 'status', 'sortBy']),
     );
   });
 });

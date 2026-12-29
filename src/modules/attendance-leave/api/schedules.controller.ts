@@ -12,6 +12,7 @@ import {
   Post,
   Query,
   Req,
+  Res,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
@@ -39,7 +40,15 @@ import {
 } from '../../../common/dto/bulk-action.dto';
 import { SortDirection } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
 import { DEFAULT_MAX_EXPORT_ROWS } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  parseSpreadsheetFormat,
+  sendSpreadsheetResponse,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import { parseOptionalUuid } from '../../../common/utils/uuid.util';
 import type { ShiftScheduleTemplateRecord } from '../data-access/interfaces/attendance.repository.interface';
 import { AttendanceLeaveService } from '../services/attendance-leave.service';
@@ -61,14 +70,18 @@ import {
 } from './attendance-scope.util';
 import {
   BulkUpsertDailySchedulesDto,
-  DAILY_SCHEDULES_EXPORT_CONTENT_DISPOSITION,
-  DAILY_SCHEDULE_IMPORT_TEMPLATE_CONTENT_DISPOSITION,
-  SHIFT_TEMPLATES_EXPORT_CONTENT_DISPOSITION,
+  DAILY_SCHEDULES_EXPORT_FILENAME_BASE,
+  DAILY_SCHEDULE_IMPORT_TEMPLATE_FILENAME_BASE,
+  SHIFT_TEMPLATES_EXPORT_FILENAME_BASE,
   buildDailyScheduleImportTemplateCsv,
+  buildDailyScheduleImportTemplateExcel,
   buildDailySchedulesExportCsv,
+  buildDailySchedulesExportExcel,
   buildShiftTemplatesExportCsv,
+  buildShiftTemplatesExportExcel,
   bulkUpsertDailySchedulesSchema,
   doesShiftTemplateOverlapStatutoryNightWindow,
+  formatExportDateRangeLabel,
 } from './dto/attendance-export-bulk.dto';
 import {
   CreateShiftTemplateDto,
@@ -244,22 +257,34 @@ export class SchedulesController {
 
   @Get('templates/export')
   @RequirePermission('schedules:templates:read', 'SELF')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', SHIFT_TEMPLATES_EXPORT_CONTENT_DISPOSITION)
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export RBAC-scoped and filtered shift schedule templates as a UTF-8 BOM CWE-1236-safe CSV',
+      'Export RBAC-scoped and filtered shift schedule templates as a styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiQuery({ name: 'branchId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'sortBy', required: false, type: String })
   @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    description: 'Export format: xlsx (default) or csv.',
+  })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of shift schedule templates',
-    schema: { type: 'string' },
+    description:
+      'Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of shift schedule templates',
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
@@ -271,8 +296,11 @@ export class SchedulesController {
     @Query('sortBy') sortBy?: string,
     @Query('sortDir') sortDir?: string,
     @Req() req?: AttendanceRequestLike,
-  ): Promise<string> {
+    @Query('format') format?: string,
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string> {
     const resolvedTenantId = requireTenant(tenantId);
+    const resolvedFormat = parseSpreadsheetFormat(format, 'xlsx');
     const validatedBranchId = parseOptionalUuid(branchId, 'branchId');
     const boundedQ = parseBoundedQueryString(q, 'q', 200);
     const boundedSortBy = parseBoundedQueryString(sortBy, 'sortBy', 64);
@@ -302,7 +330,30 @@ export class SchedulesController {
       },
     );
 
-    return buildShiftTemplatesExportCsv(resolvedTenantId, templates);
+    if (resolvedFormat === 'csv') {
+      const csvText = buildShiftTemplatesExportCsv(resolvedTenantId, templates);
+      if (res) {
+        sendSpreadsheetResponse(res, {
+          format: 'csv',
+          filenameBase: SHIFT_TEMPLATES_EXPORT_FILENAME_BASE,
+          csvText,
+        });
+      }
+      return csvText;
+    }
+
+    const xlsxBuffer = await buildShiftTemplatesExportExcel(
+      resolvedTenantId,
+      templates,
+    );
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: SHIFT_TEMPLATES_EXPORT_FILENAME_BASE,
+        xlsxBuffer,
+      });
+    }
+    return xlsxBuffer;
   }
 
   @Post('templates')
@@ -428,15 +479,13 @@ export class SchedulesController {
 
   @Get('daily/export')
   @RequirePermission('schedules:daily:read', 'SELF')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', DAILY_SCHEDULES_EXPORT_CONTENT_DISPOSITION)
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export RBAC-scoped and server-filtered materialized daily schedule snapshots as a UTF-8 BOM CWE-1236-safe CSV',
+      'Export RBAC-scoped and server-filtered materialized daily schedule snapshots as a styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiQuery({ name: 'employeeId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'branchId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'fromDate', required: false, type: String })
@@ -444,9 +493,23 @@ export class SchedulesController {
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'sortBy', required: false, type: String })
   @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    description: 'Export format: xlsx (default) or csv.',
+  })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of daily schedule snapshots',
-    schema: { type: 'string' },
+    description:
+      'Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of daily schedule snapshots',
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
@@ -461,8 +524,11 @@ export class SchedulesController {
     @Query('sortDir') sortDir?: string,
     @Req() req?: AttendanceRequestLike,
     @Query('branchId') branchId?: string,
-  ): Promise<string> {
+    @Query('format') format?: string,
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string> {
     const resolvedTenantId = requireTenant(tenantId);
+    const resolvedFormat = parseSpreadsheetFormat(format, 'xlsx');
     const validatedEmployeeId = parseOptionalUuid(employeeId, 'employeeId');
     const validatedBranchId = parseOptionalUuid(branchId, 'branchId');
     const parsedFromDate = parseDateBound(fromDate, false, 'fromDate');
@@ -496,34 +562,93 @@ export class SchedulesController {
       forExport: true,
     });
 
-    return buildDailySchedulesExportCsv(resolvedTenantId, rows);
+    if (resolvedFormat === 'csv') {
+      const csvText = buildDailySchedulesExportCsv(resolvedTenantId, rows);
+      if (res) {
+        sendSpreadsheetResponse(res, {
+          format: 'csv',
+          filenameBase: DAILY_SCHEDULES_EXPORT_FILENAME_BASE,
+          csvText,
+        });
+      }
+      return csvText;
+    }
+
+    const xlsxBuffer = await buildDailySchedulesExportExcel(
+      resolvedTenantId,
+      rows,
+      {
+        periodLabel: formatExportDateRangeLabel(parsedFromDate, parsedToDate),
+      },
+    );
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: DAILY_SCHEDULES_EXPORT_FILENAME_BASE,
+        xlsxBuffer,
+      });
+    }
+    return xlsxBuffer;
   }
 
   @Get('daily/import-template')
   @RequirePermission('schedules:daily:read', 'SELF')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header(
-    'Content-Disposition',
-    DAILY_SCHEDULE_IMPORT_TEMPLATE_CONTENT_DISPOSITION,
-  )
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Download UTF-8 BOM CSV template with exact daily roster columns and 1 sample row for bulk daily schedule assignment',
+      'Download 2-sheet Excel (.xlsx, default: Template + bilingual EN/KH Instructions) or UTF-8 BOM CSV (?format=csv) template for bulk daily schedule assignment',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    description: 'Template format: xlsx (default 2-sheet workbook) or csv.',
+  })
   @ApiOkResponse({
     description:
-      'UTF-8 BOM CSV template matching POST /schedules/daily/bulk-upsert roster columns',
-    schema: { type: 'string' },
+      '2-sheet Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) template matching POST /schedules/daily/bulk-upsert roster columns',
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
-  downloadDailyImportTemplate(
+  async downloadDailyImportTemplate(
     @CurrentTenant() tenantId: string | null,
-  ): string {
+    @Query('format') format?: string,
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string> {
     requireTenant(tenantId);
-    return buildDailyScheduleImportTemplateCsv();
+    const resolvedFormat = parseSpreadsheetFormat(format, 'xlsx');
+
+    if (resolvedFormat === 'csv') {
+      const csvText = buildDailyScheduleImportTemplateCsv();
+      if (res) {
+        sendSpreadsheetResponse(res, {
+          format: 'csv',
+          filenameBase: DAILY_SCHEDULE_IMPORT_TEMPLATE_FILENAME_BASE,
+          csvText,
+        });
+      }
+      return csvText;
+    }
+
+    const xlsxBuffer = await buildDailyScheduleImportTemplateExcel();
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: DAILY_SCHEDULE_IMPORT_TEMPLATE_FILENAME_BASE,
+        xlsxBuffer,
+      });
+    }
+    return xlsxBuffer;
   }
 
   @Post('daily/bulk-upsert')

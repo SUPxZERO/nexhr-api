@@ -22,10 +22,16 @@ import {
   buildFacetBuckets,
   normalizeBilingualQuery,
 } from '../../../../common/utils/bilingual-search.util';
+import { buildUtf8BomCsv } from '../../../../common/utils/csv-export.util';
 import {
-  buildUtf8BomCsv,
-  parseCsvText,
-} from '../../../../common/utils/csv-export.util';
+  DEFAULT_MAX_XLSX_UPLOAD_BYTES,
+  buildStyledExcelWorkbook,
+  buildTwoSheetTemplateWorkbook,
+  parseSpreadsheetUpload,
+  type ExcelColumnDef,
+  type ExcelColumnType,
+  type TemplateColumnSpec,
+} from '../../../../common/utils/excel-workbook.util';
 import { assertUuidArray } from '../../../../common/utils/uuid.util';
 import {
   BULK_EMPLOYEE_ACTIONS,
@@ -221,7 +227,9 @@ export interface OrgTreeResult extends OrgTreeStatusSummary {
 }
 
 export interface ImportEmployeesCsvCommand {
-  csvText: string;
+  csvText?: string;
+  fileBase64?: string;
+  fileName?: string;
   dryRun?: boolean;
 }
 
@@ -1676,11 +1684,35 @@ export class EmployeeLifecycleService {
     };
   }
 
-  async exportEmployeesCsv(
+  private async prepareEmployeesExportRows(
     tenantId: string,
     query: ListEmployeesQuery,
     options?: { includeSensitive?: boolean },
-  ): Promise<string> {
+  ): Promise<{
+    includeSensitive: boolean;
+    rows: Array<{
+      employeeCode: string;
+      fullNameEn: string;
+      fullNameKh: string;
+      status: string;
+      branchName: string;
+      departmentName: string;
+      hireDate: string;
+      terminationDate: string;
+      residencyStatus: string;
+      dependentsCount: number;
+      nssfId: string;
+      bankCode: string;
+      nationalIdMasked: string;
+      bankAccountMasked: string;
+      activeContractType: string;
+      payBasis: string;
+      baseSalary: string;
+      salaryCurrency: string;
+      fdcCumulativeMonths: number;
+      fdcCapAlert: string;
+    }>;
+  }> {
     const includeSensitive = options?.includeSensitive ?? false;
     const { fdcAlert: fdcAlertFilter, ...repoQuery } = query;
 
@@ -1763,7 +1795,7 @@ export class EmployeeLifecycleService {
       'base_salary_enc',
     );
 
-    const csvRows = sorted.map((emp) => {
+    const rows = sorted.map((emp) => {
       const empContracts = contractsByEmp.get(emp.employeeId) ?? [];
       const activeContract =
         empContracts.find(
@@ -1785,43 +1817,175 @@ export class EmployeeLifecycleService {
         }
       }
 
-      return [
-        emp.employeeCode,
-        emp.fullNameEn,
-        emp.fullNameKh,
-        emp.status,
-        branchNameById.get(emp.branchId) ?? '',
-        deptNameById.get(emp.departmentId) ?? '',
-        formatIsoDateOnly(emp.hireDate),
-        formatIsoDateOnly(emp.terminationDate),
-        emp.residencyStatus,
-        emp.dependentsCount,
-        includeSensitive ? (emp.nssfId ?? '') : '',
-        includeSensitive ? (emp.bankCode ?? '') : '',
-        includeSensitive
+      return {
+        employeeCode: emp.employeeCode,
+        fullNameEn: emp.fullNameEn,
+        fullNameKh: emp.fullNameKh,
+        status: emp.status,
+        branchName: branchNameById.get(emp.branchId) ?? '',
+        departmentName: deptNameById.get(emp.departmentId) ?? '',
+        hireDate: formatIsoDateOnly(emp.hireDate),
+        terminationDate: formatIsoDateOnly(emp.terminationDate),
+        residencyStatus: emp.residencyStatus,
+        dependentsCount: emp.dependentsCount,
+        nssfId: includeSensitive ? (emp.nssfId ?? '') : '',
+        bankCode: includeSensitive ? (emp.bankCode ?? '') : '',
+        nationalIdMasked: includeSensitive
           ? (this.decryptToMask(
               emp.tenantId,
               'national_id_enc',
               emp.nationalIdEnc,
             ) ?? '')
           : '',
-        includeSensitive
+        bankAccountMasked: includeSensitive
           ? (this.decryptToMask(
               emp.tenantId,
               'bank_account_enc',
               emp.bankAccountEnc,
             ) ?? '')
           : '',
-        activeContract?.contractType ?? '',
-        activeContract?.payBasis ?? '',
-        decryptedSalary,
-        includeSensitive ? (activeContract?.salaryCurrency ?? '') : '',
-        fdcAlert.totalCumulativeFdcMonths,
-        fdcAlert.fdcCapAlert ?? '',
-      ];
+        activeContractType: activeContract?.contractType ?? '',
+        payBasis: activeContract?.payBasis ?? '',
+        baseSalary: decryptedSalary,
+        salaryCurrency: includeSensitive
+          ? (activeContract?.salaryCurrency ?? '')
+          : '',
+        fdcCumulativeMonths: fdcAlert.totalCumulativeFdcMonths,
+        fdcCapAlert: fdcAlert.fdcCapAlert ?? '',
+      };
     });
 
+    return { includeSensitive, rows };
+  }
+
+  async exportEmployeesCsv(
+    tenantId: string,
+    query: ListEmployeesQuery,
+    options?: { includeSensitive?: boolean },
+  ): Promise<string> {
+    const { rows } = await this.prepareEmployeesExportRows(
+      tenantId,
+      query,
+      options,
+    );
+
+    const csvRows = rows.map((row) => [
+      row.employeeCode,
+      row.fullNameEn,
+      row.fullNameKh,
+      row.status,
+      row.branchName,
+      row.departmentName,
+      row.hireDate,
+      row.terminationDate,
+      row.residencyStatus,
+      row.dependentsCount,
+      row.nssfId,
+      row.bankCode,
+      row.nationalIdMasked,
+      row.bankAccountMasked,
+      row.activeContractType,
+      row.payBasis,
+      row.baseSalary,
+      row.salaryCurrency,
+      row.fdcCumulativeMonths,
+      row.fdcCapAlert,
+    ]);
+
     return buildUtf8BomCsv(EMPLOYEES_EXPORT_CSV_HEADERS, csvRows);
+  }
+
+  async exportEmployeesXlsx(
+    tenantId: string,
+    query: ListEmployeesQuery,
+    options?: { includeSensitive?: boolean },
+  ): Promise<Buffer> {
+    const { includeSensitive, rows } = await this.prepareEmployeesExportRows(
+      tenantId,
+      query,
+      options,
+    );
+
+    let salaryColType: ExcelColumnType = 'text';
+    if (includeSensitive) {
+      const currencies = new Set(
+        rows
+          .map((r) => r.salaryCurrency.trim().toUpperCase())
+          .filter((c) => c.length > 0),
+      );
+      if (currencies.size === 1 && currencies.has('KHR')) {
+        salaryColType = 'currency_khr';
+      } else if (currencies.size <= 1 && (currencies.size === 0 || currencies.has('USD'))) {
+        salaryColType = 'currency_usd';
+      } else {
+        salaryColType = 'decimal';
+      }
+    }
+
+    const columns: readonly ExcelColumnDef[] = [
+      { key: 'employeeCode', header: 'Employee Code', type: 'text' },
+      { key: 'fullNameEn', header: 'Full Name (EN)', type: 'text' },
+      { key: 'fullNameKh', header: 'ឈ្មោះ (KH)', type: 'text' },
+      { key: 'status', header: 'Status', type: 'text', align: 'center' },
+      { key: 'branchName', header: 'Branch', type: 'text' },
+      { key: 'departmentName', header: 'Department', type: 'text' },
+      { key: 'hireDate', header: 'Hire Date', type: 'date' },
+      { key: 'terminationDate', header: 'Termination Date', type: 'date' },
+      {
+        key: 'residencyStatus',
+        header: 'Residency',
+        type: 'text',
+        align: 'center',
+      },
+      { key: 'dependentsCount', header: 'Dependents', type: 'integer' },
+      { key: 'nssfId', header: 'NSSF ID', type: 'text' },
+      { key: 'bankCode', header: 'Bank Code', type: 'text', align: 'center' },
+      {
+        key: 'nationalIdMasked',
+        header: 'National ID (Masked)',
+        type: 'text',
+      },
+      {
+        key: 'bankAccountMasked',
+        header: 'Bank Account (Masked)',
+        type: 'text',
+      },
+      {
+        key: 'activeContractType',
+        header: 'Contract Type',
+        type: 'text',
+        align: 'center',
+      },
+      { key: 'payBasis', header: 'Pay Basis', type: 'text' },
+      { key: 'baseSalary', header: 'Base Salary', type: salaryColType },
+      {
+        key: 'salaryCurrency',
+        header: 'Currency',
+        type: 'text',
+        align: 'center',
+      },
+      {
+        key: 'fdcCumulativeMonths',
+        header: 'FDC Months',
+        type: 'decimal',
+      },
+      {
+        key: 'fdcCapAlert',
+        header: 'FDC Cap Alert',
+        type: 'text',
+        align: 'center',
+      },
+    ];
+
+    return buildStyledExcelWorkbook({
+      sheetName: 'Employees',
+      title: 'NEXHR Employee Directory',
+      subtitle: includeSensitive
+        ? 'RBAC-Scoped Employee Directory (Authorized Compensation & Masked PII)'
+        : 'RBAC-Scoped Employee Directory (PII & Compensation Masked)',
+      columns,
+      rows,
+    });
   }
 
   getEmployeesImportTemplateCsv(): string {
@@ -1843,10 +2007,264 @@ export class EmployeeLifecycleService {
     ]);
   }
 
+  getEmployeesImportTemplateXlsx(): Promise<Buffer> {
+    const columns: readonly TemplateColumnSpec[] = [
+      {
+        key: 'employeeCode',
+        header: 'employeeCode',
+        type: 'text',
+        required: true,
+        formatHint: '1-64 chars (e.g. EMP-0101)',
+        descriptionEn: 'Unique employee code within the active tenant.',
+        descriptionKh: 'លេខកូដសម្គាល់បុគ្គលិកតែមួយគត់ក្នុងស្ថាប័ន។',
+      },
+      {
+        key: 'fullNameKh',
+        header: 'fullNameKh',
+        type: 'text',
+        required: true,
+        formatHint: '1-200 chars (Khmer Unicode)',
+        descriptionEn: 'Legal full name in Khmer script.',
+        descriptionKh: 'គោត្តនាម និងនាមផ្លូវការជាភាសាខ្មែរ។',
+      },
+      {
+        key: 'fullNameEn',
+        header: 'fullNameEn',
+        type: 'text',
+        required: true,
+        formatHint: '1-200 chars (Latin)',
+        descriptionEn: 'Legal full name in English / Latin script.',
+        descriptionKh: 'គោត្តនាម និងនាមជាអក្សរឡាតាំង (អង់គ្លេស)។',
+      },
+      {
+        key: 'gender',
+        header: 'gender',
+        type: 'text',
+        align: 'center',
+        required: false,
+        formatHint: 'MALE, FEMALE, OTHER (or M, F)',
+        allowedValues: ['MALE', 'FEMALE', 'OTHER'],
+        descriptionEn:
+          'Employee gender (optional; accepts MALE, FEMALE, OTHER, M, or F).',
+        descriptionKh:
+          'ភេទរបស់បុគ្គលិក (ជាជម្រើស៖ MALE, FEMALE, OTHER ឬ M, F)។',
+      },
+      {
+        key: 'hireDate',
+        header: 'hireDate',
+        type: 'date',
+        required: true,
+        formatHint: 'YYYY-MM-DD',
+        descriptionEn: 'Official hire date in ISO calendar format (YYYY-MM-DD).',
+        descriptionKh: 'ថ្ងៃខែឆ្នាំចូលបម្រើការងារតាមទម្រង់ YYYY-MM-DD។',
+      },
+      {
+        key: 'branchCode',
+        header: 'branchCode',
+        type: 'text',
+        required: true,
+        formatHint: 'Branch code, name, or UUID',
+        descriptionEn:
+          'Target branch code, exact branch name, or branch UUID in the active tenant.',
+        descriptionKh: 'លេខកូដសាខា ឈ្មោះសាខា ឬ UUID សាខាក្នុងស្ថាប័ន។',
+      },
+      {
+        key: 'departmentCode',
+        header: 'departmentCode',
+        type: 'text',
+        required: true,
+        formatHint: 'Cost center code, name, or UUID',
+        descriptionEn:
+          'Target department cost center code, exact department name, or UUID belonging to the branch.',
+        descriptionKh: 'លេខកូដផ្នែក ឈ្មោះផ្នែក ឬ UUID ផ្នែកដែលស្ថិតក្រោមសាខា។',
+      },
+      {
+        key: 'contractType',
+        header: 'contractType',
+        type: 'text',
+        align: 'center',
+        required: true,
+        formatHint: 'FDC or UDC',
+        allowedValues: ['FDC', 'UDC'],
+        descriptionEn:
+          'Initial contract type: Fixed-Duration (FDC) or Undetermined-Duration (UDC).',
+        descriptionKh:
+          'ប្រភេទកិច្ចសន្យាការងារដំបូង៖ មានកំណត់ (FDC) ឬមិនមានកំណត់ (UDC)។',
+      },
+      {
+        key: 'validFrom',
+        header: 'validFrom',
+        type: 'date',
+        required: true,
+        formatHint: 'YYYY-MM-DD',
+        descriptionEn: 'Initial contract effective start date (YYYY-MM-DD).',
+        descriptionKh: 'ថ្ងៃខែឆ្នាំចាប់ផ្តើមសុពលភាពកិច្ចសន្យា (YYYY-MM-DD)។',
+      },
+      {
+        key: 'validTo',
+        header: 'validTo',
+        type: 'date',
+        required: false,
+        formatHint: 'YYYY-MM-DD (Required for FDC; blank for UDC)',
+        descriptionEn:
+          'Contract end date in YYYY-MM-DD (mandatory for FDC under the 24-month statutory cap; leave blank for UDC).',
+        descriptionKh:
+          'ថ្ងៃខែឆ្នាំផុតកំណត់កិច្ចសន្យា (ចាំបាច់សម្រាប់ FDC ក្រោម ២៤ ខែ; ទុកទទេសម្រាប់ UDC)។',
+      },
+      {
+        key: 'baseSalary',
+        header: 'baseSalary',
+        type: 'decimal',
+        required: true,
+        formatHint: 'Non-negative decimal (up to 4 decimals)',
+        descriptionEn:
+          'Monthly fixed base salary amount (non-negative decimal, encrypted server-side).',
+        descriptionKh:
+          'ប្រាក់បៀវត្សរ៍គោលប្រចាំខែ (ចំនួនទសភាគមិនអវិជ្ជមាន រក្សាទុកដោយអ៊ិនគ្រីប)។',
+      },
+      {
+        key: 'salaryCurrency',
+        header: 'salaryCurrency',
+        type: 'text',
+        align: 'center',
+        required: true,
+        formatHint: 'USD or KHR',
+        allowedValues: ['USD', 'KHR'],
+        descriptionEn: 'Contract salary currency code (USD or KHR).',
+        descriptionKh: 'រូបិយប័ណ្ណប្រាក់បៀវត្សរ៍ (USD ឬ KHR)។',
+      },
+    ];
+
+    return buildTwoSheetTemplateWorkbook({
+      title: 'NEXHR Employee Bulk Import Template',
+      titleKh: 'ទម្រង់នាំចូលបុគ្គលិកជាក្រុម NEXHR',
+      subtitle:
+        'Fill rows starting on Row 2 of "Template" without renaming Row 1 headers. Initial RUNNING contracts are created atomically.',
+      columns,
+      sampleRows: [
+        {
+          employeeCode: 'EMP-0101',
+          fullNameKh: 'សុខ ដារ៉ា',
+          fullNameEn: 'Sok Dara',
+          gender: 'MALE',
+          hireDate: '2026-01-15',
+          branchCode: 'JL-PP-HQ',
+          departmentCode: 'CC-PRODUCTION',
+          contractType: 'FDC',
+          validFrom: '2026-01-15',
+          validTo: '2026-12-31',
+          baseSalary: 450,
+          salaryCurrency: 'USD',
+        },
+      ],
+    });
+  }
+
   getOpeningBalancesTemplateCsv(): string {
     return buildUtf8BomCsv(OPENING_BALANCES_TEMPLATE_HEADERS, [
       ['EMP-0001', '78', '6', '2025-07-01', '2100.00', '9', '2026-01-01'],
     ]);
+  }
+
+  getOpeningBalancesTemplateXlsx(): Promise<Buffer> {
+    const columns: readonly TemplateColumnSpec[] = [
+      {
+        key: 'employeeCode',
+        header: 'employeeCode',
+        type: 'text',
+        required: true,
+        formatHint: 'Existing employee code (e.g. EMP-0001)',
+        descriptionEn:
+          'Existing employee code in the active tenant to attach Day-1 opening balances.',
+        descriptionKh:
+          'លេខកូដបុគ្គលិកដែលមានស្រាប់ក្នុងស្ថាប័នសម្រាប់ផ្ទេរសមតុល្យបើក។',
+      },
+      {
+        key: 'openingWorkedDaysInSemester',
+        header: 'openingWorkedDaysInSemester',
+        type: 'decimal',
+        required: true,
+        formatHint: 'Decimal 0–156',
+        descriptionEn:
+          'Worked days already accumulated in the current 6-month seniority semester (0 to 156).',
+        descriptionKh:
+          'ចំនួនថ្ងៃធ្វើការដែលបានសន្សំក្នុងឆមាសបច្ចុប្បន្នសម្រាប់ប្រាក់អតីតភាព (០ ដល់ ១៥៦ ថ្ងៃ)។',
+      },
+      {
+        key: 'priorCumulativeFdcMonths',
+        header: 'priorCumulativeFdcMonths',
+        type: 'decimal',
+        required: false,
+        formatHint: 'Decimal 0–600',
+        descriptionEn:
+          'Cumulative FDC months worked prior to NEXHR cutover for the 24-month Art. 67 statutory cap.',
+        descriptionKh:
+          'ចំនួនខែកិច្ចសន្យា FDC សរុបមុនពេលប្រើប្រាស់ NEXHR សម្រាប់តាមដានកម្រិត ២៤ ខែ។',
+      },
+      {
+        key: 'priorFdcStartDate',
+        header: 'priorFdcStartDate',
+        type: 'date',
+        required: false,
+        formatHint: 'YYYY-MM-DD',
+        descriptionEn:
+          'Start date of prior continuous FDC tenure before cutover (YYYY-MM-DD).',
+        descriptionKh:
+          'ថ្ងៃខែឆ្នាំចាប់ផ្តើមកិច្ចសន្យា FDC មុនពេលផ្ទេរទិន្នន័យ (YYYY-MM-DD)។',
+      },
+      {
+        key: 'priorFdcGrossWagesTotal',
+        header: 'priorFdcGrossWagesTotal',
+        type: 'currency_usd',
+        required: false,
+        formatHint: 'USD Amount >= 0',
+        descriptionEn:
+          'Total prior FDC gross wages earned before cutover (used for 5% FDC severance calculation).',
+        descriptionKh:
+          'ប្រាក់ឈ្នួលសរុបមុនកាត់ពន្ធនៃកិច្ចសន្យា FDC មុនពេលផ្ទេរ (សម្រាប់គណនាប្រាក់បំណាច់ ៥%)។',
+      },
+      {
+        key: 'annualLeaveDays',
+        header: 'annualLeaveDays',
+        type: 'decimal',
+        required: false,
+        formatHint: 'Decimal 0–3650',
+        descriptionEn:
+          'Opening Annual Leave (AL) carry-forward balance in days.',
+        descriptionKh:
+          'សមតុល្យថ្ងៃឈប់សម្រាកប្រចាំឆ្នាំ (AL) ដែលនៅសល់ត្រូវផ្ទេរចូល។',
+      },
+      {
+        key: 'leaveAsOfDate',
+        header: 'leaveAsOfDate',
+        type: 'date',
+        required: false,
+        formatHint: 'YYYY-MM-DD (Required if annualLeaveDays is provided)',
+        descriptionEn:
+          'Effective cutoff date for the opening leave balance (YYYY-MM-DD; required when annualLeaveDays is set).',
+        descriptionKh:
+          'ថ្ងៃខែឆ្នាំកាត់ផ្តាច់សមតុល្យថ្ងៃឈប់សម្រាក (ចាំបាច់ពេលបញ្ចូល annualLeaveDays)។',
+      },
+    ];
+
+    return buildTwoSheetTemplateWorkbook({
+      title: 'NEXHR Day-1 Opening Balances Migration Template',
+      titleKh: 'ទម្រង់នាំចូលសមតុល្យបើកថ្ងៃដំបូង NEXHR',
+      subtitle:
+        'Enter opening seniority, prior FDC tenure, and annual leave carry-forward balances starting on Row 2 of "Template".',
+      columns,
+      sampleRows: [
+        {
+          employeeCode: 'EMP-0001',
+          openingWorkedDaysInSemester: 78,
+          priorCumulativeFdcMonths: 6,
+          priorFdcStartDate: '2025-07-01',
+          priorFdcGrossWagesTotal: 2100,
+          annualLeaveDays: 9,
+          leaveAsOfDate: '2026-01-01',
+        },
+      ],
+    });
   }
 
   async bulkUpdateEmployees(
@@ -2251,16 +2669,23 @@ export class EmployeeLifecycleService {
     actorUserId: string,
   ): Promise<ImportEmployeesCsvResult> {
     const dryRun = Boolean(command.dryRun);
-    const parsedCsv = parseCsvText(command.csvText, {
-      maxBytes: MAX_CSV_IMPORT_BYTES,
-      maxRows: MAX_CSV_IMPORT_ROWS,
-      normalizeHeaders: true,
-      requiredHeaders: REQUIRED_CSV_HEADERS,
-    });
+    const parsedCsv = await parseSpreadsheetUpload(
+      {
+        base64: command.fileBase64,
+        fileName: command.fileName,
+        csvText: command.csvText,
+      },
+      {
+        maxBytes: DEFAULT_MAX_XLSX_UPLOAD_BYTES,
+        maxRows: MAX_CSV_IMPORT_ROWS,
+        normalizeHeaders: true,
+        requiredHeaders: REQUIRED_CSV_HEADERS,
+      },
+    );
 
     if (parsedCsv.rows.length === 0) {
       throw new BadRequestException(
-        'CSV must contain a header row and at least one employee data row.',
+        'Spreadsheet must contain a header row and at least one employee data row.',
       );
     }
 

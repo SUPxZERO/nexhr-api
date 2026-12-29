@@ -84,7 +84,10 @@ import { PayslipPdfDeliveryService } from './sub-modules/payslip-pdf-delivery.se
 import {
   StatutoryBankKhqrExportsService,
   type CycleCsvExportRow,
+  type CyclesExcelArtifact,
   type ExportLineItem,
+  type PayslipRegisterCsvArtifact,
+  type PayslipRegisterExcelArtifact,
   type SupportedBankCode,
 } from './sub-modules/statutory-bank-khqr-exports.service';
 
@@ -1229,10 +1232,10 @@ export class PayrollComplianceService {
     return applyAdditiveLimit(filtered, query.limit);
   }
 
-  async exportCyclesCsv(
+  private async prepareCycleExportRows(
     tenantId: string,
     query?: CycleListFilter,
-  ): Promise<string> {
+  ): Promise<CycleCsvExportRow[]> {
     const [allCycles, payGroups] = await Promise.all([
       this.payrollRepo.listCycles(tenantId),
       this.payrollRepo.listPayGroups(tenantId),
@@ -1252,18 +1255,33 @@ export class PayrollComplianceService {
           )
         : new Map();
 
-    const csvRows: CycleCsvExportRow[] = filtered.map((c) => {
+    return filtered.map((c) => {
       const agg = aggregates.get(c.cycleId);
-      const fx = new Decimal(c.nbcUsdKhrRate || '0');
-      const hasValidFx = fx.isFinite() && fx.gt(0);
-      const grossKhr = new Decimal(agg?.totalGrossKhr ?? '0');
-      const netKhr = new Decimal(agg?.totalNetKhr ?? c.totalDisbursement ?? '0');
-      const totalGrossUsd = hasValidFx
+      let fx: Decimal | null = null;
+      if (
+        c.nbcUsdKhrRate !== undefined &&
+        c.nbcUsdKhrRate !== null &&
+        String(c.nbcUsdKhrRate).trim() !== ''
+      ) {
+        try {
+          const parsedFx = new Decimal(String(c.nbcUsdKhrRate).trim());
+          if (parsedFx.isFinite() && parsedFx.gt(0)) {
+            fx = parsedFx;
+          }
+        } catch {
+          fx = null;
+        }
+      }
+      const grossKhrStr = agg?.totalGrossKhr ?? '0';
+      const netKhrStr = agg?.totalNetKhr ?? c.totalDisbursement ?? '0';
+      const grossKhr = new Decimal(grossKhrStr);
+      const netKhr = new Decimal(netKhrStr);
+      const totalGrossUsd = fx
         ? grossKhr.div(fx).toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toFixed(2)
-        : '';
-      const totalNetUsd = hasValidFx
+        : undefined;
+      const totalNetUsd = fx
         ? netKhr.div(fx).toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toFixed(2)
-        : '';
+        : undefined;
 
       return {
         cycleId: c.cycleId,
@@ -1272,18 +1290,36 @@ export class PayrollComplianceService {
         status: c.cycleStatus,
         employeeCount: agg?.employeeCount ?? c.payslipCount ?? 0,
         totalGrossUsd,
+        totalGrossKhr: grossKhrStr,
         totalNetUsd,
+        totalNetKhr: netKhrStr,
         totalTaxKhr: agg?.totalTaxKhr ?? '0',
         totalNssfKhr: agg?.totalNssfKhr ?? '0',
-        fxRate: hasValidFx ? fx.toFixed(2) : '',
+        fxRate: fx ? fx.toFixed(2) : null,
         createdAt: c.createdAt,
         approvedAt: c.lockedAt ?? null,
         paidAt: c.cycleStatus === 'PAID' ? c.updatedAt : null,
       };
     });
+  }
 
+  async exportCyclesCsv(
+    tenantId: string,
+    query?: CycleListFilter,
+  ): Promise<string> {
+    const csvRows = await this.prepareCycleExportRows(tenantId, query);
     const artifact = this.exportsService.buildCyclesCsvExport(csvRows);
     return artifact.content;
+  }
+
+  async exportCyclesExcel(
+    tenantId: string,
+    query?: CycleListFilter,
+  ): Promise<CyclesExcelArtifact> {
+    const rows = await this.prepareCycleExportRows(tenantId, query);
+    return this.exportsService.buildCyclesExcelExport(rows, {
+      periodLabel: query?.period ? `Period: ${query.period}` : undefined,
+    });
   }
 
   async getCycleById(tenantId: string, cycleId: string): Promise<PayrollCycleSummary> {
@@ -2966,12 +3002,12 @@ export class PayrollComplianceService {
     };
   }
 
-  async exportCyclePayslipsCsv(
+  async exportCyclePayslipsCsvArtifact(
     tenantId: string,
     cycleId: string,
     rawQuery?: CyclePayslipListFilter,
     actor?: PayslipAccessActor,
-  ): Promise<string> {
+  ): Promise<PayslipRegisterCsvArtifact> {
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
     if (!cycle) {
       throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
@@ -2982,11 +3018,41 @@ export class PayrollComplianceService {
       rawQuery,
       actor,
     );
-    const artifact = this.exportsService.buildPayslipRegisterCsvExport(
-      cycle,
-      filtered,
+    return this.exportsService.buildPayslipRegisterCsvExport(cycle, filtered);
+  }
+
+  async exportCyclePayslipsCsv(
+    tenantId: string,
+    cycleId: string,
+    rawQuery?: CyclePayslipListFilter,
+    actor?: PayslipAccessActor,
+  ): Promise<string> {
+    const artifact = await this.exportCyclePayslipsCsvArtifact(
+      tenantId,
+      cycleId,
+      rawQuery,
+      actor,
     );
     return artifact.content;
+  }
+
+  async exportCyclePayslipsExcel(
+    tenantId: string,
+    cycleId: string,
+    rawQuery?: CyclePayslipListFilter,
+    actor?: PayslipAccessActor,
+  ): Promise<PayslipRegisterExcelArtifact> {
+    const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
+    if (!cycle) {
+      throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
+    }
+    const { filtered } = await this.queryScopedCyclePayslips(
+      tenantId,
+      cycleId,
+      rawQuery,
+      actor,
+    );
+    return this.exportsService.buildPayslipRegisterExcelExport(cycle, filtered);
   }
 
   async bulkDownloadCyclePayslipsZip(
@@ -3285,6 +3351,7 @@ export class PayrollComplianceService {
     periodMonth: string,
     bankCode: SupportedBankCode,
     actorUserId: string,
+    format: 'csv' | 'xlsx' = 'csv',
   ) {
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
     if (!cycle) {
@@ -3319,12 +3386,21 @@ export class PayrollComplianceService {
       });
     });
 
-    const artifact = this.exportsService.buildBankCsvExport(
-      cycleId,
-      effectivePeriod,
-      bankCode,
-      exportItems,
-    );
+    const artifact =
+      format === 'xlsx'
+        ? await this.exportsService.buildBankExcelExport(
+            cycleId,
+            effectivePeriod,
+            bankCode,
+            exportItems,
+            cycle.nbcUsdKhrRate,
+          )
+        : this.exportsService.buildBankCsvExport(
+            cycleId,
+            effectivePeriod,
+            bankCode,
+            exportItems,
+          );
     await this.payrollRepo.recordBankExportArtifact({
       tenantId,
       cycleId,
@@ -3345,6 +3421,7 @@ export class PayrollComplianceService {
     cycleId: string,
     periodMonth: string,
     actorUserId: string,
+    format: 'json' | 'csv' | 'xlsx' = 'json',
   ) {
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
     if (!cycle) {
@@ -3359,13 +3436,36 @@ export class PayrollComplianceService {
     ]);
     const exportItems = payslips.map((p) => this.mapPayslipToExportItem(p));
 
-    const artifact = this.exportsService.buildGlJournalSummary(
-      cycleId,
-      effectivePeriod,
-      exportItems,
-      glMappings,
-    );
-    const journalPayload = JSON.parse(artifact.content) as Record<string, unknown>;
+    let artifact;
+    let journalPayload: Record<string, unknown>;
+    if (format === 'xlsx') {
+      const built = await this.exportsService.buildGlJournalExcel(
+        cycleId,
+        effectivePeriod,
+        exportItems,
+        glMappings,
+        cycle.nbcUsdKhrRate,
+      );
+      artifact = built.artifact;
+      journalPayload = built.journalPayload as unknown as Record<string, unknown>;
+    } else if (format === 'csv') {
+      const built = this.exportsService.buildGlJournalCsv(
+        cycleId,
+        effectivePeriod,
+        exportItems,
+        glMappings,
+      );
+      artifact = built.artifact;
+      journalPayload = built.journalPayload as unknown as Record<string, unknown>;
+    } else {
+      artifact = this.exportsService.buildGlJournalSummary(
+        cycleId,
+        effectivePeriod,
+        exportItems,
+        glMappings,
+      );
+      journalPayload = JSON.parse(artifact.content) as Record<string, unknown>;
+    }
 
     await this.payrollRepo.recordBankExportArtifact({
       tenantId,
@@ -3387,6 +3487,7 @@ export class PayrollComplianceService {
     cycleId: string,
     periodMonth: string,
     actorUserId: string,
+    format: 'csv' | 'xlsx' = 'csv',
   ) {
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
     if (!cycle) {
@@ -3397,11 +3498,19 @@ export class PayrollComplianceService {
 
     const payslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
     const exportItems = payslips.map((p) => this.mapPayslipToExportItem(p));
-    const artifact = this.exportsService.buildNssfPortalCsv(
-      cycleId,
-      effectivePeriod,
-      exportItems,
-    );
+    const artifact =
+      format === 'xlsx'
+        ? await this.exportsService.buildNssfPortalExcel(
+            cycleId,
+            effectivePeriod,
+            exportItems,
+            cycle.nbcUsdKhrRate,
+          )
+        : this.exportsService.buildNssfPortalCsv(
+            cycleId,
+            effectivePeriod,
+            exportItems,
+          );
     await this.payrollRepo.recordBankExportArtifact({
       tenantId,
       cycleId,
@@ -3421,6 +3530,7 @@ export class PayrollComplianceService {
     cycleId: string,
     periodMonth: string,
     actorUserId: string,
+    format: 'csv' | 'xlsx' = 'csv',
   ) {
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
     if (!cycle) {
@@ -3431,11 +3541,19 @@ export class PayrollComplianceService {
 
     const payslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
     const exportItems = payslips.map((p) => this.mapPayslipToExportItem(p));
-    const artifact = this.exportsService.buildGdtEtaxCsv(
-      cycleId,
-      effectivePeriod,
-      exportItems,
-    );
+    const artifact =
+      format === 'xlsx'
+        ? await this.exportsService.buildGdtEtaxExcel(
+            cycleId,
+            effectivePeriod,
+            exportItems,
+            cycle.nbcUsdKhrRate,
+          )
+        : this.exportsService.buildGdtEtaxCsv(
+            cycleId,
+            effectivePeriod,
+            exportItems,
+          );
     await this.payrollRepo.recordBankExportArtifact({
       tenantId,
       cycleId,

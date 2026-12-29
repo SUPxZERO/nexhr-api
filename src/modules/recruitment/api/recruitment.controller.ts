@@ -4,7 +4,6 @@ import {
   Controller,
   ForbiddenException,
   Get,
-  Header,
   HttpCode,
   HttpStatus,
   Optional,
@@ -14,6 +13,7 @@ import {
   Post,
   Query,
   Req,
+  Res,
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
@@ -43,8 +43,15 @@ import {
   parseListQuery,
 } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
 import type { RbacContext } from '../../../common/guards/rbac.guard';
-import { buildContentDispositionHeader } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  parseSpreadsheetFormat,
+  sendSpreadsheetResponse,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import { DynamicRbacEngineService } from '../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import {
@@ -106,12 +113,6 @@ export interface RecruitmentRequestLike {
 
 const MAX_BASE64_FIELD_BYTES = 15 * 1024 * 1024;
 const VALID_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
-const JOBS_EXPORT_DISPOSITION = buildContentDispositionHeader(
-  'nexhr-recruitment-jobs.csv',
-);
-const CANDIDATES_EXPORT_DISPOSITION = buildContentDispositionHeader(
-  'nexhr-recruitment-candidates.csv',
-);
 
 function requireTenant(tenantId: string | null): string {
   const trimmed = tenantId?.trim();
@@ -288,37 +289,64 @@ export class RecruitmentController {
 
   @Get('jobs/export')
   @RequirePermission('recruitment:jobs:read', 'TENANT')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', JOBS_EXPORT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export filtered tenant job requisitions as a UTF-8 BOM CWE-1236-safe CSV',
+      'Export filtered tenant job requisitions as styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
+  @ApiQuery({ name: 'format', required: false, enum: [...SPREADSHEET_FORMATS] })
   @ApiQuery({ name: 'status', required: false, enum: ['DRAFT', 'OPEN', 'CLOSED'] })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'sortBy', required: false, enum: JOB_SORT_FIELDS, type: String })
   @ApiQuery({ name: 'sortDir', required: false, enum: ['asc', 'desc'] })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of filtered tenant job requisitions.',
-    schema: { type: 'string' },
+    description:
+      'Executive styled Excel (.xlsx) or UTF-8 BOM CSV export of filtered tenant job requisitions.',
+    content: {
+      [XLSX_MIME_TYPE]: { schema: { type: 'string', format: 'binary' } },
+      [CSV_MIME_TYPE]: { schema: { type: 'string' } },
+    },
   })
   @ApiResponse({
     status: 400,
     type: ProblemDetailsDto,
-    description: 'Invalid filter parameters or export row limit exceeded.',
+    description: 'Invalid format, filter parameters, or export row limit exceeded.',
   })
   async exportJobs(
     @CurrentTenant() tenantId: string | null,
     @Query() query: ExportJobsQueryDto,
-  ): Promise<string> {
-    return this.recruitmentService.exportJobsCsv(requireTenant(tenantId), {
-      ...(query.status !== undefined ? { status: query.status } : {}),
-      ...(query.q !== undefined ? { q: query.q } : {}),
-      ...(query.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
-      ...(query.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+    @Res() res: SpreadsheetHttpResponseLike,
+  ): Promise<void> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const format = parseSpreadsheetFormat(query?.format, 'xlsx');
+    const filter = {
+      ...(query?.status !== undefined ? { status: query.status } : {}),
+      ...(query?.q !== undefined ? { q: query.q } : {}),
+      ...(query?.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
+      ...(query?.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+    };
+
+    if (format === 'xlsx') {
+      const xlsxBuffer = await this.recruitmentService.exportJobsXlsx(
+        resolvedTenantId,
+        filter,
+      );
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: 'nexhr-recruitment-jobs',
+        xlsxBuffer,
+      });
+      return;
+    }
+
+    const csvText = await this.recruitmentService.exportJobsCsv(
+      resolvedTenantId,
+      filter,
+    );
+    sendSpreadsheetResponse(res, {
+      format: 'csv',
+      filenameBase: 'nexhr-recruitment-jobs',
+      csvText,
     });
   }
 
@@ -449,16 +477,13 @@ export class RecruitmentController {
 
   @Get('jobs/:jobId/candidates/export')
   @RequirePermission('recruitment:candidates:read', 'TENANT')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', CANDIDATES_EXPORT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export scored candidates for a job requisition as a blind-mode-safe UTF-8 BOM CWE-1236 CSV',
+      'Export scored candidates for a job requisition as blind-mode-safe styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)',
   })
   @ApiParam({ name: 'jobId', format: 'uuid' })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
+  @ApiQuery({ name: 'format', required: false, enum: [...SPREADSHEET_FORMATS] })
   @ApiQuery({ name: 'blindMode', required: false, type: Boolean })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'stage', required: false, enum: ATS_STAGES, type: String })
@@ -473,13 +498,16 @@ export class RecruitmentController {
   @ApiQuery({ name: 'sortDir', required: false, enum: ['asc', 'desc'] })
   @ApiOkResponse({
     description:
-      'UTF-8 BOM CSV export of job candidates (masks candidateName/email/phone to anonymized blind code whenever blindMode=true or caller lacks recruitment:pii:unmask Sensitive).',
-    schema: { type: 'string' },
+      'Blind-mode-safe styled Excel (.xlsx) or UTF-8 BOM CSV export of job candidates (masks candidateName/email/phone to anonymized blind code whenever blindMode=true or caller lacks recruitment:pii:unmask Sensitive).',
+    content: {
+      [XLSX_MIME_TYPE]: { schema: { type: 'string', format: 'binary' } },
+      [CSV_MIME_TYPE]: { schema: { type: 'string' } },
+    },
   })
   @ApiResponse({
     status: 400,
     type: ProblemDetailsDto,
-    description: 'Invalid jobId, filter parameters, or export row limit exceeded.',
+    description: 'Invalid jobId, format, filter parameters, or export row limit exceeded.',
   })
   @ApiResponse({
     status: 404,
@@ -491,10 +519,12 @@ export class RecruitmentController {
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
     @Query() query: ExportCandidatesQueryDto,
+    @Res() res: SpreadsheetHttpResponseLike,
     @Req() req?: RecruitmentRequestLike,
-  ): Promise<string> {
+  ): Promise<void> {
     const resolvedTenantId = requireTenant(tenantId);
-    const requestedBlindMode = parseBlindMode(query.blindMode);
+    const format = parseSpreadsheetFormat(query?.format, 'xlsx');
+    const requestedBlindMode = parseBlindMode(query?.blindMode);
 
     let hasPiiUnmask = false;
     if (!requestedBlindMode) {
@@ -507,15 +537,40 @@ export class RecruitmentController {
       hasPiiUnmask = clearance.allowed;
     }
 
-    return this.recruitmentService.exportCandidatesCsv(jobId, resolvedTenantId, {
+    const exportOptions = {
       blindMode: requestedBlindMode,
       hasPiiUnmask,
-      ...(query.q !== undefined ? { q: query.q } : {}),
-      ...(query.stage !== undefined ? { stage: query.stage } : {}),
-      ...(query.rankTier !== undefined ? { rankTier: query.rankTier } : {}),
-      ...(query.channel !== undefined ? { channel: query.channel } : {}),
-      ...(query.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
-      ...(query.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+      ...(query?.q !== undefined ? { q: query.q } : {}),
+      ...(query?.stage !== undefined ? { stage: query.stage } : {}),
+      ...(query?.rankTier !== undefined ? { rankTier: query.rankTier } : {}),
+      ...(query?.channel !== undefined ? { channel: query.channel } : {}),
+      ...(query?.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
+      ...(query?.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+    };
+
+    if (format === 'xlsx') {
+      const xlsxBuffer = await this.recruitmentService.exportCandidatesXlsx(
+        jobId,
+        resolvedTenantId,
+        exportOptions,
+      );
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: 'nexhr-recruitment-candidates',
+        xlsxBuffer,
+      });
+      return;
+    }
+
+    const csvText = await this.recruitmentService.exportCandidatesCsv(
+      jobId,
+      resolvedTenantId,
+      exportOptions,
+    );
+    sendSpreadsheetResponse(res, {
+      format: 'csv',
+      filenameBase: 'nexhr-recruitment-candidates',
+      csvText,
     });
   }
 

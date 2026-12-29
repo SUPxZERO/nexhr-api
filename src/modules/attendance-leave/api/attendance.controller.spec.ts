@@ -15,6 +15,13 @@ import {
 } from '../../../common/decorators';
 import { BulkItemStatus } from '../../../common/dto/bulk-action.dto';
 import { UTF8_BOM } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  inspectZipSafety,
+  parseSpreadsheetUpload,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import type { AttendanceLeaveService } from '../services/attendance-leave.service';
 import { AttendanceController } from './attendance.controller';
 import {
@@ -34,6 +41,25 @@ import {
 
 const SWAGGER_MODEL_PROPERTIES_ARRAY = 'swagger/apiModelPropertiesArray';
 const SWAGGER_MODEL_PROPERTIES = 'swagger/apiModelProperties';
+const SWAGGER_API_PRODUCES = 'swagger/apiProduces';
+
+function createMockSpreadsheetRes() {
+  const headers = new Map<string, string>();
+  let sentBody: Buffer | string | undefined;
+  const res: SpreadsheetHttpResponseLike = {
+    setHeader(name: string, value: string) {
+      headers.set(name.toLowerCase(), value);
+    },
+    send(body: Buffer | string) {
+      sentBody = body;
+    },
+  };
+  return {
+    res,
+    headers,
+    getBody: () => sentBody,
+  };
+}
 
 const TENANT_ID = '11111111-1111-4111-8111-111111111111';
 const BRANCH_A = '22222222-2222-4222-8222-222222222221';
@@ -453,34 +479,62 @@ describe('W4 attendance-scope.util.ts & AttendanceController: fail-closed RBAC/I
     });
     const controller = new AttendanceController(service);
 
-    const punchesCsv = await controller.exportPunches(TENANT_ID, branchMgr, {
-      dateFrom: '2026-12-01',
-      dateTo: '2026-12-31',
-    });
-    expect(punchesCsv.startsWith(UTF8_BOM)).toBe(true);
-    expect(punchesCsv).toContain("'=CMD|calc"); // CWE-1236 neutralized
-    expect(punchesCsv).toContain('p2'); // Paginated page 2 included
-    expect(punchesCsv).not.toContain('p-foreign'); // Cross-tenant stripped
+    const punchesCsvRes = createMockSpreadsheetRes();
+    const punchesCsv = await controller.exportPunches(
+      TENANT_ID,
+      branchMgr,
+      {
+        dateFrom: '2026-12-01',
+        dateTo: '2026-12-31',
+        format: 'csv',
+      },
+      undefined,
+      punchesCsvRes.res,
+    );
+    expect(typeof punchesCsv).toBe('string');
+    const punchesCsvText = punchesCsv as string;
+    expect(punchesCsvText.startsWith(UTF8_BOM)).toBe(true);
+    expect(punchesCsvText).toContain("'=CMD|calc"); // CWE-1236 neutralized
+    expect(punchesCsvText).toContain('p2'); // Paginated page 2 included
+    expect(punchesCsvText).not.toContain('p-foreign'); // Cross-tenant stripped
+    expect(punchesCsvRes.headers.get('content-type')).toBe(CSV_MIME_TYPE);
+    expect(punchesCsvRes.headers.get('content-disposition')).toContain(
+      'nexhr-attendance-punches.csv',
+    );
+    expect(punchesCsvRes.headers.get('cache-control')).toBe('no-store');
+    expect(punchesCsvRes.headers.get('x-content-type-options')).toBe('nosniff');
     expect(listPunchesMock).toHaveBeenCalledTimes(2);
     expect(listPunchesMock).toHaveBeenCalledWith(
       expect.objectContaining({ branchId: BRANCH_A, includeFacets: false }),
     );
 
-    const summariesCsv = await controller.exportSummaries(TENANT_ID, branchMgr, {});
+    const summariesCsvRes = createMockSpreadsheetRes();
+    const summariesCsv = (await controller.exportSummaries(
+      TENANT_ID,
+      branchMgr,
+      { format: 'csv' },
+      undefined,
+      summariesCsvRes.res,
+    )) as string;
     expect(summariesCsv.startsWith(UTF8_BOM)).toBe(true);
     expect(summariesCsv).toContain('ចាន់ សុខា');
     expect(summariesCsv).toContain('night2205NormalMinutes');
+    expect(summariesCsvRes.headers.get('content-type')).toBe(CSV_MIME_TYPE);
 
-    const exceptionsCsv = await controller.exportExceptions(
+    const exceptionsCsvRes = createMockSpreadsheetRes();
+    const exceptionsCsv = (await controller.exportExceptions(
       TENANT_ID,
       branchMgr,
-      { status: 'OPEN' },
-    );
+      { status: 'OPEN', format: 'csv' },
+      undefined,
+      exceptionsCsvRes.res,
+    )) as string;
     expect(exceptionsCsv.startsWith(UTF8_BOM)).toBe(true);
     expect(exceptionsCsv).toContain("'+EVIL()");
     expect(exceptionsCsv).toContain('OUTSIDE_GEOFENCE');
+    expect(exceptionsCsvRes.headers.get('content-type')).toBe(CSV_MIME_TYPE);
 
-    // Verify security headers & permissions on export routes
+    // Verify security headers, Swagger @ApiProduces & permissions on export routes
     for (const methodName of [
       'exportPunches',
       'exportSummaries',
@@ -492,10 +546,16 @@ describe('W4 attendance-scope.util.ts & AttendanceController: fail-closed RBAC/I
           AttendanceController.prototype[methodName],
         ) as Array<{ name: string; value: string }>) ?? [];
       const headerMap = new Map(headers.map((h) => [h.name, h.value]));
-      expect(headerMap.get('Content-Type')).toBe('text/csv; charset=utf-8');
       expect(headerMap.get('Cache-Control')).toBe('no-store');
       expect(headerMap.get('X-Content-Type-Options')).toBe('nosniff');
-      expect(headerMap.get('Content-Disposition')).toContain('attachment;');
+
+      const produces =
+        (Reflect.getMetadata(
+          SWAGGER_API_PRODUCES,
+          AttendanceController.prototype[methodName],
+        ) as string[]) ?? [];
+      expect(produces).toContain(XLSX_MIME_TYPE);
+      expect(produces).toContain(CSV_MIME_TYPE);
     }
 
     expect(
@@ -516,6 +576,240 @@ describe('W4 attendance-scope.util.ts & AttendanceController: fail-closed RBAC/I
         AttendanceController.prototype.exportExceptions,
       ),
     ).toEqual({ target: 'attendance:exceptions:read', scope: 'BRANCH' });
+  });
+
+  it('Wave 11: exports punches, summaries (with exact decimal.js Totals Footer & Art. 144 22:00-05:00 hours), and exceptions as default styled .xlsx workbooks', async () => {
+    const listPunchesMock = vi.fn().mockResolvedValue({
+      items: [
+        {
+          punchId: 'p-xlsx-1',
+          tenantId: TENANT_ID,
+          employeeId: EMP_A,
+          branchId: BRANCH_A,
+          punchedAt: new Date('2026-12-24T01:00:00.000Z'),
+          source: 'PWA',
+          fsmState: 'CHECKED_IN',
+          geofenceValid: true,
+          debounced: false,
+          overtimeMinutes: 30,
+          nightMinutes2205: 45,
+          riskScore: 5,
+          clientRequestId: ' =CMD()',
+          idempotencyKey: 'idem-xlsx-1',
+          latitude: 11.5564,
+          longitude: 104.9282,
+        },
+        {
+          punchId: 'p-foreign',
+          tenantId: '99999999-9999-4999-8999-999999999999',
+          employeeId: EMP_A,
+          branchId: BRANCH_A,
+          punchedAt: new Date('2026-12-24T02:00:00.000Z'),
+          source: 'QR',
+          fsmState: 'CHECKED_OUT',
+          geofenceValid: true,
+          debounced: false,
+          overtimeMinutes: 0,
+          nightMinutes2205: 0,
+          riskScore: 0,
+          clientRequestId: 'foreign',
+          idempotencyKey: 'idem-foreign',
+        },
+      ],
+      pageInfo: { nextCursor: null, hasNextPage: false, limit: 200 },
+    });
+
+    const listSummariesMock = vi.fn().mockResolvedValue({
+      items: [
+        {
+          summaryId: 'sum-xlsx-1',
+          tenantId: TENANT_ID,
+          employeeId: EMP_A,
+          employeeCode: 'JL-001',
+          fullNameEn: 'Sokha Chan',
+          fullNameKh: 'ចាន់ សុខា',
+          workDate: new Date('2026-12-24T00:00:00.000Z'),
+          version: 1,
+          status: 'APPROVED',
+          attendanceMode: 'FIXED_SHIFT',
+          scanCount: 2,
+          presentDayFraction: '1.00',
+          halfDayFlag: false,
+          absentDayFraction: '0.00',
+          leaveDayFraction: '0.00',
+          workedMinutes: 630,
+          dayNormalMinutes: 480,
+          night2205NormalMinutes: 0,
+          dayOtMinutes: 90,
+          nightOt2205Minutes: 60,
+          lateMinutes: 10,
+          earlyLeaveMinutes: 0,
+        },
+        {
+          summaryId: 'sum-xlsx-2',
+          tenantId: TENANT_ID,
+          employeeId: EMP_A,
+          employeeCode: 'JL-002',
+          fullNameEn: 'Dara Kim',
+          fullNameKh: 'គឹម តារា',
+          workDate: new Date('2026-12-25T00:00:00.000Z'),
+          version: 1,
+          status: 'APPROVED',
+          attendanceMode: 'CROSS_DAY_CONTINUOUS',
+          scanCount: 2,
+          presentDayFraction: '0.50',
+          halfDayFlag: true,
+          absentDayFraction: '0.50',
+          leaveDayFraction: '0.00',
+          workedMinutes: 495,
+          dayNormalMinutes: 420,
+          night2205NormalMinutes: 120,
+          dayOtMinutes: 45,
+          nightOt2205Minutes: 30,
+          lateMinutes: 5,
+          earlyLeaveMinutes: 15,
+        },
+      ],
+      pageInfo: { nextCursor: null, hasNextPage: false, limit: 200 },
+    });
+
+    const listExceptionsMock = vi.fn().mockResolvedValue({
+      items: [
+        {
+          exceptionId: EX_1,
+          tenantId: TENANT_ID,
+          employeeId: EMP_A,
+          employeeCode: 'JL-001',
+          fullNameEn: '+EVIL()',
+          fullNameKh: 'ចាន់ សុខា',
+          rawLogId: null,
+          workDate: new Date('2026-12-24T00:00:00.000Z'),
+          exceptionType: 'OUTSIDE_GEOFENCE',
+          detailsJson: { riskScore: 55 },
+          status: 'OPEN',
+          createdAt: new Date('2026-12-24T01:05:00.000Z'),
+        },
+      ],
+      pageInfo: { nextCursor: null, hasNextPage: false, limit: 200 },
+    });
+
+    const service = buildServiceStub({
+      listPunches: listPunchesMock,
+      listSummaries: listSummariesMock,
+      listExceptions: listExceptionsMock,
+    });
+    const controller = new AttendanceController(service);
+
+    // 1. GET /attendance/punches/export (default .xlsx)
+    const punchRes = createMockSpreadsheetRes();
+    const punchBuf = (await controller.exportPunches(
+      TENANT_ID,
+      branchMgr,
+      { dateFrom: '2026-12-01', dateTo: '2026-12-31' },
+      undefined,
+      punchRes.res,
+    )) as Buffer;
+    expect(Buffer.isBuffer(punchBuf)).toBe(true);
+    expect(punchBuf.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    expect(inspectZipSafety(punchBuf).entryCount).toBeGreaterThan(3);
+    expect(punchRes.headers.get('content-type')).toBe(XLSX_MIME_TYPE);
+    expect(punchRes.headers.get('content-disposition')).toContain(
+      'nexhr-attendance-punches.xlsx',
+    );
+    expect(punchRes.getBody()).toBe(punchBuf);
+
+    const parsedPunches = await parseSpreadsheetUpload(
+      { buffer: punchBuf, fileName: 'punches.xlsx' },
+      { maxRows: 100, headerRowNumber: 3 },
+    );
+    expect(parsedPunches.totalRows).toBe(1);
+    expect(parsedPunches.rows[0].values['Punch ID']).toBe('p-xlsx-1');
+    expect(parsedPunches.rows[0].values['Verification Mode']).toBe('PWA');
+    expect(parsedPunches.rows[0].values['GPS Latitude']).toBe('11.5564');
+    expect(parsedPunches.rows[0].values['GPS Longitude']).toBe('104.9282');
+    expect(parsedPunches.rows[0].values['Night 22:00–05:00 (min)']).toBe('45');
+    expect(parsedPunches.rows[0].values['Client Request ID']).toBe("' =CMD()");
+
+    // 2. GET /attendance/summaries/export (default .xlsx + exact decimal.js Totals Footer)
+    const sumRes = createMockSpreadsheetRes();
+    const sumBuf = (await controller.exportSummaries(
+      TENANT_ID,
+      branchMgr,
+      {},
+      undefined,
+      sumRes.res,
+    )) as Buffer;
+    expect(Buffer.isBuffer(sumBuf)).toBe(true);
+    expect(sumBuf.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    expect(sumRes.headers.get('content-type')).toBe(XLSX_MIME_TYPE);
+    expect(sumRes.headers.get('content-disposition')).toContain(
+      'nexhr-attendance-summaries.xlsx',
+    );
+
+    const parsedSummaries = await parseSpreadsheetUpload(
+      { buffer: sumBuf, fileName: 'summaries.xlsx' },
+      { maxRows: 100, headerRowNumber: 3 },
+    );
+    // 2 data rows + 1 totals footer row + 1 footer note row = 4 non-empty rows below header
+    const dataRow1 = parsedSummaries.rows[0].values;
+    const dataRow2 = parsedSummaries.rows[1].values;
+    const totalsRow = parsedSummaries.rows[2].values;
+    expect(dataRow1['ឈ្មោះ (ខ្មែរ)']).toBe('ចាន់ សុខា');
+    expect(dataRow1['Regular Hours']).toBe('8');
+    expect(dataRow1['Day OT Hours']).toBe('1.5');
+    expect(dataRow1['Night OT 22:00–05:00 Hours']).toBe('1');
+    expect(dataRow2['Regular Hours']).toBe('7');
+    expect(dataRow2['Night 22:00–05:00 Hours']).toBe('2');
+    expect(dataRow2['Day OT Hours']).toBe('0.75');
+    expect(dataRow2['Night OT 22:00–05:00 Hours']).toBe('0.5');
+
+    // Exact decimal.js totals footer verification
+    expect(totalsRow['Summary ID']).toBe('TOTAL / សរុប');
+    expect(totalsRow['Present Days']).toBe('1.5');
+    expect(totalsRow['Regular Hours']).toBe('15');
+    expect(totalsRow['Night 22:00–05:00 Hours']).toBe('2');
+    expect(totalsRow['Day OT Hours']).toBe('2.25');
+    expect(totalsRow['Night OT 22:00–05:00 Hours']).toBe('1.5');
+    expect(totalsRow['Total Worked Hours']).toBe('18.75');
+    expect(totalsRow['Late (min)']).toBe('15');
+    expect(totalsRow['Early Leave (min)']).toBe('15');
+
+    // 3. GET /attendance/exceptions/export (default .xlsx)
+    const exRes = createMockSpreadsheetRes();
+    const exBuf = (await controller.exportExceptions(
+      TENANT_ID,
+      branchMgr,
+      { status: 'OPEN' },
+      undefined,
+      exRes.res,
+    )) as Buffer;
+    expect(Buffer.isBuffer(exBuf)).toBe(true);
+    expect(exBuf.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    expect(exRes.headers.get('content-type')).toBe(XLSX_MIME_TYPE);
+    expect(exRes.headers.get('content-disposition')).toContain(
+      'nexhr-attendance-exceptions.xlsx',
+    );
+    const parsedExceptions = await parseSpreadsheetUpload(
+      { buffer: exBuf, fileName: 'exceptions.xlsx' },
+      { maxRows: 100, headerRowNumber: 3 },
+    );
+    expect(parsedExceptions.totalRows).toBe(1);
+    expect(parsedExceptions.rows[0].values['Full Name (EN)']).toBe("'+EVIL()");
+    expect(parsedExceptions.rows[0].values['ឈ្មោះ (ខ្មែរ)']).toBe('ចាន់ សុខា');
+    expect(parsedExceptions.rows[0].values['Exception Type']).toBe(
+      'OUTSIDE_GEOFENCE',
+    );
+
+    // 4. Rejects unsupported format parameter fail-closed with 400
+    await expect(
+      controller.exportPunches(TENANT_ID, branchMgr, { format: 'pdf' }),
+    ).rejects.toThrow(BadRequestException);
+    await expect(
+      controller.exportSummaries(TENANT_ID, branchMgr, { format: 'xls' }),
+    ).rejects.toThrow(BadRequestException);
+    await expect(
+      controller.exportExceptions(TENANT_ID, branchMgr, { format: 'xlsm' }),
+    ).rejects.toThrow(BadRequestException);
   });
 
   it('Perspective 2: POST /attendance/exceptions/bulk-resolve enforces DTO bounds, zero bare Object metadata, and per-item RBAC partial-failure isolation', async () => {

@@ -4,9 +4,15 @@ import {
   ForbiddenException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
 import Decimal from 'decimal.js';
 import { describe, expect, it, vi } from 'vitest';
+import {
+  XLSX_MIME_TYPE,
+  inspectZipSafety,
+  parseSpreadsheetUpload,
+} from '../../../../common/utils/excel-workbook.util';
 import type { R2StorageService } from '../../../../core/storage/r2-storage.service';
 import type { PayslipDetailRecord } from '../../data-access/interfaces/payroll.repository.interface';
 import {
@@ -926,6 +932,326 @@ describe('Wave 5 Payroll Statutory Hardening Suite', () => {
       );
       expect(validPdf?.toString('utf8')).toContain('%PDF-1.4');
       expect(getObject).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe('6. Wave 11 Executive Excel (.xlsx) Ledger & Statutory Export Hardening', () => {
+    it('builds styled Cycles & Payslip Register .xlsx workbooks with exact decimal.js totals, Khmer/USD/KHR formatting, CWE-1236 safety, and zero 4050 FX fallback', async () => {
+      const cycles: CycleCsvExportRow[] = [
+        {
+          cycleId: '11111111-1111-4111-8111-111111111111',
+          periodLabel: '2026-11 (MAIN)',
+          payGroupName: ' =HQ Staff ទីស្នាក់ការ',
+          status: 'PAID',
+          employeeCount: 10,
+          totalGrossKhr: '40500000',
+          totalNetKhr: '38475000',
+          totalTaxKhr: '1500000',
+          totalNssfKhr: '888000',
+          fxRate: '4050.00',
+          createdAt: new Date('2026-11-01T00:00:00.000Z'),
+        },
+        {
+          cycleId: '22222222-2222-4222-8222-222222222222',
+          periodLabel: '2026-12 (MAIN)',
+          payGroupName: 'Workshop ផលិតកម្ម',
+          status: 'LOCKED',
+          employeeCount: 20,
+          totalGrossKhr: '81000000',
+          totalNetKhr: '79915525',
+          totalTaxKhr: '4750000',
+          totalNssfKhr: '1776000',
+          fxRate: '4050.00',
+          createdAt: new Date('2026-12-01T00:00:00.000Z'),
+        },
+      ];
+
+      const cyclesXlsx = await exportsService.buildCyclesExcelExport(cycles, {
+        periodLabel: 'FY 2026 Q4',
+      });
+      expect(cyclesXlsx.filename).toBe('nexhr-payroll-cycles.xlsx');
+      expect(cyclesXlsx.mimeType).toBe(XLSX_MIME_TYPE);
+      expect(cyclesXlsx.recordCount).toBe(2);
+      expect(cyclesXlsx.buffer.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe(true);
+      expect(createHash('sha256').update(cyclesXlsx.buffer).digest('hex')).toBe(
+        cyclesXlsx.sha256Checksum,
+      );
+      expect(cyclesXlsx.totals).toEqual({
+        employeeCount: 30,
+        totalGrossUsd: '30000.00',
+        totalGrossKhr: '121500000',
+        totalNetUsd: '29232.23', // 9500.00 + 19732.23
+        totalNetKhr: '118390525',
+        totalTaxKhr: '6250000',
+        totalNssfKhr: '2664000',
+      });
+
+      const parsedCycles = await parseSpreadsheetUpload(
+        { buffer: cyclesXlsx.buffer, fileName: cyclesXlsx.filename },
+        { maxRows: 100, headerRowNumber: 3 },
+      );
+      expect(parsedCycles.rows[0].values['Pay Group / ក្រុមបៀវត្ស']).toBe("' =HQ Staff ទីស្នាក់ការ");
+      const cyclesTotal = parsedCycles.rows.find((r) => r.values['Cycle ID'] === 'TOTAL');
+      expect(cyclesTotal?.values['Total Gross (USD)']).toBe('30000');
+      expect(cyclesTotal?.values['Total Net (USD)']).toBe('29232.23');
+      expect(cyclesTotal?.values['Total Tax (KHR)']).toBe('6250000');
+
+      // Zero 4050 fallback on missing FX when KHR > 0
+      await expect(
+        exportsService.buildCyclesExcelExport([
+          {
+            cycleId: '33333333-3333-4333-8333-333333333333',
+            periodLabel: '2026-12',
+            status: 'DRAFT',
+            employeeCount: 1,
+            totalGrossKhr: '4050000',
+            fxRate: null,
+          },
+        ]),
+      ).rejects.toThrow(UnprocessableEntityException);
+
+      // Payslip Register .xlsx reconciles 1:1 with DB & CSV totals and extracts BASIC_SALARY line item
+      const cycle = {
+        cycleId: '44444444-4444-4444-8444-444444444444',
+        periodMonth: '2026-12',
+        cycleCode: 'MAIN',
+        nbcUsdKhrRate: '4050.00',
+        cycleStatus: 'LOCKED',
+      };
+      const payslips: PayslipDetailRecord[] = [
+        {
+          payslipId: `${cycle.cycleId}:1`,
+          cycleId: cycle.cycleId,
+          payslipSeq: 1,
+          tenantId: 'tenant-1',
+          companyNameEn: 'JL Enterprise',
+          companyNameKh: 'សិប្បកម្ម ជេអិល',
+          employeeId: 'emp-1',
+          employeeUserId: 'user-1',
+          employeeCode: 'JL-001',
+          fullNameEn: ' =Sok Dara',
+          fullNameKh: 'សុខ ដារ៉ា',
+          departmentName: 'Production',
+          positionTitle: 'Operator',
+          contractType: 'UDC',
+          nssfId: 'NSSF-001',
+          bankCode: 'ABA',
+          bankAccountMasked: '****1234',
+          periodMonth: '2026-12',
+          nbcUsdKhrRate: '4050.00',
+          currency: 'KHR',
+          grossPayKhr: '2200000',
+          nssfContributions: {
+            riskEmployerKhr: '9600',
+            healthEmployerKhr: '31200',
+            pensionEmployeeKhr: '24000',
+            pensionEmployerKhr: '24000',
+          },
+          gdtTosTax: '35000',
+          fbtEmployerTax: '10000',
+          seniorityIndemnity: '150000',
+          fdcSeverance: '0',
+          loanDeduction: '50000',
+          advanceDeduction: '25000',
+          netPay: '2216000.00',
+          netPayRoundedKhr: '2216000',
+          snapshotSetHash: 'a'.repeat(64),
+          status: 'LOCKED',
+          pdfObjectKey: null,
+          isReversed: false,
+          createdAt: new Date('2026-12-25T00:00:00Z'),
+          lineItems: [
+            {
+              payslipSeq: 1,
+              lineSeq: 1,
+              componentCode: 'BASIC_SALARY',
+              componentVer: 1,
+              phase: 'EARNING',
+              qty: '1',
+              rate: '2000000',
+              currency: 'KHR',
+              amountNative: '2000000',
+              amountKhr: '2000000',
+              fxRate: '4050.00',
+              explainText: 'Base salary',
+            },
+          ],
+        },
+        {
+          payslipId: `${cycle.cycleId}:2`,
+          cycleId: cycle.cycleId,
+          payslipSeq: 2,
+          tenantId: 'tenant-1',
+          companyNameEn: 'JL Enterprise',
+          companyNameKh: 'សិប្បកម្ម ជេអិល',
+          employeeId: 'emp-2',
+          employeeUserId: 'user-2',
+          employeeCode: 'JL-002',
+          fullNameEn: 'Chan Vanna',
+          fullNameKh: ' +ចាន់ វណ្ណា',
+          departmentName: 'Production',
+          positionTitle: 'Technician',
+          contractType: 'FDC',
+          nssfId: 'NSSF-002',
+          bankCode: 'ABA',
+          bankAccountMasked: '****5678',
+          periodMonth: '2026-12',
+          nbcUsdKhrRate: '4050.00',
+          currency: 'KHR',
+          grossPayKhr: '2800000',
+          nssfContributions: {
+            riskEmployerKhr: '9600',
+            healthEmployerKhr: '31200',
+            pensionEmployeeKhr: '24000',
+            pensionEmployerKhr: '24000',
+          },
+          gdtTosTax: '115000',
+          fbtEmployerTax: '10000',
+          seniorityIndemnity: '0',
+          fdcSeverance: '140000',
+          loanDeduction: '50000',
+          advanceDeduction: '25000',
+          netPay: '2726000.00',
+          netPayRoundedKhr: '2726000',
+          snapshotSetHash: 'a'.repeat(64),
+          status: 'LOCKED',
+          pdfObjectKey: null,
+          isReversed: false,
+          createdAt: new Date('2026-12-25T00:00:00Z'),
+          lineItems: [],
+        },
+      ];
+
+      const regCsv = exportsService.buildPayslipRegisterCsvExport(cycle, payslips);
+      const regXlsx = await exportsService.buildPayslipRegisterExcelExport(cycle, payslips);
+      expect(regXlsx.filename).toBe('payslip-register-2026-12-MAIN-44444444.xlsx');
+      expect(regXlsx.mimeType).toBe(XLSX_MIME_TYPE);
+      expect(regXlsx.buffer.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe(true);
+      expect(regXlsx.totals.baseSalaryKhr).toBe('4800000'); // 2,000,000 BASIC_SALARY + 2,800,000 fallback
+      expect(regXlsx.totals.grossPayKhr).toBe(regCsv.totals.grossPayKhr);
+      expect(regXlsx.totals.nssfEmployeeKhr).toBe(regCsv.totals.nssfEmployeeKhr);
+      expect(regXlsx.totals.gdtTosTaxKhr).toBe(regCsv.totals.gdtTosTaxKhr);
+      expect(regXlsx.totals.netPayRoundedKhr).toBe(regCsv.totals.netPayRoundedKhr);
+      expect(regXlsx.totals.netPayUsd).toBe(regCsv.totals.netPayUsd);
+
+      const parsedReg = await parseSpreadsheetUpload(
+        { buffer: regXlsx.buffer, fileName: regXlsx.filename },
+        { maxRows: 100, headerRowNumber: 3 },
+      );
+      expect(parsedReg.rows[0].values['Full Name (EN)']).toBe("' =Sok Dara");
+      expect(parsedReg.rows[0].values['Base Salary (KHR)']).toBe('2000000');
+      expect(parsedReg.rows[1].values['Full Name (KH) / ឈ្មោះខ្មែរ']).toBe("' +ចាន់ វណ្ណា");
+      const regTotal = parsedReg.rows.find((r) => r.values['Seq'] === 'TOTAL');
+      expect(regTotal?.values['Base Salary (KHR)']).toBe('4800000');
+      expect(regTotal?.values['Gross Pay (KHR)']).toBe('5000000');
+      expect(regTotal?.values['GDT ToS Tax (KHR)']).toBe('150000');
+      expect(regTotal?.values['Net Pay Rounded (KHR)']).toBe('4942000');
+      expect(regTotal?.values['Net Pay (USD)']).toBe('1220.25');
+
+      // Zero 4050 fallback on payslip register Excel
+      await expect(
+        exportsService.buildPayslipRegisterExcelExport({ ...cycle, nbcUsdKhrRate: '0' }, payslips),
+      ).rejects.toThrow(UnprocessableEntityException);
+    });
+
+    it('generates base64 .xlsx statutory workbooks (bank, GL, NSSF, GDT) with raw-bytes SHA-256, leading-zero account preservation, balanced GL totals, and CWE-1236 safety', async () => {
+      const items: ExportLineItem[] = [
+        {
+          employeeCode: ' =JL-001',
+          fullNameEn: ' +Sok Dara',
+          fullNameKh: 'សុខ ដារ៉ា',
+          nssfId: ' \t@NSSF-001',
+          bankCode: 'ABA',
+          bankAccountMasked: '****1234',
+          bankAccountNumber: '001234567',
+          grossPayKhr: '2000000',
+          nssfEmployeeKhr: '24000',
+          nssfEmployerKhr: '64800',
+          gdtTosTaxKhr: '100000',
+          fbtEmployerTaxKhr: '50000',
+          netPayRoundedKhr: '1876000',
+        },
+      ];
+
+      const bankXlsx = await exportsService.buildBankExcelExport(
+        'cycle-12345678',
+        '2026-12',
+        'ABA',
+        items,
+        '4050.00',
+      );
+      const glBuilt = await exportsService.buildGlJournalExcel(
+        'cycle-12345678',
+        '2026-12',
+        items,
+        [],
+        '4050.00',
+      );
+      const glCsvBuilt = exportsService.buildGlJournalCsv('cycle-12345678', '2026-12', items);
+      const nssfXlsx = await exportsService.buildNssfPortalExcel(
+        'cycle-12345678',
+        '2026-12',
+        items,
+        '4050.00',
+      );
+      const gdtXlsx = await exportsService.buildGdtEtaxExcel(
+        'cycle-12345678',
+        '2026-12',
+        items,
+        '4050.00',
+      );
+
+      // Verify GL CSV option
+      expect(glCsvBuilt.artifact.filename.endsWith('.csv')).toBe(true);
+      expect(glCsvBuilt.artifact.content.startsWith('\uFEFF')).toBe(true);
+      expect(glCsvBuilt.journalPayload.totalDebitKhr).toBe(
+        glCsvBuilt.journalPayload.totalCreditKhr,
+      );
+
+      for (const art of [bankXlsx, glBuilt.artifact, nssfXlsx, gdtXlsx]) {
+        expect(art.filename.endsWith('.xlsx')).toBe(true);
+        expect(art.mimeType).toBe(XLSX_MIME_TYPE);
+        expect(art.contentEncoding).toBe('base64');
+        const raw = Buffer.from(art.content, 'base64');
+        expect(raw.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe(true);
+        expect(createHash('sha256').update(raw).digest('hex')).toBe(art.sha256Checksum);
+        expect(inspectZipSafety(raw).entryCount).toBeGreaterThan(3);
+      }
+
+      // Bank Excel: leading zeros preserved on account number + CWE-1236 + exact total
+      const bankParsed = await parseSpreadsheetUpload(
+        { buffer: Buffer.from(bankXlsx.content, 'base64'), fileName: bankXlsx.filename },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(bankParsed.rows[0].values['Employee Code / លេខកូដ']).toBe("' =JL-001");
+      expect(bankParsed.rows[0].values['Account Number / លេខគណនី']).toBe('001234567');
+      const bankTotal = bankParsed.rows.find((r) => r.values['Employee Code / លេខកូដ'] === 'TOTAL');
+      expect(bankTotal?.values['Disbursement (KHR)']).toBe('1876000');
+
+      // GL Excel: Total Debit === Total Credit in Totals Footer Row
+      const glParsed = await parseSpreadsheetUpload(
+        { buffer: Buffer.from(glBuilt.artifact.content, 'base64'), fileName: glBuilt.artifact.filename },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      const glTotal = glParsed.rows.find((r) => r.values['Side / ផ្នែក'] === 'DR = CR');
+      expect(glTotal?.values['Debit (KHR)']).toBe(glBuilt.journalPayload.totalDebitKhr);
+      expect(glTotal?.values['Credit (KHR)']).toBe(glBuilt.journalPayload.totalCreditKhr);
+
+      // NSSF & GDT Excel totals match totalAmountKhr & neutralize CWE-1236
+      const nssfParsed = await parseSpreadsheetUpload(
+        { buffer: Buffer.from(nssfXlsx.content, 'base64'), fileName: nssfXlsx.filename },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(nssfParsed.rows[0].values['NSSF ID / លេខ ប.ស.ស']).toBe("' \t@NSSF-001");
+      const nssfTotal = nssfParsed.rows.find((r) => r.values['NSSF ID / លេខ ប.ស.ស'] === 'TOTAL');
+      expect(nssfTotal?.values['Total NSSF (KHR)']).toBe('88800');
+
+      const gdtParsed = await parseSpreadsheetUpload(
+        { buffer: Buffer.from(gdtXlsx.content, 'base64'), fileName: gdtXlsx.filename },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      const gdtTotal = gdtParsed.rows.find((r) => r.values['Employee Code / លេខកូដ'] === 'TOTAL');
+      expect(gdtTotal?.values['Total Tax Payable (KHR)']).toBe('150000');
     });
   });
 });

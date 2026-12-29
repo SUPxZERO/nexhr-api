@@ -25,6 +25,10 @@ import {
   ListQueryDto,
   SortDirection,
 } from '../../../../common/dto/list-query.dto';
+import {
+  SPREADSHEET_FORMATS,
+  type SpreadsheetFormat,
+} from '../../../../common/dto/spreadsheet-io.dto';
 
 export const ATS_STAGES = [
   'APPLIED',
@@ -337,7 +341,18 @@ function parseStrictBooleanQuery(value: unknown): unknown {
   return value;
 }
 
-export class ExportJobsQueryDto {
+function normalizeOptionalSpreadsheetFormat(value: unknown): unknown {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  return value;
+}
+
+export class JobsFilterQueryDto {
   @ApiPropertyOptional({ type: String, enum: JOB_STATUSES })
   @Transform(({ value }) => normalizeUpperString(value))
   @IsOptional()
@@ -377,7 +392,22 @@ export class ExportJobsQueryDto {
   sortDir?: SortDirection;
 }
 
-export class ListJobsQueryDto extends ExportJobsQueryDto {
+export class ExportJobsQueryDto extends JobsFilterQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    enum: [...SPREADSHEET_FORMATS],
+    default: 'xlsx',
+    description:
+      'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+    example: 'xlsx',
+  })
+  @IsOptional()
+  @Transform(({ value }) => normalizeOptionalSpreadsheetFormat(value))
+  @IsIn(SPREADSHEET_FORMATS)
+  format?: SpreadsheetFormat;
+}
+
+export class ListJobsQueryDto extends JobsFilterQueryDto {
   @ApiPropertyOptional({
     type: Number,
     minimum: 1,
@@ -393,6 +423,19 @@ export class ListJobsQueryDto extends ExportJobsQueryDto {
 }
 
 export class ExportCandidatesQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    enum: [...SPREADSHEET_FORMATS],
+    default: 'xlsx',
+    description:
+      'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+    example: 'xlsx',
+  })
+  @IsOptional()
+  @Transform(({ value }) => normalizeOptionalSpreadsheetFormat(value))
+  @IsIn(SPREADSHEET_FORMATS)
+  format?: SpreadsheetFormat;
+
   @ApiPropertyOptional({
     type: Boolean,
     description:

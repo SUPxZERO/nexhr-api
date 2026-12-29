@@ -447,4 +447,42 @@ describe('PrismaRecruitmentRepository Transactional Hardening', () => {
     expect(crossJobOutcome).toEqual({ outcome: 'NOT_FOUND' });
     expect(executedSql[0]).toContain('AND job_id =');
   });
+
+  it('aggregates tenant-scoped candidate counts by jobIds via countCandidatesByJobIds', async () => {
+    const mockTx = {
+      candidateApplication: {
+        findMany: vi.fn(async () => [
+          { jobId: '11111111-1111-1111-1111-111111111111' },
+          { jobId: '11111111-1111-1111-1111-111111111111' },
+          { jobId: '22222222-2222-2222-2222-222222222222' },
+        ]),
+      },
+    };
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async <T>(fn: (tx: unknown) => Promise<T>) => fn(mockTx),
+      ),
+    } as unknown as TenantPrismaService;
+
+    const repo = new PrismaRecruitmentRepository(tenantPrisma);
+
+    expect(
+      await repo.countCandidatesByJobIds(
+        'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+        [],
+      ),
+    ).toEqual({});
+
+    const counts = await repo.countCandidatesByJobIds(
+      'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+      [
+        '11111111-1111-1111-1111-111111111111',
+        '22222222-2222-2222-2222-222222222222',
+      ],
+    );
+    expect(counts).toEqual({
+      '11111111-1111-1111-1111-111111111111': 2,
+      '22222222-2222-2222-2222-222222222222': 1,
+    });
+  });
 });

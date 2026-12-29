@@ -1,8 +1,8 @@
+import 'reflect-metadata';
 import { BadRequestException, UnauthorizedException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
 import {
-  HEADERS_METADATA,
   PATH_METADATA,
   ROUTE_ARGS_METADATA,
 } from '@nestjs/common/constants';
@@ -12,6 +12,12 @@ import {
   type PermissionRequirement,
 } from '../../../common/decorators';
 import { ProblemDetailsDto as CanonicalProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
+import * as IntegrationsDtos from './dto/integrations.dto';
 import {
   BiometricRawLogListEnvelopeDto,
   BulkDeviceActionTypeDtoEnum,
@@ -120,7 +126,7 @@ describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
     );
   });
 
-  it('registers all static paths BEFORE parameterized :id routes and sets hardened CSV security headers', () => {
+  it('registers all static paths BEFORE parameterized :id routes, sets dual .xlsx/.csv Swagger contracts, and declares zero bare Object DTO properties', () => {
     const proto = IntegrationsController.prototype;
     const methods = Object.getOwnPropertyNames(proto).filter(
       (name) => name !== 'constructor',
@@ -137,24 +143,56 @@ describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
       indexOf('listTelegramOutbox'),
     );
 
-    const csvRoutes: Array<keyof IntegrationsController> = [
+    const spreadsheetRoutes: Array<keyof IntegrationsController> = [
       'exportDevices',
       'exportDeviceRawLogs',
       'exportTelegramOutbox',
       'downloadDeviceEnrollmentImportTemplate',
     ];
-    for (const methodName of csvRoutes) {
-      const headers = Reflect.getMetadata(
-        HEADERS_METADATA,
+    for (const methodName of spreadsheetRoutes) {
+      const produces = Reflect.getMetadata(
+        'swagger/apiProduces',
         proto[methodName],
-      ) as Array<{ name: string; value: string }>;
-      const map = new Map((headers ?? []).map((h) => [h.name, h.value]));
-      expect(map.get('Content-Type')).toBe('text/csv; charset=utf-8');
-      expect(map.get('Cache-Control')).toBe('no-store');
-      expect(map.get('X-Content-Type-Options')).toBe('nosniff');
-      expect(map.get('Content-Disposition')).toMatch(
-        /^attachment; filename="[^"]+"; filename\*=UTF-8''/,
-      );
+      ) as string[] | undefined;
+      expect(produces, `Missing @ApiProduces on ${methodName}`).toEqual([
+        XLSX_MIME_TYPE,
+        CSV_MIME_TYPE,
+      ]);
+
+      const responses = Reflect.getMetadata(
+        'swagger/apiResponse',
+        proto[methodName],
+      ) as Record<string, { content?: Record<string, unknown> }> | undefined;
+      expect(
+        Object.keys(responses?.['200']?.content ?? {}),
+        `Missing dual content map on ${methodName}`,
+      ).toEqual(expect.arrayContaining([XLSX_MIME_TYPE, CSV_MIME_TYPE]));
+    }
+
+    // Zero bare Object Swagger metadata across all DTOs in integrations.dto.ts
+    for (const [exportName, exportedVal] of Object.entries(IntegrationsDtos)) {
+      if (typeof exportedVal !== 'function' || !exportedVal.prototype) continue;
+      const fields: string[] =
+        Reflect.getMetadata(
+          'swagger/apiModelPropertiesArray',
+          exportedVal.prototype,
+        ) ?? [];
+      for (const rawField of fields) {
+        const propName = rawField.replace(/^:/, '');
+        const meta = Reflect.getMetadata(
+          'swagger/apiModelProperties',
+          exportedVal.prototype,
+          propName,
+        ) as { type?: unknown } | undefined;
+        expect(
+          meta?.type,
+          `${exportName}.${propName} must declare an explicit Swagger type`,
+        ).toBeDefined();
+        expect(
+          meta?.type,
+          `${exportName}.${propName} must not use bare Object in @ApiProperty`,
+        ).not.toBe(Object);
+      }
     }
   });
 
@@ -265,15 +303,34 @@ describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
     );
   });
 
-  it('delegates all 6 new Wave 6 endpoints to IntegrationsService with tenantId and actorUserId', async () => {
+  it('delegates all 5 Wave 11 Excel/CSV routes + bulkDeviceAction to IntegrationsService with hardened headers', async () => {
     const tenantId = '11111111-1111-4111-8111-111111111111';
     const deviceId = '22222222-2222-4222-8222-222222222222';
     const actorId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const fakeXlsx = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
+
+    const createMockRes = () => {
+      const headers = new Map<string, string>();
+      let body: Buffer | string | undefined;
+      const res: SpreadsheetHttpResponseLike = {
+        setHeader: vi.fn((name: string, value: string) => {
+          headers.set(name, value);
+        }),
+        send: vi.fn((payload: Buffer | string) => {
+          body = payload;
+        }),
+      };
+      return { res, headers, getBody: () => body };
+    };
 
     const serviceMock = {
+      exportDevicesXlsx: vi.fn().mockResolvedValue(fakeXlsx),
       exportDevicesCsv: vi.fn().mockResolvedValue('\uFEFFdeviceId\r\n'),
+      exportDeviceRawLogsXlsx: vi.fn().mockResolvedValue(fakeXlsx),
       exportDeviceRawLogsCsv: vi.fn().mockResolvedValue('\uFEFFrawLogId\r\n'),
+      exportTelegramOutboxXlsx: vi.fn().mockResolvedValue(fakeXlsx),
       exportTelegramOutboxCsv: vi.fn().mockResolvedValue('\uFEFFoutboxId\r\n'),
+      getDeviceEnrollmentImportTemplateXlsx: vi.fn().mockResolvedValue(fakeXlsx),
       getDeviceEnrollmentImportTemplateCsv: vi
         .fn()
         .mockResolvedValue('\uFEFFemployeeCode,deviceUserId,biometricMethod\r\n'),
@@ -299,36 +356,136 @@ describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
     };
     const controller = new IntegrationsController(serviceMock as never);
 
-    await controller.exportDevices(tenantId, { q: 'TM20' });
+    // 1. exportDevices: default .xlsx + ?format=csv
+    const devXlsx = createMockRes();
+    await controller.exportDevices(tenantId, { q: 'TM20' }, devXlsx.res);
+    expect(serviceMock.exportDevicesXlsx).toHaveBeenCalledWith(tenantId, {
+      q: 'TM20',
+    });
+    expect(devXlsx.headers.get('Content-Type')).toBe(XLSX_MIME_TYPE);
+    expect(devXlsx.headers.get('Content-Disposition')).toContain(
+      'nexhr-biometric-devices.xlsx',
+    );
+    expect(devXlsx.headers.get('Cache-Control')).toBe('no-store');
+    expect(devXlsx.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(Buffer.isBuffer(devXlsx.getBody())).toBe(true);
+
+    const devCsv = createMockRes();
+    await controller.exportDevices(
+      tenantId,
+      { q: 'TM20', format: 'csv' },
+      devCsv.res,
+    );
     expect(serviceMock.exportDevicesCsv).toHaveBeenCalledWith(tenantId, {
       q: 'TM20',
     });
+    expect(devCsv.headers.get('Content-Type')).toBe(CSV_MIME_TYPE);
+    expect(devCsv.headers.get('Content-Disposition')).toContain(
+      'nexhr-biometric-devices.csv',
+    );
 
-    await controller.exportDeviceRawLogs(tenantId, deviceId, {
-      status: 'MAPPED',
-    });
+    // 2. exportDeviceRawLogs: default .xlsx + ?format=csv
+    const rawXlsx = createMockRes();
+    await controller.exportDeviceRawLogs(
+      tenantId,
+      deviceId,
+      { status: 'MAPPED' },
+      rawXlsx.res,
+    );
+    expect(serviceMock.exportDeviceRawLogsXlsx).toHaveBeenCalledWith(
+      tenantId,
+      deviceId,
+      { status: 'MAPPED' },
+    );
+    expect(rawXlsx.headers.get('Content-Type')).toBe(XLSX_MIME_TYPE);
+    expect(rawXlsx.headers.get('Content-Disposition')).toContain(
+      'nexhr-device-raw-logs.xlsx',
+    );
+
+    const rawCsv = createMockRes();
+    await controller.exportDeviceRawLogs(
+      tenantId,
+      deviceId,
+      { status: 'MAPPED', format: 'csv' },
+      rawCsv.res,
+    );
     expect(serviceMock.exportDeviceRawLogsCsv).toHaveBeenCalledWith(
       tenantId,
       deviceId,
       { status: 'MAPPED' },
     );
+    expect(rawCsv.headers.get('Content-Type')).toBe(CSV_MIME_TYPE);
 
-    await controller.exportTelegramOutbox(tenantId, { status: 'SENT' });
+    // 3. exportTelegramOutbox: default .xlsx + ?format=csv
+    const tgXlsx = createMockRes();
+    await controller.exportTelegramOutbox(
+      tenantId,
+      { status: 'SENT' },
+      tgXlsx.res,
+    );
+    expect(serviceMock.exportTelegramOutboxXlsx).toHaveBeenCalledWith(
+      tenantId,
+      { status: 'SENT' },
+    );
+    expect(tgXlsx.headers.get('Content-Type')).toBe(XLSX_MIME_TYPE);
+    expect(tgXlsx.headers.get('Content-Disposition')).toContain(
+      'nexhr-telegram-outbox.xlsx',
+    );
+
+    const tgCsv = createMockRes();
+    await controller.exportTelegramOutbox(
+      tenantId,
+      { status: 'SENT', format: 'csv' },
+      tgCsv.res,
+    );
     expect(serviceMock.exportTelegramOutboxCsv).toHaveBeenCalledWith(tenantId, {
       status: 'SENT',
     });
+    expect(tgCsv.headers.get('Content-Type')).toBe(CSV_MIME_TYPE);
 
-    await controller.downloadDeviceEnrollmentImportTemplate(tenantId, deviceId);
-    expect(serviceMock.getDeviceEnrollmentImportTemplateCsv).toHaveBeenCalledWith(
+    // 4. downloadDeviceEnrollmentImportTemplate: default 2-sheet .xlsx + ?format=csv + invalid format rejection
+    const tplXlsx = createMockRes();
+    await controller.downloadDeviceEnrollmentImportTemplate(
       tenantId,
       deviceId,
+      {},
+      tplXlsx.res,
+    );
+    expect(
+      serviceMock.getDeviceEnrollmentImportTemplateXlsx,
+    ).toHaveBeenCalledWith(tenantId, deviceId);
+    expect(tplXlsx.headers.get('Content-Type')).toBe(XLSX_MIME_TYPE);
+    expect(tplXlsx.headers.get('Content-Disposition')).toContain(
+      'nexhr-device-enrollments-import-template.xlsx',
     );
 
+    const tplCsv = createMockRes();
+    await controller.downloadDeviceEnrollmentImportTemplate(
+      tenantId,
+      deviceId,
+      { format: 'csv' },
+      tplCsv.res,
+    );
+    expect(
+      serviceMock.getDeviceEnrollmentImportTemplateCsv,
+    ).toHaveBeenCalledWith(tenantId, deviceId);
+    expect(tplCsv.headers.get('Content-Type')).toBe(CSV_MIME_TYPE);
+
+    await expect(
+      controller.downloadDeviceEnrollmentImportTemplate(
+        tenantId,
+        deviceId,
+        { format: 'xml' as never },
+        createMockRes().res,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // 5. importDeviceEnrollmentsCsv: legacy CSV AND .xlsx base64 upload
     await controller.importDeviceEnrollmentsCsv(tenantId, actorId, deviceId, {
       csvText: 'employeeCode,deviceUserId,biometricMethod\nEMP-001,101,FACE',
       dryRun: true,
     });
-    expect(serviceMock.importDeviceEnrollmentsCsv).toHaveBeenCalledWith(
+    expect(serviceMock.importDeviceEnrollmentsCsv).toHaveBeenLastCalledWith(
       tenantId,
       deviceId,
       {
@@ -338,6 +495,23 @@ describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
       actorId,
     );
 
+    await controller.importDeviceEnrollmentsCsv(tenantId, actorId, deviceId, {
+      fileBase64: fakeXlsx.toString('base64'),
+      fileName: 'enrollments.xlsx',
+      dryRun: true,
+    });
+    expect(serviceMock.importDeviceEnrollmentsCsv).toHaveBeenLastCalledWith(
+      tenantId,
+      deviceId,
+      {
+        fileBase64: fakeXlsx.toString('base64'),
+        fileName: 'enrollments.xlsx',
+        dryRun: true,
+      },
+      actorId,
+    );
+
+    // 6. bulkDeviceAction
     await controller.bulkDeviceAction(tenantId, actorId, {
       ids: [deviceId],
       action: BulkDeviceActionTypeDtoEnum.APPROVE,
@@ -357,10 +531,15 @@ describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
   it('fails closed on getDeviceBySerial and new endpoints when tenantId is missing or whitespace', async () => {
     const serviceMock = {
       findDeviceBySerial: vi.fn(),
+      exportDevicesXlsx: vi.fn(),
       exportDevicesCsv: vi.fn(),
       bulkDeviceAction: vi.fn(),
     };
     const controller = new IntegrationsController(serviceMock as never);
+    const noopRes: SpreadsheetHttpResponseLike = {
+      setHeader: vi.fn(),
+      send: vi.fn(),
+    };
 
     await expect(
       controller.getDeviceBySerial(null, 'TM20-001'),
@@ -368,7 +547,9 @@ describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
     await expect(
       controller.getDeviceBySerial('   ', 'TM20-001'),
     ).rejects.toThrow(UnauthorizedException);
-    expect(() => controller.exportDevices(null)).toThrow(UnauthorizedException);
+    await expect(
+      controller.exportDevices(null, {}, noopRes),
+    ).rejects.toThrow(UnauthorizedException);
     expect(() =>
       controller.bulkDeviceAction('', undefined, {
         ids: ['22222222-2222-4222-8222-222222222222'],

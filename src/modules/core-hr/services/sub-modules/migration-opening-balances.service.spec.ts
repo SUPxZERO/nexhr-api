@@ -1,5 +1,6 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
+import { buildTwoSheetTemplateWorkbook } from '../../../../common/utils/excel-workbook.util';
 import type {
   EmployeeRecord,
   ICoreHrRepository,
@@ -376,5 +377,260 @@ describe('MigrationOpeningBalancesService', () => {
         ACTOR_ID,
       ),
     ).rejects.toThrow(BadRequestException);
+  });
+
+  describe('Wave 11: Excel (.xlsx) & CSV Opening Balances Spreadsheet Import (dryRun & atomic commit)', () => {
+    it('round-trips a real 2-sheet .xlsx workbook via fileBase64 for dryRun preview and atomic commit', async () => {
+      const repo = makeMockRepo();
+      vi.mocked(repo.findEmployeeByCode).mockImplementation(
+        async (_t, code) =>
+          code === 'EMP-0001'
+            ? ({
+                employeeId: EMP_ID_1,
+                tenantId: TENANT_ID,
+                employeeCode: 'EMP-0001',
+              } as EmployeeRecord)
+            : null,
+      );
+      const service = new MigrationOpeningBalancesService(repo);
+
+      const xlsxBuf = await buildTwoSheetTemplateWorkbook({
+        title: 'Opening Balances',
+        columns: [
+          {
+            key: 'employeeCode',
+            header: 'employeeCode',
+            descriptionEn: 'Code',
+            descriptionKh: 'កូដ',
+          },
+          {
+            key: 'openingWorkedDaysInSemester',
+            header: 'openingWorkedDaysInSemester',
+            type: 'decimal',
+            descriptionEn: 'Days',
+            descriptionKh: 'ថ្ងៃ',
+          },
+          {
+            key: 'priorCumulativeFdcMonths',
+            header: 'priorCumulativeFdcMonths',
+            type: 'decimal',
+            descriptionEn: 'FDC Months',
+            descriptionKh: 'ខែ',
+          },
+          {
+            key: 'priorFdcStartDate',
+            header: 'priorFdcStartDate',
+            type: 'date',
+            descriptionEn: 'Start',
+            descriptionKh: 'ចាប់ផ្តើម',
+          },
+          {
+            key: 'priorFdcGrossWagesTotal',
+            header: 'priorFdcGrossWagesTotal',
+            type: 'currency_usd',
+            descriptionEn: 'Wages',
+            descriptionKh: 'ប្រាក់ឈ្នួល',
+          },
+          {
+            key: 'annualLeaveDays',
+            header: 'annualLeaveDays',
+            type: 'decimal',
+            descriptionEn: 'AL',
+            descriptionKh: 'ឈប់សម្រាក',
+          },
+          {
+            key: 'leaveAsOfDate',
+            header: 'leaveAsOfDate',
+            type: 'date',
+            descriptionEn: 'As Of',
+            descriptionKh: 'គិតត្រឹម',
+          },
+        ],
+        sampleRows: [
+          {
+            employeeCode: 'EMP-0001',
+            openingWorkedDaysInSemester: 78,
+            priorCumulativeFdcMonths: 6,
+            priorFdcStartDate: '2025-07-01',
+            priorFdcGrossWagesTotal: 2100,
+            annualLeaveDays: 9,
+            leaveAsOfDate: '2026-01-01',
+          },
+        ],
+      });
+
+      expect(xlsxBuf.subarray(0, 4)).toEqual(
+        Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      );
+
+      // 1) Dry-run preview does not persist
+      const preview = await service.importOpeningBalancesSpreadsheet(
+        TENANT_ID,
+        {
+          fileBase64: xlsxBuf.toString('base64'),
+          fileName: 'nexhr-opening-balances.xlsx',
+          dryRun: true,
+        },
+        ACTOR_ID,
+      );
+      expect(preview).toEqual({
+        dryRun: true,
+        total: 1,
+        succeeded: 1,
+        failed: 0,
+        auditId: null,
+        results: [
+          {
+            employeeId: EMP_ID_1,
+            employeeCode: 'EMP-0001',
+            rowNumber: 2,
+            ok: true,
+          },
+        ],
+      });
+      expect(repo.importOpeningBalancesAtomic).not.toHaveBeenCalled();
+
+      // 2) Atomic commit writes exact parsed numeric, ISO date, and AL leave entries
+      const committed = await service.importOpeningBalancesSpreadsheet(
+        TENANT_ID,
+        {
+          fileBase64: xlsxBuf.toString('base64'),
+          fileName: 'nexhr-opening-balances.xlsx',
+          dryRun: false,
+        },
+        ACTOR_ID,
+      );
+      expect(committed.dryRun).toBe(false);
+      expect(committed.succeeded).toBe(1);
+      expect(committed.auditId).toBe('99999999-9999-4999-8999-999999999999');
+      expect(repo.importOpeningBalancesAtomic).toHaveBeenCalledWith(
+        TENANT_ID,
+        [
+          expect.objectContaining({
+            tenantId: TENANT_ID,
+            employeeId: EMP_ID_1,
+            employeeCode: 'EMP-0001',
+            openingWorkedDaysInSemester: 78,
+            priorCumulativeFdcMonths: 6,
+            priorFdcStartDate: new Date('2025-07-01T00:00:00.000Z'),
+            priorFdcGrossWagesTotal: 2100,
+            openingLeaveBalances: [
+              {
+                leaveTypeCode: 'AL',
+                balanceDays: 9,
+                asOfDate: '2026-01-01',
+              },
+            ],
+          }),
+        ],
+        ACTOR_ID,
+      );
+    });
+
+    it('supports legacy CSV fallback, reports row validation errors on dryRun, blocks invalid commit, and rejects .xlsm/corrupt uploads', async () => {
+      const repo = makeMockRepo();
+      vi.mocked(repo.findEmployeeByCode).mockImplementation(
+        async (_t, code) =>
+          code === 'EMP-0001'
+            ? ({
+                employeeId: EMP_ID_1,
+                tenantId: TENANT_ID,
+                employeeCode: 'EMP-0001',
+              } as EmployeeRecord)
+            : null,
+      );
+      const service = new MigrationOpeningBalancesService(repo);
+
+      // Valid CSV commit
+      const csvOk = await service.importOpeningBalancesSpreadsheet(
+        TENANT_ID,
+        {
+          csvText:
+            'employeeCode,openingWorkedDaysInSemester,annualLeaveDays,leaveAsOfDate\nEMP-0001,52,12.5,2026-01-01',
+          dryRun: false,
+        },
+        ACTOR_ID,
+      );
+      expect(csvOk.succeeded).toBe(1);
+
+      // Invalid rows (missing employee + missing leaveAsOfDate + formula employeeCode) -> dryRun reports errors, commit throws 400
+      const badCsv = [
+        'employeeCode,openingWorkedDaysInSemester,annualLeaveDays,leaveAsOfDate',
+        'EMP-0001,200,10,',
+        'MISSING-99,20,,',
+        '=CMD(),10,,',
+      ].join('\n');
+
+      const badPreview = await service.importOpeningBalancesSpreadsheet(
+        TENANT_ID,
+        { csvText: badCsv, dryRun: true },
+        ACTOR_ID,
+      );
+      expect(badPreview.dryRun).toBe(true);
+      expect(badPreview.total).toBe(3);
+      expect(badPreview.succeeded).toBe(0);
+      expect(badPreview.failed).toBe(3);
+
+      vi.mocked(repo.importOpeningBalancesAtomic).mockClear();
+      await expect(
+        service.importOpeningBalancesSpreadsheet(
+          TENANT_ID,
+          { csvText: badCsv, dryRun: false },
+          ACTOR_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+      expect(repo.importOpeningBalancesAtomic).not.toHaveBeenCalled();
+
+      // Rejects macro .xlsm and corrupt .xlsx
+      await expect(
+        service.importOpeningBalancesSpreadsheet(
+          TENANT_ID,
+          {
+            fileBase64: Buffer.from('PK\x03\x04bad').toString('base64'),
+            fileName: 'opening.xlsm',
+            dryRun: true,
+          },
+          ACTOR_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.importOpeningBalancesSpreadsheet(
+          TENANT_ID,
+          {
+            fileBase64: Buffer.from('NOT-ZIP').toString('base64'),
+            fileName: 'corrupt.xlsx',
+            dryRun: true,
+          },
+          ACTOR_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      // Also supports dryRun on structured items
+      const itemsDryRun = await service.importOpeningBalances(
+        TENANT_ID,
+        [
+          {
+            employeeCode: 'EMP-0001',
+            opening6mWageHistory: [],
+            openingWorkedDaysInSemester: 40,
+            openingLeaveBalances: [],
+          },
+          {
+            employeeCode: 'UNKNOWN-1',
+            opening6mWageHistory: [],
+            openingWorkedDaysInSemester: 10,
+            openingLeaveBalances: [],
+          },
+        ],
+        ACTOR_ID,
+        { dryRun: true },
+      );
+      expect(itemsDryRun.dryRun).toBe(true);
+      expect(itemsDryRun.succeeded).toBe(1);
+      expect(itemsDryRun.failed).toBe(1);
+      expect(itemsDryRun.auditId).toBeNull();
+      expect(repo.importOpeningBalancesAtomic).not.toHaveBeenCalled();
+    });
   });
 });

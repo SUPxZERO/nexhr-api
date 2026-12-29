@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { createHash } from 'node:crypto';
 import {
   BadRequestException,
   ForbiddenException,
@@ -10,6 +11,13 @@ import { HEADERS_METADATA, PATH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/co
 import { describe, expect, it, vi } from 'vitest';
 import Decimal from 'decimal.js';
 import { REQUIRE_PERMISSION_KEY } from '../../common/decorators';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  inspectZipSafety,
+  parseSpreadsheetUpload,
+  type SpreadsheetHttpResponseLike,
+} from '../../common/utils/excel-workbook.util';
 import { StrictUuidPipe } from '../../common/utils/uuid.util';
 import { FieldEncryptionService } from '../../core/crypto/field-encryption.service';
 import type { TenantPrismaService } from '../../core/prisma/tenant-prisma.service';
@@ -2066,12 +2074,8 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
       expect.arrayContaining([
         expect.objectContaining({ name: 'Cache-Control', value: 'no-store' }),
         expect.objectContaining({ name: 'X-Content-Type-Options', value: 'nosniff' }),
-        expect.objectContaining({ name: 'Content-Type', value: 'text/csv; charset=utf-8' }),
       ]),
     );
-    expect(
-      cyclesHeaders.find((h) => h.name === 'Content-Disposition')?.value,
-    ).toContain('nexhr-payroll-cycles.csv');
 
     const payslipsHeaders =
       (Reflect.getMetadata(
@@ -2260,22 +2264,146 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
       },
     };
 
-    // 1. GET /payroll/cycles/export -> UTF-8 BOM + leading-whitespace CWE-1236 neutralized + exact USD sums
-    const cyclesCsv = await controller.exportCycles(tenantId, { status: 'LOCKED' });
+    const createMockRes = (): {
+      headers: Record<string, string>;
+      body: Buffer | string | undefined;
+      res: SpreadsheetHttpResponseLike;
+    } => {
+      const state: {
+        headers: Record<string, string>;
+        body: Buffer | string | undefined;
+        res: SpreadsheetHttpResponseLike;
+      } = {
+        headers: {},
+        body: undefined,
+        res: {
+          setHeader: (name: string, value: string) => {
+            state.headers[name.toLowerCase()] = value;
+          },
+          send: (payload: Buffer | string) => {
+            state.body = payload;
+          },
+        },
+      };
+      return state;
+    };
+
+    // 1A. GET /payroll/cycles/export (default .xlsx) -> real PK\x03\x04 Excel + exact decimal.js totals footer + CWE-1236
+    const cyclesXlsxRes = createMockRes();
+    await controller.exportCycles(tenantId, { status: 'LOCKED' }, cyclesXlsxRes.res);
+    expect(cyclesXlsxRes.headers['content-type']).toBe(XLSX_MIME_TYPE);
+    expect(cyclesXlsxRes.headers['content-disposition']).toContain('nexhr-payroll-cycles.xlsx');
+    expect(cyclesXlsxRes.headers['cache-control']).toBe('no-store');
+    expect(cyclesXlsxRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(Buffer.isBuffer(cyclesXlsxRes.body)).toBe(true);
+    const cyclesXlsxBuf = cyclesXlsxRes.body as Buffer;
+    expect(cyclesXlsxBuf.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe(true);
+    expect(inspectZipSafety(cyclesXlsxBuf).entryCount).toBeGreaterThan(3);
+
+    const parsedCyclesXlsx = await parseSpreadsheetUpload(
+      { buffer: cyclesXlsxBuf, fileName: 'nexhr-payroll-cycles.xlsx' },
+      { maxRows: 100, headerRowNumber: 3 },
+    );
+    expect(parsedCyclesXlsx.rows.length).toBeGreaterThanOrEqual(2); // 1 cycle + TOTAL row (+ footer note)
+    expect(parsedCyclesXlsx.rows[0].values['Pay Group / ក្រុមបៀវត្ស']).toBe("' +HQ Group");
+    expect(parsedCyclesXlsx.rows[0].values['Total Gross (USD)']).toBe('1037.04');
+    expect(parsedCyclesXlsx.rows[0].values['Total Net (USD)']).toBe('1010.37');
+    const cyclesTotalRow = parsedCyclesXlsx.rows.find((r) => r.values['Cycle ID'] === 'TOTAL');
+    expect(cyclesTotalRow).toBeDefined();
+    expect(cyclesTotalRow?.values['Employees / បុគ្គលិក']).toBe('2');
+    expect(cyclesTotalRow?.values['Total Gross (KHR)']).toBe('4200000');
+    expect(cyclesTotalRow?.values['Total Net (KHR)']).toBe('4092000');
+    expect(cyclesTotalRow?.values['Total Tax (KHR)']).toBe('60000');
+    expect(cyclesTotalRow?.values['Total NSSF (KHR)']).toBe('177600');
+
+    // 1B. GET /payroll/cycles/export?format=csv -> UTF-8 BOM + leading-whitespace CWE-1236 neutralized + exact USD sums
+    const cyclesCsvRes = createMockRes();
+    await controller.exportCycles(
+      tenantId,
+      { status: 'LOCKED', format: 'csv' },
+      cyclesCsvRes.res,
+    );
+    expect(cyclesCsvRes.headers['content-type']).toBe(CSV_MIME_TYPE);
+    expect(cyclesCsvRes.headers['content-disposition']).toContain('nexhr-payroll-cycles.csv');
+    const cyclesCsv = cyclesCsvRes.body as string;
     expect(cyclesCsv.startsWith('\uFEFF')).toBe(true);
     expect(cyclesCsv).toContain("' +HQ Group");
     expect(cyclesCsv).toContain('4050.00');
     expect(cyclesCsv).toContain('1037.04'); // 4,200,000 / 4050 = 1037.04 USD
     expect(cyclesCsv).toContain('1010.37'); // 4,092,000 / 4050 = 1010.37 USD
 
-    // 2. GET /payroll/cycles/:id/payslips/export -> RBAC-scoped (BRANCH A sees ONLY JL-001!) + CWE-1236 + BOM
-    const branchCsv = await controller.exportCyclePayslips(
+    // 1C. Invalid ?format=pdf fails closed with HTTP 400
+    await expect(
+      controller.exportCycles(
+        tenantId,
+        { format: 'pdf' as never },
+        createMockRes().res,
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    // 2A. GET /payroll/cycles/:id/payslips/export (default .xlsx) -> RBAC-scoped (BRANCH A sees ONLY JL-001!) + exact totals
+    const branchXlsxRes = createMockRes();
+    await controller.exportCyclePayslips(
       tenantId,
       tenantUser,
       cycleId,
       {},
       branchAReq,
+      branchXlsxRes.res,
     );
+    expect(branchXlsxRes.headers['content-type']).toBe(XLSX_MIME_TYPE);
+    expect(branchXlsxRes.headers['content-disposition']).toContain('.xlsx');
+    const branchXlsxBuf = branchXlsxRes.body as Buffer;
+    expect(branchXlsxBuf.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe(true);
+    const parsedBranchSlips = await parseSpreadsheetUpload(
+      { buffer: branchXlsxBuf, fileName: 'payslips.xlsx' },
+      { maxRows: 100, headerRowNumber: 3 },
+    );
+    expect(parsedBranchSlips.rows[0].values['Employee Code / លេខកូដ']).toBe('JL-001');
+    expect(parsedBranchSlips.rows[0].values['Full Name (EN)']).toBe("' =CMD|calc");
+    expect(
+      parsedBranchSlips.rows.some(
+        (r) => r.values['Employee Code / លេខកូដ'] === 'JL-002',
+      ),
+    ).toBe(false);
+    const branchTotalRow = parsedBranchSlips.rows.find((r) => r.values['Seq'] === 'TOTAL');
+    expect(branchTotalRow?.values['Gross Pay (KHR)']).toBe('2500000');
+    expect(branchTotalRow?.values['GDT ToS Tax (KHR)']).toBe('50000');
+    expect(branchTotalRow?.values['Net Pay Rounded (KHR)']).toBe('2426000');
+
+    // 2B. GET /payroll/cycles/:id/payslips/export (TENANT scope, default .xlsx) -> both payslips + combined exact DB sums
+    const tenantXlsxRes = createMockRes();
+    await controller.exportCyclePayslips(
+      tenantId,
+      tenantUser,
+      cycleId,
+      {},
+      tenantReq,
+      tenantXlsxRes.res,
+    );
+    const parsedTenantSlips = await parseSpreadsheetUpload(
+      { buffer: tenantXlsxRes.body as Buffer, fileName: 'payslips.xlsx' },
+      { maxRows: 100, headerRowNumber: 3 },
+    );
+    const tenantTotalRow = parsedTenantSlips.rows.find((r) => r.values['Seq'] === 'TOTAL');
+    expect(tenantTotalRow?.values['Gross Pay (KHR)']).toBe('4200000');
+    expect(tenantTotalRow?.values['GDT ToS Tax (KHR)']).toBe('60000');
+    expect(tenantTotalRow?.values['Net Pay Rounded (KHR)']).toBe('4092000');
+    expect(tenantTotalRow?.values['Net Pay (USD)']).toBe('1010.37');
+
+    // 2C. GET /payroll/cycles/:id/payslips/export?format=csv -> RBAC-scoped UTF-8 BOM CSV compatibility
+    const branchCsvRes = createMockRes();
+    await controller.exportCyclePayslips(
+      tenantId,
+      tenantUser,
+      cycleId,
+      { format: 'csv' },
+      branchAReq,
+      branchCsvRes.res,
+    );
+    expect(branchCsvRes.headers['content-type']).toBe(CSV_MIME_TYPE);
+    expect(branchCsvRes.headers['content-disposition']).toContain('.csv');
+    const branchCsv = branchCsvRes.body as string;
     expect(branchCsv.startsWith('\uFEFF')).toBe(true);
     expect(branchCsv).toContain('JL-001');
     expect(branchCsv).toContain("' =CMD|calc");
@@ -2364,5 +2492,208 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
         }),
       }),
     );
+  });
+
+  it('Wave 11 Statutory Exports: preserves canonical CSV/JSON defaults, supports optional format="xlsx" (base64 PK\\x03\\x04 + raw-bytes SHA-256 + totals), and keeps bakong-khqr strictly JSON', async () => {
+    const tenantId = '00000000-0000-4000-8000-000000000001';
+    const cycleId = '00000000-0000-4000-8000-00000000c011';
+    const empId = '00000000-0000-4000-8000-00000000e011';
+
+    const recordBankExportArtifact = vi.fn().mockResolvedValue({
+      artifactId: 'art-1',
+      batchId: 'batch-1',
+    });
+
+    const repo = createLocalMockRepo({
+      findCycleById: vi.fn().mockResolvedValue({
+        cycleId,
+        tenantId,
+        branchId: null,
+        payGroupId: null,
+        snapshotId: 'snap-1',
+        periodMonth: '2026-12',
+        cycleCode: 'MAIN',
+        cycleType: 'MONTHLY',
+        payCycleDays: 30,
+        serviceStartDate: new Date('2026-12-01T00:00:00Z'),
+        serviceEndDate: new Date('2026-12-31T00:00:00Z'),
+        nbcUsdKhrRate: '4050.00',
+        cycleStatus: 'LOCKED',
+        totalDisbursement: '1876000',
+        preparerId: 'prep-1',
+        approverId: 'approver-2',
+        glExportBatchId: null,
+        lockedAt: new Date('2026-12-26T00:00:00Z'),
+        createdAt: new Date('2026-12-01T00:00:00Z'),
+        updatedAt: new Date('2026-12-26T00:00:00Z'),
+      }),
+      listPayslipsForCycle: vi.fn().mockResolvedValue([
+        {
+          payslipId: `${cycleId}:1`,
+          cycleId,
+          payslipSeq: 1,
+          tenantId,
+          companyNameEn: 'JL Enterprise',
+          companyNameKh: 'សិប្បកម្ម ជេអិល',
+          employeeId: empId,
+          employeeUserId: 'user-1',
+          employeeCode: 'JL-001',
+          fullNameEn: ' =Sok Dara',
+          fullNameKh: 'សុខ ដារ៉ា',
+          departmentName: 'Production',
+          positionTitle: 'Lead',
+          contractType: 'UDC',
+          nssfId: 'NSSF-0001',
+          bankCode: 'ABA',
+          bankAccountMasked: '****1234',
+          periodMonth: '2026-12',
+          nbcUsdKhrRate: '4050.00',
+          currency: 'KHR',
+          grossPayKhr: '2000000',
+          nssfContributions: {
+            riskEmployerKhr: '9600',
+            healthEmployerKhr: '31200',
+            pensionEmployeeKhr: '24000',
+            pensionEmployerKhr: '24000',
+          },
+          gdtTosTax: '100000',
+          fbtEmployerTax: '20000',
+          seniorityIndemnity: '0',
+          fdcSeverance: '0',
+          loanDeduction: '0',
+          advanceDeduction: '0',
+          netPay: '1876000',
+          netPayRoundedKhr: '1876000',
+          snapshotSetHash: 'a'.repeat(64),
+          status: 'LOCKED',
+          pdfObjectKey: null,
+          isReversed: false,
+          createdAt: new Date('2026-12-26T00:00:00Z'),
+          lineItems: [],
+        },
+      ]),
+      findEmployeeDisbursementAccounts: vi.fn().mockResolvedValue(
+        new Map([
+          [
+            empId,
+            {
+              employeeId: empId,
+              employeeCode: 'JL-001',
+              bankCode: 'ABA',
+              bankAccountEnc: 'enc:0009871234',
+              bakongAccountId: 'sok_dara@aba',
+            },
+          ],
+        ]),
+      ),
+      recordBankExportArtifact,
+    });
+
+    const controller = new PayrollComplianceController(buildLocalService(repo));
+    const user = {
+      userId: 'approver-2',
+      sessionId: 'sess-1',
+      tenantId,
+      email: 'finance@jl.kh',
+      roleKeys: ['OWNER'],
+      tokenVersion: 1,
+    };
+
+    // 1. Canonical defaults preserved (CSV / JSON)
+    const bankDefault = await controller.exportBankFile(tenantId, user, cycleId, {
+      periodMonth: '2026-12',
+      bankCode: 'ABA',
+    });
+    expect(bankDefault.filename.endsWith('.csv')).toBe(true);
+    expect(bankDefault.mimeType).toBe(CSV_MIME_TYPE);
+    expect(bankDefault.contentEncoding).toBe('utf8');
+    expect(bankDefault.content.startsWith('\uFEFF')).toBe(true);
+
+    const glDefault = await controller.exportGlJournal(tenantId, user, cycleId, {
+      periodMonth: '2026-12',
+    });
+    expect(glDefault.filename.endsWith('.json')).toBe(true);
+    expect(glDefault.mimeType).toBe('application/json; charset=utf-8');
+    expect(glDefault.contentEncoding).toBe('utf8');
+
+    const nssfDefault = await controller.exportNssfPortal(tenantId, user, cycleId, {
+      periodMonth: '2026-12',
+    });
+    expect(nssfDefault.filename.endsWith('.csv')).toBe(true);
+    expect(nssfDefault.contentEncoding).toBe('utf8');
+
+    const gdtDefault = await controller.exportGdtEtax(tenantId, user, cycleId, {
+      periodMonth: '2026-12',
+    });
+    expect(gdtDefault.filename.endsWith('.csv')).toBe(true);
+    expect(gdtDefault.contentEncoding).toBe('utf8');
+
+    // 2. Executive format: 'xlsx' across all 4 statutory exports -> base64 PK\x03\x04 + raw-bytes SHA-256 + totals
+    const bankXlsx = await controller.exportBankFile(tenantId, user, cycleId, {
+      periodMonth: '2026-12',
+      bankCode: 'ABA',
+      format: 'xlsx',
+    });
+    const glXlsx = await controller.exportGlJournal(tenantId, user, cycleId, {
+      periodMonth: '2026-12',
+      format: 'xlsx',
+    });
+    const nssfXlsx = await controller.exportNssfPortal(tenantId, user, cycleId, {
+      periodMonth: '2026-12',
+      format: 'xlsx',
+    });
+    const gdtXlsx = await controller.exportGdtEtax(tenantId, user, cycleId, {
+      periodMonth: '2026-12',
+      format: 'xlsx',
+    });
+
+    for (const art of [bankXlsx, glXlsx, nssfXlsx, gdtXlsx]) {
+      expect(art.filename.endsWith('.xlsx')).toBe(true);
+      expect(art.mimeType).toBe(XLSX_MIME_TYPE);
+      expect(art.contentEncoding).toBe('base64');
+      const rawBytes = Buffer.from(art.content, 'base64');
+      expect(rawBytes.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe(true);
+      expect(createHash('sha256').update(rawBytes).digest('hex')).toBe(art.sha256Checksum);
+      expect(inspectZipSafety(rawBytes).entryCount).toBeGreaterThan(3);
+    }
+
+    // Verify GL Excel STILL persisted structured balanced journalPayload to gl_export_batches
+    const glXlsxPersist = recordBankExportArtifact.mock.calls.find(
+      (call) =>
+        call[0].exportType === 'GL_JOURNAL' &&
+        String(call[0].objectKey).endsWith('.xlsx'),
+    );
+    expect(glXlsxPersist?.[0].journalPayload).toEqual(
+      expect.objectContaining({
+        totalDebitKhr: glXlsx.totalAmountKhr,
+        totalCreditKhr: glXlsx.totalAmountKhr,
+      }),
+    );
+
+    // 3. Bakong KHQR remains strictly EMVCo JSON (ExportBakongKhqrDto has NO format property)
+    const khqr = await controller.exportBakongKhqr(tenantId, user, cycleId, {
+      periodMonth: '2026-12',
+    });
+    expect(khqr.filename.endsWith('.json')).toBe(true);
+    expect(khqr.mimeType).toBe('application/json; charset=utf-8');
+    expect(khqr.contentEncoding).toBe('utf8');
+    expect(JSON.parse(khqr.content)).toHaveProperty('entries');
+
+    const khqrMeta: string[] =
+      Reflect.getMetadata(
+        'swagger/apiModelPropertiesArray',
+        PayrollDtos.ExportBakongKhqrDto.prototype,
+      ) ?? [];
+    expect(khqrMeta).not.toContain(':format');
+
+    // 4. DTO class-validator checks on format enum bounds
+    const { validate } = await import('class-validator');
+    const badStatutory = new PayrollDtos.ExportStatutoryDto();
+    badStatutory.format = 'xlsm' as never;
+    expect((await validate(badStatutory)).length).toBeGreaterThan(0);
+
+    const okStatutory = new PayrollDtos.ExportStatutoryDto();
+    okStatutory.format = 'xlsx';
+    expect(await validate(okStatutory)).toHaveLength(0);
   });
 });

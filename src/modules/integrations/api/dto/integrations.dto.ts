@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
@@ -17,7 +17,9 @@ import {
   MaxLength,
   Min,
   registerDecorator,
+  ValidateIf,
   ValidateNested,
+  type ValidationArguments,
   type ValidationOptions,
 } from 'class-validator';
 import Decimal from 'decimal.js';
@@ -36,6 +38,13 @@ import {
   ProblemDetailsDto,
   ProblemDetailsErrorDto,
 } from '../../../../common/dto/problem-details.dto';
+import {
+  MAX_SPREADSHEET_BASE64_LENGTH,
+  MAX_SPREADSHEET_CSV_TEXT_LENGTH,
+  MAX_SPREADSHEET_FILENAME_LENGTH,
+  SPREADSHEET_FORMATS,
+  type SpreadsheetFormat,
+} from '../../../../common/dto/spreadsheet-io.dto';
 import { buildContentDispositionHeader } from '../../../../common/utils/csv-export.util';
 
 export {
@@ -228,6 +237,46 @@ function NoPrototypeKeys(options?: ValidationOptions) {
         validate(value: unknown): boolean {
           if (value === null || value === undefined) return true;
           return !hasForbiddenPrototypeKey(value);
+        },
+      },
+    });
+  };
+}
+
+function normalizeOptionalSpreadsheetFormat(value: unknown): unknown {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  return value;
+}
+
+function HasEnrollmentSpreadsheetPayload(options?: ValidationOptions) {
+  return (object: object, propertyName: string) => {
+    registerDecorator({
+      name: 'hasEnrollmentSpreadsheetPayload',
+      target: object.constructor,
+      propertyName,
+      options: {
+        message:
+          'Either fileBase64 (.xlsx or .csv) or non-empty csvText must be provided',
+        ...options,
+      },
+      validator: {
+        validate(_value: unknown, args: ValidationArguments): boolean {
+          const dto = args.object as {
+            fileBase64?: unknown;
+            csvText?: unknown;
+          };
+          const hasBase64 =
+            typeof dto.fileBase64 === 'string' &&
+            dto.fileBase64.trim().length > 0;
+          const hasCsv =
+            typeof dto.csvText === 'string' && dto.csvText.trim().length > 0;
+          return hasBase64 || hasCsv;
         },
       },
     });
@@ -1308,6 +1357,19 @@ export class EgressValidationResponseDto {
 export class ExportDevicesQueryDto {
   @ApiPropertyOptional({
     type: String,
+    enum: [...SPREADSHEET_FORMATS],
+    default: 'xlsx',
+    description:
+      'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+    example: 'xlsx',
+  })
+  @IsOptional()
+  @Transform(({ value }) => normalizeOptionalSpreadsheetFormat(value))
+  @IsIn(SPREADSHEET_FORMATS)
+  format?: SpreadsheetFormat;
+
+  @ApiPropertyOptional({
+    type: String,
     description: 'Bilingual search query matching serial, model, firmware, or IP.',
   })
   @IsOptional()
@@ -1346,6 +1408,19 @@ export class ExportDevicesQueryDto {
 }
 
 export class ExportDeviceRawLogsQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    enum: [...SPREADSHEET_FORMATS],
+    default: 'xlsx',
+    description:
+      'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+    example: 'xlsx',
+  })
+  @IsOptional()
+  @Transform(({ value }) => normalizeOptionalSpreadsheetFormat(value))
+  @IsIn(SPREADSHEET_FORMATS)
+  format?: SpreadsheetFormat;
+
   @ApiPropertyOptional({ type: String, description: 'Search by serial number or enrollId.' })
   @IsOptional()
   @IsString()
@@ -1394,6 +1469,19 @@ export class ExportDeviceRawLogsQueryDto {
 }
 
 export class ExportTelegramOutboxQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    enum: [...SPREADSHEET_FORMATS],
+    default: 'xlsx',
+    description:
+      'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+    example: 'xlsx',
+  })
+  @IsOptional()
+  @Transform(({ value }) => normalizeOptionalSpreadsheetFormat(value))
+  @IsIn(SPREADSHEET_FORMATS)
+  format?: SpreadsheetFormat;
+
   @ApiPropertyOptional({ type: String, description: 'Search by chatId, messageType, dedupeKey, or error.' })
   @IsOptional()
   @IsString()
@@ -1457,18 +1545,46 @@ export enum DeviceEnrollmentImportRowActionDtoEnum {
 }
 
 export class ImportDeviceEnrollmentsCsvDto {
-  @ApiProperty({
+  @ApiPropertyOptional({
     type: String,
-    minLength: 1,
-    maxLength: 1_000_000,
+    maxLength: MAX_SPREADSHEET_BASE64_LENGTH,
     description:
-      'UTF-8 CSV text with required headers: employeeCode,deviceUserId,biometricMethod',
+      'Base64-encoded .xlsx (recommended) or .csv file payload (max 10 MB decoded / 14 MB base64) with required headers: employeeCode,deviceUserId,biometricMethod',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(MAX_SPREADSHEET_BASE64_LENGTH)
+  fileBase64?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    maxLength: MAX_SPREADSHEET_FILENAME_LENGTH,
+    description:
+      'Original uploaded filename (.xlsx or .csv) used for extension validation and format detection.',
+    example: 'nexhr-device-enrollments-import-template.xlsx',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(MAX_SPREADSHEET_FILENAME_LENGTH)
+  @NoControlChars()
+  fileName?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    maxLength: MAX_SPREADSHEET_CSV_TEXT_LENGTH,
+    description:
+      'UTF-8 CSV text fallback payload with required headers: employeeCode,deviceUserId,biometricMethod (optional when fileBase64 is supplied).',
     example: 'employeeCode,deviceUserId,biometricMethod\nEMP-001,101,FACE',
   })
+  @ValidateIf(
+    (o: ImportDeviceEnrollmentsCsvDto) =>
+      !(typeof o.fileBase64 === 'string' && o.fileBase64.trim().length > 0) ||
+      o.csvText !== undefined,
+  )
   @IsString()
-  @IsNotEmpty()
-  @MaxLength(1_000_000)
-  csvText!: string;
+  @MaxLength(MAX_SPREADSHEET_CSV_TEXT_LENGTH)
+  @HasEnrollmentSpreadsheetPayload()
+  csvText?: string;
 
   @ApiPropertyOptional({
     type: Boolean,

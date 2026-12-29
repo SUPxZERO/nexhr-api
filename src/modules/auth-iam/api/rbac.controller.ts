@@ -4,13 +4,14 @@ import {
   Controller,
   ForbiddenException,
   Get,
-  Header,
   HttpCode,
   HttpStatus,
   Optional,
   Param,
   Post,
   Put,
+  Query,
+  Res,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
@@ -23,6 +24,7 @@ import {
   ApiOperation,
   ApiParam,
   ApiProduces,
+  ApiQuery,
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
@@ -37,6 +39,14 @@ import {
   type AuthenticatedUser,
 } from '../../../common/decorators';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  parseSpreadsheetFormat,
+  sendSpreadsheetResponse,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import { assertNoPrototypePollution } from '../../../common/utils/prototype-pollution.util';
 import { StrictUuidPipe, assertUuid } from '../../../common/utils/uuid.util';
 import type { BreakGlassLeaseRecord } from '../data-access/interfaces/auth-rbac.repository.interface';
@@ -59,8 +69,9 @@ import {
   revokeBreakGlassSchema,
 } from './dto/auth-iam.dto';
 import {
-  ROLES_EXPORT_CONTENT_DISPOSITION,
+  ROLES_EXPORT_FILENAME_BASE,
   buildRolesGrantsExportCsv,
+  buildRolesGrantsExportXlsx,
 } from './dto/rbac-export.dto';
 
 const CANONICAL_PERMISSION_TARGETS: ReadonlySet<string> = new Set(
@@ -103,22 +114,30 @@ export class RbacController {
 
   @Get('roles/export')
   @RequirePermission('rbac:roles:read', 'TENANT')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', ROLES_EXPORT_CONTENT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export all tenant roles and permission grants as a UTF-8 BOM CWE-1236-safe CSV',
+      'Export all tenant roles and permission grants as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiQuery({
+    name: 'format',
+    enum: [...SPREADSHEET_FORMATS],
+    required: false,
+    type: String,
+    description:
+      'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+  })
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of tenant roles and permission grants',
-    schema: { type: 'string' },
+    description:
+      'Executive styled .xlsx workbook (default) or UTF-8 BOM CSV export of tenant roles and permission grants',
+    content: {
+      [XLSX_MIME_TYPE]: { schema: { type: 'string', format: 'binary' } },
+      [CSV_MIME_TYPE]: { schema: { type: 'string' } },
+    },
   })
   @ApiBadRequestResponse({
     type: ProblemDetailsDto,
-    description: 'Export row limit exceeded',
+    description: 'Invalid export format or export row limit exceeded',
   })
   @ApiUnauthorizedResponse({
     type: ProblemDetailsDto,
@@ -130,10 +149,32 @@ export class RbacController {
   })
   async exportRoles(
     @CurrentTenant() tenantId: string | null,
-  ): Promise<string> {
+    @Res() res: SpreadsheetHttpResponseLike,
+    @Query('format') format?: string,
+  ): Promise<void> {
     const resolvedTenantId = this.requireTenant(tenantId);
+    const resolvedFormat = parseSpreadsheetFormat(format, 'xlsx');
     const roles = await this.authIamService.listRoles(resolvedTenantId);
-    return buildRolesGrantsExportCsv(resolvedTenantId, roles);
+
+    if (resolvedFormat === 'csv') {
+      const csvText = buildRolesGrantsExportCsv(resolvedTenantId, roles);
+      sendSpreadsheetResponse(res, {
+        format: 'csv',
+        filenameBase: ROLES_EXPORT_FILENAME_BASE,
+        csvText,
+      });
+      return;
+    }
+
+    const xlsxBuffer = await buildRolesGrantsExportXlsx(
+      resolvedTenantId,
+      roles,
+    );
+    sendSpreadsheetResponse(res, {
+      format: 'xlsx',
+      filenameBase: ROLES_EXPORT_FILENAME_BASE,
+      xlsxBuffer,
+    });
   }
 
   @Post('roles')

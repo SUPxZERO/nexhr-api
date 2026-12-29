@@ -16,12 +16,20 @@ import {
   Validate,
   ValidateNested,
 } from 'class-validator';
+import Decimal from 'decimal.js';
 import { z } from 'zod';
 import { MAX_BULK_ITEMS } from '../../../../common/dto/bulk-action.dto';
 import {
   buildContentDispositionHeader,
   buildUtf8BomCsv,
+  DEFAULT_MAX_EXPORT_ROWS,
 } from '../../../../common/utils/csv-export.util';
+import {
+  buildStyledExcelWorkbook,
+  buildTwoSheetTemplateWorkbook,
+  type ExcelColumnDef,
+  type TemplateColumnSpec,
+} from '../../../../common/utils/excel-workbook.util';
 import { UUID_REGEX } from '../../../../common/utils/uuid.util';
 import type {
   AttendanceExceptionRecord,
@@ -50,29 +58,35 @@ export const BULK_EXCEPTION_RESOLUTION_STATUSES = [
   BulkExceptionResolutionStatus.REJECTED,
 ] as const;
 
-export const PUNCHES_EXPORT_FILENAME = 'nexhr-attendance-punches.csv';
+export const PUNCHES_EXPORT_FILENAME_BASE = 'nexhr-attendance-punches';
+export const PUNCHES_EXPORT_FILENAME = `${PUNCHES_EXPORT_FILENAME_BASE}.csv`;
 export const PUNCHES_EXPORT_CONTENT_DISPOSITION = buildContentDispositionHeader(
   PUNCHES_EXPORT_FILENAME,
 );
 
-export const SUMMARIES_EXPORT_FILENAME = 'nexhr-attendance-summaries.csv';
+export const SUMMARIES_EXPORT_FILENAME_BASE = 'nexhr-attendance-summaries';
+export const SUMMARIES_EXPORT_FILENAME = `${SUMMARIES_EXPORT_FILENAME_BASE}.csv`;
 export const SUMMARIES_EXPORT_CONTENT_DISPOSITION =
   buildContentDispositionHeader(SUMMARIES_EXPORT_FILENAME);
 
-export const EXCEPTIONS_EXPORT_FILENAME = 'nexhr-attendance-exceptions.csv';
+export const EXCEPTIONS_EXPORT_FILENAME_BASE = 'nexhr-attendance-exceptions';
+export const EXCEPTIONS_EXPORT_FILENAME = `${EXCEPTIONS_EXPORT_FILENAME_BASE}.csv`;
 export const EXCEPTIONS_EXPORT_CONTENT_DISPOSITION =
   buildContentDispositionHeader(EXCEPTIONS_EXPORT_FILENAME);
 
-export const SHIFT_TEMPLATES_EXPORT_FILENAME = 'nexhr-shift-templates.csv';
+export const SHIFT_TEMPLATES_EXPORT_FILENAME_BASE = 'nexhr-shift-templates';
+export const SHIFT_TEMPLATES_EXPORT_FILENAME = `${SHIFT_TEMPLATES_EXPORT_FILENAME_BASE}.csv`;
 export const SHIFT_TEMPLATES_EXPORT_CONTENT_DISPOSITION =
   buildContentDispositionHeader(SHIFT_TEMPLATES_EXPORT_FILENAME);
 
-export const DAILY_SCHEDULES_EXPORT_FILENAME = 'nexhr-daily-schedules.csv';
+export const DAILY_SCHEDULES_EXPORT_FILENAME_BASE = 'nexhr-daily-schedules';
+export const DAILY_SCHEDULES_EXPORT_FILENAME = `${DAILY_SCHEDULES_EXPORT_FILENAME_BASE}.csv`;
 export const DAILY_SCHEDULES_EXPORT_CONTENT_DISPOSITION =
   buildContentDispositionHeader(DAILY_SCHEDULES_EXPORT_FILENAME);
 
-export const DAILY_SCHEDULE_IMPORT_TEMPLATE_FILENAME =
-  'nexhr-daily-schedules-import-template.csv';
+export const DAILY_SCHEDULE_IMPORT_TEMPLATE_FILENAME_BASE =
+  'nexhr-daily-schedules-import-template';
+export const DAILY_SCHEDULE_IMPORT_TEMPLATE_FILENAME = `${DAILY_SCHEDULE_IMPORT_TEMPLATE_FILENAME_BASE}.csv`;
 export const DAILY_SCHEDULE_IMPORT_TEMPLATE_CONTENT_DISPOSITION =
   buildContentDispositionHeader(DAILY_SCHEDULE_IMPORT_TEMPLATE_FILENAME);
 
@@ -561,4 +575,486 @@ export function buildDailyScheduleImportTemplateCsv(): string {
     ],
   ];
   return buildUtf8BomCsv(DAILY_SCHEDULE_IMPORT_TEMPLATE_HEADERS, sampleRows);
+}
+
+export interface AttendanceExportExcelMeta {
+  periodLabel?: string;
+}
+
+export function formatExportDateRangeLabel(
+  from?: Date,
+  to?: Date,
+): string | undefined {
+  const fromStr = formatExportDate(from);
+  const toStr = formatExportDate(to);
+  if (fromStr && toStr) {
+    return `${fromStr} to ${toStr}`;
+  }
+  if (fromStr) {
+    return `From ${fromStr}`;
+  }
+  if (toStr) {
+    return `Up to ${toStr}`;
+  }
+  return undefined;
+}
+
+function toSafeDecimal(value: Decimal.Value | null | undefined): Decimal {
+  if (value === null || value === undefined || value === '') {
+    return new Decimal(0);
+  }
+  try {
+    const parsed = new Decimal(value);
+    return parsed.isFinite() ? parsed : new Decimal(0);
+  } catch {
+    return new Decimal(0);
+  }
+}
+
+function minutesToRoundedHours(minutes: Decimal.Value): number {
+  return toSafeDecimal(minutes)
+    .div(60)
+    .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+    .toNumber();
+}
+
+function toSafeDateObject(value: Date | string | null | undefined): Date | '' {
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? '' : value;
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? '' : parsed;
+  }
+  return '';
+}
+
+function serializeJsonColumn(value: unknown): string {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return '';
+  }
+}
+
+export async function buildPunchesExportExcel(
+  tenantId: string,
+  punches: readonly AttendancePunchRecord[],
+  meta?: AttendanceExportExcelMeta,
+): Promise<Buffer> {
+  const filtered = punches.filter((p) => p.tenantId === tenantId);
+  const columns: readonly ExcelColumnDef[] = [
+    { key: 'punchId', header: 'Punch ID', type: 'text' },
+    { key: 'employeeId', header: 'Employee ID', type: 'text' },
+    { key: 'branchId', header: 'Branch ID', type: 'text' },
+    { key: 'punchedAt', header: 'Punched At (UTC)', type: 'datetime' },
+    { key: 'source', header: 'Verification Mode', type: 'text' },
+    { key: 'fsmState', header: 'FSM State', type: 'text' },
+    { key: 'latitude', header: 'GPS Latitude', align: 'right' },
+    { key: 'longitude', header: 'GPS Longitude', align: 'right' },
+    { key: 'geofenceValid', header: 'Geofence Valid', align: 'center' },
+    { key: 'debounced', header: 'Debounced', align: 'center' },
+    { key: 'overtimeMinutes', header: 'Overtime (min)', type: 'integer' },
+    {
+      key: 'nightMinutes2205',
+      header: 'Night 22:00–05:00 (min)',
+      type: 'integer',
+    },
+    { key: 'riskScore', header: 'Risk Score', type: 'integer' },
+    { key: 'clientRequestId', header: 'Client Request ID', type: 'text' },
+    { key: 'idempotencyKey', header: 'Idempotency Key', type: 'text' },
+  ];
+
+  const rows = filtered.map((p) => ({
+    punchId: p.punchId,
+    employeeId: p.employeeId,
+    branchId: p.branchId,
+    punchedAt: toSafeDateObject(p.punchedAt),
+    source: p.source,
+    fsmState: p.fsmState ?? '',
+    latitude:
+      typeof p.latitude === 'number' && Number.isFinite(p.latitude)
+        ? p.latitude
+        : '',
+    longitude:
+      typeof p.longitude === 'number' && Number.isFinite(p.longitude)
+        ? p.longitude
+        : '',
+    geofenceValid: Boolean(p.geofenceValid),
+    debounced: Boolean(p.debounced),
+    overtimeMinutes: p.overtimeMinutes,
+    nightMinutes2205: p.nightMinutes2205,
+    riskScore: p.riskScore,
+    clientRequestId: p.clientRequestId ?? '',
+    idempotencyKey: p.idempotencyKey,
+  }));
+
+  return buildStyledExcelWorkbook({
+    sheetName: 'Attendance Punches',
+    title: 'NEXHR Attendance Punches — កំណត់ត្រាចុះវត្តមាន',
+    subtitle:
+      'RBAC-Scoped Verified Punch Ledger (Cambodia Labor Law Art. 144: 22:00–05:00)',
+    periodLabel: meta?.periodLabel,
+    columns,
+    rows,
+    maxRows: DEFAULT_MAX_EXPORT_ROWS,
+  });
+}
+
+export async function buildSummariesExportExcel(
+  tenantId: string,
+  summaries: readonly DailyAttendanceSummaryRecord[],
+  meta?: AttendanceExportExcelMeta,
+): Promise<Buffer> {
+  const filtered = summaries.filter((s) => s.tenantId === tenantId);
+  const columns: readonly ExcelColumnDef[] = [
+    { key: 'summaryId', header: 'Summary ID', type: 'text' },
+    { key: 'employeeCode', header: 'Employee Code', type: 'text' },
+    { key: 'fullNameEn', header: 'Full Name (EN)', type: 'text' },
+    { key: 'fullNameKh', header: 'ឈ្មោះ (ខ្មែរ)', type: 'text' },
+    { key: 'workDate', header: 'Work Date', type: 'date' },
+    { key: 'status', header: 'Status', type: 'text' },
+    { key: 'attendanceMode', header: 'Attendance Mode', type: 'text' },
+    { key: 'scanCount', header: 'Scans', type: 'integer' },
+    { key: 'presentDayFraction', header: 'Present Days', type: 'decimal' },
+    { key: 'absentDayFraction', header: 'Absent Days', type: 'decimal' },
+    { key: 'leaveDayFraction', header: 'Leave Days', type: 'decimal' },
+    { key: 'regularHours', header: 'Regular Hours', type: 'decimal' },
+    {
+      key: 'night2205Hours',
+      header: 'Night 22:00–05:00 Hours',
+      type: 'decimal',
+    },
+    { key: 'dayOtHours', header: 'Day OT Hours', type: 'decimal' },
+    {
+      key: 'nightOt2205Hours',
+      header: 'Night OT 22:00–05:00 Hours',
+      type: 'decimal',
+    },
+    { key: 'workedHours', header: 'Total Worked Hours', type: 'decimal' },
+    { key: 'lateMinutes', header: 'Late (min)', type: 'integer' },
+    { key: 'earlyLeaveMinutes', header: 'Early Leave (min)', type: 'integer' },
+  ];
+
+  let totalScans = new Decimal(0);
+  let totalPresentDays = new Decimal(0);
+  let totalAbsentDays = new Decimal(0);
+  let totalLeaveDays = new Decimal(0);
+  let totalDayNormalMinutes = new Decimal(0);
+  let totalNight2205NormalMinutes = new Decimal(0);
+  let totalDayOtMinutes = new Decimal(0);
+  let totalNightOt2205Minutes = new Decimal(0);
+  let totalWorkedMinutes = new Decimal(0);
+  let totalLateMinutes = new Decimal(0);
+  let totalEarlyLeaveMinutes = new Decimal(0);
+
+  const rows = filtered.map((s) => {
+    const presentDec = toSafeDecimal(s.presentDayFraction);
+    const absentDec = toSafeDecimal(s.absentDayFraction);
+    const leaveDec = toSafeDecimal(s.leaveDayFraction);
+    const dayNormalDec = toSafeDecimal(s.dayNormalMinutes);
+    const nightNormalDec = toSafeDecimal(s.night2205NormalMinutes);
+    const dayOtDec = toSafeDecimal(s.dayOtMinutes);
+    const nightOtDec = toSafeDecimal(s.nightOt2205Minutes);
+    const workedDec =
+      s.workedMinutes !== null && s.workedMinutes !== undefined
+        ? toSafeDecimal(s.workedMinutes)
+        : null;
+    const lateDec = toSafeDecimal(s.lateMinutes);
+    const earlyDec = toSafeDecimal(s.earlyLeaveMinutes);
+
+    totalScans = totalScans.plus(toSafeDecimal(s.scanCount));
+    totalPresentDays = totalPresentDays.plus(presentDec);
+    totalAbsentDays = totalAbsentDays.plus(absentDec);
+    totalLeaveDays = totalLeaveDays.plus(leaveDec);
+    totalDayNormalMinutes = totalDayNormalMinutes.plus(dayNormalDec);
+    totalNight2205NormalMinutes =
+      totalNight2205NormalMinutes.plus(nightNormalDec);
+    totalDayOtMinutes = totalDayOtMinutes.plus(dayOtDec);
+    totalNightOt2205Minutes = totalNightOt2205Minutes.plus(nightOtDec);
+    if (workedDec !== null) {
+      totalWorkedMinutes = totalWorkedMinutes.plus(workedDec);
+    }
+    totalLateMinutes = totalLateMinutes.plus(lateDec);
+    totalEarlyLeaveMinutes = totalEarlyLeaveMinutes.plus(earlyDec);
+
+    return {
+      summaryId: s.summaryId,
+      employeeCode: s.employeeCode ?? '',
+      fullNameEn: s.fullNameEn ?? '',
+      fullNameKh: s.fullNameKh ?? '',
+      workDate: formatExportDate(s.workDate),
+      status: s.status,
+      attendanceMode: s.attendanceMode,
+      scanCount: s.scanCount,
+      presentDayFraction: presentDec
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+        .toNumber(),
+      absentDayFraction: absentDec
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+        .toNumber(),
+      leaveDayFraction: leaveDec
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+        .toNumber(),
+      regularHours: minutesToRoundedHours(dayNormalDec),
+      night2205Hours: minutesToRoundedHours(nightNormalDec),
+      dayOtHours: minutesToRoundedHours(dayOtDec),
+      nightOt2205Hours: minutesToRoundedHours(nightOtDec),
+      workedHours:
+        workedDec !== null ? minutesToRoundedHours(workedDec) : '',
+      lateMinutes: s.lateMinutes,
+      earlyLeaveMinutes: s.earlyLeaveMinutes,
+    };
+  });
+
+  const totalsRow: Record<string, string | number> = {
+    summaryId: 'TOTAL / សរុប',
+    employeeCode: `${filtered.length} record(s)`,
+    scanCount: totalScans.toNumber(),
+    presentDayFraction: totalPresentDays
+      .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+      .toNumber(),
+    absentDayFraction: totalAbsentDays
+      .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+      .toNumber(),
+    leaveDayFraction: totalLeaveDays
+      .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+      .toNumber(),
+    regularHours: minutesToRoundedHours(totalDayNormalMinutes),
+    night2205Hours: minutesToRoundedHours(totalNight2205NormalMinutes),
+    dayOtHours: minutesToRoundedHours(totalDayOtMinutes),
+    nightOt2205Hours: minutesToRoundedHours(totalNightOt2205Minutes),
+    workedHours: minutesToRoundedHours(totalWorkedMinutes),
+    lateMinutes: totalLateMinutes.toNumber(),
+    earlyLeaveMinutes: totalEarlyLeaveMinutes.toNumber(),
+  };
+
+  return buildStyledExcelWorkbook({
+    sheetName: 'Attendance Summaries',
+    title: 'NEXHR Daily Attendance Summaries — សង្ខេបវត្តមានប្រចាំថ្ងៃ',
+    subtitle:
+      'Regular, Day OT & Cambodia Labor Law Art. 144 Night OT (22:00–05:00) Ledger',
+    periodLabel: meta?.periodLabel,
+    columns,
+    rows,
+    totalsRow,
+    footerNote:
+      'Cambodia Labor Law Art. 144 statutory night-work window: 22:00–05:00. All hour totals computed using exact Decimal arithmetic (ROUND_HALF_EVEN).',
+    maxRows: DEFAULT_MAX_EXPORT_ROWS,
+  });
+}
+
+export async function buildExceptionsExportExcel(
+  tenantId: string,
+  exceptions: readonly AttendanceExceptionRecord[],
+  meta?: AttendanceExportExcelMeta,
+): Promise<Buffer> {
+  const filtered = exceptions.filter((e) => e.tenantId === tenantId);
+  const columns: readonly ExcelColumnDef[] = [
+    { key: 'exceptionId', header: 'Exception ID', type: 'text' },
+    { key: 'employeeId', header: 'Employee ID', type: 'text' },
+    { key: 'employeeCode', header: 'Employee Code', type: 'text' },
+    { key: 'fullNameEn', header: 'Full Name (EN)', type: 'text' },
+    { key: 'fullNameKh', header: 'ឈ្មោះ (ខ្មែរ)', type: 'text' },
+    { key: 'rawLogId', header: 'Raw Log ID', type: 'text' },
+    { key: 'workDate', header: 'Work Date', type: 'date' },
+    { key: 'exceptionType', header: 'Exception Type', type: 'text' },
+    { key: 'status', header: 'Status', type: 'text' },
+    { key: 'createdAt', header: 'Created At (UTC)', type: 'datetime' },
+    { key: 'detailsJson', header: 'Details JSON', type: 'text' },
+  ];
+
+  const rows = filtered.map((e) => ({
+    exceptionId: e.exceptionId,
+    employeeId: e.employeeId ?? '',
+    employeeCode: e.employeeCode ?? '',
+    fullNameEn: e.fullNameEn ?? '',
+    fullNameKh: e.fullNameKh ?? '',
+    rawLogId: e.rawLogId ?? '',
+    workDate: formatExportDate(e.workDate),
+    exceptionType: e.exceptionType,
+    status: e.status,
+    createdAt: toSafeDateObject(e.createdAt),
+    detailsJson: serializeJsonColumn(e.detailsJson ?? {}),
+  }));
+
+  return buildStyledExcelWorkbook({
+    sheetName: 'Attendance Exceptions',
+    title: 'NEXHR Attendance Exceptions — ករណីលើកលែងវត្តមាន',
+    subtitle: 'Quarantined & Resolved Attendance Anomaly Queue',
+    periodLabel: meta?.periodLabel,
+    columns,
+    rows,
+    maxRows: DEFAULT_MAX_EXPORT_ROWS,
+  });
+}
+
+export async function buildShiftTemplatesExportExcel(
+  tenantId: string,
+  templates: readonly ShiftScheduleTemplateRecord[],
+): Promise<Buffer> {
+  const filtered = templates.filter((t) => t.tenantId === tenantId);
+  const columns: readonly ExcelColumnDef[] = [
+    { key: 'shiftId', header: 'Shift ID', type: 'text' },
+    { key: 'branchId', header: 'Branch ID', type: 'text' },
+    { key: 'shiftName', header: 'Shift Name', type: 'text' },
+    { key: 'startTime', header: 'Start Time', type: 'text', align: 'center' },
+    { key: 'endTime', header: 'End Time', type: 'text', align: 'center' },
+    { key: 'endDayOffset', header: 'End Day Offset', type: 'integer' },
+    { key: 'durationMinutes', header: 'Duration (min)', type: 'integer' },
+    { key: 'crossesMidnight', header: 'Crosses Midnight', align: 'center' },
+    {
+      key: 'isNight2205',
+      header: 'Art. 144 Night (22:00–05:00)',
+      align: 'center',
+    },
+    { key: 'breakMinutes', header: 'Break (min)', type: 'integer' },
+    { key: 'breakPaid', header: 'Break Paid', align: 'center' },
+    { key: 'graceMinutes', header: 'Grace (min)', type: 'integer' },
+    { key: 'roundingMinutes', header: 'Rounding (min)', type: 'integer' },
+    { key: 'priority', header: 'Priority', type: 'integer' },
+    { key: 'weeklyPatternJson', header: 'Weekly Pattern', type: 'text' },
+  ];
+
+  const rows = filtered.map((t) => ({
+    shiftId: t.shiftId,
+    branchId: t.branchId ?? '',
+    shiftName: t.shiftName,
+    startTime: t.startTime ?? '',
+    endTime: t.endTime ?? '',
+    endDayOffset: t.endDayOffset,
+    durationMinutes: t.durationMinutes ?? '',
+    crossesMidnight: Boolean(t.crossesMidnight),
+    isNight2205: doesShiftTemplateOverlapStatutoryNightWindow(t),
+    breakMinutes: t.breakMinutes,
+    breakPaid: Boolean(t.breakPaid),
+    graceMinutes: t.graceMinutes,
+    roundingMinutes: t.roundingMinutes,
+    priority: t.priority,
+    weeklyPatternJson: serializeJsonColumn(t.weeklyPatternJson ?? {}),
+  }));
+
+  return buildStyledExcelWorkbook({
+    sheetName: 'Shift Templates',
+    title: 'NEXHR Shift Schedule Templates — គំរូវេនការងារ',
+    subtitle:
+      'Branch-Scoped Work Shift Templates (Cambodia Labor Law Art. 144: 22:00–05:00)',
+    columns,
+    rows,
+    footerNote:
+      'Art. 144 Night indicator marks shift templates overlapping 22:00–05:00 local time.',
+    maxRows: DEFAULT_MAX_EXPORT_ROWS,
+  });
+}
+
+export async function buildDailySchedulesExportExcel(
+  tenantId: string,
+  schedules: readonly SavedDailyScheduleRecord[],
+  meta?: AttendanceExportExcelMeta,
+): Promise<Buffer> {
+  const filtered = schedules.filter((s) => s.tenantId === tenantId);
+  const columns: readonly ExcelColumnDef[] = [
+    { key: 'dailySchedId', header: 'Daily Schedule ID', type: 'text' },
+    { key: 'employeeId', header: 'Employee ID', type: 'text' },
+    { key: 'shiftId', header: 'Shift Template ID', type: 'text' },
+    { key: 'workDate', header: 'Work Date', type: 'date' },
+    { key: 'attendanceMode', header: 'Attendance Mode', type: 'text' },
+    { key: 'isNight2205', header: 'Night 22:00–05:00', align: 'center' },
+    { key: 'isLocked', header: 'Locked', align: 'center' },
+    {
+      key: 'resolvedShiftSnap',
+      header: 'Resolved Shift Snapshot',
+      type: 'text',
+    },
+  ];
+
+  const rows = filtered.map((s) => ({
+    dailySchedId: s.dailySchedId,
+    employeeId: s.employeeId,
+    shiftId: s.shiftId ?? '',
+    workDate: formatExportDate(s.workDate),
+    attendanceMode: s.attendanceMode,
+    isNight2205: Boolean(s.isNight2205),
+    isLocked: Boolean(s.isLocked),
+    resolvedShiftSnap: serializeJsonColumn(s.resolvedShiftSnap ?? {}),
+  }));
+
+  return buildStyledExcelWorkbook({
+    sheetName: 'Daily Schedules',
+    title: 'NEXHR Materialized Daily Schedules — កាលវិភាគការងារប្រចាំថ្ងៃ',
+    subtitle:
+      'RBAC-Scoped Daily Roster Snapshots (Cambodia Labor Law Art. 144: 22:00–05:00)',
+    periodLabel: meta?.periodLabel,
+    columns,
+    rows,
+    maxRows: DEFAULT_MAX_EXPORT_ROWS,
+  });
+}
+
+export async function buildDailyScheduleImportTemplateExcel(): Promise<Buffer> {
+  const columns: readonly TemplateColumnSpec[] = [
+    {
+      key: 'employeeId',
+      header: 'employeeId',
+      type: 'text',
+      required: true,
+      formatHint: 'UUID (e.g. 00000000-0000-4000-8000-000000000001)',
+      descriptionEn:
+        'Employee UUID within your authorized branch or group scope.',
+      descriptionKh:
+        'លេខសម្គាល់ UUID របស់បុគ្គលិកនៅក្នុងវិសាលភាពសាខា ឬក្រុមដែលអ្នកមានសិទ្ធិ។',
+    },
+    {
+      key: 'shiftTemplateId',
+      header: 'shiftTemplateId',
+      type: 'text',
+      required: true,
+      formatHint: 'UUID of shift schedule template',
+      descriptionEn:
+        'Shift template UUID (tenant default or branch-matched shift). Night shifts overlapping 22:00–05:00 are auto-flagged per Art. 144.',
+      descriptionKh:
+        'លេខសម្គាល់ UUID នៃគំរូវេនការងារ។ វេនដែលប៉ះម៉ោងយប់ 22:00–05:00 (មាត្រា ១៤៤) នឹងត្រូវកំណត់ដោយស្វ័យប្រវត្តិ។',
+    },
+    {
+      key: 'workDate',
+      header: 'workDate',
+      type: 'date',
+      required: true,
+      formatHint: 'YYYY-MM-DD (ISO-8601 calendar date)',
+      descriptionEn:
+        'Valid calendar date in YYYY-MM-DD format. Duplicate (employeeId, workDate) rows are rejected.',
+      descriptionKh:
+        'កាលបរិច្ឆេទការងារជាទម្រង់ YYYY-MM-DD។ ជួរដែលស្ទួន (employeeId, workDate) នឹងត្រូវបដិសេធ។',
+    },
+    {
+      key: 'branchId',
+      header: 'branchId',
+      type: 'text',
+      required: false,
+      formatHint: 'Optional Branch UUID',
+      descriptionEn:
+        'Optional Branch UUID; when supplied, must match both employee branch and branch-scoped shift template.',
+      descriptionKh:
+        'លេខសម្គាល់ UUID របស់សាខា (ជាជម្រើស)។ បើបញ្ចូល ត្រូវតែត្រឹមត្រូវតាមសាខាបុគ្គលិក និងគំរូវេន។',
+    },
+  ];
+
+  return buildTwoSheetTemplateWorkbook({
+    title: 'NEXHR Daily Schedule Roster Import Template',
+    titleKh: 'ទម្រង់នាំចូលកាលវិភាគការងារប្រចាំថ្ងៃ NEXHR',
+    subtitle:
+      'Enter daily schedule rows starting at Row 2 of "Template" matching POST /schedules/daily/bulk-upsert. Do not rename Row 1 headers.',
+    columns,
+    sampleRows: [
+      {
+        employeeId: '00000000-0000-4000-8000-000000000001',
+        shiftTemplateId: '00000000-0000-4000-8000-000000000010',
+        workDate: '2026-12-28',
+        branchId: '00000000-0000-4000-8000-000000000002',
+      },
+    ],
+  });
 }

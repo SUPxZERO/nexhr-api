@@ -679,33 +679,57 @@ paths:
   /api/v1/roles/export:
     get:
       operationId: RbacController_exportRoles
-      parameters: []
+      parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of tenant roles and permission grants
+          description: Executive styled .xlsx workbook (default) or UTF-8 BOM CSV export of tenant roles and permission grants
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
-          description: Export row limit exceeded
+          description: Invalid export format or export row limit exceeded
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: Authentication required
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: Missing rbac:roles:read permission
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export all tenant roles and permission grants as a UTF-8 BOM CWE-1236-safe CSV
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Export all tenant roles and permission grants as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV
+        (?format=csv)
       tags:
         - rbac
       security:
@@ -1256,17 +1280,33 @@ paths:
               - asc
               - desc
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of branches visible to caller scope
+          description: Executive styled .xlsx workbook (default) or UTF-8 BOM CSV export of branches visible to caller scope
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
@@ -1281,7 +1321,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export visible branches as a UTF-8 BOM CWE-1236-safe CSV
+      summary: Export visible branches as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)
       tags:
         - branches
       security:
@@ -1495,17 +1535,33 @@ paths:
               - asc
               - desc
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of departments visible to caller scope
+          description: Executive styled .xlsx workbook (default) or UTF-8 BOM CSV export of departments visible to caller scope
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
@@ -1520,7 +1576,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export visible departments as a UTF-8 BOM CWE-1236-safe CSV
+      summary: Export visible departments as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)
       tags:
         - departments
       security:
@@ -1825,6 +1881,15 @@ paths:
     get:
       operationId: EmployeesController_exportEmployees
       parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
         - name: sortDir
           required: false
           in: query
@@ -1897,15 +1962,24 @@ paths:
             type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of RBAC-scoped and filtered employees (PII/salary masked unless authorized)
+          description: >-
+            Executive styled .xlsx workbook (default) or UTF-8 BOM CSV export of RBAC-scoped and filtered employees
+            (PII/salary masked unless authorized)
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
@@ -1920,7 +1994,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export RBAC-scoped and server-filtered employees as a UTF-8 BOM CWE-1236-safe CSV
+      summary: >-
+        Export RBAC-scoped and server-filtered employees as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV
+        (?format=csv)
       tags:
         - employees
       security:
@@ -1929,14 +2005,38 @@ paths:
   /api/v1/employees/import-template:
     get:
       operationId: EmployeesController_downloadImportTemplate
-      parameters: []
+      parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Template format: 2-sheet styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV template matching POST /employees/import-csv parser columns
+          description: >-
+            2-sheet .xlsx workbook (Template + Instructions) or UTF-8 BOM CSV template matching POST
+            /employees/import-csv parser columns
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 type: string
+                format: binary
+            text/csv; charset=utf-8:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: ''
           content:
@@ -1949,7 +2049,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Download UTF-8 BOM CSV import template with exact 12 headers and 1 bilingual sample row
+      summary: >-
+        Download 2-sheet Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) employee bulk import template with exact
+        12 parser columns, dropdowns & bilingual EN+KH guide
       tags:
         - employees
       security:
@@ -1958,14 +2060,38 @@ paths:
   /api/v1/employees/opening-balances/template:
     get:
       operationId: EmployeesController_downloadOpeningBalancesTemplate
-      parameters: []
+      parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Template format: 2-sheet styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV template for Day-1 migration opening balances import
+          description: >-
+            2-sheet .xlsx workbook (Template + Instructions) or UTF-8 BOM CSV template for Day-1 migration opening
+            balances import
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 type: string
+                format: binary
+            text/csv; charset=utf-8:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: ''
           content:
@@ -1978,7 +2104,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Download UTF-8 BOM CSV template with expected columns and 1 sample row for Day-1 opening balances import
+      summary: >-
+        Download 2-sheet Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) template for Day-1 opening balances
+        import with bilingual EN+KH guide
       tags:
         - employees
       security:
@@ -2032,6 +2160,9 @@ paths:
       parameters: []
       requestBody:
         required: true
+        description: >-
+          Provide either fileBase64 (.xlsx recommended, or .csv) + optional fileName, or legacy csvText with 12 columns:
+          employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency
         content:
           application/json:
             schema:
@@ -2067,7 +2198,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Bulk import employees and initial RUNNING contracts from UTF-8 CSV with dryRun preview (PEO-05)
+      summary: >-
+        Bulk import employees and initial RUNNING contracts from Excel (.xlsx) or UTF-8 CSV with dryRun preview & atomic
+        commit (PEO-05)
       tags:
         - employees
       security:
@@ -2115,7 +2248,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Atomically batch import Day-1 migration opening balances keyed by employeeCode or employeeId
+      summary: >-
+        Atomically batch import Day-1 migration opening balances from Excel (.xlsx), CSV, or JSON items with dryRun
+        preview
       tags:
         - employees
       security:
@@ -2558,17 +2693,35 @@ paths:
               - asc
               - desc
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of employee contracts (salary strictly masked unless caller holds Sensitive grant)
+          description: >-
+            Executive styled .xlsx workbook (default) or UTF-8 BOM CSV export of employee contracts (salary strictly
+            masked unless caller holds Sensitive grant)
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
@@ -2586,10 +2739,15 @@ paths:
         '404':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export bi-temporal UDC/FDC contracts for an employee as a UTF-8 BOM CWE-1236-safe CSV
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Export bi-temporal UDC/FDC contracts for an employee as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV
+        (?format=csv)
       tags:
         - contracts
       security:
@@ -2845,6 +3003,15 @@ paths:
     get:
       operationId: AttendanceController_exportPunches
       parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Export format: xlsx (default) or csv.'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
         - name: sortDir
           required: false
           in: query
@@ -2911,24 +3078,36 @@ paths:
             type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of filtered attendance punches
+          description: Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of filtered attendance punches
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export RBAC-scoped and server-filtered attendance punches as a UTF-8 BOM CWE-1236-safe CSV
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Export RBAC-scoped and server-filtered attendance punches as a styled Excel (.xlsx, default) or UTF-8 BOM
+        CWE-1236-safe CSV (?format=csv)
       tags:
         - attendance
       security:
@@ -3148,6 +3327,15 @@ paths:
     get:
       operationId: AttendanceController_exportSummaries
       parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Export format: xlsx (default) or csv.'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
         - name: sortDir
           required: false
           in: query
@@ -3207,24 +3395,36 @@ paths:
             type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of filtered daily attendance summaries
+          description: Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of filtered daily attendance summaries
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export RBAC-scoped and server-filtered daily attendance summaries as a UTF-8 BOM CWE-1236-safe CSV
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Export RBAC-scoped and server-filtered daily attendance summaries as a styled Excel (.xlsx, default, with exact
+        Decimal totals footer & Art. 144 22:00–05:00 hours) or UTF-8 BOM CSV (?format=csv)
       tags:
         - attendance
       security:
@@ -3342,6 +3542,15 @@ paths:
     get:
       operationId: AttendanceController_exportExceptions
       parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Export format: xlsx (default) or csv.'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
         - name: sortDir
           required: false
           in: query
@@ -3406,24 +3615,36 @@ paths:
             type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of filtered attendance exceptions
+          description: Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of filtered attendance exceptions
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export RBAC-scoped and server-filtered attendance exceptions as a UTF-8 BOM CWE-1236-safe CSV
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Export RBAC-scoped and server-filtered attendance exceptions as a styled Excel (.xlsx, default) or UTF-8 BOM
+        CWE-1236-safe CSV (?format=csv)
       tags:
         - attendance
       security:
@@ -3645,26 +3866,47 @@ paths:
               - asc
               - desc
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Export format: xlsx (default) or csv.'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of shift schedule templates
+          description: Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of shift schedule templates
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export RBAC-scoped and filtered shift schedule templates as a UTF-8 BOM CWE-1236-safe CSV
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Export RBAC-scoped and filtered shift schedule templates as a styled Excel (.xlsx, default) or UTF-8 BOM
+        CWE-1236-safe CSV (?format=csv)
       tags:
         - schedules
       security:
@@ -3831,26 +4073,47 @@ paths:
           schema:
             format: uuid
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Export format: xlsx (default) or csv.'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of daily schedule snapshots
+          description: Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of daily schedule snapshots
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export RBAC-scoped and server-filtered materialized daily schedule snapshots as a UTF-8 BOM CWE-1236-safe CSV
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Export RBAC-scoped and server-filtered materialized daily schedule snapshots as a styled Excel (.xlsx, default)
+        or UTF-8 BOM CWE-1236-safe CSV (?format=csv)
       tags:
         - schedules
       security:
@@ -3859,23 +4122,50 @@ paths:
   /api/v1/schedules/daily/import-template:
     get:
       operationId: SchedulesController_downloadDailyImportTemplate
-      parameters: []
+      parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Template format: xlsx (default 2-sheet workbook) or csv.'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV template matching POST /schedules/daily/bulk-upsert roster columns
+          description: >-
+            2-sheet Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) template matching POST
+            /schedules/daily/bulk-upsert roster columns
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 type: string
+                format: binary
+            text/csv; charset=utf-8:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       summary: >-
-        Download UTF-8 BOM CSV template with exact daily roster columns and 1 sample row for bulk daily schedule
-        assignment
+        Download 2-sheet Excel (.xlsx, default: Template + bilingual EN/KH Instructions) or UTF-8 BOM CSV (?format=csv)
+        template for bulk daily schedule assignment
       tags:
         - schedules
       security:
@@ -4040,26 +4330,47 @@ paths:
               - asc
               - desc
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Export format: xlsx (default) or csv.'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of tenant holiday calendar entries
+          description: Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of tenant holiday calendar entries
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export tenant holiday calendar entries for a given year as a UTF-8 BOM CWE-1236-safe CSV
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Export tenant holiday calendar entries for a given year as a styled Excel (.xlsx, default) or UTF-8 BOM
+        CWE-1236-safe CSV (?format=csv)
       tags:
         - leave-holidays
       security:
@@ -4068,21 +4379,50 @@ paths:
   /api/v1/holidays/import-template:
     get:
       operationId: LeaveController_downloadHolidayImportTemplate
-      parameters: []
+      parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Template format: xlsx (default 2-sheet workbook) or csv.'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV template matching POST /holidays/import columns
+          description: >-
+            2-sheet Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) template matching POST /holidays/import
+            columns
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 type: string
+                format: binary
+            text/csv; charset=utf-8:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Download UTF-8 BOM CSV import template with exact holiday columns and 1 Cambodian public holiday sample row
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Download 2-sheet Excel (.xlsx, default: Template with dropdowns & Cambodian public holiday samples + bilingual
+        EN/KH Instructions) or UTF-8 BOM CSV (?format=csv) import template
       tags:
         - leave-holidays
       security:
@@ -4100,7 +4440,7 @@ paths:
               $ref: '#/components/schemas/ImportHolidaysCsvDto'
       responses:
         '200':
-          description: Holiday CSV dry-run preview or committed import summary
+          description: Holiday spreadsheet dry-run preview or committed import summary
           content:
             application/json:
               schema:
@@ -4118,8 +4458,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       summary: >-
-        Import tenant holidays from UTF-8 CSV with dry-run preview, strict calendar date validation, idempotent date
-        upsert, and WORM audit
+        Import tenant holidays from Excel (.xlsx, zip-bomb & macro protected via fileBase64) or UTF-8 CSV
+        (csvText/fileBase64) with dry-run preview, strict calendar date validation, idempotent date upsert, and WORM
+        audit
       tags:
         - leave-holidays
       security:
@@ -4286,26 +4627,47 @@ paths:
               - asc
               - desc
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Export format: xlsx (default) or csv.'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of RBAC-scoped leave balance ledgers
+          description: Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of RBAC-scoped leave balance ledgers
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export RBAC-scoped and filtered leave balances as a UTF-8 BOM CWE-1236-safe CSV
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Export RBAC-scoped and filtered leave balances as a styled Excel (.xlsx, default, with
+        entitled/used/pending/available decimal columns & exact Decimal totals footer) or UTF-8 BOM CSV (?format=csv)
       tags:
         - leave-holidays
       security:
@@ -4464,6 +4826,15 @@ paths:
     get:
       operationId: LeaveController_exportLeaveRequests
       parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Export format: xlsx (default) or csv.'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
         - name: sortDir
           required: false
           in: query
@@ -4526,24 +4897,36 @@ paths:
             type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of RBAC-scoped leave requests
+          description: Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of RBAC-scoped leave requests
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export RBAC-scoped and server-filtered leave requests as a UTF-8 BOM CWE-1236-safe CSV
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Export RBAC-scoped and server-filtered leave requests as a styled Excel (.xlsx, default, with typed dates &
+        decimal days) or UTF-8 BOM CWE-1236-safe CSV (?format=csv)
       tags:
         - leave-holidays
       security:
@@ -5269,35 +5652,63 @@ paths:
             enum:
               - asc
               - desc
+        - name: format
+          required: false
+          in: query
+          description: 'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            default: xlsx
+            example: xlsx
+            type: string
+            enum:
+              - xlsx
+              - csv
       responses:
         '200':
-          description: UTF-8 BOM CWE-1236-safe CSV export of filtered payroll cycles
+          description: >-
+            Executive styled Excel (.xlsx, default) with exact decimal.js totals or UTF-8 BOM CWE-1236-safe CSV
+            (?format=csv)
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       security:
         - bearer: []
         - cookieAuth: []
-      summary: Export filtered payroll cycles as a UTF-8 BOM CWE-1236-safe CSV
+      summary: >-
+        Export filtered payroll cycles as an executive styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV
+        (?format=csv)
       tags:
         - payroll-compliance
   /api/v1/payroll/cycles/{id}:
@@ -5777,43 +6188,72 @@ paths:
             enum:
               - asc
               - desc
+        - name: format
+          required: false
+          in: query
+          description: 'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            default: xlsx
+            example: xlsx
+            type: string
+            enum:
+              - xlsx
+              - csv
       responses:
         '200':
-          description: UTF-8 BOM CWE-1236-safe CSV payslip register with exact decimal totals
+          description: >-
+            Executive styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv) payslip register with
+            exact decimal.js totals
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '404':
           description: ''
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       security:
         - bearer: []
         - cookieAuth: []
       summary: >-
-        Export RBAC-scoped payslip register for a payroll cycle as a UTF-8 BOM CWE-1236-safe CSV with exact decimal
-        totals
+        Export RBAC-scoped payslip register for a payroll cycle as an executive styled Excel (.xlsx, default) or UTF-8
+        BOM CWE-1236-safe CSV (?format=csv) with exact decimal.js totals
       tags:
         - payroll-compliance
   /api/v1/payroll/cycles/{id}/payslips/bulk-pdf:
@@ -6030,7 +6470,7 @@ paths:
               $ref: '#/components/schemas/ExportBankFileDto'
       responses:
         '201':
-          description: Bank CSV export artifact
+          description: Bank transfer export artifact (canonical CSV default or base64 .xlsx when format="xlsx")
           content:
             application/json:
               schema:
@@ -6062,7 +6502,9 @@ paths:
       security:
         - bearer: []
         - cookieAuth: []
-      summary: Generate decrypted bank transfer CSV artifact (ABA/ACLEDA/etc.) with SHA-256 checksum & WORM audit
+      summary: >-
+        Generate decrypted bank transfer CSV (default) or executive Excel (.xlsx) artifact (ABA/ACLEDA/etc.) with
+        SHA-256 checksum & WORM audit
       tags:
         - payroll-compliance
   /api/v1/payroll/cycles/{id}/exports/gl-journal:
@@ -6083,7 +6525,7 @@ paths:
               $ref: '#/components/schemas/ExportGlJournalDto'
       responses:
         '201':
-          description: GL journal JSON export artifact
+          description: GL journal export artifact (JSON default, CSV, or base64 .xlsx when format="xlsx")
           content:
             application/json:
               schema:
@@ -6109,7 +6551,9 @@ paths:
       security:
         - bearer: []
         - cookieAuth: []
-      summary: Generate & persist balanced GL accounting journal export batch in gl_export_batches
+      summary: >-
+        Generate & persist balanced GL accounting journal export batch in gl_export_batches (JSON default, optional CSV
+        or executive .xlsx)
       tags:
         - payroll-compliance
   /api/v1/payroll/cycles/{id}/exports/nssf-portal:
@@ -6130,7 +6574,7 @@ paths:
               $ref: '#/components/schemas/ExportStatutoryDto'
       responses:
         '201':
-          description: NSSF portal CSV export artifact
+          description: NSSF portal export artifact (canonical CSV default or base64 .xlsx when format="xlsx")
           content:
             application/json:
               schema:
@@ -6156,7 +6600,7 @@ paths:
       security:
         - bearer: []
         - cookieAuth: []
-      summary: Generate NSSF monthly portal CSV export artifact with SHA-256 checksum
+      summary: Generate NSSF monthly portal CSV (default) or executive Excel (.xlsx) export artifact with SHA-256 checksum
       tags:
         - payroll-compliance
   /api/v1/payroll/cycles/{id}/exports/gdt-etax:
@@ -6177,7 +6621,7 @@ paths:
               $ref: '#/components/schemas/ExportStatutoryDto'
       responses:
         '201':
-          description: GDT e-Tax CSV export artifact
+          description: GDT e-Tax export artifact (canonical CSV default or base64 .xlsx when format="xlsx")
           content:
             application/json:
               schema:
@@ -6203,7 +6647,9 @@ paths:
       security:
         - bearer: []
         - cookieAuth: []
-      summary: Generate GDT e-Tax monthly ToS/FBT CSV export artifact with SHA-256 checksum
+      summary: >-
+        Generate GDT e-Tax monthly ToS/FBT CSV (default) or executive Excel (.xlsx) export artifact with SHA-256
+        checksum
       tags:
         - payroll-compliance
   /api/v1/payroll/cycles/{id}/exports/bakong-khqr:
@@ -6221,7 +6667,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ExportStatutoryDto'
+              $ref: '#/components/schemas/ExportBakongKhqrDto'
       responses:
         '201':
           description: Bakong KHQR JSON batch export artifact
@@ -6250,7 +6696,9 @@ paths:
       security:
         - bearer: []
         - cookieAuth: []
-      summary: Generate EMVCo-compliant Bakong KHQR batch payload export with UTF-8 CRC-16/CCITT-FALSE and SHA-256 checksum
+      summary: >-
+        Generate EMVCo-compliant Bakong KHQR batch payload export with UTF-8 CRC-16/CCITT-FALSE and SHA-256 checksum
+        (strictly JSON)
       tags:
         - payroll-compliance
   /api/v1/recruitment/jobs:
@@ -6449,17 +6897,33 @@ paths:
               - asc
               - desc
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV export of filtered tenant job requisitions.
+          description: Executive styled Excel (.xlsx) or UTF-8 BOM CSV export of filtered tenant job requisitions.
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
-          description: Invalid filter parameters or export row limit exceeded.
+          description: Invalid format, filter parameters, or export row limit exceeded.
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
@@ -6477,7 +6941,9 @@ paths:
       security:
         - cookieAuth: []
         - bearer: []
-      summary: Export filtered tenant job requisitions as a UTF-8 BOM CWE-1236-safe CSV
+      summary: >-
+        Export filtered tenant job requisitions as styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV
+        (?format=csv)
       tags:
         - recruitment
   /api/v1/recruitment/jobs/{jobId}:
@@ -6740,6 +7206,15 @@ paths:
           schema:
             format: uuid
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
         - name: blindMode
           required: false
           in: query
@@ -6824,16 +7299,24 @@ paths:
       responses:
         '200':
           description: >-
-            UTF-8 BOM CSV export of job candidates (masks candidateName/email/phone to anonymized blind code whenever
-            blindMode=true or caller lacks recruitment:pii:unmask Sensitive).
+            Blind-mode-safe styled Excel (.xlsx) or UTF-8 BOM CSV export of job candidates (masks
+            candidateName/email/phone to anonymized blind code whenever blindMode=true or caller lacks
+            recruitment:pii:unmask Sensitive).
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
-          description: Invalid jobId, filter parameters, or export row limit exceeded.
+          description: Invalid jobId, format, filter parameters, or export row limit exceeded.
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
@@ -6851,13 +7334,18 @@ paths:
         '404':
           description: Job requisition not found.
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       security:
         - cookieAuth: []
         - bearer: []
-      summary: Export scored candidates for a job requisition as a blind-mode-safe UTF-8 BOM CWE-1236 CSV
+      summary: >-
+        Export scored candidates for a job requisition as blind-mode-safe styled Excel (.xlsx, default) or UTF-8 BOM CSV
+        (?format=csv)
       tags:
         - recruitment
   /api/v1/recruitment/jobs/{jobId}/candidates/bulk-stage:
@@ -7494,6 +7982,15 @@ paths:
     get:
       operationId: IntegrationsController_exportDevices
       parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
         - name: q
           required: false
           in: query
@@ -7537,15 +8034,22 @@ paths:
               - desc
       responses:
         '200':
-          description: UTF-8 BOM CSV export of biometric devices
+          description: Executive styled Excel (.xlsx) or UTF-8 BOM CSV export of biometric devices (zero raw secrets/fingerprints)
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
-          description: Invalid query parameters or export row limit exceeded
+          description: Invalid format, query parameters, or export row limit exceeded
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
@@ -7560,7 +8064,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export filtered tenant biometric devices as UTF-8 BOM CWE-1236-safe CSV (excludes raw secrets and tokens)
+      summary: >-
+        Export filtered tenant biometric devices as styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) —
+        excludes raw secrets and tokens
       tags:
         - integrations
       security:
@@ -7869,13 +8375,37 @@ paths:
           schema:
             format: uuid
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CSV import template
+          description: >-
+            2-sheet Excel (.xlsx) workbook (Template with dropdown validation + bilingual EN/KH Instructions) or UTF-8
+            BOM CSV import template
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 type: string
+                format: binary
+            text/csv; charset=utf-8:
+              schema:
+                type: string
+        '400':
+          description: Invalid device UUID or unsupported format parameter
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: Authentication or active tenant context required
           content:
@@ -7891,11 +8421,15 @@ paths:
         '404':
           description: Biometric device not found
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       summary: >-
-        Download UTF-8 BOM CSV import template (employeeCode,deviceUserId,biometricMethod + 1 sample row) for biometric
+        Download 2-sheet Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) import template
+        (employeeCode,deviceUserId,biometricMethod + biometricMethod dropdown + bilingual Instructions) for biometric
         device enrollments
       tags:
         - integrations
@@ -7927,7 +8461,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ImportDeviceEnrollmentsCsvResponseDto'
         '400':
-          description: Invalid CSV payload, missing required headers, or row validation errors
+          description: Invalid .xlsx/CSV payload, zip-safety violation, missing required headers, or row validation errors
           content:
             application/json:
               schema:
@@ -7951,8 +8485,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       summary: >-
-        Import factory employee biometric device enrollments from UTF-8 CSV with dry-run preview, tenant employee
-        validation, idempotent upsert, and WORM audit
+        Import factory employee biometric device enrollments from Excel (.xlsx base64) or UTF-8 CSV with zip-bomb
+        protection, dry-run preview, tenant employee validation, idempotent upsert, and WORM audit
       tags:
         - integrations
       security:
@@ -8074,6 +8608,15 @@ paths:
           schema:
             format: uuid
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
         - name: q
           required: false
           in: query
@@ -8127,15 +8670,22 @@ paths:
               - desc
       responses:
         '200':
-          description: UTF-8 BOM CSV export of device raw biometric logs
+          description: Executive styled Excel (.xlsx) or UTF-8 BOM CSV export of device raw biometric logs
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
-          description: Invalid device UUID, query parameters, or export limit exceeded
+          description: Invalid device UUID, format, query parameters, or export limit exceeded
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
@@ -8153,10 +8703,15 @@ paths:
         '404':
           description: Biometric device not found
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Export filtered raw biometric attendance logs for a device as UTF-8 BOM CWE-1236-safe CSV
+            text/csv; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Export filtered raw biometric attendance logs for a device as styled Excel (.xlsx, default) or UTF-8 BOM CSV
+        (?format=csv)
       tags:
         - integrations
       security:
@@ -8350,6 +8905,15 @@ paths:
     get:
       operationId: IntegrationsController_exportTelegramOutbox
       parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
         - name: q
           required: false
           in: query
@@ -8404,15 +8968,22 @@ paths:
               - desc
       responses:
         '200':
-          description: UTF-8 BOM CSV export of redacted Telegram outbox records
+          description: Executive styled Excel (.xlsx) or UTF-8 BOM CSV export of redacted Telegram outbox records
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
-          description: Invalid query parameters or export row limit exceeded
+          description: Invalid format, query parameters, or export row limit exceeded
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
@@ -8428,8 +8999,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       summary: >-
-        Export filtered Telegram outbox delivery records as UTF-8 BOM CWE-1236-safe CSV (OTP and sensitive tokens
-        redacted)
+        Export filtered Telegram outbox delivery records as styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)
+        — OTPs, bot tokens, JWTs & secrets redacted
       tags:
         - integrations
       security:
@@ -8810,6 +9381,15 @@ paths:
           in: query
           schema:
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
         - name: sortDir
           required: false
           in: query
@@ -8830,9 +9410,20 @@ paths:
             type: string
       responses:
         '200':
-          description: UTF-8 BOM CWE-1236-safe CSV export of custom field definitions
+          description: >-
+            Executive styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv) export of custom field
+            definitions
+          headers:
+            Content-Disposition:
+              description: Sanitized attachment filename header
+              schema:
+                type: string
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
@@ -8856,7 +9447,7 @@ paths:
       security:
         - cookieAuth: []
         - bearer: []
-      summary: Export tenant custom field definitions as UTF-8 BOM CWE-1236-safe CSV
+      summary: Export tenant custom field definitions as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)
       tags:
         - dynamic-config-audit
   /api/v1/config/custom-fields/validate:
@@ -9411,9 +10002,20 @@ paths:
           schema:
             format: uuid
             type: string
+        - name: format
+          required: false
+          in: query
+          description: 'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
       responses:
         '200':
-          description: UTF-8 BOM CWE-1236-safe CSV export of snapshot policy entries
+          description: >-
+            Executive styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv) export of snapshot
+            policy entries
           headers:
             Content-Disposition:
               description: Sanitized attachment filename header
@@ -9424,7 +10026,11 @@ paths:
               schema:
                 type: string
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
@@ -9448,13 +10054,18 @@ paths:
         '404':
           description: Snapshot not found
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            text/csv; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       security:
         - cookieAuth: []
         - bearer: []
-      summary: Export a single knowledge rule snapshot and its flattened policy entries as UTF-8 BOM CWE-1236-safe CSV
+      summary: >-
+        Export a single knowledge rule snapshot and its flattened policy entries as executive styled Excel (.xlsx,
+        default) or UTF-8 BOM CSV (?format=csv)
       tags:
         - dynamic-config-audit
   /api/v1/config/snapshots/{id}/freeze:
@@ -9561,10 +10172,10 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ReadOnlyReportQueryDto'
+              $ref: '#/components/schemas/ExportReportRequestDto'
       responses:
         '200':
-          description: UTF-8 BOM RFC 4180 CSV export payload
+          description: Executive Excel (.xlsx base64 default) or UTF-8 BOM RFC 4180 CSV export payload
           content:
             application/json:
               schema:
@@ -9591,8 +10202,8 @@ paths:
         - cookieAuth: []
         - bearer: []
       summary: >-
-        Export an allowlisted read-only dynamic report query as UTF-8 BOM RFC 4180 CSV with CWE-1236 formula-injection
-        neutralization
+        Export an allowlisted read-only dynamic report query as executive styled Excel (.xlsx, default via
+        contentBase64) or UTF-8 BOM RFC 4180 CSV (format="csv") with CWE-1236 neutralization
       tags:
         - dynamic-config-audit
   /api/v1/config/saved-views:
@@ -10120,6 +10731,15 @@ paths:
     get:
       operationId: AuditLogsController_exportAuditLogs
       parameters:
+        - name: format
+          required: false
+          in: query
+          description: 'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).'
+          schema:
+            enum:
+              - xlsx
+              - csv
+            type: string
         - name: sortDir
           required: false
           in: query
@@ -10177,7 +10797,9 @@ paths:
             type: string
       responses:
         '200':
-          description: UTF-8 BOM CWE-1236-safe CSV export of WORM audit logs with X-WORM-Chain-Head digest header
+          description: >-
+            Executive styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv) export of WORM audit
+            logs with X-WORM-Chain-Head digest header
           headers:
             X-WORM-Chain-Head:
               description: Latest SHA-256 rowHash of the tenant WORM audit chain (or 64-zero genesis hash when empty)
@@ -10188,7 +10810,11 @@ paths:
               schema:
                 type: string
           content:
-            text/csv:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+            text/csv; charset=utf-8:
               schema:
                 type: string
         '400':
@@ -10212,7 +10838,9 @@ paths:
       security:
         - cookieAuth: []
         - bearer: []
-      summary: Export filtered tenant WORM audit logs as UTF-8 BOM CWE-1236-safe CSV with X-WORM-Chain-Head digest header
+      summary: >-
+        Export filtered tenant WORM audit logs as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)
+        with X-WORM-Chain-Head digest header
       tags:
         - audit-logs
   /api/v1/audit-logs/verify:
@@ -12415,21 +13043,24 @@ components:
     ImportEmployeesCsvDto:
       type: object
       properties:
+        fileBase64:
+          type: string
+          maxLength: 14680064
+          description: Base64-encoded .xlsx (recommended) or .csv file payload (max 10 MB decoded / 14 MB base64).
+        fileName:
+          type: string
+          maxLength: 255
+          description: Original uploaded filename (.xlsx or .csv) used for extension validation and format detection.
+          example: nexhr-import-template.xlsx
         csvText:
           type: string
-          minLength: 1
-          maxLength: 2000000
-          description: >-
-            UTF-8 CSV text with header:
-            employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency
-          example: |-
-            employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency
-            JL-101,សុខ ដារ៉ា,Sok Dara,M,2026-01-01,JL-PP-HQ,CC-PRODUCTION,FDC,2026-01-01,2026-12-31,450.00,USD
+          maxLength: 10485760
+          description: UTF-8 CSV text fallback payload for backward-compatible CSV import callers.
         dryRun:
           type: boolean
           default: false
-      required:
-        - csvText
+          description: When true, validates and returns a dry-run row preview without persisting changes.
+          example: false
     CsvImportRowPreviewDto:
       type: object
       properties:
@@ -12639,14 +13270,31 @@ components:
     ImportOpeningBalancesDto:
       type: object
       properties:
+        fileBase64:
+          type: string
+          maxLength: 14680064
+          description: Base64-encoded .xlsx (recommended) or .csv file payload (max 10 MB decoded / 14 MB base64).
+        fileName:
+          type: string
+          maxLength: 255
+          description: Original uploaded filename (.xlsx or .csv) used for extension validation and format detection.
+          example: nexhr-import-template.xlsx
+        csvText:
+          type: string
+          maxLength: 10485760
+          description: UTF-8 CSV text fallback payload for backward-compatible CSV import callers.
+        dryRun:
+          type: boolean
+          default: false
+          description: When true, validates and returns a dry-run row preview without persisting changes.
+          example: false
         items:
           minItems: 1
           maxItems: 500
+          description: Structured JSON batch of opening balances (optional when uploading fileBase64 or csvText).
           type: array
           items:
             $ref: '#/components/schemas/ImportOpeningBalanceItemDto'
-      required:
-        - items
     ImportOpeningBalanceResultItemDto:
       type: object
       properties:
@@ -12656,6 +13304,9 @@ components:
         employeeCode:
           type: string
           example: JL-001
+        rowNumber:
+          type: number
+          example: 2
         ok:
           type: boolean
         error:
@@ -12666,6 +13317,9 @@ components:
     ImportOpeningBalancesResponseDto:
       type: object
       properties:
+        dryRun:
+          type: boolean
+          default: false
         total:
           type: number
         succeeded:
@@ -12673,7 +13327,9 @@ components:
         failed:
           type: number
         auditId:
-          type: string
+          type:
+            - string
+            - 'null'
           format: uuid
         results:
           type: array
@@ -12683,7 +13339,6 @@ components:
         - total
         - succeeded
         - failed
-        - auditId
         - results
     ContractResponseDto:
       type: object
@@ -14595,21 +15250,31 @@ components:
     ImportHolidaysCsvDto:
       type: object
       properties:
+        fileBase64:
+          type: string
+          maxLength: 14680064
+          description: >-
+            Base64-encoded .xlsx (recommended, zip-bomb & macro protected) or .csv holiday file payload. Required when
+            csvText is omitted.
+        fileName:
+          type: string
+          maxLength: 255
+          example: nexhr-holidays-import-template.xlsx
+          description: Original uploaded filename (.xlsx or .csv) used for extension validation and format detection.
         csvText:
           type: string
           minLength: 1
           maxLength: 500000
           description: >-
-            UTF-8 CSV text with required headers: officialKhDate,holidayNameKh,holidayNameEn (optional:
-            calendarMode,isAnnualLeaveOverlap,isConsecutiveHoliday,hasRestDaySwap,isCustomTenantOverride)
+            UTF-8 CSV text fallback payload with required headers: officialKhDate,holidayNameKh,holidayNameEn (optional:
+            calendarMode,holidayType,isRecurring,isAnnualLeaveOverlap,isConsecutiveHoliday,hasRestDaySwap,isCustomTenantOverride).
+            Required when fileBase64 is omitted.
           example: |-
             officialKhDate,holidayNameKh,holidayNameEn,calendarMode,isAnnualLeaveOverlap,isConsecutiveHoliday,hasRestDaySwap,isCustomTenantOverride
             2026-04-14,ពិធីបុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ,Khmer New Year Day 1,FOLLOW,false,false,false,false
         dryRun:
           type: boolean
           default: false
-      required:
-        - csvText
     HolidayImportRowPreviewDto:
       type: object
       properties:
@@ -16671,6 +17336,16 @@ components:
             - CANADIA
             - WING
             - SATHAPANA
+        format:
+          type: string
+          enum:
+            - csv
+            - xlsx
+          default: csv
+          description: >-
+            Export format: canonical bank portal CSV ("csv", default) or executive styled Excel workbook ("xlsx",
+            base64-encoded).
+          example: csv
       required:
         - bankCode
     ExportArtifactResponseDto:
@@ -16690,6 +17365,16 @@ components:
           type: string
         mimeType:
           type: string
+        contentEncoding:
+          type: string
+          enum:
+            - utf8
+            - base64
+          default: utf8
+          description: >-
+            Encoding of content: "utf8" for canonical CSV/JSON text artifacts (default), "base64" for binary .xlsx Excel
+            workbooks (SHA-256 checksum is computed over raw decoded .xlsx bytes).
+          example: utf8
         recordCount:
           type: number
         totalAmountKhr:
@@ -16713,7 +17398,34 @@ components:
         periodMonth:
           type: string
           example: 2026-12
+        format:
+          type: string
+          enum:
+            - json
+            - csv
+            - xlsx
+          default: json
+          description: >-
+            Export format: canonical balanced GL journal JSON ("json", default), UTF-8 BOM CSV ("csv"), or executive
+            styled Excel workbook ("xlsx", base64-encoded).
+          example: json
     ExportStatutoryDto:
+      type: object
+      properties:
+        periodMonth:
+          type: string
+          example: 2026-12
+        format:
+          type: string
+          enum:
+            - csv
+            - xlsx
+          default: csv
+          description: >-
+            Export format: canonical statutory portal CSV ("csv", default) or executive styled Excel workbook ("xlsx",
+            base64-encoded).
+          example: csv
+    ExportBakongKhqrDto:
       type: object
       properties:
         periodMonth:
@@ -18475,11 +19187,23 @@ components:
     ImportDeviceEnrollmentsCsvDto:
       type: object
       properties:
+        fileBase64:
+          type: string
+          maxLength: 14680064
+          description: >-
+            Base64-encoded .xlsx (recommended) or .csv file payload (max 10 MB decoded / 14 MB base64) with required
+            headers: employeeCode,deviceUserId,biometricMethod
+        fileName:
+          type: string
+          maxLength: 255
+          description: Original uploaded filename (.xlsx or .csv) used for extension validation and format detection.
+          example: nexhr-device-enrollments-import-template.xlsx
         csvText:
           type: string
-          minLength: 1
-          maxLength: 1000000
-          description: 'UTF-8 CSV text with required headers: employeeCode,deviceUserId,biometricMethod'
+          maxLength: 10485760
+          description: >-
+            UTF-8 CSV text fallback payload with required headers: employeeCode,deviceUserId,biometricMethod (optional
+            when fileBase64 is supplied).
           example: |-
             employeeCode,deviceUserId,biometricMethod
             EMP-001,101,FACE
@@ -18487,8 +19211,6 @@ components:
           type: boolean
           default: false
           description: When true, validates and previews rows without modifying database state.
-      required:
-        - csvText
     DeviceEnrollmentImportRowActionDtoEnum:
       type: string
       enum:
@@ -20380,23 +21102,89 @@ components:
         - limit
         - offset
         - returnedCount
+    ExportReportRequestDto:
+      type: object
+      properties:
+        entity:
+          type: string
+          enum:
+            - employees
+            - attendance_punches
+            - daily_attendance_summaries
+            - leave_requests
+            - payroll_cycles
+            - worm_audit_logs
+            - change_requests
+            - custom_field_definitions
+        selectFields:
+          type: array
+          items:
+            type: string
+        filters:
+          type: object
+          additionalProperties: true
+        orderBy:
+          $ref: '#/components/schemas/ReportOrderByDto'
+        limit:
+          type: number
+          default: 50
+          maximum: 500
+        offset:
+          type: number
+          default: 0
+          minimum: 0
+        format:
+          type: string
+          enum:
+            - xlsx
+            - csv
+          default: xlsx
+          description: >-
+            Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM RFC 4180 CSV (.csv
+            fallback).
+          example: xlsx
+      required:
+        - entity
+        - selectFields
     ReportCsvExportResponseDto:
       type: object
       properties:
         filename:
           type: string
-          example: employees_export_20261225.csv
+          example: employees_export_20261229.xlsx
         mimeType:
           type: string
-          example: text/csv; charset=utf-8
+          example: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+        format:
+          type: string
+          enum:
+            - xlsx
+            - csv
+          example: xlsx
+          description: Resolved spreadsheet format ("xlsx" executive workbook default, or "csv" UTF-8 BOM fallback).
+        contentEncoding:
+          type: string
+          enum:
+            - base64
+            - utf-8
+          example: base64
+          description: >-
+            Payload encoding: "base64" (see contentBase64) for ".xlsx" workbooks, or "utf-8" (see csv) for ".csv"
+            exports.
         rowCount:
           type: number
           example: 42
         csv:
           type: string
+          description: UTF-8 BOM RFC 4180 CSV payload (populated when format is "csv"; empty string when format is "xlsx").
+        contentBase64:
+          type: string
+          description: Base64-encoded executive styled .xlsx workbook bytes (PK\x03\x04) populated when format is "xlsx".
       required:
         - filename
         - mimeType
+        - format
+        - contentEncoding
         - rowCount
         - csv
     SavedFilterViewResponseDto:

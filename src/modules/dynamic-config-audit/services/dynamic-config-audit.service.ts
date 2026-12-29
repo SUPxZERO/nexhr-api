@@ -1,5 +1,6 @@
 import { Injectable, Optional } from '@nestjs/common';
 import type { BulkActionResponseDto } from '../../../common/dto/bulk-action.dto';
+import type { SpreadsheetFormat } from '../../../common/dto/spreadsheet-io.dto';
 import type { KnowledgeSnapshot } from '../../../core/knowledge-prep/knowledge-prep.interfaces';
 import type {
   AppendWormAuditEntryInput,
@@ -40,6 +41,7 @@ import {
   JsonbZodCustomFieldsService,
   type CustomFieldValidationDefinitionInput,
   type CustomFieldValidationResult,
+  type CustomFieldsSpreadsheetExportResult,
 } from './sub-modules/jsonb-zod-custom-fields.service';
 import {
   MetaConfigService,
@@ -52,12 +54,14 @@ import {
   type RunSandboxDraftInput,
   type SandboxPreviewResult,
   type SnapshotCsvExportResult,
+  type SnapshotSpreadsheetExportResult,
 } from './sub-modules/sandbox-rollback-governance.service';
 import {
   WormAuditReportBuilderService,
   type ChainVerificationResult,
   type ReportCsvExportResult,
   type WormAuditLogsCsvExportResult,
+  type WormAuditLogsSpreadsheetExportResult,
 } from './sub-modules/worm-audit-report-builder.service';
 
 @Injectable()
@@ -80,6 +84,20 @@ export class DynamicConfigAuditService {
       tenantId,
       entityType,
       options,
+    );
+  }
+
+  exportCustomFields(
+    tenantId: string,
+    entityType?: string,
+    options?: Omit<ListFilterSortQuery, 'limit'>,
+    format: SpreadsheetFormat = 'xlsx',
+  ): Promise<CustomFieldsSpreadsheetExportResult> {
+    return this.customFieldsService.exportCustomFields(
+      tenantId,
+      entityType,
+      options,
+      format,
     );
   }
 
@@ -174,6 +192,14 @@ export class DynamicConfigAuditService {
     return this.sandboxService.listSnapshots(tenantId, moduleKey, options);
   }
 
+  exportSnapshot(
+    tenantId: string,
+    snapshotId: string,
+    format: SpreadsheetFormat = 'xlsx',
+  ): Promise<SnapshotSpreadsheetExportResult> {
+    return this.sandboxService.exportSnapshot(tenantId, snapshotId, format);
+  }
+
   exportSnapshotCsv(
     tenantId: string,
     snapshotId: string,
@@ -211,6 +237,13 @@ export class DynamicConfigAuditService {
     return this.wormReportService.listAuditLogs(query);
   }
 
+  exportWormAuditLogs(
+    query: Omit<ExportWormAuditLogsQuery, 'maxRows'>,
+    format: SpreadsheetFormat = 'xlsx',
+  ): Promise<WormAuditLogsSpreadsheetExportResult> {
+    return this.wormReportService.exportWormAuditLogs(query, format);
+  }
+
   exportWormAuditLogsCsv(
     query: Omit<ExportWormAuditLogsQuery, 'maxRows'>,
   ): Promise<WormAuditLogsCsvExportResult> {
@@ -237,6 +270,13 @@ export class DynamicConfigAuditService {
     input: ReadOnlyReportQueryInput,
   ): Promise<ReadOnlyReportQueryResult> {
     return this.wormReportService.runReportQuery(input);
+  }
+
+  exportReport(
+    input: ReadOnlyReportQueryInput,
+    format: SpreadsheetFormat = 'xlsx',
+  ): Promise<ReportCsvExportResult> {
+    return this.wormReportService.exportReport(input, format);
   }
 
   exportReportCsv(

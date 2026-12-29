@@ -3,7 +3,6 @@ import {
   Body,
   Controller,
   Get,
-  Header,
   HttpCode,
   HttpStatus,
   Injectable,
@@ -14,6 +13,7 @@ import {
   Post,
   Put,
   Query,
+  Res,
   UnauthorizedException,
 } from '@nestjs/common';
 import {
@@ -38,6 +38,17 @@ import {
 } from '../../../common/decorators';
 import { parseListQuery } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import {
+  SPREADSHEET_FORMATS,
+  SpreadsheetFormatQueryDto,
+} from '../../../common/dto/spreadsheet-io.dto';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  parseSpreadsheetFormat,
+  sendSpreadsheetResponse,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import { IntegrationsService } from '../services/integrations.service';
 import {
@@ -51,12 +62,9 @@ import {
   CommandSafetyCheckResponseDto,
   CreateBiometricDeviceDto,
   CreateDeviceEnrollmentDto,
-  DEVICE_RAW_LOGS_EXPORT_CONTENT_DISPOSITION,
   DeviceCommandResponseDto,
-  DEVICES_EXPORT_CONTENT_DISPOSITION,
   EgressValidationResponseDto,
   EmployeeDeviceEnrollmentResponseDto,
-  ENROLLMENTS_IMPORT_TEMPLATE_CONTENT_DISPOSITION,
   ExportDeviceRawLogsQueryDto,
   ExportDevicesQueryDto,
   ExportTelegramOutboxQueryDto,
@@ -71,7 +79,6 @@ import {
   QuarantineBiometricDeviceDto,
   QueueDeviceSyncCommandDto,
   SendTelegramTestMessageDto,
-  TELEGRAM_OUTBOX_EXPORT_CONTENT_DISPOSITION,
   TelegramGroupConfigResponseDto,
   TelegramOutboxListEnvelopeDto,
   TelegramTestDispatchResponseDto,
@@ -178,32 +185,59 @@ export class IntegrationsController {
 
   @Get('devices/export')
   @RequirePermission('integrations:devices:read', 'TENANT')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', DEVICES_EXPORT_CONTENT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export filtered tenant biometric devices as UTF-8 BOM CWE-1236-safe CSV (excludes raw secrets and tokens)',
+      'Export filtered tenant biometric devices as styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) — excludes raw secrets and tokens',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
+  @ApiQuery({ name: 'format', required: false, enum: [...SPREADSHEET_FORMATS] })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of biometric devices',
-    schema: { type: 'string' },
+    description:
+      'Executive styled Excel (.xlsx) or UTF-8 BOM CSV export of biometric devices (zero raw secrets/fingerprints)',
+    content: {
+      [XLSX_MIME_TYPE]: { schema: { type: 'string', format: 'binary' } },
+      [CSV_MIME_TYPE]: { schema: { type: 'string' } },
+    },
   })
   @ApiBadRequestResponse({
-    description: 'Invalid query parameters or export row limit exceeded',
+    description: 'Invalid format, query parameters, or export row limit exceeded',
     type: ProblemDetailsDto,
   })
-  exportDevices(
+  async exportDevices(
     @CurrentTenant() tenantId: string | null,
-    @Query() query?: ExportDevicesQueryDto,
-  ): Promise<string> {
-    return this.integrationsService.exportDevicesCsv(requireTenantId(tenantId), {
+    @Query() query: ExportDevicesQueryDto,
+    @Res() res: SpreadsheetHttpResponseLike,
+  ): Promise<void> {
+    const resolvedTenantId = requireTenantId(tenantId);
+    const format = parseSpreadsheetFormat(query?.format, 'xlsx');
+    const filter = {
       ...(query?.q !== undefined ? { q: query.q } : {}),
       ...(query?.status !== undefined ? { status: query.status } : {}),
       ...(query?.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
       ...(query?.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+    };
+
+    if (format === 'xlsx') {
+      const xlsxBuffer = await this.integrationsService.exportDevicesXlsx(
+        resolvedTenantId,
+        filter,
+      );
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: 'nexhr-biometric-devices',
+        xlsxBuffer,
+      });
+      return;
+    }
+
+    const csvText = await this.integrationsService.exportDevicesCsv(
+      resolvedTenantId,
+      filter,
+    );
+    sendSpreadsheetResponse(res, {
+      format: 'csv',
+      filenameBase: 'nexhr-biometric-devices',
+      csvText,
     });
   }
 
@@ -437,13 +471,9 @@ export class IntegrationsController {
 
   @Get('devices/:id/enrollments/import-template')
   @RequirePermission('integrations:devices:write', 'TENANT')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', ENROLLMENTS_IMPORT_TEMPLATE_CONTENT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Download UTF-8 BOM CSV import template (employeeCode,deviceUserId,biometricMethod + 1 sample row) for biometric device enrollments',
+      'Download 2-sheet Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) import template (employeeCode,deviceUserId,biometricMethod + biometricMethod dropdown + bilingual Instructions) for biometric device enrollments',
   })
   @ApiParam({
     name: 'id',
@@ -451,23 +481,57 @@ export class IntegrationsController {
     type: String,
     format: 'uuid',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
+  @ApiQuery({ name: 'format', required: false, enum: [...SPREADSHEET_FORMATS] })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV import template',
-    schema: { type: 'string' },
+    description:
+      '2-sheet Excel (.xlsx) workbook (Template with dropdown validation + bilingual EN/KH Instructions) or UTF-8 BOM CSV import template',
+    content: {
+      [XLSX_MIME_TYPE]: { schema: { type: 'string', format: 'binary' } },
+      [CSV_MIME_TYPE]: { schema: { type: 'string' } },
+    },
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid device UUID or unsupported format parameter',
+    type: ProblemDetailsDto,
   })
   @ApiNotFoundResponse({
     description: 'Biometric device not found',
     type: ProblemDetailsDto,
   })
-  downloadDeviceEnrollmentImportTemplate(
+  async downloadDeviceEnrollmentImportTemplate(
     @CurrentTenant() tenantId: string | null,
     @Param('id', new StrictUuidPipe('id')) id: string,
-  ): Promise<string> {
-    return this.integrationsService.getDeviceEnrollmentImportTemplateCsv(
-      requireTenantId(tenantId),
-      id,
-    );
+    @Query() query: SpreadsheetFormatQueryDto,
+    @Res() res: SpreadsheetHttpResponseLike,
+  ): Promise<void> {
+    const resolvedTenantId = requireTenantId(tenantId);
+    const format = parseSpreadsheetFormat(query?.format, 'xlsx');
+
+    if (format === 'xlsx') {
+      const xlsxBuffer =
+        await this.integrationsService.getDeviceEnrollmentImportTemplateXlsx(
+          resolvedTenantId,
+          id,
+        );
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: 'nexhr-device-enrollments-import-template',
+        xlsxBuffer,
+      });
+      return;
+    }
+
+    const csvText =
+      await this.integrationsService.getDeviceEnrollmentImportTemplateCsv(
+        resolvedTenantId,
+        id,
+      );
+    sendSpreadsheetResponse(res, {
+      format: 'csv',
+      filenameBase: 'nexhr-device-enrollments-import-template',
+      csvText,
+    });
   }
 
   @Post('devices/:id/enrollments/import')
@@ -475,7 +539,7 @@ export class IntegrationsController {
   @RequirePermission('integrations:devices:write', 'TENANT')
   @ApiOperation({
     summary:
-      'Import factory employee biometric device enrollments from UTF-8 CSV with dry-run preview, tenant employee validation, idempotent upsert, and WORM audit',
+      'Import factory employee biometric device enrollments from Excel (.xlsx base64) or UTF-8 CSV with zip-bomb protection, dry-run preview, tenant employee validation, idempotent upsert, and WORM audit',
   })
   @ApiParam({
     name: 'id',
@@ -489,7 +553,8 @@ export class IntegrationsController {
     type: ImportDeviceEnrollmentsCsvResponseDto,
   })
   @ApiBadRequestResponse({
-    description: 'Invalid CSV payload, missing required headers, or row validation errors',
+    description:
+      'Invalid .xlsx/CSV payload, zip-safety violation, missing required headers, or row validation errors',
     type: ProblemDetailsDto,
   })
   @ApiNotFoundResponse({
@@ -506,7 +571,9 @@ export class IntegrationsController {
       requireTenantId(tenantId),
       id,
       {
-        csvText: dto.csvText,
+        ...(dto.fileBase64 !== undefined ? { fileBase64: dto.fileBase64 } : {}),
+        ...(dto.fileName !== undefined ? { fileName: dto.fileName } : {}),
+        ...(dto.csvText !== undefined ? { csvText: dto.csvText } : {}),
         dryRun: dto.dryRun,
       },
       actorUserId,
@@ -594,13 +661,9 @@ export class IntegrationsController {
 
   @Get('devices/:id/raw-logs/export')
   @RequirePermission('integrations:devices:read', 'TENANT')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', DEVICE_RAW_LOGS_EXPORT_CONTENT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export filtered raw biometric attendance logs for a device as UTF-8 BOM CWE-1236-safe CSV',
+      'Export filtered raw biometric attendance logs for a device as styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)',
   })
   @ApiParam({
     name: 'id',
@@ -608,36 +671,67 @@ export class IntegrationsController {
     type: String,
     format: 'uuid',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
+  @ApiQuery({ name: 'format', required: false, enum: [...SPREADSHEET_FORMATS] })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of device raw biometric logs',
-    schema: { type: 'string' },
+    description:
+      'Executive styled Excel (.xlsx) or UTF-8 BOM CSV export of device raw biometric logs',
+    content: {
+      [XLSX_MIME_TYPE]: { schema: { type: 'string', format: 'binary' } },
+      [CSV_MIME_TYPE]: { schema: { type: 'string' } },
+    },
   })
   @ApiBadRequestResponse({
-    description: 'Invalid device UUID, query parameters, or export limit exceeded',
+    description:
+      'Invalid device UUID, format, query parameters, or export limit exceeded',
     type: ProblemDetailsDto,
   })
   @ApiNotFoundResponse({
     description: 'Biometric device not found',
     type: ProblemDetailsDto,
   })
-  exportDeviceRawLogs(
+  async exportDeviceRawLogs(
     @CurrentTenant() tenantId: string | null,
     @Param('id', new StrictUuidPipe('id')) id: string,
-    @Query() query?: ExportDeviceRawLogsQueryDto,
-  ): Promise<string> {
-    return this.integrationsService.exportDeviceRawLogsCsv(
-      requireTenantId(tenantId),
+    @Query() query: ExportDeviceRawLogsQueryDto,
+    @Res() res: SpreadsheetHttpResponseLike,
+  ): Promise<void> {
+    const resolvedTenantId = requireTenantId(tenantId);
+    const format = parseSpreadsheetFormat(query?.format, 'xlsx');
+    const filter = {
+      ...(query?.q !== undefined ? { q: query.q } : {}),
+      ...(query?.status !== undefined ? { status: query.status } : {}),
+      ...(query?.dateFrom !== undefined ? { dateFrom: query.dateFrom } : {}),
+      ...(query?.dateTo !== undefined ? { dateTo: query.dateTo } : {}),
+      ...(query?.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
+      ...(query?.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+    };
+
+    if (format === 'xlsx') {
+      const xlsxBuffer =
+        await this.integrationsService.exportDeviceRawLogsXlsx(
+          resolvedTenantId,
+          id,
+          filter,
+        );
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: 'nexhr-device-raw-logs',
+        xlsxBuffer,
+      });
+      return;
+    }
+
+    const csvText = await this.integrationsService.exportDeviceRawLogsCsv(
+      resolvedTenantId,
       id,
-      {
-        ...(query?.q !== undefined ? { q: query.q } : {}),
-        ...(query?.status !== undefined ? { status: query.status } : {}),
-        ...(query?.dateFrom !== undefined ? { dateFrom: query.dateFrom } : {}),
-        ...(query?.dateTo !== undefined ? { dateTo: query.dateTo } : {}),
-        ...(query?.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
-        ...(query?.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
-      },
+      filter,
     );
+    sendSpreadsheetResponse(res, {
+      format: 'csv',
+      filenameBase: 'nexhr-device-raw-logs',
+      csvText,
+    });
   }
 
   @Get('devices/:id/raw-logs')
@@ -726,38 +820,63 @@ export class IntegrationsController {
 
   @Get('telegram/outbox/export')
   @RequirePermission('integrations:telegram:read', 'TENANT')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', TELEGRAM_OUTBOX_EXPORT_CONTENT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export filtered Telegram outbox delivery records as UTF-8 BOM CWE-1236-safe CSV (OTP and sensitive tokens redacted)',
+      'Export filtered Telegram outbox delivery records as styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) — OTPs, bot tokens, JWTs & secrets redacted',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
+  @ApiQuery({ name: 'format', required: false, enum: [...SPREADSHEET_FORMATS] })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of redacted Telegram outbox records',
-    schema: { type: 'string' },
+    description:
+      'Executive styled Excel (.xlsx) or UTF-8 BOM CSV export of redacted Telegram outbox records',
+    content: {
+      [XLSX_MIME_TYPE]: { schema: { type: 'string', format: 'binary' } },
+      [CSV_MIME_TYPE]: { schema: { type: 'string' } },
+    },
   })
   @ApiBadRequestResponse({
-    description: 'Invalid query parameters or export row limit exceeded',
+    description: 'Invalid format, query parameters, or export row limit exceeded',
     type: ProblemDetailsDto,
   })
-  exportTelegramOutbox(
+  async exportTelegramOutbox(
     @CurrentTenant() tenantId: string | null,
-    @Query() query?: ExportTelegramOutboxQueryDto,
-  ): Promise<string> {
-    return this.integrationsService.exportTelegramOutboxCsv(
-      requireTenantId(tenantId),
-      {
-        ...(query?.q !== undefined ? { q: query.q } : {}),
-        ...(query?.status !== undefined ? { status: query.status } : {}),
-        ...(query?.dateFrom !== undefined ? { dateFrom: query.dateFrom } : {}),
-        ...(query?.dateTo !== undefined ? { dateTo: query.dateTo } : {}),
-        ...(query?.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
-        ...(query?.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
-      },
+    @Query() query: ExportTelegramOutboxQueryDto,
+    @Res() res: SpreadsheetHttpResponseLike,
+  ): Promise<void> {
+    const resolvedTenantId = requireTenantId(tenantId);
+    const format = parseSpreadsheetFormat(query?.format, 'xlsx');
+    const filter = {
+      ...(query?.q !== undefined ? { q: query.q } : {}),
+      ...(query?.status !== undefined ? { status: query.status } : {}),
+      ...(query?.dateFrom !== undefined ? { dateFrom: query.dateFrom } : {}),
+      ...(query?.dateTo !== undefined ? { dateTo: query.dateTo } : {}),
+      ...(query?.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
+      ...(query?.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+    };
+
+    if (format === 'xlsx') {
+      const xlsxBuffer =
+        await this.integrationsService.exportTelegramOutboxXlsx(
+          resolvedTenantId,
+          filter,
+        );
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: 'nexhr-telegram-outbox',
+        xlsxBuffer,
+      });
+      return;
+    }
+
+    const csvText = await this.integrationsService.exportTelegramOutboxCsv(
+      resolvedTenantId,
+      filter,
     );
+    sendSpreadsheetResponse(res, {
+      format: 'csv',
+      filenameBase: 'nexhr-telegram-outbox',
+      csvText,
+    });
   }
 
   @Get('telegram/outbox')

@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
@@ -31,6 +31,10 @@ import {
   SortDirection,
   createListEnvelopeDto,
 } from '../../../../common/dto/list-query.dto';
+import {
+  SPREADSHEET_FORMATS,
+  type SpreadsheetFormat,
+} from '../../../../common/dto/spreadsheet-io.dto';
 import { UUID_REGEX } from '../../../../common/utils/uuid.util';
 import type { FormulaNode } from '../../services/sub-modules/statutory-inheritance-formula.service';
 
@@ -51,6 +55,23 @@ const SAFE_VAR_NAME_RE =
 const SAFE_COMPONENT_CODE_RE =
   /^(?!__(?:proto|defineGetter|defineSetter|lookupGetter|lookupSetter)__$)(?!constructor$)(?!prototype$)[A-Za-z][A-Za-z0-9_]*$/;
 const SAFE_STATUS_FILTER_RE = /^[A-Za-z_]{1,32}$/;
+
+const STATUTORY_EXPORT_FORMATS = ['csv', 'xlsx'] as const;
+export type StatutoryExportFormat = (typeof STATUTORY_EXPORT_FORMATS)[number];
+
+const GL_JOURNAL_EXPORT_FORMATS = ['json', 'csv', 'xlsx'] as const;
+export type GlJournalExportFormat = (typeof GL_JOURNAL_EXPORT_FORMATS)[number];
+
+function normalizeOptionalLowerFormat(value: unknown): unknown {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+    return trimmed.length === 0 ? undefined : trimmed;
+  }
+  return value;
+}
 
 /**
  * Matches either a canonical composite payslip identifier `<cycleUuid>:<positiveInt>`
@@ -445,6 +466,21 @@ export class ExportBankFileDto {
   })
   @IsIn(['ABA', 'ACLEDA', 'CANADIA', 'WING', 'SATHAPANA'])
   bankCode!: 'ABA' | 'ACLEDA' | 'CANADIA' | 'WING' | 'SATHAPANA';
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: [...STATUTORY_EXPORT_FORMATS],
+    default: 'csv',
+    description:
+      'Export format: canonical bank portal CSV ("csv", default) or executive styled Excel workbook ("xlsx", base64-encoded).',
+    example: 'csv',
+  })
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    normalizeOptionalLowerFormat(value),
+  )
+  @IsIn(STATUTORY_EXPORT_FORMATS)
+  format?: StatutoryExportFormat;
 }
 
 export class ExportGlJournalDto {
@@ -453,9 +489,47 @@ export class ExportGlJournalDto {
   @IsString()
   @Matches(PERIOD_MONTH_RE)
   periodMonth?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: [...GL_JOURNAL_EXPORT_FORMATS],
+    default: 'json',
+    description:
+      'Export format: canonical balanced GL journal JSON ("json", default), UTF-8 BOM CSV ("csv"), or executive styled Excel workbook ("xlsx", base64-encoded).',
+    example: 'json',
+  })
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    normalizeOptionalLowerFormat(value),
+  )
+  @IsIn(GL_JOURNAL_EXPORT_FORMATS)
+  format?: GlJournalExportFormat;
 }
 
 export class ExportStatutoryDto {
+  @ApiPropertyOptional({ type: String, example: '2026-12' })
+  @IsOptional()
+  @IsString()
+  @Matches(PERIOD_MONTH_RE)
+  periodMonth?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: [...STATUTORY_EXPORT_FORMATS],
+    default: 'csv',
+    description:
+      'Export format: canonical statutory portal CSV ("csv", default) or executive styled Excel workbook ("xlsx", base64-encoded).',
+    example: 'csv',
+  })
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    normalizeOptionalLowerFormat(value),
+  )
+  @IsIn(STATUTORY_EXPORT_FORMATS)
+  format?: StatutoryExportFormat;
+}
+
+export class ExportBakongKhqrDto {
   @ApiPropertyOptional({ type: String, example: '2026-12' })
   @IsOptional()
   @IsString()
@@ -1625,6 +1699,16 @@ export class ExportArtifactResponseDto {
   @ApiProperty({ type: String })
   mimeType!: string;
 
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['utf8', 'base64'],
+    default: 'utf8',
+    description:
+      'Encoding of content: "utf8" for canonical CSV/JSON text artifacts (default), "base64" for binary .xlsx Excel workbooks (SHA-256 checksum is computed over raw decoded .xlsx bytes).',
+    example: 'utf8',
+  })
+  contentEncoding?: 'utf8' | 'base64';
+
   @ApiProperty({ type: Number })
   recordCount!: number;
 
@@ -1854,6 +1938,21 @@ export class PayrollCyclesExportQueryDto {
   @IsOptional()
   @IsEnum(SortDirection)
   sortDir?: SortDirection;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: [...SPREADSHEET_FORMATS],
+    default: 'xlsx',
+    description:
+      'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+    example: 'xlsx',
+  })
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    normalizeOptionalLowerFormat(value),
+  )
+  @IsIn(SPREADSHEET_FORMATS)
+  format?: SpreadsheetFormat;
 }
 
 export class PayslipsExportQueryDto {
@@ -1925,6 +2024,21 @@ export class PayslipsExportQueryDto {
   @IsOptional()
   @IsEnum(SortDirection)
   sortDir?: SortDirection;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: [...SPREADSHEET_FORMATS],
+    default: 'xlsx',
+    description:
+      'Output spreadsheet format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+    example: 'xlsx',
+  })
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    normalizeOptionalLowerFormat(value),
+  )
+  @IsIn(SPREADSHEET_FORMATS)
+  format?: SpreadsheetFormat;
 }
 
 /**

@@ -5,11 +5,19 @@ import {
   Injectable,
   Optional,
 } from '@nestjs/common';
+import type { SpreadsheetFormat } from '../../../../common/dto/spreadsheet-io.dto';
 import {
   DEFAULT_MAX_EXPORT_ROWS,
   buildUtf8BomCsv,
   sanitizeCsvCell,
 } from '../../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  buildStyledExcelWorkbook,
+  type ExcelColumnDef,
+  type ExcelColumnType,
+} from '../../../../common/utils/excel-workbook.util';
 import { DynamicRbacEngineService } from '../../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import {
   DYNAMIC_CONFIG_REPOSITORY,
@@ -402,9 +410,12 @@ export interface ChainVerificationResult {
 
 export interface ReportCsvExportResult {
   filename: string;
-  mimeType: 'text/csv; charset=utf-8';
+  mimeType: string;
+  format: SpreadsheetFormat;
+  contentEncoding: 'base64' | 'utf-8';
   rowCount: number;
   csv: string;
+  contentBase64?: string;
 }
 
 export interface WormAuditLogsCsvExportResult {
@@ -413,6 +424,17 @@ export interface WormAuditLogsCsvExportResult {
   rowCount: number;
   chainHeadHash: string;
   csv: string;
+}
+
+export interface WormAuditLogsSpreadsheetExportResult {
+  format: SpreadsheetFormat;
+  filenameBase: string;
+  filename: string;
+  mimeType: string;
+  rowCount: number;
+  chainHeadHash: string;
+  xlsxBuffer?: Buffer;
+  csv?: string;
 }
 
 export const WORM_AUDIT_EXPORT_CSV_HEADERS = [
@@ -430,6 +452,93 @@ export const WORM_AUDIT_EXPORT_CSV_HEADERS = [
   'prevHash',
   'rowHash',
 ] as const;
+
+const WORM_AUDIT_EXCEL_COLUMNS: readonly ExcelColumnDef[] = [
+  { key: 'tenantSeq', header: 'Seq #', type: 'text', align: 'right', width: 12 },
+  { key: 'auditId', header: 'Audit ID', type: 'text', width: 38 },
+  { key: 'createdAt', header: 'Timestamp (UTC)', type: 'datetime', width: 20 },
+  { key: 'action', header: 'Action', type: 'text', width: 28 },
+  { key: 'entityType', header: 'Entity Type', type: 'text', width: 22 },
+  { key: 'entityId', header: 'Entity ID', type: 'text', width: 38 },
+  { key: 'actorUserId', header: 'Actor User ID', type: 'text', width: 38 },
+  { key: 'actorKind', header: 'Actor Kind', type: 'text', align: 'center', width: 14 },
+  {
+    key: 'isStatutoryOverride',
+    header: 'Statutory Override',
+    type: 'text',
+    align: 'center',
+    width: 18,
+  },
+  { key: 'summaryEn', header: 'Summary (EN)', type: 'text', width: 36 },
+  { key: 'summaryKh', header: 'សង្ខេប (KH)', type: 'text', width: 36 },
+  { key: 'prevHash', header: 'Previous SHA-256 Hash', type: 'text', width: 42 },
+  { key: 'rowHash', header: 'Row SHA-256 Hash', type: 'text', width: 42 },
+];
+
+const REPORT_ENTITY_LABELS: Readonly<Record<AllowedReportEntity, string>> = {
+  employees: 'Employees',
+  attendance_punches: 'Attendance Punches',
+  daily_attendance_summaries: 'Daily Attendance Summaries',
+  leave_requests: 'Leave Requests',
+  payroll_cycles: 'Payroll Cycles',
+  worm_audit_logs: 'WORM Audit Logs',
+  change_requests: 'Change Requests',
+  custom_field_definitions: 'Custom Field Definitions',
+};
+
+function formatReportColumnHeader(field: string): string {
+  if (field === 'nightMinutes2205') return 'Night Minutes (22:00-05:00)';
+  if (field === 'night2205NormalMinutes') return 'Night Normal (22:00-05:00)';
+  if (field === 'nightOt2205Minutes') return 'Night OT (22:00-05:00)';
+  if (field.endsWith('En')) {
+    const base = field.slice(0, -2).replace(/([A-Z])/g, ' $1').trim();
+    return `${base.charAt(0).toUpperCase()}${base.slice(1)} (EN)`;
+  }
+  if (field.endsWith('Kh')) {
+    const base = field.slice(0, -2).replace(/([A-Z])/g, ' $1').trim();
+    return `${base.charAt(0).toUpperCase()}${base.slice(1)} (KH)`;
+  }
+  const spaced = field.replace(/([A-Z])/g, ' $1').trim();
+  return `${spaced.charAt(0).toUpperCase()}${spaced.slice(1)}`;
+}
+
+function mapReportColumnToExcelDef(
+  field: string,
+  schema: ReportColumnSchema | undefined,
+): ExcelColumnDef {
+  let type: ExcelColumnType = 'text';
+  let align: 'left' | 'center' | 'right' | undefined;
+
+  switch (schema?.kind) {
+    case 'int':
+      type = 'integer';
+      break;
+    case 'decimal':
+      type = 'decimal';
+      break;
+    case 'date':
+      type = field.endsWith('At') ? 'datetime' : 'date';
+      break;
+    case 'bigint':
+      type = 'text';
+      align = 'right';
+      break;
+    case 'boolean':
+    case 'enum':
+      type = 'text';
+      align = 'center';
+      break;
+    default:
+      type = 'text';
+  }
+
+  return {
+    key: field,
+    header: formatReportColumnHeader(field),
+    type,
+    ...(align ? { align } : {}),
+  };
+}
 
 /**
  * Neutralizes CWE-1236 spreadsheet formula injection (including leading whitespace,
@@ -471,72 +580,170 @@ export class WormAuditReportBuilderService {
     });
   }
 
-  async exportWormAuditLogsCsv(
+  private async fetchWormAuditLogsForExport(
     query: Omit<ExportWormAuditLogsQuery, 'maxRows'>,
-  ): Promise<WormAuditLogsCsvExportResult> {
-    let items: WormAuditEntryRecord[];
-    let chainHeadHash: string;
-
+  ): Promise<{ items: WormAuditEntryRecord[]; chainHeadHash: string }> {
     if (this.repository.listWormAuditLogsForExport) {
-      const exported = await this.repository.listWormAuditLogsForExport({
+      return this.repository.listWormAuditLogsForExport({
         ...query,
         maxRows: DEFAULT_MAX_EXPORT_ROWS,
       });
-      items = exported.items;
-      chainHeadHash = exported.chainHeadHash;
-    } else {
-      const [page, verify] = await Promise.all([
-        this.repository.listWormAuditLogs({
-          ...query,
-          limit: MAX_REPORT_LIMIT,
-        }),
-        this.verifyTenantWormChain(query.tenantId),
-      ]);
-      items = page.items;
-      chainHeadHash = verify.headHash ?? GENESIS_HASH;
     }
 
-    const rows = items.map((item) => [
-      item.tenantSeq,
-      item.auditId,
-      item.createdAt,
-      item.action,
-      item.entityType,
-      item.entityId ?? '',
-      item.actorUserId,
-      item.actorKind,
-      item.isStatutoryOverride ? 'true' : 'false',
-      item.summaryEn ?? '',
-      item.summaryKh ?? '',
-      item.prevHash,
-      item.rowHash,
+    const [page, verify] = await Promise.all([
+      this.repository.listWormAuditLogs({
+        ...query,
+        limit: MAX_REPORT_LIMIT,
+      }),
+      this.verifyTenantWormChain(query.tenantId),
     ]);
 
-    const csv = buildUtf8BomCsv(WORM_AUDIT_EXPORT_CSV_HEADERS, rows, {
+    return {
+      items: page.items,
+      chainHeadHash: verify.headHash ?? GENESIS_HASH,
+    };
+  }
+
+  async exportWormAuditLogs(
+    query: Omit<ExportWormAuditLogsQuery, 'maxRows'>,
+    format: SpreadsheetFormat = 'xlsx',
+  ): Promise<WormAuditLogsSpreadsheetExportResult> {
+    const { items, chainHeadHash } = await this.fetchWormAuditLogsForExport(
+      query,
+    );
+    const filenameBase = 'nexhr-worm-audit-logs';
+
+    if (format === 'csv') {
+      const rows = items.map((item) => [
+        item.tenantSeq,
+        item.auditId,
+        item.createdAt,
+        item.action,
+        item.entityType,
+        item.entityId ?? '',
+        item.actorUserId,
+        item.actorKind,
+        item.isStatutoryOverride ? 'true' : 'false',
+        item.summaryEn ?? '',
+        item.summaryKh ?? '',
+        item.prevHash,
+        item.rowHash,
+      ]);
+
+      const csv = buildUtf8BomCsv(WORM_AUDIT_EXPORT_CSV_HEADERS, rows, {
+        maxRows: DEFAULT_MAX_EXPORT_ROWS,
+      });
+
+      return {
+        format: 'csv',
+        filenameBase,
+        filename: `${filenameBase}.csv`,
+        mimeType: CSV_MIME_TYPE,
+        rowCount: items.length,
+        chainHeadHash,
+        csv,
+      };
+    }
+
+    const excelRows = items.map((item) => ({
+      tenantSeq: item.tenantSeq,
+      auditId: item.auditId,
+      createdAt: item.createdAt,
+      action: item.action,
+      entityType: item.entityType,
+      entityId: item.entityId ?? '',
+      actorUserId: item.actorUserId,
+      actorKind: item.actorKind,
+      isStatutoryOverride: item.isStatutoryOverride ? 'Yes' : 'No',
+      summaryEn: item.summaryEn ?? '',
+      summaryKh: item.summaryKh ?? '',
+      prevHash: item.prevHash,
+      rowHash: item.rowHash,
+    }));
+
+    const xlsxBuffer = await buildStyledExcelWorkbook({
+      sheetName: 'WORM Audit Logs',
+      title: 'NEXHR Immutable WORM Audit Trail',
+      subtitle: `SHA-256 Chain Head: ${chainHeadHash.slice(0, 16)}… | Records: ${items.length}`,
+      columns: WORM_AUDIT_EXCEL_COLUMNS,
+      rows: excelRows,
+      footerNote: `WORM Chain Head SHA-256: ${chainHeadHash}`,
       maxRows: DEFAULT_MAX_EXPORT_ROWS,
     });
 
     return {
-      filename: 'nexhr-worm-audit-logs.csv',
-      mimeType: 'text/csv; charset=utf-8',
+      format: 'xlsx',
+      filenameBase,
+      filename: `${filenameBase}.xlsx`,
+      mimeType: XLSX_MIME_TYPE,
       rowCount: items.length,
       chainHeadHash,
-      csv,
+      xlsxBuffer,
+    };
+  }
+
+  async exportWormAuditLogsCsv(
+    query: Omit<ExportWormAuditLogsQuery, 'maxRows'>,
+  ): Promise<WormAuditLogsCsvExportResult> {
+    const exported = await this.exportWormAuditLogs(query, 'csv');
+    return {
+      filename: exported.filename,
+      mimeType: CSV_MIME_TYPE,
+      rowCount: exported.rowCount,
+      chainHeadHash: exported.chainHeadHash,
+      csv: exported.csv ?? '',
+    };
+  }
+
+  async exportReport(
+    input: ReadOnlyReportQueryInput,
+    format: SpreadsheetFormat = 'xlsx',
+  ): Promise<ReportCsvExportResult> {
+    const result = await this.runReportQuery(input);
+    const dateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+
+    if (format === 'csv') {
+      const csv = buildRfc4180Csv(input.selectFields, result.rows);
+      return {
+        filename: `${result.entity}_export_${dateStamp}.csv`,
+        mimeType: CSV_MIME_TYPE,
+        format: 'csv',
+        contentEncoding: 'utf-8',
+        rowCount: result.rows.length,
+        csv,
+      };
+    }
+
+    const entitySchema = REPORT_COLUMN_SCHEMAS[result.entity];
+    const columns = input.selectFields.map((field) =>
+      mapReportColumnToExcelDef(field, entitySchema[field]),
+    );
+    const entityLabel = REPORT_ENTITY_LABELS[result.entity] ?? result.entity;
+
+    const xlsxBuffer = await buildStyledExcelWorkbook({
+      sheetName: entityLabel.slice(0, 31),
+      title: `NEXHR Dynamic Report — ${entityLabel}`,
+      subtitle: `Entity: ${result.entity} | Rows: ${result.rows.length}`,
+      columns,
+      rows: result.rows,
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+
+    return {
+      filename: `${result.entity}_export_${dateStamp}.xlsx`,
+      mimeType: XLSX_MIME_TYPE,
+      format: 'xlsx',
+      contentEncoding: 'base64',
+      rowCount: result.rows.length,
+      csv: '',
+      contentBase64: xlsxBuffer.toString('base64'),
     };
   }
 
   async exportReportCsv(
     input: ReadOnlyReportQueryInput,
   ): Promise<ReportCsvExportResult> {
-    const result = await this.runReportQuery(input);
-    const dateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const csv = buildRfc4180Csv(input.selectFields, result.rows);
-    return {
-      filename: `${result.entity}_export_${dateStamp}.csv`,
-      mimeType: 'text/csv; charset=utf-8',
-      rowCount: result.rows.length,
-      csv,
-    };
+    return this.exportReport(input, 'csv');
   }
 
   async verifyTenantWormChain(

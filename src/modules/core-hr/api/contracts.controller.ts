@@ -2,7 +2,6 @@ import {
   Body,
   Controller,
   Get,
-  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -10,6 +9,7 @@ import {
   Post,
   Query,
   Req,
+  Res,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
@@ -33,10 +33,18 @@ import {
   type AuthenticatedUser,
 } from '../../../common/decorators';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
 import {
   normalizeBilingualQuery,
   resolveSortField,
 } from '../../../common/utils/bilingual-search.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  parseSpreadsheetFormat,
+  sendSpreadsheetResponse,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import { StrictUuidPipe, assertUuid } from '../../../common/utils/uuid.util';
 import { CoreHrService } from '../services/core-hr.service';
 import {
@@ -55,8 +63,9 @@ import {
   type CoreHrRequestLike,
 } from './core-hr-context.util';
 import {
-  CONTRACTS_EXPORT_CONTENT_DISPOSITION,
+  CONTRACTS_EXPORT_FILENAME_BASE,
   buildContractsExportCsv,
+  buildContractsExportXlsx,
 } from './dto/core-hr-export.dto';
 import {
   ContractResponseDto,
@@ -220,13 +229,9 @@ export class ContractsController {
 
   @Get('export')
   @RequirePermission('core-hr:contracts:read', 'SELF', 'Personal')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', CONTRACTS_EXPORT_CONTENT_DISPOSITION)
-  @Header('Cache-Control', 'no-store')
-  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export bi-temporal UDC/FDC contracts for an employee as a UTF-8 BOM CWE-1236-safe CSV',
+      'Export bi-temporal UDC/FDC contracts for an employee as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)',
   })
   @ApiParam({
     name: 'employeeId',
@@ -254,11 +259,22 @@ export class ContractsController {
     enum: ['asc', 'desc'],
     type: String,
   })
-  @ApiProduces('text/csv')
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    type: String,
+    description:
+      'Output format: executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (.csv fallback).',
+  })
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiOkResponse({
     description:
-      'UTF-8 BOM CSV export of employee contracts (salary strictly masked unless caller holds Sensitive grant)',
-    schema: { type: 'string' },
+      'Executive styled .xlsx workbook (default) or UTF-8 BOM CSV export of employee contracts (salary strictly masked unless caller holds Sensitive grant)',
+    content: {
+      [XLSX_MIME_TYPE]: { schema: { type: 'string', format: 'binary' } },
+      [CSV_MIME_TYPE]: { schema: { type: 'string' } },
+    },
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiNotFoundResponse({ type: ProblemDetailsDto })
@@ -266,13 +282,16 @@ export class ContractsController {
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: CoreHrRequestLike,
+    @Res() res: SpreadsheetHttpResponseLike,
     @Param('employeeId', new StrictUuidPipe('employeeId')) employeeId: string,
     @Query('q') rawQ?: string,
     @Query('sortBy') sortBy?: string,
     @Query('sortDir') sortDir?: string,
-  ): Promise<string> {
+    @Query('format') format?: string,
+  ): Promise<void> {
     const resolvedTenantId = requireTenant(tenantId);
     const validatedEmployeeId = assertUuid(employeeId, 'employeeId');
+    const resolvedFormat = parseSpreadsheetFormat(format, 'xlsx');
     const rbac = await this.assertEmployeeInScope(
       resolvedTenantId,
       validatedEmployeeId,
@@ -289,12 +308,31 @@ export class ContractsController {
       sortDir,
     );
 
-    return buildContractsExportCsv(
+    if (resolvedFormat === 'csv') {
+      sendSpreadsheetResponse(res, {
+        format: 'csv',
+        filenameBase: CONTRACTS_EXPORT_FILENAME_BASE,
+        csvText: buildContractsExportCsv(
+          resolvedTenantId,
+          validatedEmployeeId,
+          contracts,
+          includeSalary,
+        ),
+      });
+      return;
+    }
+
+    const xlsxBuffer = await buildContractsExportXlsx(
       resolvedTenantId,
       validatedEmployeeId,
       contracts,
       includeSalary,
     );
+    sendSpreadsheetResponse(res, {
+      format: 'xlsx',
+      filenameBase: CONTRACTS_EXPORT_FILENAME_BASE,
+      xlsxBuffer,
+    });
   }
 
   @Post()

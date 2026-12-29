@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import {
-  HEADERS_METADATA,
   PATH_METADATA,
   ROUTE_ARGS_METADATA,
 } from '@nestjs/common/constants';
@@ -18,6 +17,11 @@ import {
   MAX_BULK_ITEMS,
 } from '../../../common/dto/bulk-action.dto';
 import { UTF8_BOM } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import { CoreHrService } from '../services/core-hr.service';
 import { ContractsController } from './contracts.controller';
@@ -36,6 +40,23 @@ const DEPT_A = '33333333-3333-4333-8333-333333333331';
 const DEPT_B = '33333333-3333-4333-8333-333333333332';
 const EMP_A = '44444444-4444-4444-8444-444444444441';
 const USER_A = '55555555-5555-4555-8555-555555555551';
+
+const SWAGGER_API_PRODUCES = 'swagger/apiProduces';
+const SWAGGER_API_RESPONSE = 'swagger/apiResponse';
+
+function createMockSpreadsheetResponse() {
+  const headers: Record<string, string> = {};
+  let body: Buffer | string | undefined;
+  const res: SpreadsheetHttpResponseLike = {
+    setHeader: (name, value) => {
+      headers[name] = value;
+    },
+    send: (payload) => {
+      body = payload;
+    },
+  };
+  return { res, headers, getBody: () => body };
+}
 
 const mockUser: AuthenticatedUser = {
   userId: USER_A,
@@ -435,23 +456,27 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
       ).toThrow(BadRequestException);
     });
 
-    it('declares safe CSV headers and enforces RBAC scoping + Dynamic RBAC salary masking on GET /employees/export', async () => {
+    it('declares dual XLSX+CSV Swagger metadata and enforces RBAC scoping + Dynamic RBAC salary masking on GET /employees/export', async () => {
+      const fakeXlsx = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
+      const exportEmployeesXlsx = vi.fn().mockResolvedValue(fakeXlsx);
       const exportEmployeesCsv = vi.fn().mockResolvedValue(`${UTF8_BOM}h\r\nv`);
       const controller = new EmployeesController({
+        exportEmployeesXlsx,
         exportEmployeesCsv,
       } as unknown as CoreHrService);
 
-      const headers = Reflect.getMetadata(
-        HEADERS_METADATA,
+      expect(
+        Reflect.getMetadata(
+          SWAGGER_API_PRODUCES,
+          EmployeesController.prototype.exportEmployees,
+        ),
+      ).toEqual([XLSX_MIME_TYPE, CSV_MIME_TYPE]);
+      const exportResponses = Reflect.getMetadata(
+        SWAGGER_API_RESPONSE,
         EmployeesController.prototype.exportEmployees,
-      ) as Array<{ name: string; value: string }>;
-      const headerMap = new Map(headers.map((h) => [h.name, h.value]));
-      expect(headerMap.get('Content-Type')).toBe('text/csv; charset=utf-8');
-      expect(headerMap.get('Cache-Control')).toBe('no-store');
-      expect(headerMap.get('X-Content-Type-Options')).toBe('nosniff');
-      expect(headerMap.get('Content-Disposition')).toContain(
-        'nexhr-employees.csv',
-      );
+      ) as Record<string, { content?: Record<string, unknown> }>;
+      expect(exportResponses['200']?.content?.[XLSX_MIME_TYPE]).toBeDefined();
+      expect(exportResponses['200']?.content?.[CSV_MIME_TYPE]).toBeDefined();
 
       const perm = Reflect.getMetadata(
         REQUIRE_PERMISSION_KEY,
@@ -460,8 +485,9 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
       expect(perm.target).toBe('core-hr:employees:read');
       expect(perm.scope).toBe('SELF');
 
-      // BRANCH actor gets forced branchId and includeSensitive=false when no Sensitive grant
-      const csv = await controller.exportEmployees(
+      // Default format -> .xlsx with forced branchId and includeSensitive=false when no Sensitive grant
+      const xlsxRes = createMockSpreadsheetResponse();
+      await controller.exportEmployees(
         TENANT_ID,
         mockUser,
         {
@@ -473,8 +499,46 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
           },
         },
         { q: 'សុខ', status: 'ACTIVE' },
+        xlsxRes.res,
       );
-      expect(csv.startsWith(UTF8_BOM)).toBe(true);
+      expect(xlsxRes.headers['Content-Type']).toBe(XLSX_MIME_TYPE);
+      expect(xlsxRes.headers['Cache-Control']).toBe('no-store');
+      expect(xlsxRes.headers['X-Content-Type-Options']).toBe('nosniff');
+      expect(xlsxRes.headers['Content-Disposition']).toContain(
+        'nexhr-employees.xlsx',
+      );
+      expect(xlsxRes.getBody()).toBe(fakeXlsx);
+      expect(exportEmployeesXlsx).toHaveBeenCalledWith(
+        TENANT_ID,
+        expect.objectContaining({
+          branchId: BRANCH_A,
+          q: 'សុខ',
+          status: 'ACTIVE',
+        }),
+        { includeSensitive: false },
+      );
+
+      // ?format=csv fallback -> UTF-8 BOM CSV
+      const csvRes = createMockSpreadsheetResponse();
+      await controller.exportEmployees(
+        TENANT_ID,
+        mockUser,
+        {
+          rbacContext: {
+            effectiveScope: 'BRANCH',
+            actorUserId: USER_A,
+            actorBranchId: BRANCH_A,
+            hasSensitiveSalaryGrant: false,
+          },
+        },
+        { q: 'សុខ', status: 'ACTIVE', format: 'csv' },
+        csvRes.res,
+      );
+      expect(csvRes.headers['Content-Type']).toBe(CSV_MIME_TYPE);
+      expect(csvRes.headers['Content-Disposition']).toContain(
+        'nexhr-employees.csv',
+      );
+      expect((csvRes.getBody() as string).startsWith(UTF8_BOM)).toBe(true);
       expect(exportEmployeesCsv).toHaveBeenCalledWith(
         TENANT_ID,
         expect.objectContaining({
@@ -486,7 +550,7 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
       );
 
       // BRANCH actor attempting to export BRANCH_B fails closed (403)
-      expect(() =>
+      await expect(
         controller.exportEmployees(
           TENANT_ID,
           mockUser,
@@ -498,11 +562,12 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
             },
           },
           { branchId: BRANCH_B },
+          createMockSpreadsheetResponse().res,
         ),
-      ).toThrow(ForbiddenException);
+      ).rejects.toThrow(ForbiddenException);
 
-      // Malformed query UUID rejected with 400
-      expect(() =>
+      // Malformed query UUID or unsupported format rejected with 400
+      await expect(
         controller.exportEmployees(
           TENANT_ID,
           mockUser,
@@ -513,21 +578,47 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
             },
           },
           { branchId: 'not-a-uuid' },
+          createMockSpreadsheetResponse().res,
         ),
-      ).toThrow(BadRequestException);
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        controller.exportEmployees(
+          TENANT_ID,
+          mockUser,
+          {
+            rbacContext: {
+              effectiveScope: 'TENANT',
+              actorUserId: USER_A,
+            },
+          },
+          { format: 'pdf' },
+          createMockSpreadsheetResponse().res,
+        ),
+      ).rejects.toThrow(BadRequestException);
     });
 
-    it('serves UTF-8 BOM CSV templates with no-store/nosniff headers for import-template and opening-balances/template', () => {
+    it('serves 2-sheet .xlsx (default) and UTF-8 BOM CSV (?format=csv) templates with no-store/nosniff headers', async () => {
+      const fakeEmpXlsx = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01]);
+      const fakeObXlsx = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x02]);
+      const getEmployeesImportTemplateXlsx = vi
+        .fn()
+        .mockResolvedValue(fakeEmpXlsx);
       const getEmployeesImportTemplateCsv = vi
         .fn()
         .mockReturnValue(`${UTF8_BOM}employeeCode,fullNameKh\r\nEMP-0101,សុខ`);
+      const getOpeningBalancesTemplateXlsx = vi
+        .fn()
+        .mockResolvedValue(fakeObXlsx);
       const getOpeningBalancesTemplateCsv = vi
         .fn()
         .mockReturnValue(
           `${UTF8_BOM}employeeCode,openingWorkedDaysInSemester\r\nEMP-0001,78`,
         );
       const controller = new EmployeesController({
+        getEmployeesImportTemplateXlsx,
         getEmployeesImportTemplateCsv,
+        getOpeningBalancesTemplateXlsx,
         getOpeningBalancesTemplateCsv,
       } as unknown as CoreHrService);
 
@@ -542,24 +633,180 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
         expect(perm.target).toBe('core-hr:employees:read');
         expect(perm.scope).toBe('SELF');
 
-        const headers = Reflect.getMetadata(
-          HEADERS_METADATA,
+        expect(
+          Reflect.getMetadata(
+            SWAGGER_API_PRODUCES,
+            EmployeesController.prototype[method],
+          ),
+        ).toEqual([XLSX_MIME_TYPE, CSV_MIME_TYPE]);
+        const responses = Reflect.getMetadata(
+          SWAGGER_API_RESPONSE,
           EmployeesController.prototype[method],
-        ) as Array<{ name: string; value: string }>;
-        const headerMap = new Map(headers.map((h) => [h.name, h.value]));
-        expect(headerMap.get('Content-Type')).toBe('text/csv; charset=utf-8');
-        expect(headerMap.get('Cache-Control')).toBe('no-store');
-        expect(headerMap.get('X-Content-Type-Options')).toBe('nosniff');
+        ) as Record<string, { content?: Record<string, unknown> }>;
+        expect(responses['200']?.content?.[XLSX_MIME_TYPE]).toBeDefined();
+        expect(responses['200']?.content?.[CSV_MIME_TYPE]).toBeDefined();
       }
 
-      expect(controller.downloadImportTemplate(TENANT_ID)).toContain(
-        'employeeCode',
+      const empXlsxRes = createMockSpreadsheetResponse();
+      await controller.downloadImportTemplate(TENANT_ID, empXlsxRes.res);
+      expect(empXlsxRes.headers['Content-Type']).toBe(XLSX_MIME_TYPE);
+      expect(empXlsxRes.headers['Content-Disposition']).toContain(
+        'nexhr-employees-import-template.xlsx',
       );
-      expect(controller.downloadOpeningBalancesTemplate(TENANT_ID)).toContain(
+      expect(empXlsxRes.headers['Cache-Control']).toBe('no-store');
+      expect(empXlsxRes.headers['X-Content-Type-Options']).toBe('nosniff');
+      expect(empXlsxRes.getBody()).toBe(fakeEmpXlsx);
+
+      const empCsvRes = createMockSpreadsheetResponse();
+      await controller.downloadImportTemplate(TENANT_ID, empCsvRes.res, 'csv');
+      expect(empCsvRes.headers['Content-Type']).toBe(CSV_MIME_TYPE);
+      expect(empCsvRes.getBody() as string).toContain('employeeCode');
+
+      const obXlsxRes = createMockSpreadsheetResponse();
+      await controller.downloadOpeningBalancesTemplate(
+        TENANT_ID,
+        obXlsxRes.res,
+      );
+      expect(obXlsxRes.headers['Content-Type']).toBe(XLSX_MIME_TYPE);
+      expect(obXlsxRes.headers['Content-Disposition']).toContain(
+        'nexhr-opening-balances-template.xlsx',
+      );
+      expect(obXlsxRes.getBody()).toBe(fakeObXlsx);
+
+      const obCsvRes = createMockSpreadsheetResponse();
+      await controller.downloadOpeningBalancesTemplate(
+        TENANT_ID,
+        obCsvRes.res,
+        'csv',
+      );
+      expect(obCsvRes.headers['Content-Type']).toBe(CSV_MIME_TYPE);
+      expect(obCsvRes.getBody() as string).toContain(
         'openingWorkedDaysInSemester',
       );
-      expect(() => controller.downloadImportTemplate(null)).toThrow(
-        ForbiddenException,
+
+      await expect(
+        controller.downloadImportTemplate(
+          null,
+          createMockSpreadsheetResponse().res,
+        ),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        controller.downloadOpeningBalancesTemplate(
+          TENANT_ID,
+          createMockSpreadsheetResponse().res,
+          'pdf',
+        ),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('accepts fileBase64 (.xlsx) and legacy csvText on POST /employees/import-csv and POST /employees/opening-balances/import', async () => {
+      const importEmployeesCsv = vi.fn().mockResolvedValue({
+        dryRun: true,
+        valid: true,
+        totalRows: 1,
+        validRows: 1,
+        invalidRows: 0,
+        createdCount: 0,
+        auditId: null,
+        rows: [],
+      });
+      const importOpeningBalancesSpreadsheet = vi.fn().mockResolvedValue({
+        dryRun: true,
+        total: 1,
+        succeeded: 1,
+        failed: 0,
+        auditId: null,
+        results: [],
+      });
+      const importOpeningBalances = vi.fn().mockResolvedValue({
+        dryRun: false,
+        total: 1,
+        succeeded: 1,
+        failed: 0,
+        auditId: '99999999-9999-4999-8999-999999999991',
+        results: [],
+      });
+
+      const controller = new EmployeesController({
+        importEmployeesCsv,
+        importOpeningBalancesSpreadsheet,
+        importOpeningBalances,
+      } as unknown as CoreHrService);
+
+      // 1) POST /employees/import-csv rejects missing both fileBase64 and csvText
+      expect(() =>
+        controller.importEmployeesCsv(TENANT_ID, mockUser, { dryRun: true }),
+      ).toThrow(BadRequestException);
+
+      // Accepts fileBase64 + fileName without csvText
+      await controller.importEmployeesCsv(TENANT_ID, mockUser, {
+        fileBase64: Buffer.from('PK\x03\x04').toString('base64'),
+        fileName: 'employees.xlsx',
+        dryRun: true,
+      });
+      expect(importEmployeesCsv).toHaveBeenCalledWith(
+        TENANT_ID,
+        expect.objectContaining({
+          fileName: 'employees.xlsx',
+          dryRun: true,
+        }),
+        USER_A,
+      );
+
+      // 2) POST /employees/opening-balances/import rejects empty body AND dual items+fileBase64
+      expect(() =>
+        controller.importOpeningBalancesByCode(TENANT_ID, mockUser, {}),
+      ).toThrow(BadRequestException);
+      expect(() =>
+        controller.importOpeningBalancesByCode(TENANT_ID, mockUser, {
+          items: [
+            {
+              employeeCode: 'EMP-0001',
+              opening6mWageHistory: [],
+              openingWorkedDaysInSemester: 10,
+              openingLeaveBalances: [],
+            },
+          ],
+          fileBase64: 'UEsDBAo=',
+        }),
+      ).toThrow(BadRequestException);
+
+      // Routes fileBase64 upload to importOpeningBalancesSpreadsheet
+      await controller.importOpeningBalancesByCode(TENANT_ID, mockUser, {
+        fileBase64: Buffer.from('PK\x03\x04').toString('base64'),
+        fileName: 'opening.xlsx',
+        dryRun: true,
+      });
+      expect(importOpeningBalancesSpreadsheet).toHaveBeenCalledWith(
+        TENANT_ID,
+        expect.objectContaining({
+          fileName: 'opening.xlsx',
+          dryRun: true,
+        }),
+        USER_A,
+      );
+
+      // Preserves legacy structured JSON items path
+      await controller.importOpeningBalancesByCode(TENANT_ID, mockUser, {
+        items: [
+          {
+            employeeCode: 'EMP-0001',
+            opening6mWageHistory: [],
+            openingWorkedDaysInSemester: 78,
+            openingLeaveBalances: [],
+          },
+        ],
+      });
+      expect(importOpeningBalances).toHaveBeenCalledWith(
+        TENANT_ID,
+        [
+          expect.objectContaining({
+            employeeCode: 'EMP-0001',
+            openingWorkedDaysInSemester: 78,
+          }),
+        ],
+        USER_A,
+        { dryRun: undefined },
       );
     });
 

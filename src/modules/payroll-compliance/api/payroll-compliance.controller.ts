@@ -11,6 +11,7 @@ import {
   Post,
   Query,
   Req,
+  Res,
   StreamableFile,
   UnauthorizedException,
   type PipeTransform,
@@ -35,6 +36,13 @@ import {
 } from '../../../common/decorators';
 import type { RbacContext } from '../../../common/guards/rbac.guard';
 import { buildContentDispositionHeader } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  parseSpreadsheetFormat,
+  sendSpreadsheetResponse,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import {
   PayrollComplianceService,
@@ -51,6 +59,7 @@ import {
   CreatePayrollComponentDto,
   CreatePayrollCycleDto,
   ExportArtifactResponseDto,
+  ExportBakongKhqrDto,
   ExportBankFileDto,
   ExportGlJournalDto,
   ExportStatutoryDto,
@@ -82,13 +91,6 @@ interface RequestWithRbacContext {
 
 const COMPOSITE_PAYSLIP_ID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[1-9]\d{0,9}$/i;
-
-const CYCLES_EXPORT_CONTENT_DISPOSITION = buildContentDispositionHeader(
-  'nexhr-payroll-cycles.csv',
-);
-const PAYSLIPS_EXPORT_CONTENT_DISPOSITION = buildContentDispositionHeader(
-  'nexhr-payroll-payslips.csv',
-);
 
 /**
  * NestJS pipe enforcing strict composite payslip ID format `<cycleUuid>:<positiveInt>`
@@ -279,26 +281,57 @@ export class PayrollComplianceController {
 
   @Get('cycles/export')
   @RequirePermission('payroll:cycles:read', 'TENANT')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', CYCLES_EXPORT_CONTENT_DISPOSITION)
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
-    summary: 'Export filtered payroll cycles as a UTF-8 BOM CWE-1236-safe CSV',
+    summary:
+      'Export filtered payroll cycles as an executive styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiOkResponse({
-    schema: { type: 'string' },
-    description: 'UTF-8 BOM CWE-1236-safe CSV export of filtered payroll cycles',
+    description:
+      'Executive styled Excel (.xlsx, default) with exact decimal.js totals or UTF-8 BOM CWE-1236-safe CSV (?format=csv)',
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
   @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 401, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
-  exportCycles(
+  async exportCycles(
     @CurrentTenant() tenantId: string | null,
-    @Query() query?: PayrollCyclesExportQueryDto,
-  ): Promise<string> {
-    return this.payrollService.exportCyclesCsv(this.requireTenant(tenantId), query);
+    @Query() query: PayrollCyclesExportQueryDto,
+    @Res() res: SpreadsheetHttpResponseLike,
+  ): Promise<void> {
+    const resolvedTenantId = this.requireTenant(tenantId);
+    const format = parseSpreadsheetFormat(query?.format, 'xlsx');
+    if (format === 'csv') {
+      const csvText = await this.payrollService.exportCyclesCsv(
+        resolvedTenantId,
+        query,
+      );
+      sendSpreadsheetResponse(res, {
+        format: 'csv',
+        filenameBase: 'nexhr-payroll-cycles',
+        csvText,
+      });
+      return;
+    }
+
+    const excel = await this.payrollService.exportCyclesExcel(
+      resolvedTenantId,
+      query,
+    );
+    sendSpreadsheetResponse(res, {
+      format: 'xlsx',
+      filenameBase: excel.filenameBase,
+      xlsxBuffer: excel.buffer,
+    });
   }
 
   @Post('cycles')
@@ -547,37 +580,69 @@ export class PayrollComplianceController {
 
   @Get('cycles/:id/payslips/export')
   @RequirePermission('payroll:payslips:read', 'SELF', 'Sensitive')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', PAYSLIPS_EXPORT_CONTENT_DISPOSITION)
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export RBAC-scoped payslip register for a payroll cycle as a UTF-8 BOM CWE-1236-safe CSV with exact decimal totals',
+      'Export RBAC-scoped payslip register for a payroll cycle as an executive styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv) with exact decimal.js totals',
   })
   @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiOkResponse({
-    schema: { type: 'string' },
-    description: 'UTF-8 BOM CWE-1236-safe CSV payslip register with exact decimal totals',
+    description:
+      'Executive styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv) payslip register with exact decimal.js totals',
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
   @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 401, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
   @ApiResponse({ status: 404, type: ProblemDetailsDto })
-  exportCyclePayslips(
+  async exportCyclePayslips(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Param('id', new StrictUuidPipe('id')) cycleId: string,
-    @Query() query?: PayslipsExportQueryDto,
-    @Req() req?: RequestWithRbacContext,
-  ): Promise<string> {
-    return this.payrollService.exportCyclePayslipsCsv(
-      this.requireTenant(tenantId),
+    @Query() query: PayslipsExportQueryDto,
+    @Req() req: RequestWithRbacContext | undefined,
+    @Res() res: SpreadsheetHttpResponseLike,
+  ): Promise<void> {
+    const resolvedTenantId = this.requireTenant(tenantId);
+    const actor = this.buildPayslipAccessActor(user, req);
+    const format = parseSpreadsheetFormat(query?.format, 'xlsx');
+
+    if (format === 'csv') {
+      const csvArtifact =
+        await this.payrollService.exportCyclePayslipsCsvArtifact(
+          resolvedTenantId,
+          cycleId,
+          query,
+          actor,
+        );
+      sendSpreadsheetResponse(res, {
+        format: 'csv',
+        filenameBase: csvArtifact.filename.replace(/\.csv$/i, ''),
+        csvText: csvArtifact.content,
+      });
+      return;
+    }
+
+    const excelArtifact = await this.payrollService.exportCyclePayslipsExcel(
+      resolvedTenantId,
       cycleId,
       query,
-      this.buildPayslipAccessActor(user, req),
+      actor,
     );
+    sendSpreadsheetResponse(res, {
+      format: 'xlsx',
+      filenameBase: excelArtifact.filenameBase,
+      xlsxBuffer: excelArtifact.buffer,
+    });
   }
 
   @Post('cycles/:id/payslips/bulk-pdf')
@@ -734,12 +799,13 @@ export class PayrollComplianceController {
   @Post('cycles/:id/exports/bank-csv')
   @RequirePermission('payroll:exports:read', 'TENANT', 'Sensitive')
   @ApiOperation({
-    summary: 'Generate decrypted bank transfer CSV artifact (ABA/ACLEDA/etc.) with SHA-256 checksum & WORM audit',
+    summary:
+      'Generate decrypted bank transfer CSV (default) or executive Excel (.xlsx) artifact (ABA/ACLEDA/etc.) with SHA-256 checksum & WORM audit',
   })
   @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
   @ApiCreatedResponse({
     type: ExportArtifactResponseDto,
-    description: 'Bank CSV export artifact',
+    description: 'Bank transfer export artifact (canonical CSV default or base64 .xlsx when format="xlsx")',
   })
   @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
@@ -757,18 +823,20 @@ export class PayrollComplianceController {
       dto.periodMonth ?? '',
       dto.bankCode,
       this.requireUser(user).userId,
+      dto.format ?? 'csv',
     );
   }
 
   @Post('cycles/:id/exports/gl-journal')
   @RequirePermission('payroll:exports:read', 'TENANT', 'Sensitive')
   @ApiOperation({
-    summary: 'Generate & persist balanced GL accounting journal export batch in gl_export_batches',
+    summary:
+      'Generate & persist balanced GL accounting journal export batch in gl_export_batches (JSON default, optional CSV or executive .xlsx)',
   })
   @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
   @ApiCreatedResponse({
     type: ExportArtifactResponseDto,
-    description: 'GL journal JSON export artifact',
+    description: 'GL journal export artifact (JSON default, CSV, or base64 .xlsx when format="xlsx")',
   })
   @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
@@ -784,18 +852,20 @@ export class PayrollComplianceController {
       cycleId,
       dto.periodMonth ?? '',
       this.requireUser(user).userId,
+      dto.format ?? 'json',
     );
   }
 
   @Post('cycles/:id/exports/nssf-portal')
   @RequirePermission('payroll:exports:read', 'TENANT', 'Sensitive')
   @ApiOperation({
-    summary: 'Generate NSSF monthly portal CSV export artifact with SHA-256 checksum',
+    summary:
+      'Generate NSSF monthly portal CSV (default) or executive Excel (.xlsx) export artifact with SHA-256 checksum',
   })
   @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
   @ApiCreatedResponse({
     type: ExportArtifactResponseDto,
-    description: 'NSSF portal CSV export artifact',
+    description: 'NSSF portal export artifact (canonical CSV default or base64 .xlsx when format="xlsx")',
   })
   @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
@@ -811,18 +881,20 @@ export class PayrollComplianceController {
       cycleId,
       dto.periodMonth ?? '',
       this.requireUser(user).userId,
+      dto.format ?? 'csv',
     );
   }
 
   @Post('cycles/:id/exports/gdt-etax')
   @RequirePermission('payroll:exports:read', 'TENANT', 'Sensitive')
   @ApiOperation({
-    summary: 'Generate GDT e-Tax monthly ToS/FBT CSV export artifact with SHA-256 checksum',
+    summary:
+      'Generate GDT e-Tax monthly ToS/FBT CSV (default) or executive Excel (.xlsx) export artifact with SHA-256 checksum',
   })
   @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
   @ApiCreatedResponse({
     type: ExportArtifactResponseDto,
-    description: 'GDT e-Tax CSV export artifact',
+    description: 'GDT e-Tax export artifact (canonical CSV default or base64 .xlsx when format="xlsx")',
   })
   @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
@@ -838,13 +910,14 @@ export class PayrollComplianceController {
       cycleId,
       dto.periodMonth ?? '',
       this.requireUser(user).userId,
+      dto.format ?? 'csv',
     );
   }
 
   @Post('cycles/:id/exports/bakong-khqr')
   @RequirePermission('payroll:exports:read', 'TENANT', 'Sensitive')
   @ApiOperation({
-    summary: 'Generate EMVCo-compliant Bakong KHQR batch payload export with UTF-8 CRC-16/CCITT-FALSE and SHA-256 checksum',
+    summary: 'Generate EMVCo-compliant Bakong KHQR batch payload export with UTF-8 CRC-16/CCITT-FALSE and SHA-256 checksum (strictly JSON)',
   })
   @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
   @ApiCreatedResponse({
@@ -858,7 +931,7 @@ export class PayrollComplianceController {
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Param('id', new StrictUuidPipe('id')) cycleId: string,
-    @Body() dto: ExportStatutoryDto,
+    @Body() dto: ExportBakongKhqrDto,
   ) {
     return this.payrollService.exportBakongKhqr(
       this.requireTenant(tenantId),

@@ -21,8 +21,15 @@ import type { ListEnvelope } from '../../../common/dto/list-query.dto';
 import {
   buildUtf8BomCsv,
   DEFAULT_MAX_EXPORT_ROWS,
-  parseCsvText,
 } from '../../../common/utils/csv-export.util';
+import {
+  buildStyledExcelWorkbook,
+  buildTwoSheetTemplateWorkbook,
+  DEFAULT_MAX_XLSX_UPLOAD_BYTES,
+  parseSpreadsheetUpload,
+  type ExcelColumnDef,
+  type TemplateColumnSpec,
+} from '../../../common/utils/excel-workbook.util';
 import { assertNoPrototypePollution } from '../../../common/utils/prototype-pollution.util';
 import { assertUuidArray, isValidUuid } from '../../../common/utils/uuid.util';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
@@ -175,6 +182,95 @@ const TELEGRAM_OUTBOX_EXPORT_HEADERS = [
   'createdAt',
   'updatedAt',
 ] as const;
+
+const DEVICES_EXPORT_XLSX_COLUMNS: readonly ExcelColumnDef[] = [
+  { key: 'deviceId', header: 'Device ID', type: 'text' },
+  { key: 'branchId', header: 'Branch ID', type: 'text' },
+  { key: 'serialNumber', header: 'Serial Number', type: 'text' },
+  { key: 'modelName', header: 'Model', type: 'text' },
+  { key: 'protocol', header: 'Protocol', type: 'text', align: 'center' },
+  { key: 'deviceStatus', header: 'Status', type: 'text', align: 'center' },
+  { key: 'syncMode', header: 'Sync Mode', type: 'text', align: 'center' },
+  { key: 'fieldMapProfile', header: 'Field Map Profile', type: 'text', align: 'center' },
+  {
+    key: 'hwFingerprintPinned',
+    header: 'HW Fingerprint Pinned',
+    type: 'text',
+    align: 'center',
+  },
+  { key: 'allowedCidrs', header: 'Allowed CIDRs', type: 'text' },
+  { key: 'firmwareVersion', header: 'Firmware Version', type: 'text' },
+  { key: 'lastSeenIp', header: 'Last Seen IP', type: 'text' },
+  { key: 'lastHeartbeatAt', header: 'Last Heartbeat', type: 'datetime' },
+  { key: 'isActive', header: 'Active', type: 'text', align: 'center' },
+];
+
+const RAW_LOGS_EXPORT_XLSX_COLUMNS: readonly ExcelColumnDef[] = [
+  { key: 'rawLogId', header: 'Raw Log ID', type: 'text' },
+  { key: 'deviceId', header: 'Device ID', type: 'text' },
+  { key: 'deviceSn', header: 'Device Serial', type: 'text' },
+  { key: 'enrollId', header: 'Enroll ID', type: 'integer' },
+  { key: 'deviceTime', header: 'Device Time', type: 'datetime' },
+  { key: 'verifyMode', header: 'Verify Mode', type: 'integer' },
+  { key: 'inoutFlag', header: 'In/Out Flag', type: 'integer' },
+  { key: 'clockSuspect', header: 'Clock Suspect', type: 'text', align: 'center' },
+  { key: 'mapStatus', header: 'Map Status', type: 'text', align: 'center' },
+  { key: 'receivedAt', header: 'Received At', type: 'datetime' },
+];
+
+const TELEGRAM_OUTBOX_EXPORT_XLSX_COLUMNS: readonly ExcelColumnDef[] = [
+  { key: 'outboxId', header: 'Outbox ID', type: 'text' },
+  { key: 'chatId', header: 'Chat ID', type: 'text' },
+  { key: 'messageType', header: 'Message Type', type: 'text' },
+  { key: 'status', header: 'Delivery Status', type: 'text', align: 'center' },
+  { key: 'retryCount', header: 'Retry Count', type: 'integer' },
+  { key: 'dedupeKey', header: 'Dedupe Key (Redacted)', type: 'text' },
+  { key: 'messagePreview', header: 'Message Preview (Redacted)', type: 'text' },
+  { key: 'lastError', header: 'Last Error (Redacted)', type: 'text' },
+  { key: 'createdAt', header: 'Created At', type: 'datetime' },
+  { key: 'updatedAt', header: 'Updated At', type: 'datetime' },
+];
+
+const ENROLLMENT_TEMPLATE_COLUMNS: readonly TemplateColumnSpec[] = [
+  {
+    key: 'employeeCode',
+    header: 'employeeCode',
+    type: 'text',
+    required: true,
+    formatHint: 'Active employee code (<= 64 chars)',
+    descriptionEn:
+      'Existing active NEXHR employee code in this tenant (terminated employees are rejected).',
+    descriptionKh:
+      'លេខកូដបុគ្គលិកសកម្មដែលមានស្រាប់នៅក្នុងក្រុមហ៊ុន (មិនអនុញ្ញាតបុគ្គលិកដែលឈប់ធ្វើការទេ)។',
+    example: 'EMP-001',
+  },
+  {
+    key: 'deviceUserId',
+    header: 'deviceUserId',
+    type: 'integer',
+    required: true,
+    formatHint: 'Unique positive integer (1..999999999)',
+    descriptionEn:
+      'Unique numeric enroll ID assigned to this employee on the biometric terminal (Timmy TM-AI06F / TM20).',
+    descriptionKh:
+      'លេខសម្គាល់អ្នកប្រើប្រាស់លើម៉ាស៊ីនស្កេនជីវមាត្រ (ចំនួនគត់វិជ្ជមានពី ១ ដល់ ៩៩៩៩៩៩៩៩៩ មិនជាន់គ្នា)។',
+    example: 101,
+  },
+  {
+    key: 'biometricMethod',
+    header: 'biometricMethod',
+    type: 'text',
+    align: 'center',
+    required: true,
+    formatHint: 'Dropdown enum',
+    allowedValues: ['FACE', 'FINGERPRINT', 'CARD', 'PIN', 'PALM'],
+    descriptionEn:
+      'Primary biometric verification method enrolled on the factory terminal (FACE, FINGERPRINT, CARD, PIN, or PALM).',
+    descriptionKh:
+      'វិធីសាស្ត្រផ្ទៀងផ្ទាត់ជីវមាត្រលើម៉ាស៊ីនរោងចក្រ (FACE, FINGERPRINT, CARD, PIN, ឬ PALM)។',
+    example: 'FACE',
+  },
+];
 
 export interface DeviceEnrollmentImportRowPreview {
   rowNumber: number;
@@ -672,22 +768,28 @@ export class IntegrationsService {
     return created;
   }
 
+  private async fetchDevicesForExport(
+    tenantId: string,
+    query?: ExportDevicesQuery,
+  ): Promise<BiometricDeviceRecord[]> {
+    return typeof this.integrationsRepository.exportDevices === 'function'
+      ? this.integrationsRepository.exportDevices(tenantId, {
+          ...query,
+          maxRows: DEFAULT_MAX_EXPORT_ROWS,
+        })
+      : this.integrationsRepository.listDevices(tenantId, {
+          q: query?.q,
+          status: query?.status,
+          sortBy: query?.sortBy,
+          sortDir: query?.sortDir,
+        });
+  }
+
   async exportDevicesCsv(
     tenantId: string,
     query?: ExportDevicesQuery,
   ): Promise<string> {
-    const rows =
-      typeof this.integrationsRepository.exportDevices === 'function'
-        ? await this.integrationsRepository.exportDevices(tenantId, {
-            ...query,
-            maxRows: DEFAULT_MAX_EXPORT_ROWS,
-          })
-        : await this.integrationsRepository.listDevices(tenantId, {
-            q: query?.q,
-            status: query?.status,
-            sortBy: query?.sortBy,
-            sortDir: query?.sortDir,
-          });
+    const rows = await this.fetchDevicesForExport(tenantId, query);
 
     return buildUtf8BomCsv(
       DEVICES_EXPORT_HEADERS,
@@ -711,11 +813,45 @@ export class IntegrationsService {
     );
   }
 
-  async exportDeviceRawLogsCsv(
+  async exportDevicesXlsx(
+    tenantId: string,
+    query?: ExportDevicesQuery,
+  ): Promise<Buffer> {
+    const rows = await this.fetchDevicesForExport(tenantId, query);
+
+    return buildStyledExcelWorkbook({
+      sheetName: 'Biometric Devices',
+      title: 'NEXHR Biometric Devices Inventory',
+      subtitle:
+        'Filtered tenant biometric terminals (hardware fingerprints & secrets excluded)',
+      columns: DEVICES_EXPORT_XLSX_COLUMNS,
+      rows: rows.map((device) => ({
+        deviceId: device.deviceId,
+        branchId: device.branchId,
+        serialNumber: device.serialNumber,
+        modelName: device.modelName ?? '',
+        protocol: device.protocol,
+        deviceStatus: device.deviceStatus,
+        syncMode: device.syncMode,
+        fieldMapProfile: device.fieldMapProfile,
+        hwFingerprintPinned: Boolean(
+          device.hwFingerprint && device.hwFingerprint.trim().length > 0,
+        ),
+        allowedCidrs: (device.allowedCidrs ?? []).join('; '),
+        firmwareVersion: device.firmwareVersion ?? '',
+        lastSeenIp: device.lastSeenIp ?? '',
+        lastHeartbeatAt: device.lastHeartbeatAt ?? '',
+        isActive: device.isActive,
+      })),
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
+  private async fetchDeviceRawLogsForExport(
     tenantId: string,
     deviceId: string,
     query?: ExportDeviceRawLogsQuery,
-  ): Promise<string> {
+  ): Promise<{ device: BiometricDeviceRecord; rows: BiometricRawLogRecord[] }> {
     const device = await this.integrationsRepository.findDeviceById(
       tenantId,
       deviceId,
@@ -748,6 +884,19 @@ export class IntegrationsService {
               },
             )
           ).items;
+    return { device, rows };
+  }
+
+  async exportDeviceRawLogsCsv(
+    tenantId: string,
+    deviceId: string,
+    query?: ExportDeviceRawLogsQuery,
+  ): Promise<string> {
+    const { rows } = await this.fetchDeviceRawLogsForExport(
+      tenantId,
+      deviceId,
+      query,
+    );
 
     return buildUtf8BomCsv(
       RAW_LOGS_EXPORT_HEADERS,
@@ -767,6 +916,38 @@ export class IntegrationsService {
     );
   }
 
+  async exportDeviceRawLogsXlsx(
+    tenantId: string,
+    deviceId: string,
+    query?: ExportDeviceRawLogsQuery,
+  ): Promise<Buffer> {
+    const { device, rows } = await this.fetchDeviceRawLogsForExport(
+      tenantId,
+      deviceId,
+      query,
+    );
+
+    return buildStyledExcelWorkbook({
+      sheetName: 'Device Raw Logs',
+      title: `NEXHR Biometric Device Raw Logs — ${device.serialNumber}`,
+      subtitle: `Terminal ${device.modelName ?? device.protocol} (${device.deviceStatus})`,
+      columns: RAW_LOGS_EXPORT_XLSX_COLUMNS,
+      rows: rows.map((row) => ({
+        rawLogId: row.rawLogId,
+        deviceId: row.deviceId,
+        deviceSn: row.deviceSn,
+        enrollId: row.enrollId,
+        deviceTime: row.deviceTime,
+        verifyMode: row.verifyMode ?? '',
+        inoutFlag: row.inoutFlag ?? '',
+        clockSuspect: row.clockSuspect,
+        mapStatus: row.mapStatus,
+        receivedAt: row.receivedAt,
+      })),
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
   async getDeviceEnrollmentImportTemplateCsv(
     tenantId: string,
     deviceId: string,
@@ -783,10 +964,44 @@ export class IntegrationsService {
     ]);
   }
 
+  async getDeviceEnrollmentImportTemplateXlsx(
+    tenantId: string,
+    deviceId: string,
+  ): Promise<Buffer> {
+    const device = await this.integrationsRepository.findDeviceById(
+      tenantId,
+      deviceId,
+    );
+    if (!device) {
+      throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+
+    return buildTwoSheetTemplateWorkbook({
+      title: 'NEXHR Biometric Device Enrollment Import Template',
+      titleKh: 'ទម្រង់នាំចូលការចុះឈ្មោះជីវមាត្របុគ្គលិកលើម៉ាស៊ីន',
+      subtitle: `Device ${device.serialNumber} (${device.modelName ?? device.protocol}) — Fill employee rows starting on Row 2 of "Template" without renaming Row 1 headers.`,
+      templateSheetName: 'Template',
+      instructionsSheetName: 'Instructions',
+      columns: ENROLLMENT_TEMPLATE_COLUMNS,
+      sampleRows: [
+        {
+          employeeCode: 'EMP-001',
+          deviceUserId: 101,
+          biometricMethod: 'FACE',
+        },
+      ],
+    });
+  }
+
   async importDeviceEnrollmentsCsv(
     tenantId: string,
     deviceId: string,
-    input: { csvText: string; dryRun?: boolean },
+    input: {
+      fileBase64?: string;
+      fileName?: string;
+      csvText?: string;
+      dryRun?: boolean;
+    },
     actorUserId?: string,
   ): Promise<ImportDeviceEnrollmentsCsvResult> {
     const device = await this.integrationsRepository.findDeviceById(
@@ -798,12 +1013,23 @@ export class IntegrationsService {
     }
 
     const dryRun = Boolean(input.dryRun);
-    const parsed = parseCsvText(input.csvText, {
-      maxBytes: MAX_ENROLLMENT_CSV_BYTES,
-      maxRows: MAX_ENROLLMENT_CSV_ROWS,
-      maxColumns: 10,
-      requiredHeaders: ENROLLMENT_CSV_REQUIRED_HEADERS,
-    });
+    const hasBinaryUpload =
+      typeof input.fileBase64 === 'string' && input.fileBase64.trim().length > 0;
+    const parsed = await parseSpreadsheetUpload(
+      {
+        base64: input.fileBase64,
+        fileName: input.fileName,
+        csvText: input.csvText,
+      },
+      {
+        maxBytes: hasBinaryUpload
+          ? DEFAULT_MAX_XLSX_UPLOAD_BYTES
+          : MAX_ENROLLMENT_CSV_BYTES,
+        maxRows: MAX_ENROLLMENT_CSV_ROWS,
+        maxColumns: 10,
+        requiredHeaders: ENROLLMENT_CSV_REQUIRED_HEADERS,
+      },
+    );
 
     if (!dryRun && parsed.rows.length === 0) {
       throw new BadRequestException(
@@ -1472,10 +1698,23 @@ export class IntegrationsService {
       : {};
   }
 
-  async exportTelegramOutboxCsv(
+  private async prepareRedactedTelegramOutboxExportRows(
     tenantId: string,
     query?: ExportTelegramOutboxQuery,
-  ): Promise<string> {
+  ): Promise<
+    Array<{
+      outboxId: string;
+      chatId: string;
+      messageType: string;
+      status: string;
+      retryCount: number;
+      dedupeKey: string;
+      messagePreview: string;
+      lastError: string;
+      createdAt: Date;
+      updatedAt: Date;
+    }>
+  > {
     const rows =
       typeof this.integrationsRepository.exportTelegramOutbox === 'function'
         ? await this.integrationsRepository.exportTelegramOutbox(tenantId, {
@@ -1494,44 +1733,87 @@ export class IntegrationsService {
             })
           ).items;
 
+    return rows.map((row) => {
+      const rawPreview =
+        typeof row.payloadJson.text === 'string'
+          ? row.payloadJson.text
+          : typeof row.payloadJson.body === 'string'
+            ? row.payloadJson.body
+            : '';
+      const redactedPreview = this.telegramReporting.capMessageLength(
+        this.telegramReporting.redactSensitiveOutboxText(
+          rawPreview,
+          row.messageType,
+          row.payloadJson.otpRedacted === true,
+        ),
+        500,
+      );
+      const redactedError = row.lastError
+        ? this.telegramReporting.redactSensitiveOutboxText(row.lastError)
+        : '';
+      const redactedDedupe = this.telegramReporting.redactSensitiveOutboxText(
+        row.dedupeKey,
+      );
+      return {
+        outboxId: row.outboxId,
+        chatId: row.chatId,
+        messageType: row.messageType,
+        status: row.status,
+        retryCount: row.retryCount,
+        dedupeKey: redactedDedupe,
+        messagePreview: redactedPreview,
+        lastError: redactedError,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      };
+    });
+  }
+
+  async exportTelegramOutboxCsv(
+    tenantId: string,
+    query?: ExportTelegramOutboxQuery,
+  ): Promise<string> {
+    const redactedRows = await this.prepareRedactedTelegramOutboxExportRows(
+      tenantId,
+      query,
+    );
+
     return buildUtf8BomCsv(
       TELEGRAM_OUTBOX_EXPORT_HEADERS,
-      rows.map((row) => {
-        const rawPreview =
-          typeof row.payloadJson.text === 'string'
-            ? row.payloadJson.text
-            : typeof row.payloadJson.body === 'string'
-              ? row.payloadJson.body
-              : '';
-        const redactedPreview = this.telegramReporting.capMessageLength(
-          this.telegramReporting.redactSensitiveOutboxText(
-            rawPreview,
-            row.messageType,
-            row.payloadJson.otpRedacted === true,
-          ),
-          500,
-        );
-        const redactedError = row.lastError
-          ? this.telegramReporting.redactSensitiveOutboxText(row.lastError)
-          : '';
-        const redactedDedupe = this.telegramReporting.redactSensitiveOutboxText(
-          row.dedupeKey,
-        );
-        return [
-          row.outboxId,
-          row.chatId,
-          row.messageType,
-          row.status,
-          row.retryCount,
-          redactedDedupe,
-          redactedPreview,
-          redactedError,
-          row.createdAt,
-          row.updatedAt,
-        ];
-      }),
+      redactedRows.map((row) => [
+        row.outboxId,
+        row.chatId,
+        row.messageType,
+        row.status,
+        row.retryCount,
+        row.dedupeKey,
+        row.messagePreview,
+        row.lastError,
+        row.createdAt,
+        row.updatedAt,
+      ]),
       { maxRows: DEFAULT_MAX_EXPORT_ROWS },
     );
+  }
+
+  async exportTelegramOutboxXlsx(
+    tenantId: string,
+    query?: ExportTelegramOutboxQuery,
+  ): Promise<Buffer> {
+    const redactedRows = await this.prepareRedactedTelegramOutboxExportRows(
+      tenantId,
+      query,
+    );
+
+    return buildStyledExcelWorkbook({
+      sheetName: 'Telegram Outbox',
+      title: 'NEXHR Telegram Outbox Delivery Log',
+      subtitle:
+        'Filtered delivery log (OTP codes, bot tokens, JWTs & Bearer/webhook secrets redacted)',
+      columns: TELEGRAM_OUTBOX_EXPORT_XLSX_COLUMNS,
+      rows: redactedRows,
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
   }
 
   async queueTelegramTestMessage(

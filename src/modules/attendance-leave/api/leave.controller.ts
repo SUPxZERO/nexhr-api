@@ -10,6 +10,7 @@ import {
   Post,
   Query,
   Req,
+  Res,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
@@ -37,7 +38,14 @@ import {
   SortDirection,
 } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
-import { buildContentDispositionHeader } from '../../../common/utils/csv-export.util';
+import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  parseSpreadsheetFormat,
+  sendSpreadsheetResponse,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import {
   StrictUuidPipe,
   assertUuid,
@@ -127,18 +135,10 @@ const MAX_LIST_LIMIT = 200;
 const STRICT_YEAR_REGEX = /^\d{4}$/;
 const STRICT_INT_REGEX = /^\d+$/;
 
-const HOLIDAYS_EXPORT_DISPOSITION = buildContentDispositionHeader(
-  'nexhr-holidays.csv',
-);
-const HOLIDAYS_IMPORT_TEMPLATE_DISPOSITION = buildContentDispositionHeader(
-  'nexhr-holidays-import-template.csv',
-);
-const LEAVE_BALANCES_EXPORT_DISPOSITION = buildContentDispositionHeader(
-  'nexhr-leave-balances.csv',
-);
-const LEAVE_REQUESTS_EXPORT_DISPOSITION = buildContentDispositionHeader(
-  'nexhr-leave-requests.csv',
-);
+const HOLIDAYS_EXPORT_FILENAME_BASE = 'nexhr-holidays';
+const HOLIDAYS_IMPORT_TEMPLATE_FILENAME_BASE = 'nexhr-holidays-import-template';
+const LEAVE_BALANCES_EXPORT_FILENAME_BASE = 'nexhr-leave-balances';
+const LEAVE_REQUESTS_EXPORT_FILENAME_BASE = 'nexhr-leave-requests';
 
 function parseOptionalYear(raw: unknown): number | undefined {
   if (raw === undefined || raw === null) return undefined;
@@ -422,67 +422,145 @@ export class LeaveController {
 
   @Get('holidays/export')
   @RequirePermission('holidays:read', 'SELF')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', HOLIDAYS_EXPORT_DISPOSITION)
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export tenant holiday calendar entries for a given year as a UTF-8 BOM CWE-1236-safe CSV',
+      'Export tenant holiday calendar entries for a given year as a styled Excel (.xlsx, default) or UTF-8 BOM CWE-1236-safe CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiQuery({ name: 'year', required: false, type: Number })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'sortBy', required: false, type: String })
   @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    description: 'Export format: xlsx (default) or csv.',
+  })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of tenant holiday calendar entries',
-    schema: { type: 'string' },
+    description:
+      'Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of tenant holiday calendar entries',
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
-  exportHolidays(
+  async exportHolidays(
     @CurrentTenant() tenantId: string | null,
     @Query('year') year?: string,
     @Query('q') q?: string,
     @Query('sortBy') sortBy?: string,
     @Query('sortDir') sortDir?: string,
-  ): Promise<string> {
+    @Query('format') format?: string,
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string> {
     const resolvedTenantId = requireTenant(tenantId);
+    const resolvedFormat = parseSpreadsheetFormat(format, 'xlsx');
     const resolvedYear = parseOptionalYear(year) ?? new Date().getUTCFullYear();
-    return this.attendanceService.exportHolidaysCsv(
+    const options = {
+      q: parseOptionalBoundedString(q, 'q', 200),
+      sortBy: parseStrictSortBy(sortBy, HOLIDAY_SORT_FIELDS),
+      sortDir: parseStrictSortDir(sortDir),
+    };
+
+    if (resolvedFormat === 'csv') {
+      const csvText = await this.attendanceService.exportHolidaysCsv(
+        resolvedTenantId,
+        resolvedYear,
+        options,
+      );
+      if (res) {
+        sendSpreadsheetResponse(res, {
+          format: 'csv',
+          filenameBase: HOLIDAYS_EXPORT_FILENAME_BASE,
+          csvText,
+        });
+      }
+      return csvText;
+    }
+
+    const xlsxBuffer = await this.attendanceService.exportHolidaysExcel(
       resolvedTenantId,
       resolvedYear,
-      {
-        q: parseOptionalBoundedString(q, 'q', 200),
-        sortBy: parseStrictSortBy(sortBy, HOLIDAY_SORT_FIELDS),
-        sortDir: parseStrictSortDir(sortDir),
-      },
+      options,
     );
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: HOLIDAYS_EXPORT_FILENAME_BASE,
+        xlsxBuffer,
+      });
+    }
+    return xlsxBuffer;
   }
 
   @Get('holidays/import-template')
   @RequirePermission('holidays:read', 'SELF')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', HOLIDAYS_IMPORT_TEMPLATE_DISPOSITION)
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Download UTF-8 BOM CSV import template with exact holiday columns and 1 Cambodian public holiday sample row',
+      'Download 2-sheet Excel (.xlsx, default: Template with dropdowns & Cambodian public holiday samples + bilingual EN/KH Instructions) or UTF-8 BOM CSV (?format=csv) import template',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    description: 'Template format: xlsx (default 2-sheet workbook) or csv.',
+  })
   @ApiOkResponse({
     description:
-      'UTF-8 BOM CSV template matching POST /holidays/import columns',
-    schema: { type: 'string' },
+      '2-sheet Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) template matching POST /holidays/import columns',
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
-  downloadHolidayImportTemplate(
+  async downloadHolidayImportTemplate(
     @CurrentTenant() tenantId: string | null,
-  ): string {
+    @Query('format') format?: string,
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string> {
     requireTenant(tenantId);
-    return this.attendanceService.getHolidayImportTemplateCsv();
+    const resolvedFormat = parseSpreadsheetFormat(format, 'xlsx');
+
+    if (resolvedFormat === 'csv') {
+      const csvText = this.attendanceService.getHolidayImportTemplateCsv();
+      if (res) {
+        sendSpreadsheetResponse(res, {
+          format: 'csv',
+          filenameBase: HOLIDAYS_IMPORT_TEMPLATE_FILENAME_BASE,
+          csvText,
+        });
+      }
+      return csvText;
+    }
+
+    const xlsxBuffer =
+      await this.attendanceService.getHolidayImportTemplateExcel();
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: HOLIDAYS_IMPORT_TEMPLATE_FILENAME_BASE,
+        xlsxBuffer,
+      });
+    }
+    return xlsxBuffer;
   }
 
   @Post('holidays')
@@ -523,11 +601,11 @@ export class LeaveController {
   @RequirePermission('holidays:write', 'TENANT')
   @ApiOperation({
     summary:
-      'Import tenant holidays from UTF-8 CSV with dry-run preview, strict calendar date validation, idempotent date upsert, and WORM audit',
+      'Import tenant holidays from Excel (.xlsx, zip-bomb & macro protected via fileBase64) or UTF-8 CSV (csvText/fileBase64) with dry-run preview, strict calendar date validation, idempotent date upsert, and WORM audit',
   })
   @ApiBody({ type: ImportHolidaysCsvDto })
   @ApiOkResponse({
-    description: 'Holiday CSV dry-run preview or committed import summary',
+    description: 'Holiday spreadsheet dry-run preview or committed import summary',
     type: ImportHolidaysCsvResponseDto,
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
@@ -645,24 +723,36 @@ export class LeaveController {
 
   @Get('leave/balances/export')
   @RequirePermission('leave:balances:read', 'SELF')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', LEAVE_BALANCES_EXPORT_DISPOSITION)
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export RBAC-scoped and filtered leave balances as a UTF-8 BOM CWE-1236-safe CSV',
+      'Export RBAC-scoped and filtered leave balances as a styled Excel (.xlsx, default, with entitled/used/pending/available decimal columns & exact Decimal totals footer) or UTF-8 BOM CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiQuery({ name: 'employeeId', required: false, type: String })
   @ApiQuery({ name: 'leaveTypeId', required: false, type: String })
   @ApiQuery({ name: 'year', required: false, type: Number })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'sortBy', required: false, type: String })
   @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    description: 'Export format: xlsx (default) or csv.',
+  })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of RBAC-scoped leave balance ledgers',
-    schema: { type: 'string' },
+    description:
+      'Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of RBAC-scoped leave balance ledgers',
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
@@ -676,8 +766,11 @@ export class LeaveController {
     @Query('sortBy') sortBy?: string,
     @Query('sortDir') sortDir?: string,
     @Req() req?: AttendanceRequestLike,
-  ): Promise<string> {
+    @Query('format') format?: string,
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string> {
     const resolvedTenantId = requireTenant(tenantId);
+    const resolvedFormat = parseSpreadsheetFormat(format, 'xlsx');
     const validatedEmployeeId = parseOptionalUuid(employeeId, 'employeeId');
     const validatedLeaveTypeId = parseOptionalUuid(leaveTypeId, 'leaveTypeId');
     const validatedYear = parseOptionalYear(year);
@@ -695,7 +788,7 @@ export class LeaveController {
       undefined,
       req,
     );
-    return this.attendanceService.exportLeaveBalancesCsv({
+    const exportQuery = {
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
       branchId: scoped.branchId,
@@ -706,7 +799,31 @@ export class LeaveController {
       q: validatedQ,
       sortBy: validatedSortBy,
       sortDir: validatedSortDir,
-    });
+    };
+
+    if (resolvedFormat === 'csv') {
+      const csvText =
+        await this.attendanceService.exportLeaveBalancesCsv(exportQuery);
+      if (res) {
+        sendSpreadsheetResponse(res, {
+          format: 'csv',
+          filenameBase: LEAVE_BALANCES_EXPORT_FILENAME_BASE,
+          csvText,
+        });
+      }
+      return csvText;
+    }
+
+    const xlsxBuffer =
+      await this.attendanceService.exportLeaveBalancesExcel(exportQuery);
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: LEAVE_BALANCES_EXPORT_FILENAME_BASE,
+        xlsxBuffer,
+      });
+    }
+    return xlsxBuffer;
   }
 
   @Get('leave/requests')
@@ -772,15 +889,13 @@ export class LeaveController {
 
   @Get('leave/requests/export')
   @RequirePermission('leave:requests:read', 'SELF')
-  @Header('Content-Type', 'text/csv; charset=utf-8')
-  @Header('Content-Disposition', LEAVE_REQUESTS_EXPORT_DISPOSITION)
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
     summary:
-      'Export RBAC-scoped and server-filtered leave requests as a UTF-8 BOM CWE-1236-safe CSV',
+      'Export RBAC-scoped and server-filtered leave requests as a styled Excel (.xlsx, default, with typed dates & decimal days) or UTF-8 BOM CWE-1236-safe CSV (?format=csv)',
   })
-  @ApiProduces('text/csv')
+  @ApiProduces(XLSX_MIME_TYPE, CSV_MIME_TYPE)
   @ApiQuery({ name: 'employeeId', required: false, type: String })
   @ApiQuery({ name: 'branchId', required: false, type: String })
   @ApiQuery({ name: 'status', required: false, type: String })
@@ -792,9 +907,23 @@ export class LeaveController {
   @ApiQuery({ name: 'toDate', required: false, type: String, deprecated: true })
   @ApiQuery({ name: 'sortBy', required: false, type: String })
   @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: [...SPREADSHEET_FORMATS],
+    description: 'Export format: xlsx (default) or csv.',
+  })
   @ApiOkResponse({
-    description: 'UTF-8 BOM CSV export of RBAC-scoped leave requests',
-    schema: { type: 'string' },
+    description:
+      'Styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv) export of RBAC-scoped leave requests',
+    content: {
+      [XLSX_MIME_TYPE]: {
+        schema: { type: 'string', format: 'binary' },
+      },
+      [CSV_MIME_TYPE]: {
+        schema: { type: 'string' },
+      },
+    },
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
@@ -803,8 +932,10 @@ export class LeaveController {
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Query() rawQuery: Record<string, unknown> = {},
     @Req() req?: AttendanceRequestLike,
-  ): Promise<string> {
+    @Res() res?: SpreadsheetHttpResponseLike,
+  ): Promise<Buffer | string> {
     const resolvedTenantId = requireTenant(tenantId);
+    const resolvedFormat = parseSpreadsheetFormat(rawQuery.format, 'xlsx');
     const filters = parseValidatedLeaveRequestFilters(rawQuery);
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
@@ -814,7 +945,7 @@ export class LeaveController {
       filters.branchId,
       req,
     );
-    return this.attendanceService.exportLeaveRequestsCsv({
+    const exportQuery = {
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
       branchId: scoped.branchId,
@@ -827,7 +958,31 @@ export class LeaveController {
       dateTo: filters.dateTo,
       sortBy: filters.sortBy,
       sortDir: filters.sortDir,
-    });
+    };
+
+    if (resolvedFormat === 'csv') {
+      const csvText =
+        await this.attendanceService.exportLeaveRequestsCsv(exportQuery);
+      if (res) {
+        sendSpreadsheetResponse(res, {
+          format: 'csv',
+          filenameBase: LEAVE_REQUESTS_EXPORT_FILENAME_BASE,
+          csvText,
+        });
+      }
+      return csvText;
+    }
+
+    const xlsxBuffer =
+      await this.attendanceService.exportLeaveRequestsExcel(exportQuery);
+    if (res) {
+      sendSpreadsheetResponse(res, {
+        format: 'xlsx',
+        filenameBase: LEAVE_REQUESTS_EXPORT_FILENAME_BASE,
+        xlsxBuffer,
+      });
+    }
+    return xlsxBuffer;
   }
 
   @Post('leave/requests')

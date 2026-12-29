@@ -1,6 +1,7 @@
 import 'reflect-metadata';
+import { inflateRawSync } from 'node:zlib';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
-import { HEADERS_METADATA, PATH_METADATA } from '@nestjs/common/constants';
+import { PATH_METADATA } from '@nestjs/common/constants';
 import { describe, expect, it, vi } from 'vitest';
 import {
   REQUIRE_PERMISSION_KEY,
@@ -8,6 +9,13 @@ import {
   type PermissionRequirement,
 } from '../../../common/decorators';
 import { UTF8_BOM } from '../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  inspectZipSafety,
+  parseSpreadsheetUpload,
+  type SpreadsheetHttpResponseLike,
+} from '../../../common/utils/excel-workbook.util';
 import type { CoreHrService } from '../services/core-hr.service';
 import { BranchesController } from './branches.controller';
 import { ContractsController } from './contracts.controller';
@@ -17,6 +25,59 @@ import {
 } from './core-hr-context.util';
 import { DepartmentsController } from './departments.controller';
 import { TenantsController } from './tenants.controller';
+
+const SWAGGER_API_PRODUCES = 'swagger/apiProduces';
+const SWAGGER_API_RESPONSE = 'swagger/apiResponse';
+
+function createMockSpreadsheetResponse() {
+  const headers: Record<string, string> = {};
+  let body: Buffer | string | undefined;
+  const res: SpreadsheetHttpResponseLike = {
+    setHeader: (name, value) => {
+      headers[name] = value;
+    },
+    send: (payload) => {
+      body = payload;
+    },
+  };
+  return { res, headers, getBody: () => body };
+}
+
+function readZipXmlEntries(zipBuf: Buffer): Record<string, string> {
+  const out: Record<string, string> = {};
+  let eocdPos = -1;
+  for (
+    let pos = zipBuf.byteLength - 22;
+    pos >= Math.max(0, zipBuf.byteLength - 22 - 65535);
+    pos -= 1
+  ) {
+    if (zipBuf.readUInt32LE(pos) === 0x06054b50) {
+      eocdPos = pos;
+      break;
+    }
+  }
+  if (eocdPos < 0) return out;
+  const totalEntries = zipBuf.readUInt16LE(eocdPos + 10);
+  const cdOffset = zipBuf.readUInt32LE(eocdPos + 16);
+  let cursor = cdOffset;
+  for (let i = 0; i < totalEntries; i += 1) {
+    const method = zipBuf.readUInt16LE(cursor + 10);
+    const compSize = zipBuf.readUInt32LE(cursor + 20);
+    const nameLen = zipBuf.readUInt16LE(cursor + 28);
+    const extraLen = zipBuf.readUInt16LE(cursor + 30);
+    const commentLen = zipBuf.readUInt16LE(cursor + 32);
+    const localOffset = zipBuf.readUInt32LE(cursor + 42);
+    const name = zipBuf.toString('utf8', cursor + 46, cursor + 46 + nameLen);
+    cursor += 46 + nameLen + extraLen + commentLen;
+    if (!name.endsWith('.xml')) continue;
+    const localNameLen = zipBuf.readUInt16LE(localOffset + 26);
+    const localExtraLen = zipBuf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    const slice = zipBuf.subarray(dataStart, dataStart + compSize);
+    out[name] = (method === 8 ? inflateRawSync(slice) : slice).toString('utf8');
+  }
+  return out;
+}
 
 const TENANT_ID = '11111111-1111-4111-8111-111111111111';
 const EMP_ID = '44444444-4444-4444-8444-444444444441';
@@ -335,13 +396,15 @@ describe('Core-HR Org, Tenants & Contracts Controllers — Wave 3 RBAC, UUID, Ex
       );
     });
 
-    it('exports UTF-8 BOM CSV on GET /employees/:employeeId/contracts/export with strict salary masking & CWE-1236 neutralization', async () => {
+    it('exports styled .xlsx (with USD/KHR currency format & strict salary masking) and ?format=csv fallback on GET /employees/:employeeId/contracts/export', async () => {
       const getEmployeeById = vi.fn().mockResolvedValue({
         employeeId: EMP_ID,
         userId: USER_ID,
         branchId: BRANCH_ID,
         departmentId: DEPT_ID,
       });
+      let mockCurrency: 'USD' | 'KHR' = 'USD';
+      let mockSalary = '650.00';
       const listContracts = vi.fn().mockImplementation(
         async (_t: string, _e: string, opts?: { includeSalary?: boolean }) => [
           {
@@ -350,8 +413,8 @@ describe('Core-HR Org, Tenants & Contracts Controllers — Wave 3 RBAC, UUID, Ex
             employeeId: EMP_ID,
             contractType: 'FDC',
             payBasis: 'MONTHLY_FIXED',
-            baseSalary: opts?.includeSalary ? '=650.00' : null,
-            salaryCurrency: opts?.includeSalary ? 'USD' : null,
+            baseSalary: opts?.includeSalary ? mockSalary : null,
+            salaryCurrency: opts?.includeSalary ? mockCurrency : null,
             validFrom: new Date('2026-01-01T00:00:00.000Z'),
             validTo: new Date('2026-12-31T00:00:00.000Z'),
             systemValidFrom: new Date('2026-01-01T00:00:00.000Z'),
@@ -375,8 +438,9 @@ describe('Core-HR Org, Tenants & Contracts Controllers — Wave 3 RBAC, UUID, Ex
         listContracts,
       } as unknown as CoreHrService);
 
-      // Revoked HR_ADMIN without Sensitive grant -> salary columns MUST be blank
-      const maskedCsv = await controller.exportContracts(
+      // 1) Revoked HR_ADMIN without Sensitive grant -> default .xlsx MUST mask salary completely
+      const maskedXlsxRes = createMockSpreadsheetResponse();
+      await controller.exportContracts(
         TENANT_ID,
         hrAdminUser,
         {
@@ -386,14 +450,39 @@ describe('Core-HR Org, Tenants & Contracts Controllers — Wave 3 RBAC, UUID, Ex
             hasSensitiveSalaryGrant: false,
           },
         },
+        maskedXlsxRes.res,
         EMP_ID,
       );
-      expect(maskedCsv.startsWith(UTF8_BOM)).toBe(true);
-      expect(maskedCsv).not.toContain('650.00');
-      expect(maskedCsv).not.toContain('3000');
+      expect(maskedXlsxRes.headers['Content-Type']).toBe(XLSX_MIME_TYPE);
+      expect(maskedXlsxRes.headers['Content-Disposition']).toContain(
+        'nexhr-employee-contracts.xlsx',
+      );
+      expect(maskedXlsxRes.headers['Cache-Control']).toBe('no-store');
+      expect(maskedXlsxRes.headers['X-Content-Type-Options']).toBe('nosniff');
 
-      // Custom role WITH Sensitive grant -> salary included and CWE-1236 formula escaped
-      const unmaskedCsv = await controller.exportContracts(
+      const maskedBuf = maskedXlsxRes.getBody() as Buffer;
+      expect(Buffer.isBuffer(maskedBuf)).toBe(true);
+      expect(maskedBuf.subarray(0, 4)).toEqual(
+        Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      );
+      expect(inspectZipSafety(maskedBuf).entryCount).toBeGreaterThan(3);
+
+      const maskedEntries = readZipXmlEntries(maskedBuf);
+      const maskedDataXml = `${maskedEntries['xl/worksheets/sheet1.xml'] ?? ''}\n${maskedEntries['xl/sharedStrings.xml'] ?? ''}`;
+      expect(maskedDataXml).not.toContain('650');
+      expect(maskedDataXml).not.toContain('3000');
+
+      const maskedParsed = await parseSpreadsheetUpload(
+        { buffer: maskedBuf, fileName: 'contracts.xlsx' },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(maskedParsed.rows[0].values['Base Salary']).toBe('');
+      expect(maskedParsed.rows[0].values['Currency']).toBe('');
+      expect(maskedParsed.rows[0].values['Prior FDC Gross Wages']).toBe('');
+
+      // 2) Authorized Sensitive grant with USD salary -> native USD currency format in .xlsx
+      const usdXlsxRes = createMockSpreadsheetResponse();
+      await controller.exportContracts(
         TENANT_ID,
         customSalaryReviewerUser,
         {
@@ -403,34 +492,121 @@ describe('Core-HR Org, Tenants & Contracts Controllers — Wave 3 RBAC, UUID, Ex
             hasSensitiveSalaryGrant: true,
           },
         },
+        usdXlsxRes.res,
         EMP_ID,
       );
+      const usdBuf = usdXlsxRes.getBody() as Buffer;
+      const usdEntries = readZipXmlEntries(usdBuf);
+      expect(usdEntries['xl/styles.xml']).toContain('$#,##0.00');
+      const usdParsed = await parseSpreadsheetUpload(
+        { buffer: usdBuf, fileName: 'contracts-usd.xlsx' },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(usdParsed.rows[0].values['Base Salary']).toBe('650');
+      expect(usdParsed.rows[0].values['Currency']).toBe('USD');
+      expect(usdParsed.rows[0].values['Prior FDC Gross Wages']).toBe('3000');
+
+      // 3) Authorized Sensitive grant with KHR salary -> native KHR currency format in .xlsx
+      mockCurrency = 'KHR';
+      mockSalary = '2650000';
+      const khrXlsxRes = createMockSpreadsheetResponse();
+      await controller.exportContracts(
+        TENANT_ID,
+        customSalaryReviewerUser,
+        {
+          rbacContext: {
+            effectiveScope: 'TENANT',
+            actorUserId: USER_ID,
+            hasSensitiveSalaryGrant: true,
+          },
+        },
+        khrXlsxRes.res,
+        EMP_ID,
+      );
+      const khrBuf = khrXlsxRes.getBody() as Buffer;
+      const khrEntries = readZipXmlEntries(khrBuf);
+      expect(khrEntries['xl/styles.xml']).toContain('៛');
+
+      // 4) ?format=csv fallback with masking & CWE-1236 neutralization
+      mockCurrency = 'USD';
+      mockSalary = '=650.00';
+      const maskedCsvRes = createMockSpreadsheetResponse();
+      await controller.exportContracts(
+        TENANT_ID,
+        hrAdminUser,
+        {
+          rbacContext: {
+            effectiveScope: 'TENANT',
+            actorUserId: USER_ID,
+            hasSensitiveSalaryGrant: false,
+          },
+        },
+        maskedCsvRes.res,
+        EMP_ID,
+        undefined,
+        undefined,
+        undefined,
+        'csv',
+      );
+      expect(maskedCsvRes.headers['Content-Type']).toBe(CSV_MIME_TYPE);
+      const maskedCsv = maskedCsvRes.getBody() as string;
+      expect(maskedCsv.startsWith(UTF8_BOM)).toBe(true);
+      expect(maskedCsv).not.toContain('650.00');
+      expect(maskedCsv).not.toContain('3000');
+
+      const unmaskedCsvRes = createMockSpreadsheetResponse();
+      await controller.exportContracts(
+        TENANT_ID,
+        customSalaryReviewerUser,
+        {
+          rbacContext: {
+            effectiveScope: 'TENANT',
+            actorUserId: USER_ID,
+            hasSensitiveSalaryGrant: true,
+          },
+        },
+        unmaskedCsvRes.res,
+        EMP_ID,
+        undefined,
+        undefined,
+        undefined,
+        'csv',
+      );
+      const unmaskedCsv = unmaskedCsvRes.getBody() as string;
       expect(unmaskedCsv.startsWith(UTF8_BOM)).toBe(true);
       expect(unmaskedCsv).toContain("'=650.00");
       expect(unmaskedCsv).toContain(',USD,');
       expect(unmaskedCsv).toContain(',3000,');
 
-      // Security headers & RBAC metadata parity
-      const headers = Reflect.getMetadata(
-        HEADERS_METADATA,
+      // 5) Invalid ?format=pdf rejected with 400
+      await expect(
+        controller.exportContracts(
+          TENANT_ID,
+          hrAdminUser,
+          { rbacContext: { effectiveScope: 'TENANT', actorUserId: USER_ID } },
+          createMockSpreadsheetResponse().res,
+          EMP_ID,
+          undefined,
+          undefined,
+          undefined,
+          'pdf',
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      // Swagger dual content map & RBAC metadata parity
+      expect(
+        Reflect.getMetadata(
+          SWAGGER_API_PRODUCES,
+          ContractsController.prototype.exportContracts,
+        ),
+      ).toEqual([XLSX_MIME_TYPE, CSV_MIME_TYPE]);
+      const responses = Reflect.getMetadata(
+        SWAGGER_API_RESPONSE,
         ContractsController.prototype.exportContracts,
-      ) as Array<{ name: string; value: string }>;
-      expect(headers).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            name: 'Content-Type',
-            value: 'text/csv; charset=utf-8',
-          }),
-          expect.objectContaining({
-            name: 'Cache-Control',
-            value: 'no-store',
-          }),
-          expect.objectContaining({
-            name: 'X-Content-Type-Options',
-            value: 'nosniff',
-          }),
-        ]),
-      );
+      ) as Record<string, { content?: Record<string, unknown> }>;
+      expect(responses['200']?.content?.[XLSX_MIME_TYPE]).toBeDefined();
+      expect(responses['200']?.content?.[CSV_MIME_TYPE]).toBeDefined();
+
       const exportPerm = Reflect.getMetadata(
         REQUIRE_PERMISSION_KEY,
         ContractsController.prototype.exportContracts,
@@ -483,8 +659,9 @@ describe('Core-HR Org, Tenants & Contracts Controllers — Wave 3 RBAC, UUID, Ex
         updateBranch,
       } as unknown as CoreHrService);
 
-      // BRANCH scope sees only own branch in export
-      const csv = await controller.exportBranches(
+      // BRANCH scope exports styled .xlsx by default with numeric geofence columns + CWE-1236 neutralization
+      const xlsxRes = createMockSpreadsheetResponse();
+      await controller.exportBranches(
         TENANT_ID,
         hrAdminUser,
         {
@@ -494,7 +671,49 @@ describe('Core-HR Org, Tenants & Contracts Controllers — Wave 3 RBAC, UUID, Ex
             actorBranchId: BRANCH_ID,
           },
         },
+        xlsxRes.res,
       );
+      expect(xlsxRes.headers['Content-Type']).toBe(XLSX_MIME_TYPE);
+      expect(xlsxRes.headers['Content-Disposition']).toContain(
+        'nexhr-branches.xlsx',
+      );
+      const branchBuf = xlsxRes.getBody() as Buffer;
+      expect(branchBuf.subarray(0, 4)).toEqual(
+        Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      );
+      expect(inspectZipSafety(branchBuf).entryCount).toBeGreaterThan(3);
+      const parsedBranches = await parseSpreadsheetUpload(
+        { buffer: branchBuf, fileName: 'nexhr-branches.xlsx' },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(parsedBranches.totalRows).toBe(1);
+      expect(parsedBranches.rows[0].values['Branch Name']).toBe(
+        "'=CMD() Phnom Penh HQ សាខាភ្នំពេញ",
+      );
+      expect(parsedBranches.rows[0].values['Geofence Radius (m)']).toBe('150');
+      expect(parsedBranches.rows[0].values['Latitude']).toBe('11.5564');
+      expect(parsedBranches.rows[0].values['Longitude']).toBe('104.9282');
+
+      // BRANCH scope ?format=csv fallback sees only own branch
+      const csvRes = createMockSpreadsheetResponse();
+      await controller.exportBranches(
+        TENANT_ID,
+        hrAdminUser,
+        {
+          rbacContext: {
+            effectiveScope: 'BRANCH',
+            actorUserId: USER_ID,
+            actorBranchId: BRANCH_ID,
+          },
+        },
+        csvRes.res,
+        undefined,
+        undefined,
+        undefined,
+        'csv',
+      );
+      expect(csvRes.headers['Content-Type']).toBe(CSV_MIME_TYPE);
+      const csv = csvRes.getBody() as string;
       expect(csv.startsWith(UTF8_BOM)).toBe(true);
       expect(csv).toContain("'=CMD() Phnom Penh HQ សាខាភ្នំពេញ");
       expect(csv).not.toContain('Prek Pnov Branch');
@@ -621,13 +840,15 @@ describe('Core-HR Org, Tenants & Contracts Controllers — Wave 3 RBAC, UUID, Ex
               actorBranchId: BRANCH_ID,
             },
           },
+          createMockSpreadsheetResponse().res,
           undefined,
           BRANCH_2_ID,
         ),
       ).rejects.toThrow(ForbiddenException);
 
-      // GROUP scope exports only own department with CWE-1236 neutralization
-      const csv = await controller.exportDepartments(
+      // GROUP scope exports styled .xlsx by default with CWE-1236 neutralization & Khmer Unicode
+      const deptXlsxRes = createMockSpreadsheetResponse();
+      await controller.exportDepartments(
         TENANT_ID,
         hrAdminUser,
         {
@@ -637,7 +858,48 @@ describe('Core-HR Org, Tenants & Contracts Controllers — Wave 3 RBAC, UUID, Ex
             actorDepartmentId: DEPT_ID,
           },
         },
+        deptXlsxRes.res,
       );
+      expect(deptXlsxRes.headers['Content-Type']).toBe(XLSX_MIME_TYPE);
+      expect(deptXlsxRes.headers['Content-Disposition']).toContain(
+        'nexhr-departments.xlsx',
+      );
+      const deptBuf = deptXlsxRes.getBody() as Buffer;
+      expect(deptBuf.subarray(0, 4)).toEqual(
+        Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      );
+      const parsedDepts = await parseSpreadsheetUpload(
+        { buffer: deptBuf, fileName: 'nexhr-departments.xlsx' },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(parsedDepts.totalRows).toBe(1);
+      expect(parsedDepts.rows[0].values['Department Name']).toBe(
+        "'+SUM(A1) Production ផលិតកម្ម",
+      );
+      expect(parsedDepts.rows[0].values['Cost Center Code']).toBe('CC-PROD');
+
+      // GROUP scope ?format=csv fallback exports only own department with CWE-1236 neutralization
+      const deptCsvRes = createMockSpreadsheetResponse();
+      await controller.exportDepartments(
+        TENANT_ID,
+        hrAdminUser,
+        {
+          rbacContext: {
+            effectiveScope: 'GROUP',
+            actorUserId: USER_ID,
+            actorDepartmentId: DEPT_ID,
+          },
+        },
+        deptCsvRes.res,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        'csv',
+      );
+      expect(deptCsvRes.headers['Content-Type']).toBe(CSV_MIME_TYPE);
+      const csv = deptCsvRes.getBody() as string;
       expect(csv.startsWith(UTF8_BOM)).toBe(true);
       expect(csv).toContain("'+SUM(A1) Production ផលិតកម្ម");
       expect(csv).not.toContain('Logistics');

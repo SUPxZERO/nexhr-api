@@ -1,3 +1,4 @@
+import { inflateRawSync } from 'node:zlib';
 import {
   BadRequestException,
   ConflictException,
@@ -10,6 +11,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import { BulkItemStatus } from '../../../common/dto/bulk-action.dto';
 import { UTF8_BOM } from '../../../common/utils/csv-export.util';
+import {
+  inspectZipSafety,
+  parseSpreadsheetUpload,
+} from '../../../common/utils/excel-workbook.util';
 import type {
   BranchRecord,
   ContractWithPriorTenureRecord,
@@ -2177,6 +2182,307 @@ describe('CoreHrService', () => {
           departmentId: deptBranch2.departmentId,
         },
       );
+    });
+  });
+
+  describe('Wave 11: Styled Excel (.xlsx) Exports, 2-Sheet Templates & Round-Trip .xlsx Employee Import', () => {
+    function readZipXmlEntries(zipBuf: Buffer): Record<string, string> {
+      const out: Record<string, string> = {};
+      let eocdPos = -1;
+      for (
+        let pos = zipBuf.byteLength - 22;
+        pos >= Math.max(0, zipBuf.byteLength - 22 - 65535);
+        pos -= 1
+      ) {
+        if (zipBuf.readUInt32LE(pos) === 0x06054b50) {
+          eocdPos = pos;
+          break;
+        }
+      }
+      if (eocdPos < 0) return out;
+      const totalEntries = zipBuf.readUInt16LE(eocdPos + 10);
+      const cdOffset = zipBuf.readUInt32LE(eocdPos + 16);
+      let cursor = cdOffset;
+      for (let i = 0; i < totalEntries; i += 1) {
+        const method = zipBuf.readUInt16LE(cursor + 10);
+        const compSize = zipBuf.readUInt32LE(cursor + 20);
+        const nameLen = zipBuf.readUInt16LE(cursor + 28);
+        const extraLen = zipBuf.readUInt16LE(cursor + 30);
+        const commentLen = zipBuf.readUInt16LE(cursor + 32);
+        const localOffset = zipBuf.readUInt32LE(cursor + 42);
+        const name = zipBuf.toString('utf8', cursor + 46, cursor + 46 + nameLen);
+        cursor += 46 + nameLen + extraLen + commentLen;
+        if (!name.endsWith('.xml')) continue;
+        const localNameLen = zipBuf.readUInt16LE(localOffset + 26);
+        const localExtraLen = zipBuf.readUInt16LE(localOffset + 28);
+        const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+        const slice = zipBuf.subarray(dataStart, dataStart + compSize);
+        out[name] = (method === 8 ? inflateRawSync(slice) : slice).toString(
+          'utf8',
+        );
+      }
+      return out;
+    }
+
+    it('exports styled .xlsx employee directory with PK\\x03\\x04 magic bytes, strict PII/salary masking, Khmer Unicode & CWE-1236 neutralization', async () => {
+      const { service, repository, fieldEncryption } = buildService();
+      const natAad = FieldEncryptionService.formatAad(
+        TENANT_ID,
+        'employees',
+        'national_id_enc',
+      );
+      const bankAad = FieldEncryptionService.formatAad(
+        TENANT_ID,
+        'employees',
+        'bank_account_enc',
+      );
+      const salaryAad = FieldEncryptionService.formatAad(
+        TENANT_ID,
+        'employment_contracts',
+        'base_salary_enc',
+      );
+
+      vi.mocked(repository.listEmployees).mockResolvedValue([
+        makeEmployee({
+          employeeCode: 'JL-001',
+          fullNameEn: '=HYPERLINK("http://evil","Click")',
+          fullNameKh: 'សុខ ដារ៉ា',
+          nssfId: 'NSSF-999',
+          bankCode: 'ABA',
+          nationalIdEnc: fieldEncryption.encrypt('0123456789', natAad),
+          bankAccountEnc: fieldEncryption.encrypt('0009994321', bankAad),
+        }),
+      ]);
+      vi.mocked(repository.listContractsByEmployeeIds).mockResolvedValue([
+        makeContract(
+          {
+            baseSalaryEnc: fieldEncryption.encrypt('750.00', salaryAad),
+            salaryCurrency: 'USD',
+            cumulativeFdcMonths: 22,
+          },
+          fieldEncryption,
+        ),
+      ]);
+
+      // 1) Masked .xlsx (includeSensitive: false)
+      const maskedBuf = await service.exportEmployeesXlsx(
+        TENANT_ID,
+        {},
+        { includeSensitive: false },
+      );
+      expect(maskedBuf.subarray(0, 4)).toEqual(
+        Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      );
+      expect(inspectZipSafety(maskedBuf).entryCount).toBeGreaterThan(3);
+
+      const maskedEntries = readZipXmlEntries(maskedBuf);
+      const maskedDataXml = `${maskedEntries['xl/worksheets/sheet1.xml'] ?? ''}\n${maskedEntries['xl/sharedStrings.xml'] ?? ''}`;
+      expect(maskedDataXml).not.toContain('750');
+      expect(maskedDataXml).not.toContain('NSSF-999');
+      expect(maskedDataXml).not.toContain('6789');
+      expect(maskedDataXml).not.toContain('4321');
+      expect(maskedDataXml).not.toContain('0123456789');
+      expect(maskedDataXml).not.toContain('0009994321');
+
+      const maskedParsed = await parseSpreadsheetUpload(
+        { buffer: maskedBuf, fileName: 'employees-masked.xlsx' },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(maskedParsed.rows[0].values['Full Name (EN)']).toBe(
+        '\'=HYPERLINK("http://evil","Click")',
+      );
+      expect(maskedParsed.rows[0].values['ឈ្មោះ (KH)']).toBe('សុខ ដារ៉ា');
+      expect(maskedParsed.rows[0].values['Base Salary']).toBe('');
+      expect(maskedParsed.rows[0].values['NSSF ID']).toBe('');
+
+      // 2) Authorized .xlsx (includeSensitive: true)
+      const authBuf = await service.exportEmployeesXlsx(
+        TENANT_ID,
+        {},
+        { includeSensitive: true },
+      );
+      const authXmlMap = readZipXmlEntries(authBuf);
+      expect(authXmlMap['xl/styles.xml']).toContain('$#,##0.00');
+      const authAllXml = Object.values(authXmlMap).join('\n');
+      expect(authAllXml).not.toContain('0123456789');
+      expect(authAllXml).not.toContain('0009994321');
+
+      const authParsed = await parseSpreadsheetUpload(
+        { buffer: authBuf, fileName: 'employees-auth.xlsx' },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(authParsed.rows[0].values['Base Salary']).toBe('750');
+      expect(authParsed.rows[0].values['Currency']).toBe('USD');
+      expect(authParsed.rows[0].values['NSSF ID']).toBe('NSSF-999');
+      expect(authParsed.rows[0].values['National ID (Masked)']).toBe(
+        '******6789',
+      );
+      expect(authParsed.rows[0].values['Bank Account (Masked)']).toBe(
+        '******4321',
+      );
+    });
+
+    it('generates 2-sheet .xlsx employee & opening-balances templates (with dropdowns & bilingual EN+KH guide) and round-trips .xlsx employee import', async () => {
+      const { service, repository } = buildService();
+
+      // 1) Employee 2-sheet template
+      const empTemplateBuf = await service.getEmployeesImportTemplateXlsx();
+      expect(empTemplateBuf.subarray(0, 4)).toEqual(
+        Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      );
+      const empSafety = inspectZipSafety(empTemplateBuf);
+      expect(empSafety.entries).toEqual(
+        expect.arrayContaining([
+          'xl/worksheets/sheet1.xml',
+          'xl/worksheets/sheet2.xml',
+        ]),
+      );
+
+      const empXml = readZipXmlEntries(empTemplateBuf);
+      expect(empXml['xl/workbook.xml']).toContain('Template');
+      expect(empXml['xl/workbook.xml']).toContain('Instructions');
+      expect(empXml['xl/worksheets/sheet1.xml']).toContain('<dataValidation');
+      expect(empXml['xl/worksheets/sheet1.xml']).toContain('MALE,FEMALE,OTHER');
+      expect(empXml['xl/worksheets/sheet1.xml']).toContain('FDC,UDC');
+      expect(empXml['xl/worksheets/sheet1.xml']).toContain('USD,KHR');
+      expect(empXml['xl/sharedStrings.xml']).toContain('ការពិពណ៌នា (ខ្មែរ)');
+
+      const parsedInstructions = await parseSpreadsheetUpload(
+        { buffer: empTemplateBuf, fileName: 'nexhr-employees-template.xlsx' },
+        { maxRows: 50, sheetName: 'Instructions', headerRowNumber: 3 },
+      );
+      expect(parsedInstructions.headers).toContain('ការពិពណ៌នា (ខ្មែរ)');
+      expect(parsedInstructions.totalRows).toBe(12);
+
+      const parsedTemplate = await parseSpreadsheetUpload(
+        { buffer: empTemplateBuf, fileName: 'nexhr-employees-template.xlsx' },
+        { maxRows: 50 },
+      );
+      expect(parsedTemplate.headers).toHaveLength(12);
+      expect(parsedTemplate.headers).toEqual([
+        'employeeCode',
+        'fullNameKh',
+        'fullNameEn',
+        'gender',
+        'hireDate',
+        'branchCode',
+        'departmentCode',
+        'contractType',
+        'validFrom',
+        'validTo',
+        'baseSalary',
+        'salaryCurrency',
+      ]);
+
+      // Round-trip: upload the 2-sheet .xlsx template straight into importEmployeesCsv (dryRun + atomic commit)
+      const fileBase64 = empTemplateBuf.toString('base64');
+      const dryRunResult = await service.importEmployeesCsv(
+        TENANT_ID,
+        {
+          fileBase64,
+          fileName: 'nexhr-employees-import-template.xlsx',
+          dryRun: true,
+        },
+        ACTOR_ID,
+      );
+      expect(dryRunResult.dryRun).toBe(true);
+      expect(dryRunResult.valid).toBe(true);
+      expect(dryRunResult.totalRows).toBe(1);
+      expect(dryRunResult.rows[0].employeeCode).toBe('EMP-0101');
+      expect(dryRunResult.rows[0].fullNameKh).toBe('សុខ ដារ៉ា');
+      expect(dryRunResult.rows[0].computedFdcMonths).toBe(11.55);
+      expect(repository.importEmployeesWithContractsAtomic).not.toHaveBeenCalled();
+
+      vi.mocked(
+        repository.importEmployeesWithContractsAtomic,
+      ).mockResolvedValue({
+        createdCount: 1,
+        auditId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+        employees: [makeEmployee({ employeeCode: 'EMP-0101' })],
+      });
+
+      const commitResult = await service.importEmployeesCsv(
+        TENANT_ID,
+        {
+          fileBase64,
+          fileName: 'nexhr-employees-import-template.xlsx',
+          dryRun: false,
+        },
+        ACTOR_ID,
+      );
+      expect(commitResult.dryRun).toBe(false);
+      expect(commitResult.createdCount).toBe(1);
+      expect(commitResult.auditId).toBe('cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+
+      // Security: rejects macro .xlsm and corrupt non-ZIP .xlsx payloads
+      await expect(
+        service.importEmployeesCsv(
+          TENANT_ID,
+          { fileBase64, fileName: 'macro.xlsm', dryRun: true },
+          ACTOR_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.importEmployeesCsv(
+          TENANT_ID,
+          {
+            fileBase64: Buffer.from('NOT-A-VALID-ZIP', 'utf8').toString(
+              'base64',
+            ),
+            fileName: 'corrupt.xlsx',
+            dryRun: true,
+          },
+          ACTOR_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      // 2) Opening balances 2-sheet template
+      const obTemplateBuf = await service.getOpeningBalancesTemplateXlsx();
+      expect(obTemplateBuf.subarray(0, 4)).toEqual(
+        Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      );
+      expect(inspectZipSafety(obTemplateBuf).entries).toEqual(
+        expect.arrayContaining([
+          'xl/worksheets/sheet1.xml',
+          'xl/worksheets/sheet2.xml',
+        ]),
+      );
+      const obXml = readZipXmlEntries(obTemplateBuf);
+      expect(obXml['xl/workbook.xml']).toContain('Template');
+      expect(obXml['xl/workbook.xml']).toContain('Instructions');
+      expect(obXml['xl/styles.xml']).toContain('$#,##0.00');
+      expect(obXml['xl/sharedStrings.xml']).toContain('ការពិពណ៌នា (ខ្មែរ)');
+
+      const parsedObInstructions = await parseSpreadsheetUpload(
+        { buffer: obTemplateBuf, fileName: 'opening-balances.xlsx' },
+        { maxRows: 50, sheetName: 'Instructions', headerRowNumber: 3 },
+      );
+      expect(parsedObInstructions.headers).toContain('ការពិពណ៌នា (ខ្មែរ)');
+      expect(parsedObInstructions.totalRows).toBe(7);
+
+      const parsedOb = await parseSpreadsheetUpload(
+        { buffer: obTemplateBuf, fileName: 'opening-balances.xlsx' },
+        { maxRows: 50 },
+      );
+      expect(parsedOb.headers).toEqual([
+        'employeeCode',
+        'openingWorkedDaysInSemester',
+        'priorCumulativeFdcMonths',
+        'priorFdcStartDate',
+        'priorFdcGrossWagesTotal',
+        'annualLeaveDays',
+        'leaveAsOfDate',
+      ]);
+      expect(parsedOb.rows[0].values).toEqual({
+        employeeCode: 'EMP-0001',
+        openingWorkedDaysInSemester: '78',
+        priorCumulativeFdcMonths: '6',
+        priorFdcStartDate: '2025-07-01',
+        priorFdcGrossWagesTotal: '2100',
+        annualLeaveDays: '9',
+        leaveAsOfDate: '2026-01-01',
+      });
     });
   });
 });

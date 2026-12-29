@@ -6,10 +6,17 @@ import {
 } from '@nestjs/common';
 import safeRegex from 'safe-regex2';
 import { z, type ZodTypeAny } from 'zod';
+import type { SpreadsheetFormat } from '../../../../common/dto/spreadsheet-io.dto';
 import {
   DEFAULT_MAX_EXPORT_ROWS,
   buildUtf8BomCsv,
 } from '../../../../common/utils/csv-export.util';
+import {
+  CSV_MIME_TYPE,
+  XLSX_MIME_TYPE,
+  buildStyledExcelWorkbook,
+  type ExcelColumnDef,
+} from '../../../../common/utils/excel-workbook.util';
 import {
   DYNAMIC_CONFIG_REPOSITORY,
   type CustomFieldDataType,
@@ -34,6 +41,40 @@ export const CUSTOM_FIELDS_EXPORT_CSV_HEADERS = [
   'validationJson',
   'createdAt',
 ] as const;
+
+const CUSTOM_FIELDS_EXCEL_COLUMNS: readonly ExcelColumnDef[] = [
+  { key: 'fieldDefId', header: 'Field Def ID', type: 'text', width: 38 },
+  { key: 'entityType', header: 'Entity Type', type: 'text', width: 22 },
+  { key: 'fieldKey', header: 'Field Key', type: 'text', width: 24 },
+  { key: 'labelEn', header: 'Label (EN)', type: 'text', width: 26 },
+  { key: 'labelKh', header: 'ស្លាក (KH)', type: 'text', width: 26 },
+  { key: 'dataType', header: 'Data Type', type: 'text', align: 'center', width: 14 },
+  {
+    key: 'sensitivity',
+    header: 'Sensitivity',
+    type: 'text',
+    align: 'center',
+    width: 14,
+  },
+  { key: 'version', header: 'Version', type: 'integer', align: 'right', width: 12 },
+  {
+    key: 'validationJson',
+    header: 'Validation Rules (JSON)',
+    type: 'text',
+    width: 42,
+  },
+  { key: 'createdAt', header: 'Created At (UTC)', type: 'datetime', width: 20 },
+];
+
+export interface CustomFieldsSpreadsheetExportResult {
+  format: SpreadsheetFormat;
+  filenameBase: string;
+  filename: string;
+  mimeType: string;
+  rowCount: number;
+  xlsxBuffer?: Buffer;
+  csv?: string;
+}
 
 const MAX_VALIDATION_DEFINITIONS = 100;
 
@@ -479,31 +520,93 @@ export class JsonbZodCustomFieldsService {
     );
   }
 
-  async exportCustomFieldsCsv(
+  async exportCustomFields(
     tenantId: string,
     entityType?: string,
     options?: Omit<ListFilterSortQuery, 'limit'>,
-  ): Promise<string> {
+    format: SpreadsheetFormat = 'xlsx',
+  ): Promise<CustomFieldsSpreadsheetExportResult> {
     const definitions = await this.listCustomFields(
       tenantId,
       entityType,
       options,
     );
-    const rows = definitions.map((def) => [
-      def.fieldDefId,
-      def.entityType,
-      def.fieldKey,
-      def.labelEn,
-      def.labelKh,
-      def.dataType,
-      def.sensitivity,
-      def.version,
-      def.validationJson ? JSON.stringify(def.validationJson) : '',
-      def.createdAt,
-    ]);
-    return buildUtf8BomCsv(CUSTOM_FIELDS_EXPORT_CSV_HEADERS, rows, {
+    const filenameBase = 'nexhr-custom-fields';
+
+    if (format === 'csv') {
+      const rows = definitions.map((def) => [
+        def.fieldDefId,
+        def.entityType,
+        def.fieldKey,
+        def.labelEn,
+        def.labelKh,
+        def.dataType,
+        def.sensitivity,
+        def.version,
+        def.validationJson ? JSON.stringify(def.validationJson) : '',
+        def.createdAt,
+      ]);
+      const csv = buildUtf8BomCsv(CUSTOM_FIELDS_EXPORT_CSV_HEADERS, rows, {
+        maxRows: DEFAULT_MAX_EXPORT_ROWS,
+      });
+      return {
+        format: 'csv',
+        filenameBase,
+        filename: `${filenameBase}.csv`,
+        mimeType: CSV_MIME_TYPE,
+        rowCount: definitions.length,
+        csv,
+      };
+    }
+
+    const excelRows = definitions.map((def) => ({
+      fieldDefId: def.fieldDefId,
+      entityType: def.entityType,
+      fieldKey: def.fieldKey,
+      labelEn: def.labelEn,
+      labelKh: def.labelKh,
+      dataType: def.dataType,
+      sensitivity: def.sensitivity,
+      version: def.version,
+      validationJson: def.validationJson
+        ? JSON.stringify(def.validationJson)
+        : '',
+      createdAt: def.createdAt,
+    }));
+
+    const xlsxBuffer = await buildStyledExcelWorkbook({
+      sheetName: 'Custom Fields',
+      title: 'NEXHR Dynamic Custom Field Definitions',
+      subtitle: entityType
+        ? `Entity: ${entityType} | Definitions: ${definitions.length}`
+        : `All Entities | Definitions: ${definitions.length}`,
+      columns: CUSTOM_FIELDS_EXCEL_COLUMNS,
+      rows: excelRows,
       maxRows: DEFAULT_MAX_EXPORT_ROWS,
     });
+
+    return {
+      format: 'xlsx',
+      filenameBase,
+      filename: `${filenameBase}.xlsx`,
+      mimeType: XLSX_MIME_TYPE,
+      rowCount: definitions.length,
+      xlsxBuffer,
+    };
+  }
+
+  async exportCustomFieldsCsv(
+    tenantId: string,
+    entityType?: string,
+    options?: Omit<ListFilterSortQuery, 'limit'>,
+  ): Promise<string> {
+    const exported = await this.exportCustomFields(
+      tenantId,
+      entityType,
+      options,
+      'csv',
+    );
+    return exported.csv ?? '';
   }
 
   async registerCustomField(

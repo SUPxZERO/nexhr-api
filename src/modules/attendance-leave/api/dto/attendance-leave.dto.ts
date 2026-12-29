@@ -21,6 +21,7 @@ import {
   Min,
   MinLength,
   Validate,
+  ValidateIf,
   ValidateNested,
   type ValidationArguments,
   ValidatorConstraint,
@@ -33,6 +34,10 @@ import {
   ProblemDetailsDto,
   ProblemDetailsErrorDto,
 } from '../../../../common/dto/problem-details.dto';
+import {
+  MAX_SPREADSHEET_BASE64_LENGTH,
+  MAX_SPREADSHEET_FILENAME_LENGTH,
+} from '../../../../common/dto/spreadsheet-io.dto';
 import { UUID_REGEX } from '../../../../common/utils/uuid.util';
 import type {
   ExceptionResolutionAction,
@@ -490,9 +495,22 @@ export const createHolidaySchema = z
 
 export const importHolidaysCsvSchema = z
   .object({
+    fileBase64: z
+      .string()
+      .max(
+        MAX_SPREADSHEET_BASE64_LENGTH,
+        `Base64 payload cannot exceed ${MAX_SPREADSHEET_BASE64_LENGTH} characters.`,
+      )
+      .optional(),
+    fileName: z
+      .string()
+      .max(
+        MAX_SPREADSHEET_FILENAME_LENGTH,
+        `fileName cannot exceed ${MAX_SPREADSHEET_FILENAME_LENGTH} characters.`,
+      )
+      .optional(),
     csvText: z
       .string()
-      .min(1, 'csvText is required.')
       .max(
         MAX_HOLIDAY_IMPORT_CSV_BYTES,
         `CSV payload cannot exceed ${MAX_HOLIDAY_IMPORT_CSV_BYTES} characters.`,
@@ -500,10 +518,21 @@ export const importHolidaysCsvSchema = z
       .refine(
         (val) => Buffer.byteLength(val, 'utf8') <= MAX_HOLIDAY_IMPORT_CSV_BYTES,
         `CSV payload cannot exceed ${MAX_HOLIDAY_IMPORT_CSV_BYTES} UTF-8 bytes.`,
-      ),
+      )
+      .optional(),
     dryRun: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (input) =>
+      (typeof input.fileBase64 === 'string' &&
+        input.fileBase64.trim().length > 0) ||
+      (typeof input.csvText === 'string' && input.csvText.trim().length > 0),
+    {
+      message:
+        'Either fileBase64 (.xlsx/.csv) or csvText must be provided.',
+    },
+  );
 
 export const bulkDecideLeaveRequestsSchema = z
   .object({
@@ -1049,19 +1078,54 @@ export class CreateHolidayDto {
 }
 
 export class ImportHolidaysCsvDto {
-  @ApiProperty({
+  @ApiPropertyOptional({
+    type: String,
+    maxLength: MAX_SPREADSHEET_BASE64_LENGTH,
+    description:
+      'Base64-encoded .xlsx (recommended, zip-bomb & macro protected) or .csv holiday file payload. Required when csvText is omitted.',
+  })
+  @ValidateIf(
+    (o: ImportHolidaysCsvDto) =>
+      o.fileBase64 !== undefined ||
+      typeof o.csvText !== 'string' ||
+      o.csvText.trim().length === 0,
+  )
+  @IsString()
+  @MinLength(1)
+  @MaxLength(MAX_SPREADSHEET_BASE64_LENGTH)
+  fileBase64?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    maxLength: MAX_SPREADSHEET_FILENAME_LENGTH,
+    example: 'nexhr-holidays-import-template.xlsx',
+    description:
+      'Original uploaded filename (.xlsx or .csv) used for extension validation and format detection.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(MAX_SPREADSHEET_FILENAME_LENGTH)
+  fileName?: string;
+
+  @ApiPropertyOptional({
     type: String,
     minLength: 1,
     maxLength: MAX_HOLIDAY_IMPORT_CSV_BYTES,
     description:
-      'UTF-8 CSV text with required headers: officialKhDate,holidayNameKh,holidayNameEn (optional: calendarMode,isAnnualLeaveOverlap,isConsecutiveHoliday,hasRestDaySwap,isCustomTenantOverride)',
+      'UTF-8 CSV text fallback payload with required headers: officialKhDate,holidayNameKh,holidayNameEn (optional: calendarMode,holidayType,isRecurring,isAnnualLeaveOverlap,isConsecutiveHoliday,hasRestDaySwap,isCustomTenantOverride). Required when fileBase64 is omitted.',
     example:
       'officialKhDate,holidayNameKh,holidayNameEn,calendarMode,isAnnualLeaveOverlap,isConsecutiveHoliday,hasRestDaySwap,isCustomTenantOverride\n2026-04-14,ពិធីបុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ,Khmer New Year Day 1,FOLLOW,false,false,false,false',
   })
+  @ValidateIf(
+    (o: ImportHolidaysCsvDto) =>
+      o.csvText !== undefined ||
+      typeof o.fileBase64 !== 'string' ||
+      o.fileBase64.trim().length === 0,
+  )
   @IsString()
   @MinLength(1)
   @MaxLength(MAX_HOLIDAY_IMPORT_CSV_BYTES)
-  csvText!: string;
+  csvText?: string;
 
   @ApiPropertyOptional({ type: Boolean, default: false })
   @IsOptional()

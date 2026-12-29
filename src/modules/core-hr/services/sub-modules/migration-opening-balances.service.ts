@@ -6,6 +6,10 @@ import {
 } from '@nestjs/common';
 import Decimal from 'decimal.js';
 import {
+  DEFAULT_MAX_XLSX_UPLOAD_BYTES,
+  parseSpreadsheetUpload,
+} from '../../../../common/utils/excel-workbook.util';
+import {
   CORE_HR_REPOSITORY,
   type EmployeeRecord,
   type ICoreHrRepository,
@@ -27,6 +31,12 @@ const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const CURRENCY_CODE_RE = /^[A-Za-z]{3,8}$/;
 const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+const STRICT_NON_NEGATIVE_DECIMAL_RE = /^\d{1,12}(?:\.\d{1,4})?$/;
+
+const REQUIRED_OPENING_SPREADSHEET_HEADERS = [
+  'employeeCode',
+  'openingWorkedDaysInSemester',
+] as const;
 
 export function isValidCalendarIsoDate(value: string): boolean {
   if (!ISO_DATE_RE.test(value)) return false;
@@ -102,7 +112,53 @@ export interface ImportOpeningBalanceItem {
   priorFdcGrossWagesTotal?: number;
 }
 
-export type ImportOpeningBalancesResult = ImportOpeningBalancesAtomicResult;
+export interface ImportOpeningBalancesSpreadsheetCommand {
+  fileBase64?: string;
+  fileName?: string;
+  csvText?: string;
+  dryRun?: boolean;
+}
+
+export interface ImportOpeningBalancesResultItem {
+  employeeId: string;
+  employeeCode?: string;
+  rowNumber?: number;
+  ok: boolean;
+  error?: string;
+}
+
+export interface ImportOpeningBalancesResult
+  extends Omit<ImportOpeningBalancesAtomicResult, 'auditId' | 'results'> {
+  dryRun?: boolean;
+  auditId: string | null;
+  results: ImportOpeningBalancesResultItem[];
+}
+
+function parseSpreadsheetNonNegativeDecimal(
+  raw: string,
+  fieldName: string,
+  max: Decimal,
+): { value?: number; error?: string } {
+  const trimmed = raw.trim();
+  if (!STRICT_NON_NEGATIVE_DECIMAL_RE.test(trimmed)) {
+    return {
+      error: `Invalid ${fieldName} "${raw}"; expected non-negative decimal (up to 4 decimals).`,
+    };
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) {
+    return { error: `${fieldName} must be a finite decimal number.` };
+  }
+  const dec = new Decimal(trimmed);
+  if (dec.lt(ZERO) || dec.gt(max)) {
+    return {
+      error: `${fieldName} must be between 0 and ${max.toString()}.`,
+    };
+  }
+  return {
+    value: dec.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
+  };
+}
 
 type OpeningBalanceFields = Pick<
   SaveOpeningBalancesInput,
@@ -321,6 +377,7 @@ export class MigrationOpeningBalancesService {
     tenantId: string,
     items: ImportOpeningBalanceItem[],
     actorUserId: string,
+    options?: { dryRun?: boolean },
   ): Promise<ImportOpeningBalancesResult> {
     if (items.length === 0) {
       throw new BadRequestException(
@@ -331,6 +388,77 @@ export class MigrationOpeningBalancesService {
       throw new BadRequestException(
         `Opening balances batch import cannot exceed ${MAX_OPENING_IMPORT_BATCH_SIZE} items per request.`,
       );
+    }
+
+    if (options?.dryRun) {
+      const results: ImportOpeningBalancesResultItem[] = [];
+      const seenEmployeeIds = new Set<string>();
+
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        const trimmedCode = item.employeeCode?.trim();
+        let resolvedEmployeeId = item.employeeId ?? '';
+        try {
+          if (!item.employeeId && !trimmedCode) {
+            throw new BadRequestException(
+              'Each opening balance item must specify either employeeId or employeeCode.',
+            );
+          }
+          validateAndNormalizeOpeningBalanceItem(item);
+
+          if (trimmedCode) {
+            const found = await this.repository.findEmployeeByCode(
+              tenantId,
+              trimmedCode,
+            );
+            if (!found) {
+              throw new NotFoundException(
+                `Employee with code "${trimmedCode}" not found in active tenant.`,
+              );
+            }
+            if (resolvedEmployeeId && resolvedEmployeeId !== found.employeeId) {
+              throw new BadRequestException(
+                `employeeId "${resolvedEmployeeId}" does not match employeeCode "${trimmedCode}" (${found.employeeId}).`,
+              );
+            }
+            resolvedEmployeeId = found.employeeId;
+          }
+
+          const key = resolvedEmployeeId.toLowerCase();
+          if (seenEmployeeIds.has(key)) {
+            throw new BadRequestException(
+              `Duplicate opening balance entry for employee "${trimmedCode ?? resolvedEmployeeId}" in the same batch.`,
+            );
+          }
+          seenEmployeeIds.add(key);
+
+          results.push({
+            employeeId: resolvedEmployeeId,
+            ...(trimmedCode ? { employeeCode: trimmedCode } : {}),
+            rowNumber: i + 1,
+            ok: true,
+          });
+        } catch (err) {
+          results.push({
+            employeeId: resolvedEmployeeId,
+            ...(trimmedCode ? { employeeCode: trimmedCode } : {}),
+            rowNumber: i + 1,
+            ok: false,
+            error:
+              err instanceof Error ? err.message : 'Invalid opening balance item.',
+          });
+        }
+      }
+
+      const succeeded = results.filter((r) => r.ok).length;
+      return {
+        dryRun: true,
+        total: results.length,
+        succeeded,
+        failed: results.length - succeeded,
+        auditId: null,
+        results,
+      };
     }
 
     const validatedItems: OpeningBalanceFields[] = [];
@@ -388,10 +516,248 @@ export class MigrationOpeningBalancesService {
       });
     }
 
-    return this.repository.importOpeningBalancesAtomic(
+    const committed = await this.repository.importOpeningBalancesAtomic(
       tenantId,
       normalized,
       actorUserId,
     );
+    return {
+      ...committed,
+      dryRun: false,
+    };
+  }
+
+  /**
+   * Parses and imports Day-1 opening balances from either an `.xlsx` workbook (`fileBase64`)
+   * or a UTF-8 CSV (`csvText` / `fileBase64`), supporting `dryRun` validation preview and
+   * all-or-nothing atomic commit with WORM audit.
+   */
+  async importOpeningBalancesSpreadsheet(
+    tenantId: string,
+    command: ImportOpeningBalancesSpreadsheetCommand,
+    actorUserId: string,
+  ): Promise<ImportOpeningBalancesResult> {
+    const dryRun = Boolean(command.dryRun);
+    const parsed = await parseSpreadsheetUpload(
+      {
+        base64: command.fileBase64,
+        fileName: command.fileName,
+        csvText: command.csvText,
+      },
+      {
+        maxBytes: DEFAULT_MAX_XLSX_UPLOAD_BYTES,
+        maxRows: MAX_OPENING_IMPORT_BATCH_SIZE,
+        normalizeHeaders: true,
+        requiredHeaders: REQUIRED_OPENING_SPREADSHEET_HEADERS,
+      },
+    );
+
+    if (parsed.rows.length === 0) {
+      throw new BadRequestException(
+        'Opening balances spreadsheet must contain a header row and at least one data row.',
+      );
+    }
+
+    const getCell = (
+      values: Record<string, string>,
+      headerName: string,
+    ): string => (values[headerName.toLowerCase()] ?? '').trim();
+
+    const parsedItems: ImportOpeningBalanceItem[] = [];
+    const results: ImportOpeningBalancesResultItem[] = [];
+    const seenCodesUpper = new Set<string>();
+    const seenEmployeeIds = new Set<string>();
+
+    for (const row of parsed.rows) {
+      const rowErrors: string[] = [];
+      const rowNumber = row.lineNumber;
+      const employeeCode = getCell(row.values, 'employeeCode');
+      const workedDaysStr = getCell(row.values, 'openingWorkedDaysInSemester');
+      const priorFdcMonthsStr = getCell(row.values, 'priorCumulativeFdcMonths');
+      const priorFdcStartStr = getCell(row.values, 'priorFdcStartDate');
+      const priorFdcWagesStr = getCell(row.values, 'priorFdcGrossWagesTotal');
+      const annualLeaveStr = getCell(row.values, 'annualLeaveDays');
+      const leaveAsOfStr = getCell(row.values, 'leaveAsOfDate');
+      const rawLeaveTypeCode = getCell(row.values, 'leaveTypeCode') || 'AL';
+
+      if (!employeeCode || employeeCode.length > 64) {
+        rowErrors.push('employeeCode is required (1-64 chars).');
+      } else if (CSV_FORMULA_PREFIX_RE.test(employeeCode)) {
+        rowErrors.push(
+          'employeeCode cannot start with a formula-injection character (=, +, -, @, tab, CR).',
+        );
+      } else {
+        const upperCode = employeeCode.toUpperCase();
+        if (seenCodesUpper.has(upperCode)) {
+          rowErrors.push(
+            `Duplicate employeeCode "${employeeCode}" in spreadsheet batch.`,
+          );
+        } else {
+          seenCodesUpper.add(upperCode);
+        }
+      }
+
+      const workedDaysParsed = parseSpreadsheetNonNegativeDecimal(
+        workedDaysStr,
+        'openingWorkedDaysInSemester',
+        new Decimal(MAX_SEMESTER_WORKING_DAYS),
+      );
+      if (workedDaysParsed.error) {
+        rowErrors.push(workedDaysParsed.error);
+      }
+
+      let priorCumulativeFdcMonths: number | undefined;
+      if (priorFdcMonthsStr !== '') {
+        const p = parseSpreadsheetNonNegativeDecimal(
+          priorFdcMonthsStr,
+          'priorCumulativeFdcMonths',
+          MAX_PRIOR_FDC_MONTHS,
+        );
+        if (p.error) rowErrors.push(p.error);
+        else priorCumulativeFdcMonths = p.value;
+      }
+
+      let priorFdcStartDate: Date | null = null;
+      if (priorFdcStartStr !== '') {
+        if (!isValidCalendarIsoDate(priorFdcStartStr)) {
+          rowErrors.push(
+            `Invalid priorFdcStartDate "${priorFdcStartStr}"; expected ISO YYYY-MM-DD.`,
+          );
+        } else {
+          priorFdcStartDate = new Date(`${priorFdcStartStr}T00:00:00.000Z`);
+        }
+      }
+
+      let priorFdcGrossWagesTotal: number | undefined;
+      if (priorFdcWagesStr !== '') {
+        const p = parseSpreadsheetNonNegativeDecimal(
+          priorFdcWagesStr,
+          'priorFdcGrossWagesTotal',
+          MAX_MONETARY_AMOUNT,
+        );
+        if (p.error) rowErrors.push(p.error);
+        else priorFdcGrossWagesTotal = p.value;
+      }
+
+      const openingLeaveBalances: OpeningLeaveBalanceEntry[] = [];
+      if (annualLeaveStr !== '') {
+        const leaveParsed = parseSpreadsheetNonNegativeDecimal(
+          annualLeaveStr,
+          'annualLeaveDays',
+          MAX_LEAVE_BALANCE_DAYS,
+        );
+        if (leaveParsed.error) {
+          rowErrors.push(leaveParsed.error);
+        }
+        if (rawLeaveTypeCode.length > 32) {
+          rowErrors.push('leaveTypeCode cannot exceed 32 characters.');
+        } else if (CSV_FORMULA_PREFIX_RE.test(rawLeaveTypeCode)) {
+          rowErrors.push(
+            'leaveTypeCode cannot start with a formula-injection character.',
+          );
+        }
+        if (!leaveAsOfStr) {
+          rowErrors.push(
+            'leaveAsOfDate (YYYY-MM-DD) is required when annualLeaveDays is provided.',
+          );
+        } else if (!isValidCalendarIsoDate(leaveAsOfStr)) {
+          rowErrors.push(
+            `Invalid leaveAsOfDate "${leaveAsOfStr}"; expected ISO YYYY-MM-DD.`,
+          );
+        } else if (leaveParsed.value !== undefined) {
+          openingLeaveBalances.push({
+            leaveTypeCode: rawLeaveTypeCode,
+            balanceDays: leaveParsed.value,
+            asOfDate: leaveAsOfStr,
+          });
+        }
+      } else if (leaveAsOfStr !== '' && !isValidCalendarIsoDate(leaveAsOfStr)) {
+        rowErrors.push(
+          `Invalid leaveAsOfDate "${leaveAsOfStr}"; expected ISO YYYY-MM-DD.`,
+        );
+      }
+
+      let resolvedEmployeeId = '';
+      if (employeeCode && !CSV_FORMULA_PREFIX_RE.test(employeeCode)) {
+        const found = await this.repository.findEmployeeByCode(
+          tenantId,
+          employeeCode,
+        );
+        if (!found) {
+          rowErrors.push(
+            `Employee with code "${employeeCode}" not found in active tenant.`,
+          );
+        } else {
+          resolvedEmployeeId = found.employeeId;
+          const empKey = resolvedEmployeeId.toLowerCase();
+          if (seenEmployeeIds.has(empKey)) {
+            rowErrors.push(
+              `Duplicate resolved employee "${employeeCode}" (${resolvedEmployeeId}) in spreadsheet batch.`,
+            );
+          } else {
+            seenEmployeeIds.add(empKey);
+          }
+        }
+      }
+
+      if (rowErrors.length > 0) {
+        results.push({
+          employeeId: resolvedEmployeeId,
+          employeeCode,
+          rowNumber,
+          ok: false,
+          error: rowErrors.join(' '),
+        });
+      } else {
+        results.push({
+          employeeId: resolvedEmployeeId,
+          employeeCode,
+          rowNumber,
+          ok: true,
+        });
+        parsedItems.push({
+          employeeId: resolvedEmployeeId,
+          employeeCode,
+          opening6mWageHistory: [],
+          openingWorkedDaysInSemester: workedDaysParsed.value!,
+          openingLeaveBalances,
+          priorCumulativeFdcMonths,
+          priorFdcStartDate,
+          priorFdcGrossWagesTotal,
+        });
+      }
+    }
+
+    const succeeded = results.filter((r) => r.ok).length;
+    const failed = results.length - succeeded;
+
+    if (dryRun) {
+      return {
+        dryRun: true,
+        total: results.length,
+        succeeded,
+        failed,
+        auditId: null,
+        results,
+      };
+    }
+
+    if (failed > 0) {
+      throw new BadRequestException({
+        message: `Opening balances spreadsheet validation failed on ${failed} of ${results.length} row(s).`,
+        errors: results
+          .filter((r) => !r.ok)
+          .map((r) => ({
+            field: `row[${r.rowNumber ?? 0}]`,
+            code: 'opening_balance_row_invalid',
+            message: `Row ${r.rowNumber ?? 0} (${r.employeeCode || 'missing-code'}): ${r.error ?? 'Invalid row'}`,
+          })),
+        results,
+      });
+    }
+
+    return this.importOpeningBalances(tenantId, parsedItems, actorUserId, {
+      dryRun: false,
+    });
   }
 }

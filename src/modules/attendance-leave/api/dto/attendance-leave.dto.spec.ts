@@ -568,7 +568,7 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
     );
   });
 
-  it('validates ImportHolidaysCsvDto and BulkDecideLeaveRequestsDto bounds and case-insensitive UUID uniqueness', () => {
+  it('validates ImportHolidaysCsvDto (.xlsx fileBase64 + legacy csvText) and BulkDecideLeaveRequestsDto bounds and case-insensitive UUID uniqueness', () => {
     const validImport = plainToInstance(ImportHolidaysCsvDto, {
       csvText:
         'officialKhDate,holidayNameKh,holidayNameEn\n2026-04-14,ចូលឆ្នាំ,Khmer New Year',
@@ -576,6 +576,29 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
     });
     expect(validateSync(validImport)).toHaveLength(0);
     expect(importHolidaysCsvSchema.safeParse(validImport).success).toBe(true);
+
+    const validXlsxImport = plainToInstance(ImportHolidaysCsvDto, {
+      fileBase64: Buffer.from('PK\x03\x04mock', 'binary').toString('base64'),
+      fileName: 'nexhr-holidays-import-template.xlsx',
+      dryRun: true,
+    });
+    expect(validateSync(validXlsxImport)).toHaveLength(0);
+    expect(importHolidaysCsvSchema.safeParse(validXlsxImport).success).toBe(
+      true,
+    );
+
+    const emptyPayload = plainToInstance(ImportHolidaysCsvDto, {
+      dryRun: true,
+    });
+    expect(validateSync(emptyPayload).length).toBeGreaterThan(0);
+    expect(importHolidaysCsvSchema.safeParse(emptyPayload).success).toBe(false);
+
+    const blankBase64 = plainToInstance(ImportHolidaysCsvDto, {
+      fileBase64: '   ',
+      fileName: 'holidays.xlsx',
+    });
+    expect(validateSync(blankBase64).length).toBeGreaterThan(0);
+    expect(importHolidaysCsvSchema.safeParse(blankBase64).success).toBe(false);
 
     const emptyImport = plainToInstance(ImportHolidaysCsvDto, { csvText: '' });
     expect(validateSync(emptyImport).length).toBeGreaterThan(0);
