@@ -130,7 +130,8 @@ const PASSWORD_RESET_TTL_SECONDS = 600;
 const MAX_PASSWORD_RESET_OTP_ATTEMPTS = 5;
 const TOTP_PENDING_TTL_SECONDS = 600;
 const TOTP_REPLAY_TTL_SECONDS = 90; // Covers full RFC 6238 ±1 step (90s) replay window
-const SESSION_REVOKED_CACHE_TTL_SECONDS = 900; // Matches 15m access token TTL
+const RESET_CODE_INVALID_MESSAGE =
+  'Reset code is invalid, missing or expired.';
 
 const totpVerifier = authenticator.clone({ window: 1 });
 
@@ -138,9 +139,20 @@ export const MAX_FAILED_LOGIN_ATTEMPTS = 5;
 export const BASE_LOCKOUT_MINUTES = 15;
 export const MAX_LOCKOUT_MINUTES = 240;
 
-// Pre-computed dummy Argon2id hash to equalize login timing for unknown emails.
+// Pre-computed canonical 32-byte-digest Argon2id hash (m=65536,t=3,p=1) to
+// equalize login timing for unknown/inactive/locked emails.
 const DUMMY_ARGON2_HASH =
-  '$argon2id$v=19$m=65536,t=3,p=1$c29tZXNhbHQxMjM0NTY3OA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG';
+  '$argon2id$v=19$m=65536,t=3,p=1$CrUvHf4uZgfAkKpt+zIDYA$CDaOxi2UKK0ScV+Eol4pb4+S8SxIG6sGnxiYyM1qxXk';
+
+function deriveDomainSeparatedSecret(): string {
+  const baseSecret =
+    process.env.PII_ENCRYPTION_KEY?.trim() ||
+    process.env.TELEGRAM_BOT_SECRET_KEY?.trim() ||
+    randomBytes(32).toString('hex');
+  return createHmac('sha256', baseSecret)
+    .update('nexhr:auth-iam:enum-and-otp-hmac:v1')
+    .digest('hex');
+}
 
 @Injectable()
 export class AuthIamService implements OnModuleDestroy {
@@ -148,10 +160,7 @@ export class AuthIamService implements OnModuleDestroy {
   private redisAttempted = false;
   private readonly revokedSessionIds = new Map<string, number>();
   private readonly usedTotpCodes = new Map<string, number>();
-  private readonly enumMaskSecret =
-    process.env.PII_ENCRYPTION_KEY?.trim() ||
-    process.env.TELEGRAM_BOT_SECRET_KEY?.trim() ||
-    randomBytes(32).toString('hex');
+  private readonly enumMaskSecret = deriveDomainSeparatedSecret();
 
   constructor(
     @Inject(AUTH_RBAC_REPOSITORY)
@@ -238,7 +247,7 @@ export class AuthIamService implements OnModuleDestroy {
 
   private async recordAccountLoginFailure(
     account: UserAccountRecord,
-    reason: 'INVALID_PASSWORD' | 'INVALID_TOTP',
+    reason: 'INVALID_PASSWORD' | 'INVALID_TOTP' | 'INVALID_PASSKEY',
   ): Promise<{ failedLoginAttempts: number; lockedUntil: Date | null }> {
     const nextAttempts = (account.failedLoginAttempts ?? 0) + 1;
     const lockedUntil = this.computeLockoutUntil(nextAttempts);
@@ -293,7 +302,23 @@ export class AuthIamService implements OnModuleDestroy {
   private filterActiveMemberships(
     memberships: UserMembershipSummary[],
   ): UserMembershipSummary[] {
-    return memberships.filter((m) => m.status === 'ACTIVE');
+    return memberships.filter(
+      (m) =>
+        m.status === 'ACTIVE' &&
+        (m.tenantStatus === undefined || m.tenantStatus === 'ACTIVE'),
+    );
+  }
+
+  private buildTotpAad(userId: string): string {
+    return FieldEncryptionService.formatAad(
+      userId,
+      'user_accounts',
+      'totp_secret_enc',
+    );
+  }
+
+  private getSessionRevokedCacheTtlSeconds(): number {
+    return Math.max(60, this.leanAuthRtr.getTokenPolicy().accessTtlSeconds);
   }
 
   private hashResetOtp(userId: string, otp: string): string {
@@ -405,6 +430,7 @@ export class AuthIamService implements OnModuleDestroy {
     const isReusedOrMismatch =
       session.revokedAt !== null ||
       session.tokenVersion !== payload.tv ||
+      Boolean(session.familyId && payload.fid && session.familyId !== payload.fid) ||
       !this.leanAuthRtr.safeEqualHex(incomingHash, session.refreshTokenHash);
 
     if (isReusedOrMismatch) {
@@ -474,7 +500,59 @@ export class AuthIamService implements OnModuleDestroy {
     if (!sessionId) {
       return;
     }
-    await this.revokeSessionAndCache(sessionId);
+
+    const session = await this.authRbacRepo.findSessionById(sessionId);
+    if (!session) {
+      await this.revokeSessionAndCache(sessionId);
+      return;
+    }
+
+    const revokedIds: string[] = [];
+    if (session.familyId) {
+      const familyRevoked = await this.authRbacRepo.revokeSessionFamily(
+        session.userId,
+        session.familyId,
+      );
+      if (Array.isArray(familyRevoked)) {
+        revokedIds.push(...familyRevoked);
+      }
+      if (session.revokedAt === null && !revokedIds.includes(sessionId)) {
+        await this.authRbacRepo.revokeSession(sessionId);
+        revokedIds.push(sessionId);
+      }
+      await this.markSessionRevokedInCache(sessionId);
+      for (const sid of revokedIds) {
+        await this.markSessionRevokedInCache(sid);
+      }
+    } else {
+      await this.revokeSessionAndCache(sessionId);
+      revokedIds.push(sessionId);
+    }
+
+    const auditTenantId =
+      session.activeTenantId ??
+      (await this.resolveDefaultTenantId(session.userId));
+    if (auditTenantId) {
+      await this.authRbacRepo
+        .logSecurityEvent({
+          tenantId: auditTenantId,
+          actorUserId: session.userId,
+          action: 'USER_LOGOUT',
+          entityType: 'USER_SESSION',
+          entityId: session.sessionId,
+          summaryEn: session.familyId
+            ? 'User logged out; session family revoked.'
+            : 'User logged out; active session revoked.',
+          details: {
+            sessionId: session.sessionId,
+            familyId: session.familyId ?? null,
+            revokedSessionCount: revokedIds.length,
+          },
+        })
+        .catch(() => {
+          // Never block logout cookie clearing if audit logging encounters transient error
+        });
+    }
   }
 
   async isSessionActive(sessionId: string): Promise<boolean> {
@@ -523,6 +601,11 @@ export class AuthIamService implements OnModuleDestroy {
       throw new UnauthorizedException('Invalid or expired access token.');
     }
 
+    const sessionActive = await this.isSessionActive(payload.sid);
+    if (!sessionActive) {
+      throw new UnauthorizedException('Session has been revoked or expired.');
+    }
+
     return this.getMeByUserId(payload.sub, payload.tv, payload.tid ?? null);
   }
 
@@ -568,16 +651,6 @@ export class AuthIamService implements OnModuleDestroy {
     targetTenantId: string,
     meta: LoginMeta = {},
   ): Promise<AuthSessionResult> {
-    const memberships = this.filterActiveMemberships(
-      await this.authRbacRepo.listUserMemberships(userId),
-    );
-    const target = memberships.find((m) => m.tenantId === targetTenantId);
-    if (!target) {
-      throw new ForbiddenException(
-        'User does not have an active membership in the requested tenant.',
-      );
-    }
-
     const account = await this.authRbacRepo.findUserAccountById(userId);
     if (!account || account.status !== 'ACTIVE') {
       throw new UnauthorizedException('Account is inactive.');
@@ -587,15 +660,48 @@ export class AuthIamService implements OnModuleDestroy {
     if (
       !existingSession ||
       existingSession.userId !== userId ||
-      existingSession.revokedAt !== null
+      existingSession.revokedAt !== null ||
+      existingSession.tokenVersion !== account.tokenVersion
     ) {
       throw new UnauthorizedException('Session is invalid or revoked.');
     }
 
-    await this.authRbacRepo.updateSessionActiveTenant(
-      sessionId,
-      targetTenantId,
+    if (existingSession.expiresAt.getTime() <= Date.now()) {
+      await this.revokeSessionAndCache(sessionId);
+      throw new UnauthorizedException('Session is invalid or expired.');
+    }
+
+    const memberships = this.filterActiveMemberships(
+      await this.authRbacRepo.listUserMemberships(userId),
     );
+    const target = memberships.find((m) => m.tenantId === targetTenantId);
+    if (!target) {
+      if (existingSession.activeTenantId) {
+        await this.authRbacRepo
+          .logSecurityEvent({
+            tenantId: existingSession.activeTenantId,
+            actorUserId: userId,
+            action: 'TENANT_SWITCH_DENIED',
+            entityType: 'USER_SESSION',
+            entityId: sessionId,
+            summaryEn:
+              'Tenant switch denied: user does not hold an active membership in target tenant.',
+            details: {
+              userId,
+              sessionId,
+              previousTenantId: existingSession.activeTenantId,
+              requestedTenantId: targetTenantId,
+              ipAddress: meta.ipAddress ?? null,
+              userAgent: meta.userAgent ?? null,
+            },
+          })
+          .catch(() => {});
+      }
+      throw new ForbiddenException(
+        'User does not have an active membership in the requested tenant.',
+      );
+    }
+
     if (this.authRbacRepo.atomicRevokeSessionForRefresh) {
       const wonRace =
         await this.authRbacRepo.atomicRevokeSessionForRefresh(sessionId);
@@ -604,16 +710,41 @@ export class AuthIamService implements OnModuleDestroy {
       }
       await this.markSessionRevokedInCache(sessionId);
     } else {
+      await this.authRbacRepo.updateSessionActiveTenant(
+        sessionId,
+        targetTenantId,
+      );
       await this.revokeSessionAndCache(sessionId);
     }
 
-    return this.issueSessionTokens(
+    const nextSession = await this.issueSessionTokens(
       account,
       targetTenantId,
       meta,
       memberships,
       existingSession.familyId ?? undefined,
     );
+
+    await this.authRbacRepo.logSecurityEvent({
+      tenantId: targetTenantId,
+      actorUserId: userId,
+      action: 'TENANT_SWITCHED',
+      entityType: 'USER_SESSION',
+      entityId: nextSession.sessionId,
+      summaryEn: `User switched active tenant to ${targetTenantId}.`,
+      details: {
+        userId,
+        previousTenantId: existingSession.activeTenantId,
+        targetTenantId,
+        previousSessionId: sessionId,
+        newSessionId: nextSession.sessionId,
+        familyId: existingSession.familyId ?? null,
+        ipAddress: meta.ipAddress ?? null,
+        userAgent: meta.userAgent ?? null,
+      },
+    });
+
+    return nextSession;
   }
 
   async validateAccessTokenAccount(
@@ -654,11 +785,14 @@ export class AuthIamService implements OnModuleDestroy {
 
   async extractSessionIdFromToken(
     token: string | undefined,
+    options?: { allowExpired?: boolean },
   ): Promise<string | null> {
     if (!token) {
       return null;
     }
-    const payload = await this.leanAuthRtr.verifyToken(token);
+    const payload = options?.allowExpired
+      ? await this.leanAuthRtr.verifyTokenAllowExpired(token)
+      : await this.leanAuthRtr.verifyToken(token);
     return payload?.sid ?? null;
   }
 
@@ -735,7 +869,10 @@ export class AuthIamService implements OnModuleDestroy {
     const secret = authenticator.generateSecret();
     const issuer = process.env.TOTP_ISSUER ?? 'NEXHR';
     const otpauthUrl = authenticator.keyuri(account.email, issuer, secret);
-    const encryptedSecret = this.fieldEncryption.encrypt(secret);
+    const encryptedSecret = this.fieldEncryption.encrypt(
+      secret,
+      this.buildTotpAad(userId),
+    );
 
     // Store pending secret separately without mutating mfaEnabled / active totpSecretEnc
     await this.authRbacRepo.saveEphemeralEntry(
@@ -761,21 +898,38 @@ export class AuthIamService implements OnModuleDestroy {
       );
     }
 
-    const pendingEncrypted = await this.authRbacRepo.consumeEphemeralEntry(
-      `totp:pending:${userId}`,
-    );
+    if (account.mfaEnabled) {
+      throw new BadRequestException('TOTP MFA is already enabled.');
+    }
+
+    const pendingKey = `totp:pending:${userId}`;
+    let pendingEncrypted: string | null = null;
+    let usedReadWithoutConsume = false;
+    if (this.authRbacRepo.getEphemeralEntry) {
+      const snapshot = await this.authRbacRepo.getEphemeralEntry(pendingKey);
+      pendingEncrypted = snapshot?.value ?? null;
+      usedReadWithoutConsume = true;
+    } else {
+      pendingEncrypted =
+        await this.authRbacRepo.consumeEphemeralEntry(pendingKey);
+    }
+
     const candidateEncrypted = pendingEncrypted ?? account.totpSecretEnc;
     if (!candidateEncrypted) {
       throw new BadRequestException('TOTP setup has not been initiated.');
     }
 
-    const secret = this.fieldEncryption.decrypt(candidateEncrypted);
+    const secret = this.fieldEncryption.decrypt(
+      candidateEncrypted,
+      this.buildTotpAad(userId),
+    );
     const verified = this.verifyTotpCode(secret, code);
     if (!verified) {
-      // Restore pending secret on invalid code so the user can retry within TTL
-      if (pendingEncrypted) {
+      // Only restore if fallback repo lacked getEphemeralEntry; otherwise leave
+      // original pending TTL untouched so attackers cannot extend expiry!
+      if (pendingEncrypted && !usedReadWithoutConsume) {
         await this.authRbacRepo.saveEphemeralEntry(
-          `totp:pending:${userId}`,
+          pendingKey,
           pendingEncrypted,
           TOTP_PENDING_TTL_SECONDS,
         );
@@ -789,12 +943,37 @@ export class AuthIamService implements OnModuleDestroy {
       throw new UnauthorizedException('TOTP verification code was already used.');
     }
 
+    if (usedReadWithoutConsume && pendingEncrypted) {
+      const consumed =
+        await this.authRbacRepo.consumeEphemeralEntry(pendingKey);
+      if (!consumed) {
+        throw new BadRequestException('TOTP setup expired or already completed.');
+      }
+    }
+
     await this.resetAccountLoginFailures(account);
     await this.authRbacRepo.updateUserTotpSecret(
       userId,
       candidateEncrypted,
       true,
     );
+
+    const resolvedTenantId = await this.resolveDefaultTenantId(userId);
+    if (resolvedTenantId) {
+      await this.authRbacRepo.logSecurityEvent({
+        tenantId: resolvedTenantId,
+        actorUserId: userId,
+        action: 'TOTP_MFA_ENABLED',
+        entityType: 'USER_ACCOUNT',
+        entityId: userId,
+        summaryEn: 'TOTP MFA verified and enabled for user account.',
+        details: {
+          userId,
+          mfaEnabled: true,
+        },
+      });
+    }
+
     return { enabled: true };
   }
 
@@ -1022,6 +1201,24 @@ export class AuthIamService implements OnModuleDestroy {
       BigInt(result.credential.counter),
     );
 
+    const resolvedTenantId = await this.resolveDefaultTenantId(userId);
+    if (resolvedTenantId) {
+      await this.authRbacRepo.logSecurityEvent({
+        tenantId: resolvedTenantId,
+        actorUserId: userId,
+        action: 'PASSKEY_REGISTERED',
+        entityType: 'WEBAUTHN_CREDENTIAL',
+        entityId: result.credential.id,
+        summaryEn: 'User enrolled a new WebAuthn passkey credential.',
+        details: {
+          userId,
+          credentialId: result.credential.id,
+          deviceName: result.credential.deviceName ?? null,
+          totalCredentialsCount: updated.length,
+        },
+      });
+    }
+
     return { verified: true, credentialId: result.credential.id };
   }
 
@@ -1089,6 +1286,12 @@ export class AuthIamService implements OnModuleDestroy {
     const account =
       await this.authRbacRepo.findUserAccountByEmail(normalizedEmail);
     if (!account || account.status !== 'ACTIVE') {
+      const anonEmailHash = this.leanAuthRtr
+        .hashOpaqueToken(normalizedEmail)
+        .slice(0, 32);
+      await this.authRbacRepo
+        .consumeEphemeralEntry(`wa:auth:anon:${anonEmailHash}`)
+        .catch(() => {});
       throw new UnauthorizedException('WebAuthn authentication failed.');
     }
 
@@ -1112,7 +1315,8 @@ export class AuthIamService implements OnModuleDestroy {
     );
     const matched = credentials.find((c) => c.id === response.id);
     if (!matched) {
-      throw new UnauthorizedException('Unknown passkey credential.');
+      await this.recordAccountLoginFailure(account, 'INVALID_PASSKEY');
+      throw new UnauthorizedException('WebAuthn authentication failed.');
     }
 
     const result = await this.webAuthnPasskey.verifyAuthentication(
@@ -1122,6 +1326,29 @@ export class AuthIamService implements OnModuleDestroy {
       account.userId,
     );
     if (!result.verified) {
+      await this.recordAccountLoginFailure(account, 'INVALID_PASSKEY');
+      if (result.reason === 'SIGN_COUNT_REPLAY_DETECTED') {
+        const alertTenantId = await this.resolveDefaultTenantId(account.userId);
+        if (alertTenantId) {
+          await this.authRbacRepo.logSecurityEvent({
+            tenantId: alertTenantId,
+            actorUserId: account.userId,
+            action: 'PASSKEY_CLONE_SUSPECTED',
+            entityType: 'WEBAUTHN_CREDENTIAL',
+            entityId: matched.id,
+            summaryEn:
+              'WebAuthn monotonic signCount replay detected; authenticator cloning suspected.',
+            details: {
+              userId: account.userId,
+              credentialId: matched.id,
+              previousCounter: matched.counter,
+              reason: result.reason,
+              ipAddress: meta.ipAddress ?? null,
+              userAgent: meta.userAgent ?? null,
+            },
+          });
+        }
+      }
       throw new UnauthorizedException(`WebAuthn login failed: ${result.reason}`);
     }
 
@@ -1251,7 +1478,7 @@ export class AuthIamService implements OnModuleDestroy {
       email.trim().toLowerCase(),
     );
     if (!account || account.status !== 'ACTIVE') {
-      throw new UnauthorizedException('Invalid reset code.');
+      throw new UnauthorizedException(RESET_CODE_INVALID_MESSAGE);
     }
 
     const key = `tg:reset:${account.userId}`;
@@ -1262,14 +1489,14 @@ export class AuthIamService implements OnModuleDestroy {
     if (this.authRbacRepo.getEphemeralEntry) {
       const snapshot = await this.authRbacRepo.getEphemeralEntry(key);
       if (!snapshot) {
-        throw new UnauthorizedException('Reset code missing or expired.');
+        throw new UnauthorizedException(RESET_CODE_INVALID_MESSAGE);
       }
       storedRaw = snapshot.value;
       remainingTtlSeconds = snapshot.remainingTtlSeconds;
     } else {
       storedRaw = await this.authRbacRepo.consumeEphemeralEntry(key);
       if (!storedRaw) {
-        throw new UnauthorizedException('Reset code missing or expired.');
+        throw new UnauthorizedException(RESET_CODE_INVALID_MESSAGE);
       }
     }
 
@@ -1280,7 +1507,7 @@ export class AuthIamService implements OnModuleDestroy {
       } else {
         await this.authRbacRepo.consumeEphemeralEntry(key);
       }
-      throw new UnauthorizedException('Reset code missing or expired.');
+      throw new UnauthorizedException(RESET_CODE_INVALID_MESSAGE);
     }
 
     const incomingHash = this.hashResetOtp(account.userId, otp.trim());
@@ -1302,14 +1529,14 @@ export class AuthIamService implements OnModuleDestroy {
           remainingTtlSeconds,
         );
       }
-      throw new UnauthorizedException('Invalid reset code.');
+      throw new UnauthorizedException(RESET_CODE_INVALID_MESSAGE);
     }
 
     // Valid OTP matched within <= 5 attempts: atomically consume single-use entry
     if (this.authRbacRepo.getEphemeralEntry) {
       const consumed = await this.authRbacRepo.consumeEphemeralEntry(key);
       if (!consumed) {
-        throw new UnauthorizedException('Reset code missing or expired.');
+        throw new UnauthorizedException(RESET_CODE_INVALID_MESSAGE);
       }
     }
 
@@ -1322,11 +1549,29 @@ export class AuthIamService implements OnModuleDestroy {
     const revokedIds = await this.authRbacRepo.revokeSessionFamily(
       account.userId,
     );
+    const revokedCount = Array.isArray(revokedIds) ? revokedIds.length : 0;
     if (Array.isArray(revokedIds)) {
       for (const sid of revokedIds) {
         await this.markSessionRevokedInCache(sid);
       }
     }
+
+    const auditTenantId = await this.resolveDefaultTenantId(account.userId);
+    if (auditTenantId) {
+      await this.authRbacRepo.logSecurityEvent({
+        tenantId: auditTenantId,
+        actorUserId: account.userId,
+        action: 'PASSWORD_RESET_COMPLETED',
+        entityType: 'USER_ACCOUNT',
+        entityId: account.userId,
+        summaryEn: `Password reset via Telegram OTP completed; ${revokedCount} active session(s) revoked.`,
+        details: {
+          userId: account.userId,
+          revokedSessionCount: revokedCount,
+        },
+      });
+    }
+
     return { ok: true };
   }
 
@@ -1560,7 +1805,8 @@ export class AuthIamService implements OnModuleDestroy {
   }
 
   private async markSessionRevokedInCache(sessionId: string): Promise<void> {
-    const expiresAt = Date.now() + SESSION_REVOKED_CACHE_TTL_SECONDS * 1000;
+    const ttlSeconds = this.getSessionRevokedCacheTtlSeconds();
+    const expiresAt = Date.now() + ttlSeconds * 1000;
     this.revokedSessionIds.set(sessionId, expiresAt);
 
     // Opportunistic prune so map stays bounded
@@ -1576,12 +1822,7 @@ export class AuthIamService implements OnModuleDestroy {
     const client = this.getRedis();
     if (client) {
       await client
-        .set(
-          `auth:session:revoked:${sessionId}`,
-          '1',
-          'EX',
-          SESSION_REVOKED_CACHE_TTL_SECONDS,
-        )
+        .set(`auth:session:revoked:${sessionId}`, '1', 'EX', ttlSeconds)
         .catch(() => {});
     }
   }
@@ -1627,7 +1868,10 @@ export class AuthIamService implements OnModuleDestroy {
     if (!account.totpSecretEnc) {
       return false;
     }
-    const secret = this.fieldEncryption.decrypt(account.totpSecretEnc);
+    const secret = this.fieldEncryption.decrypt(
+      account.totpSecretEnc,
+      this.buildTotpAad(account.userId),
+    );
     if (!this.verifyTotpCode(secret, code)) {
       return false;
     }
@@ -1658,9 +1902,11 @@ export class AuthIamService implements OnModuleDestroy {
       await this.authRbacRepo.incrementUserTokenVersion(userId);
     }
 
-    if (tenantId) {
+    const auditTenantId =
+      tenantId ?? (await this.resolveDefaultTenantId(userId));
+    if (auditTenantId) {
       await this.authRbacRepo.logSecurityEvent({
-        tenantId,
+        tenantId: auditTenantId,
         actorUserId: userId,
         action: 'RTR_REUSE_DETECTED',
         entityType: 'USER_SESSION',

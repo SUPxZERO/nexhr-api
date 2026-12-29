@@ -1704,4 +1704,212 @@ describe('AuthIamService & Security Guards', { timeout: 30_000 }, () => {
     expect(parsed.otpHash).not.toBe(leanAuthRtr.hashOpaqueToken(issuedOtp));
     expect(parsed.otpHash).toMatch(/^[0-9a-f]{64}$/);
   });
+
+  it('rejects switchTenant for suspended tenant or expired session and writes WORM TENANT_SWITCHED / TENANT_SWITCH_DENIED logs', async () => {
+    const suspendedTenantId = '00000000-0000-0000-0000-0000000000d4';
+    repo.memberships.set(seededUser.userId, [
+      {
+        membershipId: randomUUID(),
+        tenantId: tenantA,
+        companyName: 'JL Enterprise',
+        khmerName: null,
+        domainSlug: 'jl-enterprise',
+        isDefault: true,
+        status: 'ACTIVE',
+        tenantStatus: 'ACTIVE',
+      },
+      {
+        membershipId: randomUUID(),
+        tenantId: tenantB,
+        companyName: 'JL Subsidiary',
+        khmerName: null,
+        domainSlug: 'jl-sub',
+        isDefault: false,
+        status: 'ACTIVE',
+        tenantStatus: 'ACTIVE',
+      },
+      {
+        membershipId: randomUUID(),
+        tenantId: suspendedTenantId,
+        companyName: 'Suspended Tenant',
+        khmerName: null,
+        domainSlug: 'suspended-tenant',
+        isDefault: false,
+        status: 'ACTIVE',
+        tenantStatus: 'SUSPENDED',
+      },
+    ]);
+
+    const login = await service.login(seededUser.email, userPassword);
+
+    // Suspended tenant (even if membership row says ACTIVE) must be rejected & WORM audited
+    await expect(
+      service.switchTenant(
+        seededUser.userId,
+        login.sessionId,
+        suspendedTenantId,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+    expect(
+      repo.securityEvents.some(
+        (e) =>
+          e.action === 'TENANT_SWITCH_DENIED' &&
+          e.details.requestedTenantId === suspendedTenantId,
+      ),
+    ).toBe(true);
+
+    // Valid tenant switch rotates session atomically & writes WORM TENANT_SWITCHED log
+    const switched = await service.switchTenant(
+      seededUser.userId,
+      login.sessionId,
+      tenantB,
+      { ipAddress: '10.0.0.5', userAgent: 'Chrome' },
+    );
+    expect(switched.activeTenantId).toBe(tenantB);
+    expect(repo.sessions.get(login.sessionId)?.revokedAt).not.toBeNull();
+    expect(
+      repo.securityEvents.some(
+        (e) =>
+          e.action === 'TENANT_SWITCHED' &&
+          e.tenantId === tenantB &&
+          e.details.previousTenantId === tenantA &&
+          e.details.newSessionId === switched.sessionId,
+      ),
+    ).toBe(true);
+
+    // Expired session cannot switch tenants
+    const switchedRecord = repo.sessions.get(switched.sessionId)!;
+    switchedRecord.expiresAt = new Date(Date.now() - 10_000);
+    await expect(
+      service.switchTenant(seededUser.userId, switched.sessionId, tenantA),
+    ).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('revokes entire session family on logout, blocks revoked tokens in getMe, and revokes ALL user sessions across devices on Telegram password reset', async () => {
+    const devA1 = await service.login(seededUser.email, userPassword);
+    const devA2 = await service.refresh(devA1.refreshToken);
+    const devB1 = await service.login(seededUser.email, userPassword);
+
+    // Create a sibling session in Family A to verify family-wide revocation on logout
+    const familyA = repo.sessions.get(devA2.sessionId)!.familyId!;
+    const siblingA = await repo.createUserSession({
+      sessionId: randomUUID(),
+      userId: seededUser.userId,
+      familyId: familyA,
+      activeTenantId: tenantA,
+      refreshTokenHash: leanAuthRtr.hashOpaqueToken('sibling-rt'),
+      tokenVersion: seededUser.tokenVersion,
+      userAgent: null,
+      ipAddress: null,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    await service.logout(devA2.sessionId);
+    expect(repo.sessions.get(devA2.sessionId)?.revokedAt).not.toBeNull();
+    expect(repo.sessions.get(siblingA.sessionId)?.revokedAt).not.toBeNull();
+    expect(await service.isSessionActive(siblingA.sessionId)).toBe(false);
+    expect(repo.securityEvents.some((e) => e.action === 'USER_LOGOUT')).toBe(
+      true,
+    );
+
+    // Revoked access token must be rejected by getMe(accessToken)
+    await expect(service.getMe(devA2.accessToken)).rejects.toThrow(
+      UnauthorizedException,
+    );
+
+    // Live Device B getMe never leaks secrets/hashes/TOTP seeds
+    const me = await service.getMe(devB1.accessToken);
+    expect('passwordHash' in me.user).toBe(false);
+    expect('totpSecretEnc' in me.user).toBe(false);
+    expect('webauthnCredentialsJson' in me.user).toBe(false);
+    expect('telegramChatId' in me.user).toBe(false);
+
+    // Start a second live device session before Telegram password reset
+    const devC1 = await service.login(seededUser.email, userPassword);
+    const prevTokenVersion = seededUser.tokenVersion;
+
+    // Unknown user and missing-OTP user must produce identical error message (no enumeration oracle)
+    let unknownErrMsg = '';
+    try {
+      await service.confirmTelegramPasswordReset(
+        'unknown@jl-enterprise.local',
+        '123456',
+        'NewPassword123!',
+      );
+    } catch (err) {
+      unknownErrMsg = (err as Error).message;
+    }
+    let noOtpErrMsg = '';
+    try {
+      await service.confirmTelegramPasswordReset(
+        seededUser.email,
+        '123456',
+        'NewPassword123!',
+      );
+    } catch (err) {
+      noOtpErrMsg = (err as Error).message;
+    }
+    expect(unknownErrMsg).toBe(noOtpErrMsg);
+
+    // Confirm valid Telegram OTP -> revokes ALL existing sessions across ALL devices + bumps tokenVersion + WORM logs
+    await service.requestTelegramPasswordReset(seededUser.email);
+    const otp = repo.otpOutbox[0].otp;
+    await service.confirmTelegramPasswordReset(
+      seededUser.email,
+      otp,
+      'BrandNewStrongPass789!',
+    );
+
+    expect(seededUser.tokenVersion).toBeGreaterThan(prevTokenVersion);
+    expect(repo.sessions.get(devB1.sessionId)?.revokedAt).not.toBeNull();
+    expect(repo.sessions.get(devC1.sessionId)?.revokedAt).not.toBeNull();
+    expect(await service.isSessionActive(devB1.sessionId)).toBe(false);
+    expect(await service.isSessionActive(devC1.sessionId)).toBe(false);
+    expect(
+      repo.securityEvents.some(
+        (e) =>
+          e.action === 'PASSWORD_RESET_COMPLETED' &&
+          Number(e.details.revokedSessionCount) >= 2,
+      ),
+    ).toBe(true);
+  });
+
+  it('encrypts TOTP secrets with AAD-bound v2 envelope, prevents re-verify when already enabled, and preserves pending TTL on wrong code', async () => {
+    const setup = await service.setupTotp(seededUser.userId, userPassword);
+    const pendingKey = `totp:pending:${seededUser.userId}`;
+    const storedPending = repo.ephemeral.get(pendingKey)!;
+    expect(fieldEncryption.isV2Encrypted(storedPending.value)).toBe(true);
+
+    // Transplanting ciphertext to another userId fails AAD verification
+    const wrongAad = FieldEncryptionService.formatAad(
+      randomUUID(),
+      'user_accounts',
+      'totp_secret_enc',
+    );
+    expect(() =>
+      fieldEncryption.decryptStrict(storedPending.value, wrongAad),
+    ).toThrow();
+
+    // Failing verifyAndEnableTotp must NOT extend the original pending TTL
+    const fixedExpiry = Date.now() + 120_000;
+    storedPending.expiresAtMs = fixedExpiry;
+    await expect(
+      service.verifyAndEnableTotp(seededUser.userId, '000000'),
+    ).rejects.toThrow(UnauthorizedException);
+    expect(repo.ephemeral.get(pendingKey)?.expiresAtMs).toBe(fixedExpiry);
+
+    // Valid code enables MFA and logs TOTP_MFA_ENABLED
+    const validCode = authenticator.generate(setup.secret);
+    await expect(
+      service.verifyAndEnableTotp(seededUser.userId, validCode),
+    ).resolves.toEqual({ enabled: true });
+    expect(
+      repo.securityEvents.some((e) => e.action === 'TOTP_MFA_ENABLED'),
+    ).toBe(true);
+
+    // Re-calling verifyAndEnableTotp after MFA is enabled must be rejected
+    await expect(
+      service.verifyAndEnableTotp(seededUser.userId, validCode),
+    ).rejects.toThrow(BadRequestException);
+  });
 });

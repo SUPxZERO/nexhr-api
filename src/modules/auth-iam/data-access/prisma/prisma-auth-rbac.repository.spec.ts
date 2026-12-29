@@ -245,9 +245,21 @@ describe('PrismaAuthRbacRepository SQL & Ephemeral Guarantees', () => {
   it('returns empty/false safely for non-UUID tenantId or sessionId without raw SQL cast error', async () => {
     const queryRawMock = vi.fn();
     const findManyMock = vi.fn();
+    const findUniqueMock = vi.fn();
+    const findFirstMock = vi.fn();
+    const updateManyMock = vi.fn();
+    const runTxMock = vi.fn();
     const mockPrisma = {
       $queryRaw: queryRawMock,
-      schedulerLease: { findMany: findManyMock, findUnique: vi.fn() },
+      runInTenantTransaction: runTxMock,
+      schedulerLease: { findMany: findManyMock, findUnique: findUniqueMock },
+      userAccount: { findUnique: findUniqueMock },
+      userSession: {
+        findUnique: findUniqueMock,
+        findFirst: findFirstMock,
+        findMany: findManyMock,
+        updateMany: updateManyMock,
+      },
     } as unknown as TenantPrismaService;
 
     const repo = new PrismaAuthRbacRepository(mockPrisma);
@@ -255,7 +267,108 @@ describe('PrismaAuthRbacRepository SQL & Ephemeral Guarantees', () => {
     expect(await repo.findBreakGlassLeaseById('not-a-uuid', 'lease-1')).toBeNull();
     expect(await repo.listUserMemberships('not-a-uuid')).toEqual([]);
     expect(await repo.atomicRevokeSessionForRefresh('not-a-uuid')).toBe(false);
+    expect(await repo.findActiveUserRoles('not-a-uuid', randomUUID())).toEqual([]);
+    expect(await repo.findRoleById(randomUUID(), 'not-a-uuid')).toBeNull();
+    expect(await repo.findUserAccountById('not-a-uuid')).toBeNull();
+    expect(await repo.findSessionById('not-a-uuid')).toBeNull();
+    expect(await repo.findActiveSessionById('not-a-uuid')).toBeNull();
+    expect(await repo.revokeSessionFamily('not-a-uuid')).toEqual([]);
+    expect(await repo.findActorEmployeeContext('not-a-uuid', randomUUID())).toBeNull();
+    await repo.revokeSession('not-a-uuid');
+    await repo.updateSessionActiveTenant('not-a-uuid', randomUUID());
+
     expect(findManyMock).not.toHaveBeenCalled();
+    expect(findUniqueMock).not.toHaveBeenCalled();
+    expect(findFirstMock).not.toHaveBeenCalled();
+    expect(updateManyMock).not.toHaveBeenCalled();
     expect(queryRawMock).not.toHaveBeenCalled();
+    expect(runTxMock).not.toHaveBeenCalled();
+  });
+
+  it('enforces explicit tenantId filters on role updates, active user roles, and break-glass payload tenant validation', async () => {
+    const tenantId = randomUUID();
+    const otherTenantId = randomUUID();
+    const userId = randomUUID();
+    const roleId = randomUUID();
+    const leaseId = randomUUID();
+
+    const userRoleFindMany = vi.fn().mockResolvedValue([]);
+    const roleFindFirst = vi.fn().mockResolvedValue({
+      roleId,
+      tenantId,
+      roleName: 'HR_ADMIN',
+      permissionStrings: [],
+      roleVersion: 2,
+      isSystemDefault: false,
+    });
+    const roleUpdate = vi.fn().mockResolvedValue({ roleId, roleVersion: 3 });
+    const roleGrantDeleteMany = vi.fn().mockResolvedValue({ count: 0 });
+    const roleGrantCreateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const roleGrantFindMany = vi.fn().mockResolvedValue([]);
+
+    const txClient = {
+      userRole: { findMany: userRoleFindMany },
+      role: { findFirst: roleFindFirst, update: roleUpdate },
+      roleGrant: {
+        deleteMany: roleGrantDeleteMany,
+        createMany: roleGrantCreateMany,
+        findMany: roleGrantFindMany,
+      },
+    };
+    const mockPrisma = {
+      runInTenantTransaction: vi
+        .fn()
+        .mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
+          fn(txClient),
+        ),
+      schedulerLease: {
+        findUnique: vi.fn().mockResolvedValue({
+          jobKey: `break-glass:${tenantId}:${leaseId}`,
+          holderId: userId,
+          leasedUntil: new Date(Date.now() + 60_000),
+          payloadJson: {
+            leaseId,
+            tenantId: otherTenantId, // Cross-tenant mismatch!
+            requesterUserId: userId,
+            approverUserId: null,
+            reason: 'Tampered payload',
+            ttlMinutes: 60,
+            grantedScopes: ['payroll:cycles:read'],
+            status: 'APPROVED',
+            createdAt: new Date().toISOString(),
+          },
+          updatedAt: new Date(),
+        }),
+      },
+    } as unknown as TenantPrismaService;
+
+    const repo = new PrismaAuthRbacRepository(mockPrisma);
+
+    await repo.findActiveUserRoles(tenantId, userId);
+    expect(userRoleFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          tenantId,
+          membership: { tenantId, userId, status: 'ACTIVE' },
+        },
+      }),
+    );
+
+    await repo.replaceRoleGrants(tenantId, roleId, [
+      { effect: 'ALLOW', permissionTarget: 'core-hr:employees:read', scopeTier: 'SELF' },
+    ]);
+    expect(roleUpdate).toHaveBeenCalledWith({
+      where: { tenantId_roleId: { tenantId, roleId } },
+      data: { permissionStrings: ['core-hr:employees:read'] },
+    });
+
+    await repo.incrementTenantRoleVersion(tenantId);
+    expect(roleUpdate).toHaveBeenCalledWith({
+      where: { tenantId_roleId: { tenantId, roleId } },
+      data: { roleVersion: 3 },
+    });
+
+    // Cross-tenant mismatch in stored break-glass payload must be rejected
+    expect(await repo.findBreakGlassLeaseById(tenantId, leaseId)).toBeNull();
   });
 });

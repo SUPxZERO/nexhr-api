@@ -5,12 +5,14 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
+import { ALL_PERMISSION_TARGETS } from '../../../../common/constants/permissions.catalog';
 import type {
   BreakGlassLeaseRecord,
   IAuthRbacRepository,
 } from '../../data-access/interfaces/auth-rbac.repository.interface';
 import {
   BreakGlassJitService,
+  MAX_BREAK_GLASS_SCOPES,
   MAX_BREAK_GLASS_TTL_MINUTES,
 } from './break-glass-jit.service';
 
@@ -28,20 +30,22 @@ function makeRepo(existing?: BreakGlassLeaseRecord | null): IAuthRbacRepository 
     listBreakGlassLeases: vi.fn().mockResolvedValue([]),
     findBreakGlassLeaseById: vi.fn().mockResolvedValue(existing ?? null),
     createBreakGlassLease: vi.fn().mockImplementation(async (input) => ({
-      leaseId: 'lease-1',
+      leaseId: '00000000-0000-0000-0000-0000000000d1',
       ...input,
       createdAt: new Date(),
     })),
     approveBreakGlassLease: vi
       .fn()
-      .mockImplementation(async (tenantId, leaseId, approverUserId, expiresAt) => ({
-        ...(existing as BreakGlassLeaseRecord),
-        tenantId,
-        leaseId,
-        approverUserId,
-        status: 'APPROVED',
-        expiresAt,
-      })),
+      .mockImplementation(
+        async (tenantId, leaseId, approverUserId, expiresAt) => ({
+          ...(existing as BreakGlassLeaseRecord),
+          tenantId,
+          leaseId,
+          approverUserId,
+          status: 'APPROVED',
+          expiresAt,
+        }),
+      ),
     revokeBreakGlassLease: vi
       .fn()
       .mockImplementation(async (tenantId, leaseId, actorUserId) => ({
@@ -76,8 +80,9 @@ describe('BreakGlassJitService (Wave 2 Hardening)', () => {
   const otherTenantId = '00000000-0000-0000-0000-0000000000a2';
   const requesterId = '00000000-0000-0000-0000-0000000000b1';
   const approverId = '00000000-0000-0000-0000-0000000000b2';
+  const leaseId = '00000000-0000-0000-0000-0000000000d1';
 
-  it('rejects unknown/non-catalog scopes, wildcards, short reasons, and out-of-bounds TTL', async () => {
+  it('rejects unknown/non-catalog scopes, wildcards, >32 scopes, invalid reasons, and negative/zero/fractional/excessive TTL', async () => {
     const repo = makeRepo();
     const service = new BreakGlassJitService(repo);
 
@@ -101,6 +106,20 @@ describe('BreakGlassJitService (Wave 2 Hardening)', () => {
       }),
     ).rejects.toThrow(BadRequestException);
 
+    const tooManyScopes = ALL_PERMISSION_TARGETS.filter(
+      (p) => !p.includes('*'),
+    ).slice(0, MAX_BREAK_GLASS_SCOPES + 1);
+    expect(tooManyScopes.length).toBeGreaterThan(MAX_BREAK_GLASS_SCOPES);
+    await expect(
+      service.requestEmergencyLease({
+        tenantId,
+        requesterUserId: requesterId,
+        reason: 'Emergency payroll review before cutoff',
+        ttlMinutes: 60,
+        grantedScopes: tooManyScopes,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
     await expect(
       service.requestEmergencyLease({
         tenantId,
@@ -115,11 +134,23 @@ describe('BreakGlassJitService (Wave 2 Hardening)', () => {
       service.requestEmergencyLease({
         tenantId,
         requesterUserId: requesterId,
-        reason: 'Emergency payroll review before cutoff',
-        ttlMinutes: MAX_BREAK_GLASS_TTL_MINUTES + 1,
+        reason: 'A'.repeat(501),
+        ttlMinutes: 60,
         grantedScopes: ['payroll:cycles:approve'],
       }),
     ).rejects.toThrow(BadRequestException);
+
+    for (const badTtl of [0, -15, 12.5, Number.NaN, MAX_BREAK_GLASS_TTL_MINUTES + 1]) {
+      await expect(
+        service.requestEmergencyLease({
+          tenantId,
+          requesterUserId: requesterId,
+          reason: 'Emergency payroll review before cutoff',
+          ttlMinutes: badTtl,
+          grantedScopes: ['payroll:cycles:approve'],
+        }),
+      ).rejects.toThrow(BadRequestException);
+    }
 
     await expect(
       service.requestEmergencyLease({
@@ -132,13 +163,14 @@ describe('BreakGlassJitService (Wave 2 Hardening)', () => {
     ).rejects.toThrow(ForbiddenException);
   });
 
-  it('deduplicates valid catalog scopes on requestEmergencyLease', async () => {
+  it('prevents whitespace-only approverUserId from auto-approving and deduplicates valid catalog scopes', async () => {
     const repo = makeRepo();
     const service = new BreakGlassJitService(repo);
 
     const lease = await service.requestEmergencyLease({
       tenantId,
       requesterUserId: requesterId,
+      approverUserId: '   ',
       reason: 'Emergency payroll correction for close',
       ttlMinutes: 45,
       grantedScopes: ['payroll:cycles:approve', ' payroll:cycles:approve '],
@@ -146,33 +178,12 @@ describe('BreakGlassJitService (Wave 2 Hardening)', () => {
 
     expect(lease.grantedScopes).toEqual(['payroll:cycles:approve']);
     expect(lease.status).toBe('PENDING_APPROVAL');
+    expect(lease.approverUserId).toBeNull();
   });
 
-  it('refuses to approve an expired PENDING_APPROVAL request', async () => {
-    const expiredPending: BreakGlassLeaseRecord = {
-      leaseId: 'lease-exp',
-      tenantId,
-      requesterUserId: requesterId,
-      approverUserId: null,
-      reason: 'Emergency payroll correction for close',
-      ttlMinutes: 30,
-      grantedScopes: ['payroll:cycles:approve'],
-      status: 'PENDING_APPROVAL',
-      expiresAt: new Date(Date.now() - 10_000),
-      createdAt: new Date(Date.now() - 60_000),
-    };
-    const repo = makeRepo(expiredPending);
-    const service = new BreakGlassJitService(repo);
-
-    await expect(
-      service.approveEmergencyLease(tenantId, 'lease-exp', approverId),
-    ).rejects.toThrow(ConflictException);
-    expect(repo.approveBreakGlassLease).not.toHaveBeenCalled();
-  });
-
-  it('enforces strict Four-Eyes SoD with trimmed IDs and rejects cross-tenant lease access', async () => {
+  it('enforces case-insensitive Four-Eyes SoD on both request and approve and logs EMERGENCY_JIT_SOD_VIOLATION WORM audit', async () => {
     const pending: BreakGlassLeaseRecord = {
-      leaseId: 'lease-1',
+      leaseId,
       tenantId,
       requesterUserId: requesterId,
       approverUserId: null,
@@ -186,38 +197,219 @@ describe('BreakGlassJitService (Wave 2 Hardening)', () => {
     const repo = makeRepo(pending);
     const service = new BreakGlassJitService(repo);
 
+    // Case-variant self-approval on requestEmergencyLease blocked + audited
     await expect(
-      service.approveEmergencyLease(tenantId, 'lease-1', ` ${requesterId} `),
+      service.requestEmergencyLease({
+        tenantId,
+        requesterUserId: requesterId,
+        approverUserId: requesterId.toUpperCase(),
+        reason: 'Emergency payroll correction for close',
+        ttlMinutes: 30,
+        grantedScopes: ['payroll:cycles:approve'],
+      }),
     ).rejects.toThrow(ForbiddenException);
 
+    // Trimmed & uppercase self-approval on approveEmergencyLease blocked + audited
     await expect(
-      service.approveEmergencyLease(otherTenantId, 'lease-1', approverId),
+      service.approveEmergencyLease(
+        tenantId,
+        leaseId,
+        ` ${requesterId.toUpperCase()} `,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    expect(repo.logSecurityEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId,
+        action: 'EMERGENCY_JIT_SOD_VIOLATION',
+        entityType: 'BREAK_GLASS_LEASE',
+      }),
+    );
+
+    // Cross-tenant approve/revoke blocked with NotFoundException
+    await expect(
+      service.approveEmergencyLease(otherTenantId, leaseId, approverId),
     ).rejects.toThrow(NotFoundException);
 
     await expect(
-      service.revokeEmergencyLease(otherTenantId, 'lease-1', approverId),
+      service.revokeEmergencyLease(otherTenantId, leaseId, approverId),
     ).rejects.toThrow(NotFoundException);
   });
 
-  it('rejects approving a pending lease with corrupted/out-of-bounds TTL', async () => {
-    const badTtl: BreakGlassLeaseRecord = {
-      leaseId: 'lease-bad-ttl',
+  it('enforces strict FSM transitions on approve (rejects expired, NaN expiresAt, APPROVED, REVOKED, and corrupted scopes/TTL)', async () => {
+    const base: BreakGlassLeaseRecord = {
+      leaseId,
       tenantId,
       requesterUserId: requesterId,
       approverUserId: null,
       reason: 'Emergency payroll correction for close',
-      ttlMinutes: MAX_BREAK_GLASS_TTL_MINUTES + 60,
+      ttlMinutes: 30,
       grantedScopes: ['payroll:cycles:approve'],
       status: 'PENDING_APPROVAL',
       expiresAt: new Date(Date.now() + 30 * 60_000),
       createdAt: new Date(),
     };
-    const repo = makeRepo(badTtl);
-    const service = new BreakGlassJitService(repo);
 
+    // Expired pending
+    const expiredRepo = makeRepo({
+      ...base,
+      expiresAt: new Date(Date.now() - 10_000),
+    });
     await expect(
-      service.approveEmergencyLease(tenantId, 'lease-bad-ttl', approverId),
+      new BreakGlassJitService(expiredRepo).approveEmergencyLease(
+        tenantId,
+        leaseId,
+        approverId,
+      ),
+    ).rejects.toThrow(ConflictException);
+
+    // Invalid Date (NaN) pending
+    const nanDateRepo = makeRepo({
+      ...base,
+      expiresAt: new Date('invalid'),
+    });
+    await expect(
+      new BreakGlassJitService(nanDateRepo).approveEmergencyLease(
+        tenantId,
+        leaseId,
+        approverId,
+      ),
+    ).rejects.toThrow(ConflictException);
+
+    // Already APPROVED
+    const approvedRepo = makeRepo({
+      ...base,
+      status: 'APPROVED',
+      approverUserId: approverId,
+    });
+    await expect(
+      new BreakGlassJitService(approvedRepo).approveEmergencyLease(
+        tenantId,
+        leaseId,
+        approverId,
+      ),
+    ).rejects.toThrow(ConflictException);
+
+    // Already REVOKED
+    const revokedRepo = makeRepo({
+      ...base,
+      status: 'REVOKED',
+    });
+    await expect(
+      new BreakGlassJitService(revokedRepo).approveEmergencyLease(
+        tenantId,
+        leaseId,
+        approverId,
+      ),
+    ).rejects.toThrow(ConflictException);
+
+    // Corrupted out-of-bounds TTL
+    const badTtlRepo = makeRepo({
+      ...base,
+      ttlMinutes: MAX_BREAK_GLASS_TTL_MINUTES + 60,
+    });
+    await expect(
+      new BreakGlassJitService(badTtlRepo).approveEmergencyLease(
+        tenantId,
+        leaseId,
+        approverId,
+      ),
     ).rejects.toThrow(BadRequestException);
-    expect(repo.approveBreakGlassLease).not.toHaveBeenCalled();
+
+    // Corrupted wildcard scope stored in pending lease
+    const badScopeRepo = makeRepo({
+      ...base,
+      grantedScopes: ['payroll:*'],
+    });
+    await expect(
+      new BreakGlassJitService(badScopeRepo).approveEmergencyLease(
+        tenantId,
+        leaseId,
+        approverId,
+      ),
+    ).rejects.toThrow(BadRequestException);
+    expect(badScopeRepo.approveBreakGlassLease).not.toHaveBeenCalled();
+  });
+
+  it('enforces strict FSM transitions and reason bounds on revoke (allows PENDING & active APPROVED, rejects REVOKED & expired APPROVED)', async () => {
+    const activeApproved: BreakGlassLeaseRecord = {
+      leaseId,
+      tenantId,
+      requesterUserId: requesterId,
+      approverUserId: approverId,
+      reason: 'Emergency payroll correction for close',
+      ttlMinutes: 30,
+      grantedScopes: ['payroll:cycles:approve'],
+      status: 'APPROVED',
+      expiresAt: new Date(Date.now() + 15 * 60_000),
+      createdAt: new Date(),
+    };
+
+    // Short (<3 chars) or overlong (>500 chars) revoke reason rejected
+    const activeRepo = makeRepo(activeApproved);
+    const activeSvc = new BreakGlassJitService(activeRepo);
+    await expect(
+      activeSvc.revokeEmergencyLease(tenantId, leaseId, approverId, 'ok'),
+    ).rejects.toThrow(BadRequestException);
+    await expect(
+      activeSvc.revokeEmergencyLease(
+        tenantId,
+        leaseId,
+        approverId,
+        'R'.repeat(501),
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // Active APPROVED lease revokes cleanly
+    const revoked = await activeSvc.revokeEmergencyLease(
+      tenantId,
+      leaseId,
+      approverId,
+      'Completed early',
+    );
+    expect(revoked.status).toBe('REVOKED');
+
+    // Already REVOKED lease rejected
+    const alreadyRevokedRepo = makeRepo({
+      ...activeApproved,
+      status: 'REVOKED',
+    });
+    await expect(
+      new BreakGlassJitService(alreadyRevokedRepo).revokeEmergencyLease(
+        tenantId,
+        leaseId,
+        approverId,
+      ),
+    ).rejects.toThrow(ConflictException);
+
+    // Expired APPROVED lease rejected
+    const expiredApprovedRepo = makeRepo({
+      ...activeApproved,
+      expiresAt: new Date(Date.now() - 5_000),
+    });
+    await expect(
+      new BreakGlassJitService(expiredApprovedRepo).revokeEmergencyLease(
+        tenantId,
+        leaseId,
+        approverId,
+      ),
+    ).rejects.toThrow(ConflictException);
+    expect(expiredApprovedRepo.revokeBreakGlassLease).not.toHaveBeenCalled();
+
+    // PENDING_APPROVAL lease can be cancelled/revoked cleanly
+    const pendingRepo = makeRepo({
+      ...activeApproved,
+      status: 'PENDING_APPROVAL',
+      approverUserId: null,
+    });
+    const cancelled = await new BreakGlassJitService(
+      pendingRepo,
+    ).revokeEmergencyLease(
+      tenantId,
+      leaseId,
+      approverId,
+      'No longer required',
+    );
+    expect(cancelled.status).toBe('REVOKED');
   });
 });

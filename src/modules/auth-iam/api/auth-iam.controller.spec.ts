@@ -5,7 +5,11 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { authenticator } from 'otplib';
+import { IS_PUBLIC_KEY } from '../../../common/decorators';
 
 const SWAGGER_DECORATORS = {
   API_RESPONSE: 'swagger/apiResponse',
@@ -42,13 +46,20 @@ import * as AuthDtos from './dto/auth-iam.dto';
 import {
   AuthMeUserResponseDto,
   BreakGlassLeaseResponseDto,
+  CreateBreakGlassRequestDto,
+  LoginRequestDto,
   MembershipSummaryDto,
   RbacEvaluateResponseDto,
+  ReplaceRoleGrantsRequestDto,
   RoleGrantItemDto,
   RoleGrantResponseDto,
   RoleResponseDto,
+  StrictWebAuthnCredentialIdPipe,
+  SwitchTenantRequestDto,
+  TelegramResetConfirmDto,
   TotpDisableRequestDto,
   TotpDisableResponseDto,
+  TotpVerifyRequestDto,
   WebAuthnCreationOptionsResponseDto,
   WebAuthnCredentialSummaryDto,
   WebAuthnLoginVerifyRequestDto,
@@ -892,6 +903,325 @@ describe(
       await expect(
         authController.deleteWebAuthnCredential(currentUser, 'x'.repeat(513)),
       ).rejects.toThrow(BadRequestException);
+      await expect(
+        authController.deleteWebAuthnCredential(currentUser, '../escape'),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        authController.deleteWebAuthnCredential(currentUser, 'cred with space'),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        authController.deleteWebAuthnCredential(currentUser, 'cred\nline'),
+      ).rejects.toThrow(BadRequestException);
+
+      // StrictWebAuthnCredentialIdPipe returns RFC 9457 400 payload
+      const credPipe = new StrictWebAuthnCredentialIdPipe();
+      expect(credPipe.transform('valid-Cred_123')).toBe('valid-Cred_123');
+      expect(() => credPipe.transform('<script>alert(1)</script>')).toThrow(
+        BadRequestException,
+      );
+
+      // WebAuthn registration & credential deletion carry explicit @Throttle(10/60s)
+      for (const methodName of [
+        'webAuthnRegisterOptions',
+        'webAuthnRegisterVerify',
+        'deleteWebAuthnCredential',
+      ] as const) {
+        expect(
+          Reflect.getMetadata(
+            'THROTTLER:LIMITdefault',
+            AuthIamController.prototype[methodName],
+          ),
+        ).toBe(10);
+        expect(
+          Reflect.getMetadata(
+            'THROTTLER:TTLdefault',
+            AuthIamController.prototype[methodName],
+          ),
+        ).toBe(60000);
+      }
+    });
+
+    it('wires JWT_ACCESS_TTL_SECONDS, SESSION_RTR_TTL_DAYS, and COOKIE_DOMAIN from ConfigService into login cookies (zero hardcoded 900/30)', async () => {
+      const cfg = new ConfigService({
+        NODE_ENV: 'production',
+        JWT_PRIVATE_KEY_PEM: sharedPrivB64,
+        JWT_PUBLIC_KEY_PEM: sharedPubB64,
+        JWT_ACCESS_TTL_SECONDS: '1200',
+        SESSION_RTR_TTL_DAYS: '7',
+        COOKIE_DOMAIN: '.nexhr.io',
+      });
+      const cfgRtr = new LeanNestAuthRtrService(cfg);
+      const cfgService = new AuthIamService(
+        repo,
+        cfgRtr,
+        new WebAuthnPasskeyService(repo),
+        new DynamicRbacEngineService(repo, new RulePipelineRunner()),
+        new BreakGlassJitService(repo),
+        new FieldEncryptionService(),
+      );
+      const cfgController = new AuthIamController(cfgService, cfgRtr, cfg);
+
+      const setCookies: Array<{
+        name: string;
+        value: string;
+        options: Record<string, unknown>;
+      }> = [];
+      await cfgController.login(
+        { email: 'owner@jl-enterprise.local', password: userPassword },
+        { headers: { 'user-agent': 'Vitest' }, ip: '127.0.0.1' },
+        {
+          cookie: (name, value, options) => {
+            setCookies.push({
+              name,
+              value,
+              options: options as unknown as Record<string, unknown>,
+            });
+          },
+          clearCookie: () => {},
+        },
+      );
+
+      const byName = new Map(setCookies.map((c) => [c.name, c.options]));
+      expect(byName.get('nexhr_access')).toMatchObject({
+        httpOnly: true,
+        secure: true,
+        sameSite: 'lax',
+        domain: '.nexhr.io',
+        path: '/',
+        maxAge: 1200 * 1000,
+      });
+      const expectedRefreshMs = 7 * 24 * 60 * 60 * 1000;
+      expect(byName.get('nexhr_refresh')).toMatchObject({
+        httpOnly: true,
+        secure: true,
+        sameSite: 'lax',
+        domain: '.nexhr.io',
+        path: '/api/v1/auth',
+        maxAge: expectedRefreshMs,
+      });
+      expect(byName.get('nexhr_csrf')).toMatchObject({
+        httpOnly: false,
+        secure: true,
+        sameSite: 'lax',
+        domain: '.nexhr.io',
+        path: '/',
+        maxAge: expectedRefreshMs,
+      });
+      expect(byName.get('nexhr_has_session')).toMatchObject({
+        httpOnly: true,
+        secure: true,
+        sameSite: 'lax',
+        domain: '.nexhr.io',
+        path: '/',
+        maxAge: expectedRefreshMs,
+      });
+      expect(cfgController.getStatus().refreshTtlDays).toBe(7);
+    });
+
+    it('allows POST /auth/logout with an expired access token, revokes entire session family, clears all cookies, and blocks Logout CSRF', async () => {
+      // Logout must be @Public() so expired access tokens do not 401 in JwtAuthGuard
+      expect(
+        Reflect.getMetadata(IS_PUBLIC_KEY, AuthIamController.prototype.logout),
+      ).toBe(true);
+      expect(
+        Reflect.getMetadata(
+          'THROTTLER:LIMITdefault',
+          AuthIamController.prototype.logout,
+        ),
+      ).toBe(30);
+
+      // Login and rotate once so session family has sibling sessions
+      const initial = await service.login(
+        'owner@jl-enterprise.local',
+        userPassword,
+      );
+      const rotated = await service.refresh(initial.refreshToken);
+      const expiredAccess = await leanAuthRtr.signToken(
+        {
+          sub: userId,
+          sid: rotated.sessionId,
+          typ: 'access',
+          tv: 1,
+          tid: tenantId,
+        },
+        -60,
+      );
+
+      // 1. Live cookie session without matching CSRF -> 403 Forbidden, session stays active & cookies untouched!
+      const csrfFailCleared: string[] = [];
+      await expect(
+        authController.logout(
+          undefined,
+          {
+            cookies: {
+              nexhr_access: expiredAccess,
+              nexhr_refresh: rotated.refreshToken,
+              nexhr_csrf: rotated.csrfToken,
+            },
+            headers: { 'x-csrf-token': 'wrong-csrf' },
+          },
+          {
+            cookie: () => {},
+            clearCookie: (name) => csrfFailCleared.push(name),
+          },
+        ),
+      ).rejects.toThrow(ForbiddenException);
+      expect(csrfFailCleared).toHaveLength(0);
+      expect(repo.sessions.get(rotated.sessionId)?.revokedAt).toBeNull();
+
+      // 2. Expired access + valid refresh + matching CSRF (mixed-case header) -> revokes entire family & clears all 4 cookies!
+      const clearedOnExpired: string[] = [];
+      await authController.logout(
+        undefined,
+        {
+          cookies: {
+            nexhr_access: expiredAccess,
+            nexhr_refresh: rotated.refreshToken,
+            nexhr_csrf: rotated.csrfToken,
+          },
+          headers: { 'X-CSRF-Token': rotated.csrfToken },
+        },
+        {
+          cookie: () => {},
+          clearCookie: (name) => clearedOnExpired.push(name),
+        },
+      );
+      expect(clearedOnExpired).toEqual([
+        'nexhr_access',
+        'nexhr_refresh',
+        'nexhr_csrf',
+        'nexhr_has_session',
+      ]);
+      expect(repo.sessions.get(rotated.sessionId)?.revokedAt).not.toBeNull();
+      expect(await service.isSessionActive(rotated.sessionId)).toBe(false);
+
+      // 3. Expired access ONLY (no refresh cookie) + valid CSRF -> verifies RS256 signature and revokes session!
+      const login2 = await service.login(
+        'owner@jl-enterprise.local',
+        userPassword,
+      );
+      const expiredAccessOnly = await leanAuthRtr.signToken(
+        { sub: userId, sid: login2.sessionId, typ: 'access', tv: 1 },
+        -120,
+      );
+      const clearedExpiredOnly: string[] = [];
+      await authController.logout(
+        undefined,
+        {
+          cookies: {
+            nexhr_access: expiredAccessOnly,
+            nexhr_csrf: login2.csrfToken,
+          },
+          headers: { 'x-csrf-token': login2.csrfToken },
+        },
+        {
+          cookie: () => {},
+          clearCookie: (name) => clearedExpiredOnly.push(name),
+        },
+      );
+      expect(repo.sessions.get(login2.sessionId)?.revokedAt).not.toBeNull();
+      expect(clearedExpiredOnly).toHaveLength(4);
+
+      // 4. Stale/dead cookies with no CSRF -> clears stale cookies cleanly without throwing
+      const clearedStale: string[] = [];
+      await authController.logout(
+        undefined,
+        {
+          cookies: {
+            nexhr_access: expiredAccessOnly,
+            nexhr_has_session: '1',
+          },
+          headers: {},
+        },
+        {
+          cookie: () => {},
+          clearCookie: (name) => clearedStale.push(name),
+        },
+      );
+      expect(clearedStale).toEqual([
+        'nexhr_access',
+        'nexhr_refresh',
+        'nexhr_csrf',
+        'nexhr_has_session',
+      ]);
+    });
+
+    it('rejects whitespace-only CSRF tokens on /auth/refresh and enforces strict class-validator decorators across auth DTOs', async () => {
+      const cleared: string[] = [];
+      await expect(
+        authController.refresh(
+          {
+            cookies: { nexhr_csrf: '   ', nexhr_has_session: '1' },
+            headers: { 'X-CSRF-Token': '   ' },
+          },
+          {
+            cookie: () => {},
+            clearCookie: (name) => cleared.push(name),
+          },
+        ),
+      ).rejects.toThrow(ForbiddenException);
+      expect(cleared).toContain('nexhr_csrf');
+
+      // class-validator DTO enforcement checks
+      const badLoginTotp = plainToInstance(LoginRequestDto, {
+        email: 'owner@jl-enterprise.local',
+        password: 'ValidPassword123!',
+        totpCode: 'abcdef',
+      });
+      expect(await validate(badLoginTotp)).not.toHaveLength(0);
+
+      const badSwitchUuid = plainToInstance(SwitchTenantRequestDto, {
+        tenantId: 'not-a-uuid',
+      });
+      expect(await validate(badSwitchUuid)).not.toHaveLength(0);
+
+      const badTotpVerify = plainToInstance(TotpVerifyRequestDto, {
+        code: '12ab56',
+      });
+      expect(await validate(badTotpVerify)).not.toHaveLength(0);
+
+      const badTotpDisable = plainToInstance(TotpDisableRequestDto, {
+        password: 'ValidPassword123!',
+        totpCode: 'notnum',
+      });
+      expect(await validate(badTotpDisable)).not.toHaveLength(0);
+
+      const badResetOtp = plainToInstance(TelegramResetConfirmDto, {
+        email: 'owner@jl-enterprise.local',
+        otp: '12-34!',
+        newPassword: 'StrongPassword123!',
+      });
+      expect(await validate(badResetOtp)).not.toHaveLength(0);
+
+      const missingWebAuthnReg = plainToInstance(
+        WebAuthnRegisterVerifyRequestDto,
+        {},
+      );
+      expect(await validate(missingWebAuthnReg)).not.toHaveLength(0);
+
+      const missingWebAuthnLogin = plainToInstance(
+        WebAuthnLoginVerifyRequestDto,
+        { email: 'owner@jl-enterprise.local' },
+      );
+      expect(await validate(missingWebAuthnLogin)).not.toHaveLength(0);
+
+      const badNestedGrant = plainToInstance(ReplaceRoleGrantsRequestDto, {
+        grants: [
+          {
+            effect: 'INVALID_EFFECT',
+            permissionTarget: 'core-hr:employees:read',
+            scopeTier: 'TENANT',
+          },
+        ],
+      });
+      expect(await validate(badNestedGrant)).not.toHaveLength(0);
+
+      const wildcardBreakGlass = plainToInstance(CreateBreakGlassRequestDto, {
+        reason: 'Valid reason longer than 10 chars',
+        ttlMinutes: 30,
+        grantedScopes: ['payroll:*'],
+      });
+      expect(await validate(wildcardBreakGlass)).not.toHaveLength(0);
     });
   },
 );

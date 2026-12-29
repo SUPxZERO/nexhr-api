@@ -7,11 +7,13 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Optional,
   Param,
   Post,
   Req,
   Res,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import {
   ApiBadRequestResponse,
   ApiBody,
@@ -46,6 +48,7 @@ import {
   AuthStatusResponseDto,
   LoginRequestDto,
   OkResponseDto,
+  StrictWebAuthnCredentialIdPipe,
   SwitchTenantRequestDto,
   TelegramResetConfirmDto,
   TelegramResetRequestDto,
@@ -62,6 +65,7 @@ import {
   WebAuthnRegisterVerifyRequestDto,
   WebAuthnRequestOptionsResponseDto,
   WebAuthnVerifyResponseDto,
+  assertWebAuthnCredentialId,
   loginRequestSchema,
   switchTenantSchema,
   telegramResetConfirmSchema,
@@ -78,8 +82,6 @@ const ACCESS_COOKIE_NAME = 'nexhr_access';
 const REFRESH_COOKIE_NAME = 'nexhr_refresh';
 const CSRF_COOKIE_NAME = 'nexhr_csrf';
 const SESSION_HINT_COOKIE_NAME = 'nexhr_has_session';
-const ACCESS_COOKIE_MAX_AGE_MS = 15 * 60 * 1000;
-const REFRESH_COOKIE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 interface CookieOptions {
   httpOnly?: boolean;
@@ -107,6 +109,7 @@ export class AuthIamController {
   constructor(
     private readonly authIamService: AuthIamService,
     private readonly leanAuthRtr: LeanNestAuthRtrService,
+    @Optional() private readonly configService?: ConfigService,
   ) {}
 
   @Public()
@@ -192,10 +195,8 @@ export class AuthIamController {
     @Req() req: AuthRequestLike,
     @Res({ passthrough: true }) res: AuthResponseLike,
   ): Promise<AuthSessionResponseDto> {
-    const csrfCookie = req.cookies?.[CSRF_COOKIE_NAME];
-    const csrfHeaderRaw = req.headers?.['x-csrf-token'];
-    const csrfHeader =
-      typeof csrfHeaderRaw === 'string' ? csrfHeaderRaw : undefined;
+    const csrfCookie = req.cookies?.[CSRF_COOKIE_NAME]?.trim() || '';
+    const csrfHeader = this.getHeader(req, 'x-csrf-token')?.trim() || '';
 
     if (
       !csrfCookie ||
@@ -203,7 +204,7 @@ export class AuthIamController {
       !this.leanAuthRtr.safeEqualString(csrfHeader, csrfCookie)
     ) {
       // Clear stale auth/session-hint cookies when nexhr_access is absent or expired
-      const accessToken = req.cookies?.[ACCESS_COOKIE_NAME];
+      const accessToken = req.cookies?.[ACCESS_COOKIE_NAME]?.trim();
       const validAccess = accessToken
         ? await this.leanAuthRtr.verifyToken(accessToken)
         : null;
@@ -213,7 +214,7 @@ export class AuthIamController {
       throw new ForbiddenException('Invalid or missing CSRF token.');
     }
 
-    const refreshToken = req.cookies?.[REFRESH_COOKIE_NAME];
+    const refreshToken = req.cookies?.[REFRESH_COOKIE_NAME]?.trim();
     let session;
     try {
       session = await this.authIamService.refresh(
@@ -242,28 +243,84 @@ export class AuthIamController {
     };
   }
 
-  @AllowAuthenticated()
+  @Public()
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
   @Post('logout')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({
-    summary: 'Revoke active session and clear authentication cookies',
+    summary:
+      'Revoke active session family and clear authentication cookies (works even if access token is expired)',
   })
   @ApiNoContentResponse({ description: 'Logged out successfully' })
-  @ApiUnauthorizedResponse({
+  @ApiForbiddenResponse({
     type: ProblemDetailsDto,
-    description: 'Authentication required',
+    description: 'Invalid or missing CSRF token / origin for active cookie session',
   })
   async logout(
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: AuthRequestLike,
     @Res({ passthrough: true }) res: AuthResponseLike,
   ): Promise<void> {
-    let sessionId: string | null = user?.sessionId ?? null;
-    if (!sessionId) {
-      const token =
-        req.cookies?.[REFRESH_COOKIE_NAME] ?? req.cookies?.[ACCESS_COOKIE_NAME];
-      sessionId = await this.authIamService.extractSessionIdFromToken(token);
+    const accessCookie = req.cookies?.[ACCESS_COOKIE_NAME]?.trim() || undefined;
+    const refreshCookie =
+      req.cookies?.[REFRESH_COOKIE_NAME]?.trim() || undefined;
+    const hasAuthCookie = Boolean(accessCookie || refreshCookie);
+    const bearerToken = this.extractBearerToken(req);
+
+    if (hasAuthCookie && !user?.sessionId) {
+      const originAllowed = this.isOriginAllowedForCookieLogout(req);
+      const csrfCookie = req.cookies?.[CSRF_COOKIE_NAME]?.trim() || '';
+      const csrfHeader = this.getHeader(req, 'x-csrf-token')?.trim() || '';
+      const csrfMatches = Boolean(
+        csrfCookie &&
+          csrfHeader &&
+          this.leanAuthRtr.safeEqualString(csrfHeader, csrfCookie),
+      );
+
+      if (!originAllowed || !csrfMatches) {
+        const liveAccess = accessCookie
+          ? await this.leanAuthRtr.verifyToken(accessCookie)
+          : null;
+        const liveRefresh = refreshCookie
+          ? await this.leanAuthRtr.verifyToken(refreshCookie)
+          : null;
+        const hasLiveSession = Boolean(
+          (liveAccess && liveAccess.typ === 'access') ||
+            (liveRefresh && liveRefresh.typ === 'refresh'),
+        );
+        if (hasLiveSession) {
+          throw new ForbiddenException(
+            !originAllowed
+              ? 'CSRF origin check failed.'
+              : 'Invalid or missing CSRF token.',
+          );
+        }
+        // Stale/expired cookies with no live session: clear cleanly so browser never gets stuck
+        this.clearAuthCookies(res);
+        return;
+      }
     }
+
+    let sessionId: string | null = user?.sessionId ?? null;
+    if (!sessionId && refreshCookie) {
+      sessionId = await this.authIamService.extractSessionIdFromToken(
+        refreshCookie,
+        { allowExpired: true },
+      );
+    }
+    if (!sessionId && accessCookie) {
+      sessionId = await this.authIamService.extractSessionIdFromToken(
+        accessCookie,
+        { allowExpired: true },
+      );
+    }
+    if (!sessionId && bearerToken) {
+      sessionId = await this.authIamService.extractSessionIdFromToken(
+        bearerToken,
+        { allowExpired: true },
+      );
+    }
+
     await this.authIamService.logout(sessionId);
     this.clearAuthCookies(res);
   }
@@ -353,6 +410,7 @@ export class AuthIamController {
   // --- WebAuthn Passkeys ---
 
   @AllowAuthenticated()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('webauthn/register/options')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Generate WebAuthn registration options' })
@@ -364,6 +422,10 @@ export class AuthIamController {
     type: ProblemDetailsDto,
     description: 'Authentication required',
   })
+  @ApiTooManyRequestsResponse({
+    type: ProblemDetailsDto,
+    description: 'Too many WebAuthn registration requests',
+  })
   async webAuthnRegisterOptions(
     @CurrentUser() user: AuthenticatedUser,
   ): Promise<WebAuthnCreationOptionsResponseDto> {
@@ -373,6 +435,7 @@ export class AuthIamController {
   }
 
   @AllowAuthenticated()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('webauthn/register/verify')
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Verify WebAuthn registration attestation' })
@@ -385,6 +448,10 @@ export class AuthIamController {
   @ApiUnauthorizedResponse({
     type: ProblemDetailsDto,
     description: 'Verification failed',
+  })
+  @ApiTooManyRequestsResponse({
+    type: ProblemDetailsDto,
+    description: 'Too many WebAuthn verification requests',
   })
   async webAuthnRegisterVerify(
     @CurrentUser() user: AuthenticatedUser,
@@ -418,6 +485,7 @@ export class AuthIamController {
   }
 
   @AllowAuthenticated()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Delete('webauthn/credentials/:credentialId')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -437,20 +505,22 @@ export class AuthIamController {
     type: ProblemDetailsDto,
     description: 'Passkey credential not found',
   })
+  @ApiTooManyRequestsResponse({
+    type: ProblemDetailsDto,
+    description: 'Too many passkey deletion requests',
+  })
   async deleteWebAuthnCredential(
     @CurrentUser() user: AuthenticatedUser,
-    @Param('credentialId') credentialId: string,
+    @Param('credentialId', new StrictWebAuthnCredentialIdPipe('credentialId'))
+    credentialId: string,
   ): Promise<OkResponseDto> {
-    if (
-      !credentialId ||
-      credentialId.trim().length === 0 ||
-      credentialId.length > 512
-    ) {
-      throw new BadRequestException('Invalid credential ID.');
-    }
+    const validatedCredentialId = assertWebAuthnCredentialId(
+      credentialId,
+      'credentialId',
+    );
     return this.authIamService.deleteWebAuthnCredential(
       user.userId,
-      credentialId,
+      validatedCredentialId,
       user.tenantId,
     );
   }
@@ -703,11 +773,108 @@ export class AuthIamController {
     );
   }
 
+  private getConfigValue(key: string): string | undefined {
+    const fromConfig = this.configService?.get<string | number>(key);
+    if (
+      fromConfig !== undefined &&
+      fromConfig !== null &&
+      String(fromConfig).trim() !== ''
+    ) {
+      return String(fromConfig);
+    }
+    return process.env[key];
+  }
+
+  private getRawHeader(
+    req: AuthRequestLike,
+    name: string,
+  ): string | string[] | undefined {
+    const headers = req.headers;
+    if (!headers) {
+      return undefined;
+    }
+    const lower = name.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(headers, lower)) {
+      return headers[lower];
+    }
+    for (const [key, val] of Object.entries(headers)) {
+      if (key.toLowerCase() === lower) {
+        return val;
+      }
+    }
+    return undefined;
+  }
+
+  private getHeader(req: AuthRequestLike, name: string): string | undefined {
+    const raw = this.getRawHeader(req, name);
+    return typeof raw === 'string' ? raw : undefined;
+  }
+
+  private extractBearerToken(req: AuthRequestLike): string | undefined {
+    const authHeader = this.getHeader(req, 'authorization');
+    if (!authHeader) {
+      return undefined;
+    }
+    const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+    return match?.[1];
+  }
+
+  private isOriginAllowedForCookieLogout(req: AuthRequestLike): boolean {
+    const nodeEnv = this.getConfigValue('NODE_ENV');
+    const isProduction = nodeEnv === 'production';
+    const rawAllowed =
+      this.getConfigValue('CORS_ORIGIN') ??
+      this.getConfigValue('ALLOWED_ORIGINS') ??
+      this.getConfigValue('WEB_ORIGIN') ??
+      this.getConfigValue('APP_ORIGIN') ??
+      '';
+    const allowedOrigins = rawAllowed
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (isProduction && allowedOrigins.length === 0) {
+      return false;
+    }
+
+    const originRaw = this.getRawHeader(req, 'origin');
+    const refererRaw = this.getRawHeader(req, 'referer');
+    if (Array.isArray(originRaw) || Array.isArray(refererRaw)) {
+      return false;
+    }
+
+    const origin = typeof originRaw === 'string' ? originRaw : undefined;
+    const referer = typeof refererRaw === 'string' ? refererRaw : undefined;
+    if (!origin && !referer) {
+      return nodeEnv === 'test';
+    }
+
+    if (allowedOrigins.length > 0) {
+      return this.leanAuthRtr.validateCsrfOrigin({
+        origin,
+        referer,
+        allowedOrigins,
+      });
+    }
+
+    // Non-production without explicit CORS_ORIGIN configured: still validate canonical http(s) URL
+    const candidate = (origin ?? referer ?? '').trim();
+    if (!candidate || candidate === 'null') {
+      return false;
+    }
+    try {
+      const parsed = new URL(candidate);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+
   private extractMeta(req: AuthRequestLike): {
     userAgent: string | null;
     ipAddress: string | null;
   } {
-    const ua = req.headers?.['user-agent'];
+    const ua = this.getHeader(req, 'user-agent');
     return {
       userAgent: typeof ua === 'string' ? ua.slice(0, 512) : null,
       ipAddress: typeof req.ip === 'string' ? req.ip.slice(0, 64) : null,
@@ -718,9 +885,10 @@ export class AuthIamController {
     CookieOptions,
     'secure' | 'sameSite' | 'domain'
   > {
-    const domain = process.env.COOKIE_DOMAIN?.trim() || undefined;
+    const domain = this.getConfigValue('COOKIE_DOMAIN')?.trim() || undefined;
+    const isProduction = this.getConfigValue('NODE_ENV') === 'production';
     return {
-      secure: process.env.NODE_ENV === 'production',
+      secure: isProduction,
       sameSite: 'lax',
       ...(domain ? { domain } : {}),
     };
@@ -733,29 +901,39 @@ export class AuthIamController {
     csrfToken: string,
   ): void {
     const base = this.getBaseCookieOptions();
+    const isProduction = Boolean(base.secure);
+    const accessPolicy = this.leanAuthRtr.getAccessCookiePolicy(
+      isProduction,
+      base.domain,
+    );
+    const refreshPolicy = this.leanAuthRtr.getCookiePolicy(
+      isProduction,
+      base.domain,
+    );
+
     res.cookie(ACCESS_COOKIE_NAME, accessToken, {
       ...base,
-      httpOnly: true,
-      path: '/',
-      maxAge: ACCESS_COOKIE_MAX_AGE_MS,
+      httpOnly: accessPolicy.httpOnly,
+      path: accessPolicy.path,
+      maxAge: accessPolicy.maxAgeMs,
     });
     res.cookie(REFRESH_COOKIE_NAME, refreshToken, {
       ...base,
-      httpOnly: true,
-      path: '/api/v1/auth',
-      maxAge: REFRESH_COOKIE_MAX_AGE_MS,
+      httpOnly: refreshPolicy.httpOnly,
+      path: refreshPolicy.path,
+      maxAge: refreshPolicy.maxAgeMs,
     });
     res.cookie(CSRF_COOKIE_NAME, csrfToken, {
       ...base,
       httpOnly: false,
       path: '/',
-      maxAge: REFRESH_COOKIE_MAX_AGE_MS,
+      maxAge: refreshPolicy.maxAgeMs,
     });
     res.cookie(SESSION_HINT_COOKIE_NAME, '1', {
       ...base,
       httpOnly: true,
       path: '/',
-      maxAge: REFRESH_COOKIE_MAX_AGE_MS,
+      maxAge: refreshPolicy.maxAgeMs,
     });
   }
 

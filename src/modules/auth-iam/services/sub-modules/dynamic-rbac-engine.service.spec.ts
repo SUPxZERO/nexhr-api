@@ -11,6 +11,7 @@ import {
   DynamicRbacEngineService,
   evaluateConditionsJson,
   matchesPermissionPattern,
+  roleVerRedisKey,
 } from './dynamic-rbac-engine.service';
 
 function makeRepo(overrides?: {
@@ -71,6 +72,17 @@ describe('DynamicRbacEngineService (Wave 2 Hardening)', () => {
     assignedAt: new Date(),
   };
 
+  const ownerRole: ActiveUserRoleRecord = {
+    userRoleId: 'ur-owner',
+    tenantId,
+    membershipId: 'm-owner',
+    roleId: 'r-owner',
+    roleName: 'OWNER',
+    roleVersion: 1,
+    permissionStrings: ['*:*'],
+    assignedAt: new Date(),
+  };
+
   it('fails closed on empty/invalid tenantId, userId, permissionTarget, or invalid requestedScope', async () => {
     const repo = makeRepo({
       roles: [baseRole],
@@ -123,7 +135,7 @@ describe('DynamicRbacEngineService (Wave 2 Hardening)', () => {
     expect(repo.findActiveUserRoles).not.toHaveBeenCalled();
   });
 
-  it('fails closed in evaluateConditionsJson on missing keys, empty/unknown operators, and malformed notIn', () => {
+  it('fails closed in evaluateConditionsJson on missing keys, prototype keys, NaN/Infinity bounds, empty/unknown operators, and malformed notIn', () => {
     expect(evaluateConditionsJson({ branchId: { neq: 'B2' } }, {})).toBe(false);
     expect(evaluateConditionsJson({ branchId: { notIn: ['B2'] } }, {})).toBe(
       false,
@@ -139,6 +151,37 @@ describe('DynamicRbacEngineService (Wave 2 Hardening)', () => {
     ).toBe(false);
     expect(
       evaluateConditionsJson({ branchId: { notIn: ['B2'] } }, { branchId: 'B1' }),
+    ).toBe(true);
+
+    // Reject Object.prototype inherited lookups and prototype-pollution keys
+    expect(
+      evaluateConditionsJson({ toString: { neq: 'x' } }, { branchId: 'B1' }),
+    ).toBe(false);
+    expect(
+      evaluateConditionsJson(
+        JSON.parse('{"__proto__":{"neq":"x"}}') as Record<string, unknown>,
+        { branchId: 'B1' },
+      ),
+    ).toBe(false);
+    expect(
+      evaluateConditionsJson(
+        { constructor: { neq: 'x' } },
+        { branchId: 'B1' },
+      ),
+    ).toBe(false);
+
+    // Reject NaN and Infinity in numeric range checks (never fail open)
+    expect(
+      evaluateConditionsJson({ hourUtc: { gte: 8, lte: 17 } }, { hourUtc: Number.NaN }),
+    ).toBe(false);
+    expect(
+      evaluateConditionsJson({ hourUtc: { gte: Number.NaN } }, { hourUtc: 10 }),
+    ).toBe(false);
+    expect(
+      evaluateConditionsJson({ hourUtc: { lte: Number.POSITIVE_INFINITY } }, { hourUtc: 10 }),
+    ).toBe(false);
+    expect(
+      evaluateConditionsJson({ hourUtc: { gte: 8, lte: 17 } }, { hourUtc: 10 }),
     ).toBe(true);
   });
 
@@ -211,7 +254,7 @@ describe('DynamicRbacEngineService (Wave 2 Hardening)', () => {
     expect(effective.permissions).not.toContain('payroll:cycles:approve');
   });
 
-  it('never honors expired, non-APPROVED, cross-tenant, or cross-user break-glass leases even if returned by repo', async () => {
+  it('never honors expired, Invalid Date (NaN), non-APPROVED, cross-tenant, or cross-user break-glass leases even if returned by repo', async () => {
     const repo = makeRepo({
       roles: [baseRole],
       grants: [],
@@ -227,6 +270,18 @@ describe('DynamicRbacEngineService (Wave 2 Hardening)', () => {
           status: 'APPROVED',
           expiresAt: new Date(Date.now() - 1_000),
           createdAt: new Date(Date.now() - 60_000),
+        },
+        {
+          leaseId: 'invalid-date',
+          tenantId,
+          requesterUserId: userId,
+          approverUserId: otherUserId,
+          reason: 'Corrupted NaN date lease',
+          ttlMinutes: 15,
+          grantedScopes: ['payroll:cycles:approve'],
+          status: 'APPROVED',
+          expiresAt: new Date('invalid'),
+          createdAt: new Date(),
         },
         {
           leaseId: 'revoked',
@@ -280,21 +335,10 @@ describe('DynamicRbacEngineService (Wave 2 Hardening)', () => {
     expect(res.decisionCode).toBe('DENIED_NO_MATCHING_GRANT');
   });
 
-  it('rejects missing actor, invalid effect, or invalid scopeTier in assertCallerCanAssignGrants', async () => {
+  it('rejects missing actor, invalid effect, invalid scopeTier, and prototype-polluted conditionsJson even for OWNER in assertCallerCanAssignGrants', async () => {
     const repo = makeRepo({
-      roles: [baseRole],
-      grants: [
-        {
-          grantId: 'g-1',
-          tenantId,
-          roleId: 'r-1',
-          effect: 'ALLOW',
-          permissionTarget: 'core-hr:employees:read',
-          scopeTier: 'BRANCH',
-          conditionsJson: null,
-          version: 1,
-        },
-      ],
+      roles: [ownerRole],
+      grants: [],
     });
     const engine = new DynamicRbacEngineService(repo);
 
@@ -321,5 +365,173 @@ describe('DynamicRbacEngineService (Wave 2 Hardening)', () => {
         },
       ]),
     ).rejects.toThrow(ForbiddenException);
+
+    await expect(
+      engine.assertCallerCanAssignGrants(tenantId, userId, [
+        {
+          effect: 'ALLOW',
+          permissionTarget: 'core-hr:employees:read',
+          scopeTier: 'SELF',
+          conditionsJson: JSON.parse(
+            '{"__proto__":{"polluted":true}}',
+          ) as Record<string, unknown>,
+        },
+      ]),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('enforces PRM-13/ADM-15 for non-OWNER: blocks global wildcards, Sensitive via wildcard, scope escalation, break-glass permanence, and logs WORM audit', async () => {
+    const repo = makeRepo({
+      roles: [baseRole],
+      grants: [
+        {
+          grantId: 'g-wild-hr',
+          tenantId,
+          roleId: 'r-1',
+          effect: 'ALLOW',
+          permissionTarget: 'core-hr:*',
+          scopeTier: 'TENANT',
+          conditionsJson: null,
+          version: 1,
+        },
+        {
+          grantId: 'g-leave-branch',
+          tenantId,
+          roleId: 'r-1',
+          effect: 'ALLOW',
+          permissionTarget: 'leave:requests:read',
+          scopeTier: 'BRANCH',
+          conditionsJson: null,
+          version: 2,
+        },
+      ],
+      leases: [
+        // Active temporary break-glass lease MUST NOT grant permanent assignment rights!
+        {
+          leaseId: 'bg-active',
+          tenantId,
+          requesterUserId: userId,
+          approverUserId: otherUserId,
+          reason: 'Temporary payroll emergency',
+          ttlMinutes: 60,
+          grantedScopes: ['payroll:cycles:approve'],
+          status: 'APPROVED',
+          expiresAt: new Date(Date.now() + 60_000),
+          createdAt: new Date(),
+        },
+      ],
+    });
+    const engine = new DynamicRbacEngineService(repo);
+
+    // 1. Global wildcard variants (*, *:*, *:*:*, *:*:*:*) blocked
+    for (const wild of ['*', '*:*', '*:*:*', '*:*:*:*']) {
+      await expect(
+        engine.assertCallerCanAssignGrants(tenantId, userId, [
+          { effect: 'ALLOW', permissionTarget: wild, scopeTier: 'TENANT' },
+        ]),
+      ).rejects.toThrow(/PRM-13/);
+    }
+
+    // 2. Non-OWNER holding only `core-hr:*` cannot mint explicit Sensitive `core-hr:salary:read`
+    await expect(
+      engine.assertCallerCanAssignGrants(tenantId, userId, [
+        {
+          effect: 'ALLOW',
+          permissionTarget: 'core-hr:salary:read',
+          scopeTier: 'TENANT',
+        },
+      ]),
+    ).rejects.toThrow(/PRM-13/);
+
+    // 3. Scope tier escalation BRANCH -> TENANT blocked
+    await expect(
+      engine.assertCallerCanAssignGrants(tenantId, userId, [
+        {
+          effect: 'ALLOW',
+          permissionTarget: 'leave:requests:read',
+          scopeTier: 'TENANT',
+        },
+      ]),
+    ).rejects.toThrow(/PRM-13/);
+
+    // 4. Active temporary break-glass lease cannot be laundered into a permanent role grant
+    await expect(
+      engine.assertCallerCanAssignGrants(tenantId, userId, [
+        {
+          effect: 'ALLOW',
+          permissionTarget: 'payroll:cycles:approve',
+          scopeTier: 'TENANT',
+        },
+      ]),
+    ).rejects.toThrow(/PRM-13/);
+
+    // 5. All blocked escalation attempts wrote WORM audit events
+    expect(repo.logSecurityEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId,
+        actorUserId: userId,
+        action: 'RBAC_PRIVILEGE_ESCALATION_BLOCKED',
+        entityType: 'ROLE_GRANT',
+      }),
+    );
+
+    // 6. Valid subset (SELF <= BRANCH on non-Sensitive target) succeeds
+    await expect(
+      engine.assertCallerCanAssignGrants(tenantId, userId, [
+        {
+          effect: 'ALLOW',
+          permissionTarget: 'leave:requests:read',
+          scopeTier: 'SELF',
+        },
+      ]),
+    ).resolves.toBeUndefined();
+  });
+
+  it('writes ROLE_CREATED WORM audit via recordRoleCreatedAudit and evicts stale Redis cache on set failure / invalidateTenantCache', async () => {
+    const repo = makeRepo();
+    const engine = new DynamicRbacEngineService(repo);
+
+    await engine.recordRoleCreatedAudit({
+      tenantId,
+      actorUserId: userId,
+      roleId: '00000000-0000-0000-0000-0000000000c1',
+      roleName: 'AUDITOR_VIEWER',
+      permissionStrings: ['audit:worm:read'],
+    });
+    expect(repo.logSecurityEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId,
+        actorUserId: userId,
+        action: 'ROLE_CREATED',
+        entityType: 'ROLE',
+        entityId: '00000000-0000-0000-0000-0000000000c1',
+      }),
+    );
+
+    // Inject mock Redis client to verify bumpTenantRoleVersion fallback eviction & invalidateTenantCache
+    const mockRedis = {
+      set: vi.fn().mockRejectedValueOnce(new Error('Redis write timeout')),
+      del: vi.fn().mockResolvedValue(1),
+      quit: vi.fn().mockResolvedValue('OK'),
+    };
+    (engine as unknown as { redis: unknown; redisAttempted: boolean }).redis =
+      mockRedis;
+    (
+      engine as unknown as { redis: unknown; redisAttempted: boolean }
+    ).redisAttempted = true;
+
+    const nextVer = await engine.bumpTenantRoleVersion(tenantId);
+    expect(nextVer).toBe(2);
+    expect(mockRedis.set).toHaveBeenCalledWith(
+      roleVerRedisKey(tenantId),
+      '2',
+      'EX',
+      300,
+    );
+    expect(mockRedis.del).toHaveBeenCalledWith(roleVerRedisKey(tenantId));
+
+    mockRedis.del.mockClear();
+    await engine.invalidateTenantCache(tenantId);
+    expect(mockRedis.del).toHaveBeenCalledWith(roleVerRedisKey(tenantId));
   });
 });

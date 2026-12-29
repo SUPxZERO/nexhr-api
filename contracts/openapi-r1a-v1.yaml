@@ -109,18 +109,16 @@ paths:
       responses:
         '204':
           description: Logged out successfully
-        '401':
-          description: Authentication required
+        '403':
+          description: Invalid or missing CSRF token / origin for active cookie session
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Revoke active session and clear authentication cookies
+      summary: Revoke active session family and clear authentication cookies (works even if access token is expired)
       tags:
         - auth-iam
-      security:
-        - cookieAuth: []
-        - bearer: []
+      security: []
   /api/v1/auth/me:
     get:
       operationId: AuthIamController_getMe
@@ -184,6 +182,7 @@ paths:
         - auth-iam
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/auth/webauthn/register/options:
     post:
@@ -202,11 +201,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
+        '429':
+          description: Too many WebAuthn registration requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
       summary: Generate WebAuthn registration options
       tags:
         - auth-iam
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/auth/webauthn/register/verify:
     post:
@@ -237,11 +243,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
+        '429':
+          description: Too many WebAuthn verification requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
       summary: Verify WebAuthn registration attestation
       tags:
         - auth-iam
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/auth/webauthn/credentials:
     get:
@@ -302,11 +315,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
+        '429':
+          description: Too many passkey deletion requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
       summary: Revoke and delete an enrolled WebAuthn passkey for current user
       tags:
         - auth-iam
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/auth/webauthn/login/options:
     post:
@@ -420,6 +440,7 @@ paths:
         - auth-iam
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/auth/totp/verify:
     post:
@@ -461,6 +482,7 @@ paths:
         - auth-iam
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/auth/totp/disable:
     post:
@@ -502,6 +524,7 @@ paths:
         - auth-iam
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/auth/password-reset/telegram/request:
     post:
@@ -635,12 +658,54 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
-          description: Missing rbac:roles:write permission or PRM-13 escalation blocked
+          description: Missing rbac:roles:write (Sensitive) permission, reserved system role name, or PRM-13 escalation blocked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '409':
+          description: Role name already exists in the active tenant
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       summary: Create a role in the active tenant
+      tags:
+        - rbac
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearer: []
+  /api/v1/roles/export:
+    get:
+      operationId: RbacController_exportRoles
+      parameters: []
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of tenant roles and permission grants
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: Export row limit exceeded
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Missing rbac:roles:read permission
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export all tenant roles and permission grants as a UTF-8 BOM CWE-1236-safe CSV
       tags:
         - rbac
       security:
@@ -653,7 +718,9 @@ paths:
         - name: id
           required: true
           in: path
+          description: Target role UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -671,7 +738,7 @@ paths:
                 items:
                   $ref: '#/components/schemas/RoleGrantResponseDto'
         '400':
-          description: Invalid role grants payload
+          description: Invalid role UUID or role grants payload
           content:
             application/json:
               schema:
@@ -683,7 +750,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
-          description: Missing rbac:grants:write permission, immutable OWNER role, or PRM-13 escalation violation
+          description: Missing rbac:grants:write (Sensitive) permission, immutable OWNER role, or PRM-13 escalation violation
           content:
             application/json:
               schema:
@@ -699,6 +766,7 @@ paths:
         - rbac
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/rbac/evaluate:
     post:
@@ -740,6 +808,7 @@ paths:
         - rbac
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/rbac/break-glass:
     get:
@@ -811,6 +880,7 @@ paths:
         - rbac
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/rbac/break-glass/{id}/approve:
     post:
@@ -819,7 +889,9 @@ paths:
         - name: id
           required: true
           in: path
+          description: Break-glass lease UUID
           schema:
+            format: uuid
             type: string
       responses:
         '200':
@@ -828,6 +900,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BreakGlassLeaseResponseDto'
+        '400':
+          description: Invalid break-glass lease UUID or TTL bounds
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: Authentication required
           content:
@@ -835,7 +913,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
-          description: Dual-custody violation or missing permission
+          description: Dual-custody violation or missing rbac:break-glass:approve (Sensitive) permission
           content:
             application/json:
               schema:
@@ -847,7 +925,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '409':
-          description: Break-glass lease is not in PENDING_APPROVAL status
+          description: Break-glass lease is not in PENDING_APPROVAL status or has expired
           content:
             application/json:
               schema:
@@ -857,6 +935,7 @@ paths:
         - rbac
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/rbac/break-glass/{id}/revoke:
     post:
@@ -865,7 +944,9 @@ paths:
         - name: id
           required: true
           in: path
+          description: Break-glass lease UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: false
@@ -881,7 +962,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/BreakGlassLeaseResponseDto'
         '400':
-          description: Invalid revoke payload
+          description: Invalid break-glass lease UUID or revoke payload
           content:
             application/json:
               schema:
@@ -893,7 +974,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
-          description: Missing rbac:break-glass:revoke permission
+          description: Missing rbac:break-glass:revoke (Sensitive) permission
           content:
             application/json:
               schema:
@@ -905,7 +986,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '409':
-          description: Break-glass lease is already revoked
+          description: Break-glass lease is already revoked or expired
           content:
             application/json:
               schema:
@@ -915,6 +996,7 @@ paths:
         - rbac
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/tenants/current:
     get:
@@ -1002,6 +1084,7 @@ paths:
         - tenants
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/tenants/current/summary:
     get:
@@ -1137,6 +1220,7 @@ paths:
         - branches
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/branches/{id}:
     patch:
@@ -1189,6 +1273,7 @@ paths:
         - branches
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/departments:
     get:
@@ -1288,6 +1373,7 @@ paths:
         - departments
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/departments/{id}:
     patch:
@@ -1340,6 +1426,7 @@ paths:
         - departments
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/employees:
     get:
@@ -1506,6 +1593,7 @@ paths:
         - employees
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/employees/org-tree:
     get:
@@ -1620,6 +1708,7 @@ paths:
         - employees
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/employees/opening-balances/import:
     post:
@@ -1667,6 +1756,7 @@ paths:
         - employees
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/employees/{id}:
     get:
@@ -1758,6 +1848,7 @@ paths:
         - employees
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/employees/{id}/fdc-tenure:
     get:
@@ -1850,6 +1941,7 @@ paths:
         - employees
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/employees/{id}/offboard:
     post:
@@ -1908,6 +2000,7 @@ paths:
         - employees
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/employees/{employeeId}/contracts:
     get:
@@ -2031,6 +2124,7 @@ paths:
         - contracts
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/employees/{employeeId}/contracts/{contractId}:
     patch:
@@ -2094,6 +2188,7 @@ paths:
         - contracts
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/attendance/modes:
     get:
@@ -2263,6 +2358,7 @@ paths:
         - attendance
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/attendance/punches/sync:
     post:
@@ -2298,6 +2394,7 @@ paths:
         - attendance
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/attendance/qr-token:
     get:
@@ -2367,6 +2464,7 @@ paths:
         - attendance
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/attendance/summaries:
     get:
@@ -2616,6 +2714,7 @@ paths:
         - attendance
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/schedules/templates:
     get:
@@ -2703,6 +2802,7 @@ paths:
         - schedules
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/schedules/daily:
     get:
@@ -2806,6 +2906,7 @@ paths:
         - schedules
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/holidays:
     get:
@@ -2893,6 +2994,7 @@ paths:
         - leave-holidays
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/leave/types:
     get:
@@ -3146,6 +3248,7 @@ paths:
         - leave-holidays
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/leave/requests/{id}/approve:
     post:
@@ -3202,6 +3305,7 @@ paths:
         - leave-holidays
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/leave/requests/{id}/reject:
     post:
@@ -3256,6 +3360,7 @@ paths:
         - leave-holidays
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/leave/requests/{leaveId}/cancel:
     post:
@@ -3310,6 +3415,7 @@ paths:
         - leave-holidays
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/leave/check-overlap:
     post:
@@ -3347,6 +3453,7 @@ paths:
         - leave-holidays
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/leave/entitlement:
     get:
@@ -4500,6 +4607,7 @@ paths:
           in: query
           description: Bilingual search query matched against job title.
           schema:
+            maxLength: 200
             example: HR
             type: string
         - name: sortBy
@@ -4507,6 +4615,7 @@ paths:
           in: query
           description: Allowlisted sort field (createdAt, updatedAt, jobTitle, status, headcount).
           schema:
+            maxLength: 64
             example: createdAt
             type: string
         - name: sortDir
@@ -4602,6 +4711,7 @@ paths:
           in: query
           description: Optional bilingual search query to scope live job status facets.
           schema:
+            maxLength: 200
             example: HR
             type: string
       responses:
@@ -4830,6 +4940,7 @@ paths:
           in: query
           description: Filter candidates by source channel (case-insensitive, e.g. TELEGRAM, LINKEDIN, DIRECT).
           schema:
+            maxLength: 64
             example: TELEGRAM
             type: string
       responses:
@@ -5438,6 +5549,7 @@ paths:
         - integrations
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/integrations/devices/command-safety-check:
     post:
@@ -5473,6 +5585,7 @@ paths:
         - integrations
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/integrations/devices/by-serial/{serialNumber}:
     get:
@@ -5561,6 +5674,7 @@ paths:
         - integrations
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/integrations/devices/{id}/approve:
     post:
@@ -5614,6 +5728,7 @@ paths:
         - integrations
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/integrations/devices/{id}/quarantine:
     post:
@@ -5661,6 +5776,7 @@ paths:
         - integrations
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/integrations/devices/{id}/enrollments:
     post:
@@ -5714,6 +5830,7 @@ paths:
         - integrations
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/integrations/devices/{id}/sync-command:
     post:
@@ -5761,6 +5878,7 @@ paths:
         - integrations
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/integrations/devices/{id}/raw-logs:
     get:
@@ -5943,6 +6061,7 @@ paths:
         - integrations
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/integrations/telegram/outbox:
     get:
@@ -6085,6 +6204,7 @@ paths:
         - integrations
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/integrations/fx/nbc:
     get:
@@ -6166,6 +6286,7 @@ paths:
         - integrations
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/integrations/egress/validate:
     post:
@@ -6201,6 +6322,7 @@ paths:
         - integrations
       security:
         - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/config/custom-fields:
     get:
@@ -7504,6 +7626,7 @@ paths:
           in: query
           description: 'CSV allowlist: employees,branches,departments,jobs,devices,payroll_cycles,snapshots,audit_logs'
           schema:
+            maxLength: 200
             example: employees,departments
             type: string
         - name: limitPerType
@@ -7585,6 +7708,8 @@ tags:
     description: Audit log querying and inspection
   - name: integrations
     description: Biometric devices, Telegram, and webhooks
+  - name: search
+    description: Global omnibox search across RBAC-authorized entities
 servers:
   - url: http://localhost:4000
     description: Local development server
@@ -8053,12 +8178,15 @@ components:
         clientDataJSON:
           type: string
           example: eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0
+          maxLength: 16384
         attestationObject:
           type: string
           example: o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVjE
+          maxLength: 65536
         authenticatorData:
           type: string
           example: SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2M
+          maxLength: 16384
         transports:
           type: array
           example:
@@ -8079,6 +8207,7 @@ components:
         publicKey:
           type: string
           example: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+          maxLength: 4096
       required:
         - clientDataJSON
         - attestationObject
@@ -8105,9 +8234,11 @@ components:
         id:
           type: string
           example: cred-id-base64url
+          maxLength: 1024
         rawId:
           type: string
           example: cred-id-base64url
+          maxLength: 1024
         response:
           $ref: '#/components/schemas/WebAuthnAttestationInnerResponseDto'
         authenticatorAttachment:
@@ -8239,15 +8370,19 @@ components:
         clientDataJSON:
           type: string
           example: eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0
+          maxLength: 16384
         authenticatorData:
           type: string
           example: SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2M
+          maxLength: 16384
         signature:
           type: string
           example: MEUCIQDf1xK7bL1t...
+          maxLength: 4096
         userHandle:
           type: string
           example: MDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAx
+          maxLength: 1024
       required:
         - clientDataJSON
         - authenticatorData
@@ -8258,9 +8393,11 @@ components:
         id:
           type: string
           example: cred-id-base64url
+          maxLength: 1024
         rawId:
           type: string
           example: cred-id-base64url
+          maxLength: 1024
         response:
           $ref: '#/components/schemas/WebAuthnAssertionInnerResponseDto'
         authenticatorAttachment:
@@ -13458,24 +13595,36 @@ components:
         det:
           type: number
           example: 0.45
+          minimum: 0
+          maximum: 100
         bm25:
           type: number
           example: 0.3
+          minimum: 0
+          maximum: 100
         sem:
           type: number
           example: 0.25
+          minimum: 0
+          maximum: 100
     RecencyMultipliersDto:
       type: object
       properties:
         current:
           type: number
           example: 1.2
+          minimum: 0
+          maximum: 10
         recent:
           type: number
           example: 1
+          minimum: 0
+          maximum: 10
         older:
           type: number
           example: 0.8
+          minimum: 0
+          maximum: 10
       required:
         - current
         - recent
@@ -13486,12 +13635,18 @@ components:
         detWeight:
           type: number
           example: 0.45
+          minimum: 0
+          maximum: 100
         bm25Weight:
           type: number
           example: 0.3
+          minimum: 0
+          maximum: 100
         semanticWeight:
           type: number
           example: 0.25
+          minimum: 0
+          maximum: 100
         weights:
           description: Alternative nested weight format supported by normalizeRubricConfig
           allOf:
@@ -13581,6 +13736,7 @@ components:
         jobTitle:
           type: string
           example: HR & Payroll Officer
+          maxLength: 200
         requiredSkills:
           example:
             - Cambodia Labor Law
@@ -13595,6 +13751,7 @@ components:
           type: number
           example: 1
           minimum: 1
+          maximum: 10000
         status:
           type: string
           enum:
@@ -13644,6 +13801,7 @@ components:
         jobTitle:
           type: string
           example: Senior HR & Payroll Officer
+          maxLength: 200
         requiredSkills:
           example:
             - Cambodia Labor Law
@@ -13658,6 +13816,7 @@ components:
           type: number
           example: 2
           minimum: 1
+          maximum: 10000
         status:
           type: string
           enum:
@@ -13836,33 +13995,43 @@ components:
           type: string
           example: candidate-cv.pdf
           description: Required for base64 JSON uploads
+          maxLength: 255
         mimeType:
           type: string
           example: application/pdf
           description: >-
             Allowed: application/pdf, application/vnd.openxmlformats-officedocument.wordprocessingml.document,
             image/png, image/jpeg, image/webp, text/plain, text/markdown
+          maxLength: 128
         fileBase64:
           type: string
           description: Base64-encoded CV file content (max 10 MB decoded). Omit when using multipart/form-data.
+          maxLength: 14000000
         candidateName:
           type: string
           description: Candidate full name (encrypted at rest; scrubbed in blind mode)
+          maxLength: 200
         candidateEmail:
           type: string
           description: Candidate email address (encrypted at rest; scrubbed in blind mode)
+          maxLength: 254
         candidatePhone:
           type: string
           description: Candidate phone number (encrypted at rest; scrubbed in blind mode)
+          maxLength: 50
         sourceChannel:
           type: string
           example: TELEGRAM
+          maxLength: 64
         jobDescriptionText:
           type: string
           description: Optional job description text for BM25+ / semantic scoring
+          maxLength: 100000
         yearsSinceRelevantExperience:
           type: number
           example: 1
+          minimum: 0
+          maximum: 80
         educationTier:
           type: string
           enum:
@@ -14177,36 +14346,49 @@ components:
         candidateName:
           type: string
           description: Optional candidate name to scrub for BR-22 blind review
+          maxLength: 200
         candidateEmail:
           type: string
           description: Optional candidate email (encrypted at rest)
+          maxLength: 254
         candidatePhone:
           type: string
           description: Optional candidate phone (encrypted at rest)
+          maxLength: 50
         candidatePiiEnc:
           type: string
           description: Optional envelope-encrypted candidate PII payload
+          maxLength: 32768
         sourceChannel:
           type: string
           example: DIRECT
+          maxLength: 64
         cvObjectKey:
           type: string
           example: tenants/11111111-1111-1111-1111-111111111111/cvs/app-001.pdf
+          maxLength: 512
         fileName:
           type: string
           example: candidate-cv.pdf
+          maxLength: 255
         extractedText:
           type: string
           description: Locally extracted CV text content
+          maxLength: 500000
         pageCount:
           type: number
           example: 2
+          minimum: 1
+          maximum: 500
         jobDescriptionText:
           type: string
           description: Optional job description text for BM25+ / semantic scoring
+          maxLength: 100000
         yearsSinceRelevantExperience:
           type: number
           example: 1
+          minimum: 0
+          maximum: 80
         educationTier:
           type: string
           enum:
@@ -14227,9 +14409,11 @@ components:
         rawText:
           type: string
           description: Raw CV text to scrub for PII (BR-22)
+          maxLength: 200000
         candidateName:
           type: string
           description: Optional candidate name to redact
+          maxLength: 200
       required:
         - rawText
     StageTransitionDto:
@@ -14263,6 +14447,7 @@ components:
         reason:
           type: string
           description: Optional reason recorded in WORM audit log
+          maxLength: 1000
       required:
         - toStage
     PersistedStageTransitionResponseDto:
@@ -14318,12 +14503,15 @@ components:
         employeeCode:
           type: string
           example: JL-031
+          maxLength: 64
         fullNameEn:
           type: string
           example: Chan Dara
+          maxLength: 200
         fullNameKh:
           type: string
           example: ចាន់ ដារ៉ា
+          maxLength: 200
         branchId:
           type: string
           format: uuid
@@ -14335,28 +14523,33 @@ components:
           type: string
           format: date
           example: '2026-12-01'
+          maxLength: 32
         phone:
           type:
             - string
             - 'null'
           example: +855 12 999 888
           description: Encrypted at rest via AES-256-GCM
+          maxLength: 50
         email:
           type:
             - string
             - 'null'
           example: chan.dara@example.kh
           description: Encrypted at rest via AES-256-GCM
+          maxLength: 254
         nationalId:
           type:
             - string
             - 'null'
           description: Optional plaintext national ID (encrypted server-side via AES-256-GCM)
+          maxLength: 128
         nationalIdEnc:
           type:
             - string
             - 'null'
           description: Optional pre-encrypted or plaintext national ID alias
+          maxLength: 1024
         contractType:
           type: string
           enum:
@@ -14377,10 +14570,12 @@ components:
           type: number
           example: 650
           minimum: 0.01
+          maximum: 10000000
         salaryCurrency:
           type: string
           example: USD
           default: USD
+          maxLength: 8
         validTo:
           type:
             - string
@@ -14388,6 +14583,7 @@ components:
           format: date
           example: '2027-11-30'
           description: Required when contractType is FDC (<= 24 months statutory cap)
+          maxLength: 32
         probationMonths:
           type: number
           example: 3
@@ -14481,6 +14677,7 @@ components:
           type: string
           example: Cambodia Labor Law NSSF ពន្ធលើប្រាក់បៀវត្ស
           description: Bilingual EN/KM text query embedded server-side into 384 dimensions
+          maxLength: 10000
         jobId:
           type: string
           format: uuid

@@ -292,7 +292,17 @@ export class WebAuthnPasskeyService {
     const { credential, credentialDeviceType, credentialBackedUp } =
       verification.registrationInfo;
 
-    const trimmedName = deviceName?.trim().slice(0, 128) || null;
+    const sanitizedName = deviceName
+      ? [...deviceName]
+          .filter((ch) => {
+            const code = ch.charCodeAt(0);
+            return code >= 0x20 && code !== 0x7f;
+          })
+          .join('')
+          .trim()
+          .slice(0, 128)
+      : '';
+    const trimmedName = sanitizedName || null;
 
     return {
       verified: true,

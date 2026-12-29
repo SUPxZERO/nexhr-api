@@ -101,6 +101,7 @@ export interface UserMembershipSummary {
   domainSlug: string;
   isDefault: boolean;
   status: string;
+  tenantStatus?: string;
 }
 
 export interface UserAccountRecord {

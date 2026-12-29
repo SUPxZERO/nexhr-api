@@ -4,8 +4,10 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
+  Optional,
   Param,
   Post,
   Put,
@@ -20,10 +22,14 @@ import {
   ApiOkResponse,
   ApiOperation,
   ApiParam,
+  ApiProduces,
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
-import { ALL_PERMISSION_TARGETS } from '../../../common/constants/permissions.catalog';
+import {
+  ALL_PERMISSION_TARGETS,
+  SYSTEM_ROLE_KEYS,
+} from '../../../common/constants/permissions.catalog';
 import {
   CurrentTenant,
   CurrentUser,
@@ -31,8 +37,11 @@ import {
   type AuthenticatedUser,
 } from '../../../common/decorators';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { assertNoPrototypePollution } from '../../../common/utils/prototype-pollution.util';
+import { StrictUuidPipe, assertUuid } from '../../../common/utils/uuid.util';
 import type { BreakGlassLeaseRecord } from '../data-access/interfaces/auth-rbac.repository.interface';
 import { AuthIamService } from '../services/auth-iam.service';
+import { DynamicRbacEngineService } from '../services/sub-modules/dynamic-rbac-engine.service';
 import {
   BreakGlassLeaseResponseDto,
   CreateBreakGlassRequestDto,
@@ -49,15 +58,27 @@ import {
   replaceRoleGrantsSchema,
   revokeBreakGlassSchema,
 } from './dto/auth-iam.dto';
+import {
+  ROLES_EXPORT_CONTENT_DISPOSITION,
+  buildRolesGrantsExportCsv,
+} from './dto/rbac-export.dto';
 
 const CANONICAL_PERMISSION_TARGETS: ReadonlySet<string> = new Set(
   ALL_PERMISSION_TARGETS,
 );
 
+const RESERVED_SYSTEM_ROLE_NAMES: ReadonlySet<string> = new Set(
+  SYSTEM_ROLE_KEYS.map((key) => key.toUpperCase()),
+);
+
 @ApiTags('rbac')
 @Controller()
 export class RbacController {
-  constructor(private readonly authIamService: AuthIamService) {}
+  constructor(
+    private readonly authIamService: AuthIamService,
+    @Optional()
+    private readonly dynamicRbac?: DynamicRbacEngineService,
+  ) {}
 
   @Get('roles')
   @RequirePermission('rbac:roles:read', 'TENANT')
@@ -80,9 +101,44 @@ export class RbacController {
     return this.authIamService.listRoles(resolvedTenantId);
   }
 
+  @Get('roles/export')
+  @RequirePermission('rbac:roles:read', 'TENANT')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', ROLES_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export all tenant roles and permission grants as a UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiProduces('text/csv')
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV export of tenant roles and permission grants',
+    schema: { type: 'string' },
+  })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Export row limit exceeded',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Authentication required',
+  })
+  @ApiForbiddenResponse({
+    type: ProblemDetailsDto,
+    description: 'Missing rbac:roles:read permission',
+  })
+  async exportRoles(
+    @CurrentTenant() tenantId: string | null,
+  ): Promise<string> {
+    const resolvedTenantId = this.requireTenant(tenantId);
+    const roles = await this.authIamService.listRoles(resolvedTenantId);
+    return buildRolesGrantsExportCsv(resolvedTenantId, roles);
+  }
+
   @Post('roles')
   @HttpCode(HttpStatus.CREATED)
-  @RequirePermission('rbac:roles:write', 'TENANT')
+  @RequirePermission('rbac:roles:write', 'TENANT', 'Sensitive')
   @ApiOperation({ summary: 'Create a role in the active tenant' })
   @ApiBody({ type: CreateRoleRequestDto })
   @ApiCreatedResponse({ type: RoleResponseDto })
@@ -96,7 +152,12 @@ export class RbacController {
   })
   @ApiForbiddenResponse({
     type: ProblemDetailsDto,
-    description: 'Missing rbac:roles:write permission or PRM-13 escalation blocked',
+    description:
+      'Missing rbac:roles:write (Sensitive) permission, reserved system role name, or PRM-13 escalation blocked',
+  })
+  @ApiConflictResponse({
+    type: ProblemDetailsDto,
+    description: 'Role name already exists in the active tenant',
   })
   async createRole(
     @CurrentTenant() tenantId: string | null,
@@ -109,32 +170,52 @@ export class RbacController {
     if (!parsed.success) {
       throw new BadRequestException('Invalid role payload.');
     }
-    if (parsed.data.roleName.trim().toUpperCase() === 'OWNER') {
+    const normalizedRoleName = parsed.data.roleName.trim();
+    if (RESERVED_SYSTEM_ROLE_NAMES.has(normalizedRoleName.toUpperCase())) {
       throw new ForbiddenException(
-        'Cannot create a custom role using reserved system role name OWNER.',
+        `Cannot create a custom role using reserved system role name ${normalizedRoleName.toUpperCase()}.`,
       );
     }
-    this.assertCatalogPermissionStrings(parsed.data.permissionStrings);
-    return this.authIamService.createRole(
-      resolvedTenantId,
-      parsed.data.roleName,
+    const normalizedPermissionStrings = this.normalizeAndAssertPermissionStrings(
       parsed.data.permissionStrings,
+    );
+    const created = await this.authIamService.createRole(
+      resolvedTenantId,
+      normalizedRoleName,
+      normalizedPermissionStrings,
       actor.userId,
     );
+    const rbacEngine =
+      this.dynamicRbac ?? this.authIamService.getSubModules?.()?.dynamicRbac;
+    if (rbacEngine) {
+      await rbacEngine.recordRoleCreatedAudit({
+        tenantId: resolvedTenantId,
+        actorUserId: actor.userId,
+        roleId: created.roleId,
+        roleName: created.roleName,
+        permissionStrings: created.permissionStrings,
+      });
+    }
+    return created;
   }
 
   @Put('roles/:id/grants')
-  @RequirePermission('rbac:grants:write', 'TENANT')
+  @RequirePermission('rbac:grants:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
       'Replace all grants on a role, enforce PRM-13 subset rules, and bump role_ver',
   })
-  @ApiParam({ name: 'id', type: String })
+  @ApiParam({
+    name: 'id',
+    type: String,
+    format: 'uuid',
+    description: 'Target role UUID',
+  })
   @ApiBody({ type: ReplaceRoleGrantsRequestDto })
   @ApiOkResponse({ type: [RoleGrantResponseDto] })
   @ApiBadRequestResponse({
     type: ProblemDetailsDto,
-    description: 'Invalid role grants payload',
+    description: 'Invalid role UUID or role grants payload',
   })
   @ApiUnauthorizedResponse({
     type: ProblemDetailsDto,
@@ -143,7 +224,7 @@ export class RbacController {
   @ApiForbiddenResponse({
     type: ProblemDetailsDto,
     description:
-      'Missing rbac:grants:write permission, immutable OWNER role, or PRM-13 escalation violation',
+      'Missing rbac:grants:write (Sensitive) permission, immutable OWNER role, or PRM-13 escalation violation',
   })
   @ApiNotFoundResponse({
     type: ProblemDetailsDto,
@@ -152,21 +233,23 @@ export class RbacController {
   async replaceRoleGrants(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') roleId: string,
+    @Param('id', new StrictUuidPipe('id')) roleId: string,
     @Body() body: unknown,
   ): Promise<RoleGrantResponseDto[]> {
     const resolvedTenantId = this.requireTenant(tenantId);
     const actor = this.requireActor(user);
+    const validatedRoleId = assertUuid(roleId, 'id');
     const parsed = replaceRoleGrantsSchema.safeParse(body);
     if (!parsed.success) {
       throw new BadRequestException('Invalid role grants payload.');
     }
+    assertNoPrototypePollution(parsed.data.grants, 'grants');
     this.assertCatalogPermissions(
       parsed.data.grants.map((g) => g.permissionTarget),
     );
     return this.authIamService.replaceRoleGrants(
       resolvedTenantId,
-      roleId,
+      validatedRoleId,
       parsed.data.grants,
       actor.userId,
     );
@@ -274,17 +357,26 @@ export class RbacController {
 
   @Post('rbac/break-glass/:id/approve')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('rbac:break-glass:approve', 'TENANT')
+  @RequirePermission('rbac:break-glass:approve', 'TENANT', 'Sensitive')
   @ApiOperation({ summary: 'Approve a pending break-glass lease (dual-custody)' })
-  @ApiParam({ name: 'id', type: String })
+  @ApiParam({
+    name: 'id',
+    type: String,
+    format: 'uuid',
+    description: 'Break-glass lease UUID',
+  })
   @ApiOkResponse({ type: BreakGlassLeaseResponseDto })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid break-glass lease UUID or TTL bounds',
+  })
   @ApiUnauthorizedResponse({
     type: ProblemDetailsDto,
     description: 'Authentication required',
   })
   @ApiForbiddenResponse({
     type: ProblemDetailsDto,
-    description: 'Dual-custody violation or missing permission',
+    description: 'Dual-custody violation or missing rbac:break-glass:approve (Sensitive) permission',
   })
   @ApiNotFoundResponse({
     type: ProblemDetailsDto,
@@ -292,18 +384,19 @@ export class RbacController {
   })
   @ApiConflictResponse({
     type: ProblemDetailsDto,
-    description: 'Break-glass lease is not in PENDING_APPROVAL status',
+    description: 'Break-glass lease is not in PENDING_APPROVAL status or has expired',
   })
   async approveBreakGlass(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') leaseId: string,
+    @Param('id', new StrictUuidPipe('id')) leaseId: string,
   ): Promise<BreakGlassLeaseResponseDto> {
     const resolvedTenantId = this.requireTenant(tenantId);
     const actor = this.requireActor(user);
+    const validatedLeaseId = assertUuid(leaseId, 'id');
     const lease = await this.authIamService.approveBreakGlassLease(
       resolvedTenantId,
-      leaseId,
+      validatedLeaseId,
       actor.userId,
     );
     return this.toBreakGlassResponseDto(lease);
@@ -311,16 +404,21 @@ export class RbacController {
 
   @Post('rbac/break-glass/:id/revoke')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('rbac:break-glass:revoke', 'TENANT')
+  @RequirePermission('rbac:break-glass:revoke', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary: 'Revoke an active or pending break-glass JIT lease immediately',
   })
-  @ApiParam({ name: 'id', type: String })
+  @ApiParam({
+    name: 'id',
+    type: String,
+    format: 'uuid',
+    description: 'Break-glass lease UUID',
+  })
   @ApiBody({ type: RevokeBreakGlassRequestDto, required: false })
   @ApiOkResponse({ type: BreakGlassLeaseResponseDto })
   @ApiBadRequestResponse({
     type: ProblemDetailsDto,
-    description: 'Invalid revoke payload',
+    description: 'Invalid break-glass lease UUID or revoke payload',
   })
   @ApiUnauthorizedResponse({
     type: ProblemDetailsDto,
@@ -328,7 +426,7 @@ export class RbacController {
   })
   @ApiForbiddenResponse({
     type: ProblemDetailsDto,
-    description: 'Missing rbac:break-glass:revoke permission',
+    description: 'Missing rbac:break-glass:revoke (Sensitive) permission',
   })
   @ApiNotFoundResponse({
     type: ProblemDetailsDto,
@@ -336,23 +434,24 @@ export class RbacController {
   })
   @ApiConflictResponse({
     type: ProblemDetailsDto,
-    description: 'Break-glass lease is already revoked',
+    description: 'Break-glass lease is already revoked or expired',
   })
   async revokeBreakGlass(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') leaseId: string,
+    @Param('id', new StrictUuidPipe('id')) leaseId: string,
     @Body() body?: unknown,
   ): Promise<BreakGlassLeaseResponseDto> {
     const resolvedTenantId = this.requireTenant(tenantId);
     const actor = this.requireActor(user);
+    const validatedLeaseId = assertUuid(leaseId, 'id');
     const parsed = revokeBreakGlassSchema.safeParse(body ?? {});
     if (!parsed.success) {
       throw new BadRequestException('Invalid break-glass revoke payload.');
     }
     const lease = await this.authIamService.revokeBreakGlassLease(
       resolvedTenantId,
-      leaseId,
+      validatedLeaseId,
       actor.userId,
       parsed.data.reason,
     );
@@ -382,7 +481,7 @@ export class RbacController {
     if (!tenantId || !tenantId.trim()) {
       throw new ForbiddenException('Active tenant context is required.');
     }
-    return tenantId;
+    return tenantId.trim();
   }
 
   private requireActor(
@@ -394,12 +493,28 @@ export class RbacController {
     return user;
   }
 
-  private assertCatalogPermissionStrings(permissionStrings: string[]): void {
-    const targets = permissionStrings.map((raw) => {
+  private normalizeAndAssertPermissionStrings(
+    permissionStrings: string[],
+  ): string[] {
+    const normalized: string[] = [];
+    const seen = new Set<string>();
+    const targets: string[] = [];
+
+    for (const raw of permissionStrings) {
       const trimmed = raw.trim();
-      return trimmed.startsWith('!') ? trimmed.slice(1).trim() : trimmed;
-    });
+      const isDeny = trimmed.startsWith('!');
+      const target = isDeny ? trimmed.slice(1).trim() : trimmed;
+      targets.push(target);
+
+      const canonical = isDeny ? `!${target}` : target;
+      if (!seen.has(canonical)) {
+        seen.add(canonical);
+        normalized.push(canonical);
+      }
+    }
+
     this.assertCatalogPermissions(targets);
+    return normalized;
   }
 
   private assertCatalogPermissions(permissionTargets: string[]): void {

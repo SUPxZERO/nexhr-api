@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
+import { isValidUuid } from '../../../../common/utils/uuid.util';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import type {
   ActiveUserRoleRecord,
@@ -91,6 +92,7 @@ interface AuthRbacTxClient {
       where: {
         tenantId: string;
         membership: {
+          tenantId: string;
           userId: string;
           status: string;
         };
@@ -153,7 +155,7 @@ interface AuthRbacTxClient {
       _max: { roleVersion: true };
     }): Promise<PrismaRoleVersionAgg>;
     update(args: {
-      where: { roleId: string };
+      where: { tenantId_roleId: { tenantId: string; roleId: string } };
       data: { roleVersion?: number; permissionStrings?: string[] };
     }): Promise<PrismaRoleFirstRow>;
   };
@@ -207,14 +209,11 @@ interface AuthRbacTxClient {
   };
 }
 
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 const MAX_BREAK_GLASS_LIST_LIMIT = 200;
 const MAX_ACTIVE_BREAK_GLASS_LIMIT = 50;
 
 function toUuidOrNull(value: string | null | undefined): string | null {
-  if (!value || !UUID_REGEX.test(value)) {
+  if (!isValidUuid(value)) {
     return null;
   }
   return value;
@@ -300,13 +299,19 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     tenantId: string,
     userId: string,
   ): Promise<ActiveUserRoleRecord[]> {
+    const validTenantId = toUuidOrNull(tenantId);
+    const validUserId = toUuidOrNull(userId);
+    if (!validTenantId || !validUserId) {
+      return [];
+    }
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as AuthRbacTxClient;
       const rows = await tx.userRole.findMany({
         where: {
-          tenantId,
+          tenantId: validTenantId,
           membership: {
-            userId,
+            tenantId: validTenantId,
+            userId: validUserId,
             status: 'ACTIVE',
           },
         },
@@ -332,7 +337,7 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
         permissionStrings: row.role.permissionStrings,
         assignedAt: row.assignedAt,
       }));
-    }, tenantId);
+    }, validTenantId);
   }
 
   async findRoleGrants(
@@ -398,17 +403,22 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     tenantId: string,
     roleId: string,
   ): Promise<RoleRecord | null> {
+    const validTenantId = toUuidOrNull(tenantId);
+    const validRoleId = toUuidOrNull(roleId);
+    if (!validTenantId || !validRoleId) {
+      return null;
+    }
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as AuthRbacTxClient;
       const role = (await tx.role.findFirst({
-        where: { tenantId, roleId },
+        where: { tenantId: validTenantId, roleId: validRoleId },
       })) as PrismaRoleRow | null;
       if (!role) {
         return null;
       }
 
       const grantRows = await tx.roleGrant.findMany({
-        where: { tenantId, roleId: { in: [role.roleId] } },
+        where: { tenantId: validTenantId, roleId: { in: [role.roleId] } },
         orderBy: { version: 'asc' },
       });
 
@@ -416,7 +426,7 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
         ...role,
         grants: grantRows.map((row) => this.mapRoleGrant(row)),
       };
-    }, tenantId);
+    }, validTenantId);
   }
 
   async createRole(
@@ -502,7 +512,9 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
         g.effect === 'DENY' ? `!${g.permissionTarget}` : g.permissionTarget,
       );
       await tx.role.update({
-        where: { roleId: existingRole.roleId },
+        where: {
+          tenantId_roleId: { tenantId, roleId: existingRole.roleId },
+        },
         data: { permissionStrings: syncedPermissionStrings },
       });
 
@@ -590,7 +602,9 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
 
       const nextVersion = latest.roleVersion + 1;
       const updated = await tx.role.update({
-        where: { roleId: latest.roleId },
+        where: {
+          tenantId_roleId: { tenantId, roleId: latest.roleId },
+        },
         data: { roleVersion: nextVersion },
       });
 
@@ -613,7 +627,7 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     const results: BreakGlassLeaseRecord[] = [];
     for (const row of rows) {
       const parsed = this.parseBreakGlassRow(row);
-      if (parsed) {
+      if (parsed && parsed.tenantId === validTenantId) {
         results.push(parsed);
       }
     }
@@ -633,7 +647,8 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     const row = await this.tenantPrisma.schedulerLease.findUnique({
       where: { jobKey },
     });
-    return row ? this.parseBreakGlassRow(row) : null;
+    const parsed = row ? this.parseBreakGlassRow(row) : null;
+    return parsed && parsed.tenantId === validTenantId ? parsed : null;
   }
 
   async findActiveBreakGlassLeasesForUser(
@@ -665,6 +680,7 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
       const parsed = this.parseBreakGlassRow(row);
       if (
         parsed &&
+        parsed.tenantId === validTenantId &&
         parsed.status === 'APPROVED' &&
         parsed.requesterUserId === userId &&
         parsed.expiresAt.getTime() > at.getTime()
@@ -678,9 +694,13 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
   async createBreakGlassLease(
     input: BreakGlassLeaseInput,
   ): Promise<BreakGlassLeaseRecord> {
+    const validTenantId = toUuidOrNull(input.tenantId);
+    if (!validTenantId) {
+      throw new Error('Break-glass lease requires a valid tenantId UUID.');
+    }
     const leaseId = randomUUID();
     const createdAt = new Date();
-    const jobKey = `break-glass:${input.tenantId}:${leaseId}`;
+    const jobKey = `break-glass:${validTenantId}:${leaseId}`;
     const payload: StoredBreakGlassPayload = {
       leaseId,
       tenantId: input.tenantId,
@@ -926,9 +946,13 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
   async findUserAccountById(
     userId: string,
   ): Promise<UserAccountRecord | null> {
+    const validUserId = toUuidOrNull(userId);
+    if (!validUserId) {
+      return null;
+    }
     // Global IAM table (omits FORCE RLS per AGENTS.md)
     const row = await this.tenantPrisma.userAccount.findUnique({
-      where: { userId },
+      where: { userId: validUserId },
       select: USER_ACCOUNT_SELECT,
     });
     return row ?? null;
@@ -1024,10 +1048,14 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
   }
 
   async findSessionById(sessionId: string): Promise<UserSessionRecord | null> {
+    const validSessionId = toUuidOrNull(sessionId);
+    if (!validSessionId) {
+      return null;
+    }
     // Global IAM table — intentionally does NOT filter revokedAt: null
     // so RTR reuse detection can detect already-rotated/revoked tokens.
     const row = await this.tenantPrisma.userSession.findUnique({
-      where: { sessionId },
+      where: { sessionId: validSessionId },
       select: USER_SESSION_SELECT,
     });
     return row ?? null;
@@ -1036,9 +1064,13 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
   async findActiveSessionById(
     sessionId: string,
   ): Promise<UserSessionRecord | null> {
+    const validSessionId = toUuidOrNull(sessionId);
+    if (!validSessionId) {
+      return null;
+    }
     const row = await this.tenantPrisma.userSession.findFirst({
       where: {
-        sessionId,
+        sessionId: validSessionId,
         revokedAt: null,
         expiresAt: { gt: new Date() },
       },
@@ -1051,15 +1083,24 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     sessionId: string,
     activeTenantId: string,
   ): Promise<void> {
+    const validSessionId = toUuidOrNull(sessionId);
+    const validTenantId = toUuidOrNull(activeTenantId);
+    if (!validSessionId || !validTenantId) {
+      return;
+    }
     await this.tenantPrisma.userSession.updateMany({
-      where: { sessionId, revokedAt: null },
-      data: { activeTenantId },
+      where: { sessionId: validSessionId, revokedAt: null },
+      data: { activeTenantId: validTenantId },
     });
   }
 
   async revokeSession(sessionId: string): Promise<void> {
+    const validSessionId = toUuidOrNull(sessionId);
+    if (!validSessionId) {
+      return;
+    }
     await this.tenantPrisma.userSession.updateMany({
-      where: { sessionId, revokedAt: null },
+      where: { sessionId: validSessionId, revokedAt: null },
       data: { revokedAt: new Date() },
     });
   }
@@ -1083,10 +1124,15 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     tenantId: string,
     userId: string,
   ): Promise<ActorEmployeeContext | null> {
+    const validTenantId = toUuidOrNull(tenantId);
+    const validUserId = toUuidOrNull(userId);
+    if (!validTenantId || !validUserId) {
+      return null;
+    }
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as AuthRbacTxClient;
       const emp = await tx.employee.findFirst({
-        where: { tenantId, userId },
+        where: { tenantId: validTenantId, userId: validUserId },
         select: {
           employeeId: true,
           branchId: true,
@@ -1094,7 +1140,7 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
         },
       });
       return emp ?? null;
-    }, tenantId);
+    }, validTenantId);
   }
 
   async enqueueTelegramOtp(input: {
@@ -1130,10 +1176,14 @@ export class PrismaAuthRbacRepository implements IAuthRbacRepository {
     userId: string,
     familyId?: string | null,
   ): Promise<string[]> {
+    const validUserId = toUuidOrNull(userId);
+    if (!validUserId) {
+      return [];
+    }
     const validFamilyId = toUuidOrNull(familyId);
     const whereClause = validFamilyId
-      ? { userId, familyId: validFamilyId, revokedAt: null }
-      : { userId, revokedAt: null };
+      ? { userId: validUserId, familyId: validFamilyId, revokedAt: null }
+      : { userId: validUserId, revokedAt: null };
 
     const activeRows = await this.tenantPrisma.userSession.findMany({
       where: whereClause,

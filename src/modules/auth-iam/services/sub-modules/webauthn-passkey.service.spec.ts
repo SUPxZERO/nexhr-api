@@ -193,5 +193,36 @@ describe('WebAuthnPasskeyService & Auth DTO hardening', () => {
         },
       }).success,
     ).toBe(false);
+
+    // Reject control characters in deviceName & oversized passthrough payloads
+    expect(
+      webAuthnRegisterVerifySchema.safeParse({
+        response: {
+          id: 'id-1',
+          rawId: 'id-1',
+          type: 'public-key',
+          response: {
+            clientDataJSON: 'e30',
+            attestationObject: 'AAAA',
+          },
+        },
+        deviceName: 'MacBook\r\nInjected',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      webAuthnRegisterVerifySchema.safeParse({
+        response: {
+          id: 'id-1',
+          rawId: 'id-1',
+          type: 'public-key',
+          response: {
+            clientDataJSON: 'e30',
+            attestationObject: 'AAAA',
+          },
+          oversizedPassthroughField: 'x'.repeat(100_000),
+        },
+      }).success,
+    ).toBe(false);
   });
 });

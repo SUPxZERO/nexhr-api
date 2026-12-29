@@ -1,9 +1,17 @@
+import {
+  BadRequestException,
+  Injectable,
+  Optional,
+  type PipeTransform,
+} from '@nestjs/common';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
   IsBoolean,
+  IsDefined,
   IsEmail,
   IsIn,
   IsInt,
@@ -11,12 +19,55 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Matches,
   Max,
   MaxLength,
   Min,
   MinLength,
+  ValidateNested,
 } from 'class-validator';
 import { z } from 'zod';
+
+export const WEBAUTHN_CREDENTIAL_ID_REGEX = /^[A-Za-z0-9_-]{1,512}$/;
+
+/**
+ * Strictly validates a WebAuthn Base64URL credential ID (1..512 chars, no
+ * whitespace, traversal, or control chars) or throws RFC 9457 400 Bad Request.
+ */
+export function assertWebAuthnCredentialId(
+  value: unknown,
+  fieldName = 'credentialId',
+): string {
+  if (
+    typeof value !== 'string' ||
+    !WEBAUTHN_CREDENTIAL_ID_REGEX.test(value)
+  ) {
+    throw new BadRequestException({
+      type: 'https://docs.nexhr.io/problems/invalid-parameter',
+      title: 'Bad Request',
+      detail: `${fieldName} must be a valid WebAuthn base64url credential ID (1..512 characters).`,
+      errors: [
+        {
+          field: fieldName,
+          code: 'INVALID_CREDENTIAL_ID',
+          message: `${fieldName} must match [A-Za-z0-9_-]{1,512}.`,
+        },
+      ],
+    });
+  }
+  return value;
+}
+
+@Injectable()
+export class StrictWebAuthnCredentialIdPipe
+  implements PipeTransform<unknown, string>
+{
+  constructor(@Optional() private readonly fieldName = 'credentialId') {}
+
+  transform(value: unknown): string {
+    return assertWebAuthnCredentialId(value, this.fieldName);
+  }
+}
 
 const WEBAUTHN_TRANSPORTS = [
   'ble',
@@ -183,8 +234,9 @@ const webAuthnRegistrationResponseObjectSchema = z
     authenticatorAttachment: z.enum(['platform', 'cross-platform']).optional(),
   })
   .passthrough()
-  .refine((val) => !hasDangerousKeys(val), {
-    message: 'Forbidden key in WebAuthn registration payload.',
+  .refine((val) => isSafeBoundedRecord(val, 25, 98_304), {
+    message:
+      'WebAuthn registration payload exceeds allowed bounds or contains forbidden keys.',
   });
 
 const webAuthnAuthenticationResponseObjectSchema = z
@@ -207,8 +259,9 @@ const webAuthnAuthenticationResponseObjectSchema = z
     authenticatorAttachment: z.enum(['platform', 'cross-platform']).optional(),
   })
   .passthrough()
-  .refine((val) => !hasDangerousKeys(val), {
-    message: 'Forbidden key in WebAuthn authentication payload.',
+  .refine((val) => isSafeBoundedRecord(val, 25, 65_536), {
+    message:
+      'WebAuthn authentication payload exceeds allowed bounds or contains forbidden keys.',
   });
 
 /**
@@ -251,7 +304,15 @@ export const webAuthnRegisterVerifySchema = z.preprocess(
   z
     .object({
       response: webAuthnRegistrationResponseObjectSchema,
-      deviceName: z.string().trim().min(1).max(128).optional(),
+      deviceName: z
+        .string()
+        .trim()
+        .min(1)
+        .max(128)
+        .refine((val) => !hasControlChars(val), {
+          message: 'deviceName must not contain control characters.',
+        })
+        .optional(),
     })
     .strict(),
 );
@@ -403,6 +464,7 @@ export class LoginRequestDto {
   @IsString()
   @MinLength(6)
   @MaxLength(8)
+  @Matches(/^\d{6,8}$/, { message: 'totpCode must be 6 to 8 digits.' })
   totpCode?: string;
 }
 
@@ -434,6 +496,7 @@ export class TotpVerifyRequestDto {
   @IsString()
   @MinLength(6)
   @MaxLength(8)
+  @Matches(/^\d{6,8}$/, { message: 'code must be 6 to 8 digits.' })
   code!: string;
 }
 
@@ -448,6 +511,7 @@ export class TotpDisableRequestDto {
   @IsString()
   @MinLength(6)
   @MaxLength(8)
+  @Matches(/^\d{6,8}$/, { message: 'totpCode must be 6 to 8 digits.' })
   totpCode!: string;
 }
 
@@ -635,28 +699,40 @@ export class WebAuthnRequestOptionsResponseDto {
 
 export class WebAuthnCredPropsOutputDto {
   @ApiPropertyOptional({ example: true })
+  @IsOptional()
+  @IsBoolean()
   rk?: boolean;
 }
 
 export class WebAuthnClientExtensionResultsDto {
   @ApiPropertyOptional({ example: false })
+  @IsOptional()
+  @IsBoolean()
   appid?: boolean;
 
   @ApiPropertyOptional({ type: () => WebAuthnCredPropsOutputDto })
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => WebAuthnCredPropsOutputDto)
   credProps?: WebAuthnCredPropsOutputDto;
 
   @ApiPropertyOptional({ example: false })
+  @IsOptional()
+  @IsBoolean()
   hmacCreateSecret?: boolean;
 }
 
 export class WebAuthnAttestationInnerResponseDto {
   @ApiProperty({ example: 'eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0', maxLength: 16384 })
   @IsString()
+  @MinLength(1)
   @MaxLength(16_384)
   clientDataJSON!: string;
 
   @ApiProperty({ example: 'o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVjE', maxLength: 65536 })
   @IsString()
+  @MinLength(1)
   @MaxLength(65_536)
   attestationObject!: string;
 
@@ -674,6 +750,7 @@ export class WebAuthnAttestationInnerResponseDto {
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(10)
+  @IsIn(WEBAUTHN_TRANSPORTS, { each: true })
   transports?: Array<(typeof WEBAUTHN_TRANSPORTS)[number]>;
 
   @ApiPropertyOptional({ example: -7 })
@@ -691,16 +768,21 @@ export class WebAuthnAttestationInnerResponseDto {
 export class WebAuthnRegistrationResponsePayloadDto {
   @ApiProperty({ example: 'cred-id-base64url', maxLength: 1024 })
   @IsString()
+  @MinLength(1)
   @MaxLength(1024)
   id!: string;
 
   @ApiProperty({ example: 'cred-id-base64url', maxLength: 1024 })
   @IsString()
+  @MinLength(1)
   @MaxLength(1024)
   rawId!: string;
 
   @ApiProperty({ type: () => WebAuthnAttestationInnerResponseDto })
+  @IsDefined()
   @IsObject()
+  @ValidateNested()
+  @Type(() => WebAuthnAttestationInnerResponseDto)
   response!: WebAuthnAttestationInnerResponseDto;
 
   @ApiPropertyOptional({
@@ -714,6 +796,8 @@ export class WebAuthnRegistrationResponsePayloadDto {
   @ApiPropertyOptional({ type: () => WebAuthnClientExtensionResultsDto })
   @IsOptional()
   @IsObject()
+  @ValidateNested()
+  @Type(() => WebAuthnClientExtensionResultsDto)
   clientExtensionResults?: WebAuthnClientExtensionResultsDto;
 
   @ApiProperty({ enum: ['public-key'], example: 'public-key' })
@@ -723,13 +807,16 @@ export class WebAuthnRegistrationResponsePayloadDto {
 
 export class WebAuthnRegisterVerifyRequestDto {
   @ApiProperty({ type: () => WebAuthnRegistrationResponsePayloadDto })
-  @IsOptional()
+  @IsDefined()
   @IsObject()
+  @ValidateNested()
+  @Type(() => WebAuthnRegistrationResponsePayloadDto)
   response!: WebAuthnRegistrationResponsePayloadDto;
 
   @ApiPropertyOptional({ example: 'MacBook Pro Touch ID', maxLength: 128 })
   @IsOptional()
   @IsString()
+  @MinLength(1)
   @MaxLength(128)
   deviceName?: string;
 }
@@ -737,16 +824,19 @@ export class WebAuthnRegisterVerifyRequestDto {
 export class WebAuthnAssertionInnerResponseDto {
   @ApiProperty({ example: 'eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0', maxLength: 16384 })
   @IsString()
+  @MinLength(1)
   @MaxLength(16_384)
   clientDataJSON!: string;
 
   @ApiProperty({ example: 'SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2M', maxLength: 16384 })
   @IsString()
+  @MinLength(1)
   @MaxLength(16_384)
   authenticatorData!: string;
 
   @ApiProperty({ example: 'MEUCIQDf1xK7bL1t...', maxLength: 4096 })
   @IsString()
+  @MinLength(1)
   @MaxLength(4096)
   signature!: string;
 
@@ -760,16 +850,21 @@ export class WebAuthnAssertionInnerResponseDto {
 export class WebAuthnAuthenticationResponsePayloadDto {
   @ApiProperty({ example: 'cred-id-base64url', maxLength: 1024 })
   @IsString()
+  @MinLength(1)
   @MaxLength(1024)
   id!: string;
 
   @ApiProperty({ example: 'cred-id-base64url', maxLength: 1024 })
   @IsString()
+  @MinLength(1)
   @MaxLength(1024)
   rawId!: string;
 
   @ApiProperty({ type: () => WebAuthnAssertionInnerResponseDto })
+  @IsDefined()
   @IsObject()
+  @ValidateNested()
+  @Type(() => WebAuthnAssertionInnerResponseDto)
   response!: WebAuthnAssertionInnerResponseDto;
 
   @ApiPropertyOptional({
@@ -783,6 +878,8 @@ export class WebAuthnAuthenticationResponsePayloadDto {
   @ApiPropertyOptional({ type: () => WebAuthnClientExtensionResultsDto })
   @IsOptional()
   @IsObject()
+  @ValidateNested()
+  @Type(() => WebAuthnClientExtensionResultsDto)
   clientExtensionResults?: WebAuthnClientExtensionResultsDto;
 
   @ApiProperty({ enum: ['public-key'], example: 'public-key' })
@@ -797,8 +894,10 @@ export class WebAuthnLoginVerifyRequestDto {
   email!: string;
 
   @ApiProperty({ type: () => WebAuthnAuthenticationResponsePayloadDto })
-  @IsOptional()
+  @IsDefined()
   @IsObject()
+  @ValidateNested()
+  @Type(() => WebAuthnAuthenticationResponsePayloadDto)
   response!: WebAuthnAuthenticationResponsePayloadDto;
 }
 
@@ -852,6 +951,7 @@ export class TelegramResetConfirmDto {
   @IsString()
   @MinLength(4)
   @MaxLength(16)
+  @Matches(/^[A-Za-z0-9]+$/, { message: 'OTP must be alphanumeric.' })
   otp!: string;
 
   @ApiProperty({
@@ -1046,6 +1146,7 @@ export class RoleGrantItemDto {
     example: null,
   })
   @IsOptional()
+  @IsObject()
   conditionsJson?: Record<string, unknown> | null;
 }
 
@@ -1053,6 +1154,8 @@ export class ReplaceRoleGrantsRequestDto {
   @ApiProperty({ type: () => [RoleGrantItemDto] })
   @IsArray()
   @ArrayMaxSize(500)
+  @ValidateNested({ each: true })
+  @Type(() => RoleGrantItemDto)
   grants!: RoleGrantItemDto[];
 }
 
@@ -1182,6 +1285,11 @@ export class CreateBreakGlassRequestDto {
   @IsString({ each: true })
   @MinLength(1, { each: true })
   @MaxLength(255, { each: true })
+  @Matches(/^[^*]+$/, {
+    each: true,
+    message:
+      'Wildcard (*) scopes are forbidden in break-glass leases (ADM-15).',
+  })
   grantedScopes!: string[];
 }
 

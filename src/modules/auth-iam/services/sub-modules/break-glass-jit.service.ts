@@ -14,10 +14,27 @@ import {
 } from '../../data-access/interfaces/auth-rbac.repository.interface';
 
 export const MAX_BREAK_GLASS_TTL_MINUTES = 240; // 4 hours max TTL
+export const MAX_BREAK_GLASS_SCOPES = 32;
+const MIN_BREAK_GLASS_REASON_LENGTH = 10;
+const MAX_BREAK_GLASS_REASON_LENGTH = 500;
+const MIN_REVOKE_REASON_LENGTH = 3;
+const MAX_REVOKE_REASON_LENGTH = 500;
 
 const CANONICAL_NON_WILDCARD_PERMISSIONS: ReadonlySet<string> = new Set(
   ALL_PERMISSION_TARGETS.filter((p) => !p.includes('*')),
 );
+
+function isSameUserId(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+function isValidUnexpiredDate(value: unknown, nowMs = Date.now()): boolean {
+  return (
+    value instanceof Date &&
+    Number.isFinite(value.getTime()) &&
+    value.getTime() > nowMs
+  );
+}
 
 export interface RequestBreakGlassLeaseInput {
   tenantId: string;
@@ -39,46 +56,30 @@ export class BreakGlassJitService {
     return this.authRbacRepo.listBreakGlassLeases(tenantId);
   }
 
-  async requestEmergencyLease(
-    input: RequestBreakGlassLeaseInput,
-  ): Promise<BreakGlassLeaseRecord> {
-    if (!input.tenantId?.trim() || !input.requesterUserId?.trim()) {
-      throw new ForbiddenException(
-        'Break-glass elevation requires valid tenant and requester context.',
-      );
-    }
-
-    if (
-      input.approverUserId &&
-      input.requesterUserId.trim() === input.approverUserId.trim()
-    ) {
-      throw new ForbiddenException(
-        'Break-glass elevation requires dual-custody approval by a different administrator.',
-      );
-    }
-
-    if (!input.reason || input.reason.trim().length < 10) {
+  private normalizeAndValidateScopes(grantedScopes: unknown): string[] {
+    if (!Array.isArray(grantedScopes)) {
       throw new BadRequestException(
-        'Break-glass elevation requires a documented reason (minimum 10 characters).',
-      );
-    }
-
-    if (
-      !Number.isInteger(input.ttlMinutes) ||
-      input.ttlMinutes <= 0 ||
-      input.ttlMinutes > MAX_BREAK_GLASS_TTL_MINUTES
-    ) {
-      throw new BadRequestException(
-        `Break-glass TTL must be between 1 and ${MAX_BREAK_GLASS_TTL_MINUTES} minutes.`,
+        'Break-glass elevation requires an explicit array of scopes.',
       );
     }
 
     const normalizedScopes = Array.from(
-      new Set(input.grantedScopes.map((s) => s.trim()).filter(Boolean)),
+      new Set(
+        grantedScopes
+          .filter((s): s is string => typeof s === 'string')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
     );
     if (normalizedScopes.length === 0) {
       throw new BadRequestException(
         'Break-glass elevation requires at least one explicit scope.',
+      );
+    }
+
+    if (normalizedScopes.length > MAX_BREAK_GLASS_SCOPES) {
+      throw new BadRequestException(
+        `Break-glass elevation supports at most ${MAX_BREAK_GLASS_SCOPES} explicit scopes.`,
       );
     }
 
@@ -96,13 +97,77 @@ export class BreakGlassJitService {
       }
     }
 
+    return normalizedScopes;
+  }
+
+  async requestEmergencyLease(
+    input: RequestBreakGlassLeaseInput,
+  ): Promise<BreakGlassLeaseRecord> {
+    const normalizedTenantId = input.tenantId?.trim() ?? '';
+    const normalizedRequesterId = input.requesterUserId?.trim() ?? '';
+    if (!normalizedTenantId || !normalizedRequesterId) {
+      throw new ForbiddenException(
+        'Break-glass elevation requires valid tenant and requester context.',
+      );
+    }
+
+    // Reject whitespace-only approverUserId from silently auto-approving a lease.
+    const normalizedApproverId = input.approverUserId?.trim() || null;
+
+    if (
+      normalizedApproverId &&
+      isSameUserId(normalizedRequesterId, normalizedApproverId)
+    ) {
+      await this.authRbacRepo.logSecurityEvent({
+        tenantId: normalizedTenantId,
+        actorUserId: normalizedRequesterId,
+        action: 'EMERGENCY_JIT_SOD_VIOLATION',
+        entityType: 'BREAK_GLASS_LEASE',
+        entityId: null,
+        summaryEn:
+          'Blocked self-approved break-glass elevation request (Four-Eyes SoD violation).',
+        details: {
+          requesterUserId: normalizedRequesterId,
+          approverUserId: normalizedApproverId,
+        },
+      });
+      throw new ForbiddenException(
+        'Break-glass elevation requires dual-custody approval by a different administrator.',
+      );
+    }
+
+    const trimmedReason =
+      typeof input.reason === 'string' ? input.reason.trim() : '';
+    if (
+      trimmedReason.length < MIN_BREAK_GLASS_REASON_LENGTH ||
+      trimmedReason.length > MAX_BREAK_GLASS_REASON_LENGTH
+    ) {
+      throw new BadRequestException(
+        `Break-glass elevation requires a documented reason (${MIN_BREAK_GLASS_REASON_LENGTH}-${MAX_BREAK_GLASS_REASON_LENGTH} characters).`,
+      );
+    }
+
+    if (
+      !Number.isInteger(input.ttlMinutes) ||
+      input.ttlMinutes <= 0 ||
+      input.ttlMinutes > MAX_BREAK_GLASS_TTL_MINUTES
+    ) {
+      throw new BadRequestException(
+        `Break-glass TTL must be between 1 and ${MAX_BREAK_GLASS_TTL_MINUTES} minutes.`,
+      );
+    }
+
+    const normalizedScopes = this.normalizeAndValidateScopes(
+      input.grantedScopes,
+    );
+
     const expiresAt = new Date(Date.now() + input.ttlMinutes * 60_000);
-    const status = input.approverUserId ? 'APPROVED' : 'PENDING_APPROVAL';
+    const status = normalizedApproverId ? 'APPROVED' : 'PENDING_APPROVAL';
     return this.authRbacRepo.createBreakGlassLease({
-      tenantId: input.tenantId,
-      requesterUserId: input.requesterUserId,
-      approverUserId: input.approverUserId ?? null,
-      reason: input.reason.trim(),
+      tenantId: normalizedTenantId,
+      requesterUserId: normalizedRequesterId,
+      approverUserId: normalizedApproverId,
+      reason: trimmedReason,
       ttlMinutes: input.ttlMinutes,
       grantedScopes: normalizedScopes,
       status,
@@ -115,17 +180,20 @@ export class BreakGlassJitService {
     leaseId: string,
     approverUserId: string,
   ): Promise<BreakGlassLeaseRecord> {
-    if (!tenantId?.trim() || !leaseId?.trim() || !approverUserId?.trim()) {
+    const normalizedTenantId = tenantId?.trim() ?? '';
+    const normalizedLeaseId = leaseId?.trim() ?? '';
+    const normalizedApproverId = approverUserId?.trim() ?? '';
+    if (!normalizedTenantId || !normalizedLeaseId || !normalizedApproverId) {
       throw new ForbiddenException(
         'Break-glass approval requires valid tenant, lease, and approver context.',
       );
     }
 
     const existing = await this.authRbacRepo.findBreakGlassLeaseById(
-      tenantId,
-      leaseId,
+      normalizedTenantId,
+      normalizedLeaseId,
     );
-    if (!existing || existing.tenantId !== tenantId) {
+    if (!existing || existing.tenantId !== normalizedTenantId) {
       throw new NotFoundException('Break-glass lease not found.');
     }
 
@@ -135,13 +203,27 @@ export class BreakGlassJitService {
       );
     }
 
-    if (existing.expiresAt.getTime() <= Date.now()) {
+    if (!isValidUnexpiredDate(existing.expiresAt)) {
       throw new ConflictException(
         'Break-glass lease request has expired and cannot be approved.',
       );
     }
 
-    if (existing.requesterUserId.trim() === approverUserId.trim()) {
+    if (isSameUserId(existing.requesterUserId, normalizedApproverId)) {
+      await this.authRbacRepo.logSecurityEvent({
+        tenantId: normalizedTenantId,
+        actorUserId: normalizedApproverId,
+        action: 'EMERGENCY_JIT_SOD_VIOLATION',
+        entityType: 'BREAK_GLASS_LEASE',
+        entityId: existing.leaseId,
+        summaryEn:
+          'Blocked self-approval of pending break-glass lease (Four-Eyes SoD violation).',
+        details: {
+          leaseId: existing.leaseId,
+          requesterUserId: existing.requesterUserId,
+          approverUserId: normalizedApproverId,
+        },
+      });
       throw new ForbiddenException(
         'Break-glass elevation requires dual-custody approval by a different administrator.',
       );
@@ -157,15 +239,18 @@ export class BreakGlassJitService {
       );
     }
 
+    // Defense-in-depth: re-validate stored scopes so legacy/corrupted wildcard rows can never be approved.
+    this.normalizeAndValidateScopes(existing.grantedScopes);
+
     // Mint fresh lease expiration window at approval time (`now + ttlMinutes`)
     const approvedExpiresAt = new Date(
       Date.now() + existing.ttlMinutes * 60_000,
     );
 
     return this.authRbacRepo.approveBreakGlassLease(
-      tenantId,
-      leaseId,
-      approverUserId,
+      normalizedTenantId,
+      normalizedLeaseId,
+      normalizedApproverId,
       approvedExpiresAt,
     );
   }
@@ -176,22 +261,52 @@ export class BreakGlassJitService {
     actorUserId: string,
     reason?: string,
   ): Promise<BreakGlassLeaseRecord> {
-    if (!tenantId?.trim() || !leaseId?.trim() || !actorUserId?.trim()) {
+    const normalizedTenantId = tenantId?.trim() ?? '';
+    const normalizedLeaseId = leaseId?.trim() ?? '';
+    const normalizedActorId = actorUserId?.trim() ?? '';
+    if (!normalizedTenantId || !normalizedLeaseId || !normalizedActorId) {
       throw new ForbiddenException(
         'Break-glass revocation requires valid tenant, lease, and actor context.',
       );
     }
 
+    const trimmedReason = typeof reason === 'string' ? reason.trim() : '';
+    if (
+      trimmedReason.length > 0 &&
+      (trimmedReason.length < MIN_REVOKE_REASON_LENGTH ||
+        trimmedReason.length > MAX_REVOKE_REASON_LENGTH)
+    ) {
+      throw new BadRequestException(
+        `Break-glass revocation reason must be between ${MIN_REVOKE_REASON_LENGTH} and ${MAX_REVOKE_REASON_LENGTH} characters when provided.`,
+      );
+    }
+
     const existing = await this.authRbacRepo.findBreakGlassLeaseById(
-      tenantId,
-      leaseId,
+      normalizedTenantId,
+      normalizedLeaseId,
     );
-    if (!existing || existing.tenantId !== tenantId) {
+    if (!existing || existing.tenantId !== normalizedTenantId) {
       throw new NotFoundException('Break-glass lease not found.');
     }
 
     if (existing.status === 'REVOKED') {
       throw new ConflictException('Break-glass lease is already revoked.');
+    }
+
+    if (
+      existing.status !== 'PENDING_APPROVAL' &&
+      existing.status !== 'APPROVED'
+    ) {
+      throw new ConflictException(
+        `Break-glass lease cannot be revoked from status '${String(existing.status)}'.`,
+      );
+    }
+
+    if (
+      existing.status === 'APPROVED' &&
+      !isValidUnexpiredDate(existing.expiresAt)
+    ) {
+      throw new ConflictException('Break-glass lease has already expired.');
     }
 
     if (!this.authRbacRepo.revokeBreakGlassLease) {
@@ -201,10 +316,10 @@ export class BreakGlassJitService {
     }
 
     return this.authRbacRepo.revokeBreakGlassLease(
-      tenantId,
-      leaseId,
-      actorUserId,
-      reason?.trim() || 'Manual early revocation',
+      normalizedTenantId,
+      normalizedLeaseId,
+      normalizedActorId,
+      trimmedReason || 'Manual early revocation',
     );
   }
 }

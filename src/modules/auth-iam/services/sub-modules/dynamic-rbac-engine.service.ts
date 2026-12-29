@@ -7,6 +7,10 @@ import {
 } from '@nestjs/common';
 import Redis from 'ioredis';
 import { ROLE_DEFAULT_GRANTS } from '../../../../common/constants/permissions.catalog';
+import {
+  FORBIDDEN_PROTOTYPE_KEYS,
+  inspectPrototypePollution,
+} from '../../../../common/utils/prototype-pollution.util';
 import type {
   ExplainBuilder,
   FactNormalizer,
@@ -139,7 +143,11 @@ export function matchesPermissionPattern(
 }
 
 function isGlobalWildcardTarget(target: string): boolean {
-  return target === '*' || target === '*:*' || target === '*:*:*';
+  const normalized = target.trim();
+  if (!normalized) {
+    return false;
+  }
+  return normalized.split(':').every((segment) => segment === '*');
 }
 
 function hasNonEmptyConditions(
@@ -207,7 +215,13 @@ export function evaluateConditionsJson(
   };
 
   for (const [key, expected] of Object.entries(conditions)) {
-    if (!(key in effectiveContext) || effectiveContext[key] === undefined) {
+    if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+      return false;
+    }
+    if (
+      !Object.prototype.hasOwnProperty.call(effectiveContext, key) ||
+      effectiveContext[key] === undefined
+    ) {
       return false;
     }
     const actual = effectiveContext[key];
@@ -223,32 +237,50 @@ export function evaluateConditionsJson(
         return false;
       }
       const allowedOps = new Set(['eq', 'neq', 'in', 'notIn', 'gte', 'lte']);
-      if (opKeys.some((op) => !allowedOps.has(op))) {
+      if (
+        opKeys.some(
+          (op) => FORBIDDEN_PROTOTYPE_KEYS.has(op) || !allowedOps.has(op),
+        )
+      ) {
         return false;
       }
-      if ('eq' in ops && actual !== ops.eq) return false;
-      if ('neq' in ops && actual === ops.neq) return false;
-      if ('in' in ops) {
+      if (
+        Object.prototype.hasOwnProperty.call(ops, 'eq') &&
+        actual !== ops.eq
+      ) {
+        return false;
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(ops, 'neq') &&
+        actual === ops.neq
+      ) {
+        return false;
+      }
+      if (Object.prototype.hasOwnProperty.call(ops, 'in')) {
         if (!Array.isArray(ops.in) || !ops.in.includes(actual)) return false;
       }
-      if ('notIn' in ops) {
+      if (Object.prototype.hasOwnProperty.call(ops, 'notIn')) {
         if (!Array.isArray(ops.notIn) || ops.notIn.includes(actual)) {
           return false;
         }
       }
-      if ('gte' in ops) {
+      if (Object.prototype.hasOwnProperty.call(ops, 'gte')) {
         if (
           typeof actual !== 'number' ||
           typeof ops.gte !== 'number' ||
+          !Number.isFinite(actual) ||
+          !Number.isFinite(ops.gte) ||
           actual < ops.gte
         ) {
           return false;
         }
       }
-      if ('lte' in ops) {
+      if (Object.prototype.hasOwnProperty.call(ops, 'lte')) {
         if (
           typeof actual !== 'number' ||
           typeof ops.lte !== 'number' ||
+          !Number.isFinite(actual) ||
+          !Number.isFinite(ops.lte) ||
           actual > ops.lte
         ) {
           return false;
@@ -422,6 +454,44 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
         'PRM-13 violation: valid tenant and actor context are required.',
       );
     }
+    if (!Array.isArray(requestedGrants)) {
+      throw new ForbiddenException(
+        'PRM-13 violation: requestedGrants must be an array.',
+      );
+    }
+
+    // Structural validation applies to ALL callers (including OWNER) before privilege checks
+    for (const reqGrant of requestedGrants) {
+      const target = reqGrant?.permissionTarget?.trim() ?? '';
+      if (!target) {
+        throw new ForbiddenException(
+          'PRM-13 violation: permissionTarget must be non-empty.',
+        );
+      }
+      if (reqGrant.effect !== 'ALLOW' && reqGrant.effect !== 'DENY') {
+        throw new ForbiddenException(
+          `PRM-13 violation: invalid grant effect '${String(reqGrant.effect)}'.`,
+        );
+      }
+      if (!isValidScopeTier(reqGrant.scopeTier)) {
+        throw new ForbiddenException(
+          `PRM-13 violation: invalid scopeTier '${String(reqGrant.scopeTier)}'.`,
+        );
+      }
+      if (
+        reqGrant.conditionsJson !== undefined &&
+        reqGrant.conditionsJson !== null
+      ) {
+        const pollutionCheck = inspectPrototypePollution(
+          reqGrant.conditionsJson,
+        );
+        if (!pollutionCheck.safe) {
+          throw new ForbiddenException(
+            `PRM-13 violation: unsafe conditionsJson (${pollutionCheck.reason ?? 'PROTOTYPE_POLLUTION'}).`,
+          );
+        }
+      }
+    }
 
     const callerRoles = await this.authRbacRepo.findActiveUserRoles(
       tenantId,
@@ -441,27 +511,34 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
     const callerAllows = callerGrants.filter((g) => g.effect === 'ALLOW');
     const callerDenies = callerGrants.filter((g) => g.effect === 'DENY');
 
+    const rejectEscalation = async (
+      reason: string,
+      reqGrant: RoleGrantInput,
+    ): Promise<never> => {
+      await this.authRbacRepo.logSecurityEvent({
+        tenantId,
+        actorUserId,
+        action: 'RBAC_PRIVILEGE_ESCALATION_BLOCKED',
+        entityType: 'ROLE_GRANT',
+        entityId: null,
+        summaryEn: reason.slice(0, 500),
+        details: {
+          permissionTarget: reqGrant.permissionTarget.trim(),
+          effect: reqGrant.effect,
+          scopeTier: reqGrant.scopeTier,
+          callerRoles: callerRoles.map((r) => r.roleName),
+        },
+      });
+      throw new ForbiddenException(reason);
+    };
+
     for (const reqGrant of requestedGrants) {
-      const target = reqGrant.permissionTarget?.trim() ?? '';
-      if (!target) {
-        throw new ForbiddenException(
-          'PRM-13 violation: permissionTarget must be non-empty.',
-        );
-      }
-      if (reqGrant.effect !== 'ALLOW' && reqGrant.effect !== 'DENY') {
-        throw new ForbiddenException(
-          `PRM-13 violation: invalid grant effect '${String(reqGrant.effect)}'.`,
-        );
-      }
-      if (!isValidScopeTier(reqGrant.scopeTier)) {
-        throw new ForbiddenException(
-          `PRM-13 violation: invalid scopeTier '${String(reqGrant.scopeTier)}'.`,
-        );
-      }
+      const target = reqGrant.permissionTarget.trim();
 
       if (isGlobalWildcardTarget(target)) {
-        throw new ForbiddenException(
+        await rejectEscalation(
           `PRM-13 violation: non-OWNER callers cannot grant global wildcard '${target}'.`,
+          reqGrant,
         );
       }
 
@@ -469,8 +546,9 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
         // 1. Caller must not be explicitly denied this target (or allow a wildcard spanning a caller DENY without carrying that DENY)
         for (const deny of callerDenies) {
           if (matchesPermissionPattern(deny.permissionTarget, target)) {
-            throw new ForbiddenException(
+            await rejectEscalation(
               `PRM-13 violation: caller is explicitly denied '${target}' and cannot grant it.`,
+              reqGrant,
             );
           }
           if (matchesPermissionPattern(target, deny.permissionTarget)) {
@@ -484,8 +562,9 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
                 ),
             );
             if (!preservesDeny) {
-              throw new ForbiddenException(
+              await rejectEscalation(
                 `PRM-13 violation: wildcard '${target}' would escalate past caller DENY '${deny.permissionTarget}'.`,
+                reqGrant,
               );
             }
           }
@@ -521,8 +600,9 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
         });
 
         if (!covered) {
-          throw new ForbiddenException(
+          await rejectEscalation(
             `PRM-13 violation: caller cannot grant '${target}' at scope '${reqGrant.scopeTier}' beyond caller's own permissions.`,
+            reqGrant,
           );
         }
       } else {
@@ -535,12 +615,36 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
             matchesPermissionPattern(deny.permissionTarget, target),
           );
         if (!hasDomainAuthority) {
-          throw new ForbiddenException(
+          await rejectEscalation(
             `PRM-13 violation: caller lacks authority over '${target}'.`,
+            reqGrant,
           );
         }
       }
     }
+  }
+
+  async recordRoleCreatedAudit(input: {
+    tenantId: string;
+    actorUserId: string;
+    roleId: string;
+    roleName: string;
+    permissionStrings: string[];
+  }): Promise<void> {
+    await this.authRbacRepo.logSecurityEvent({
+      tenantId: input.tenantId,
+      actorUserId: input.actorUserId,
+      action: 'ROLE_CREATED',
+      entityType: 'ROLE',
+      entityId: input.roleId,
+      summaryEn: `Created custom role ${input.roleName} with ${input.permissionStrings.length} permission(s).`,
+      details: {
+        roleId: input.roleId,
+        roleName: input.roleName,
+        permissionStrings: input.permissionStrings,
+        permissionCount: input.permissionStrings.length,
+      },
+    });
   }
 
   async getEffectivePermissions(
@@ -702,6 +806,7 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
             lease.requesterUserId !== facts.request.userId ||
             lease.status !== 'APPROVED' ||
             !(lease.expiresAt instanceof Date) ||
+            !Number.isFinite(lease.expiresAt.getTime()) ||
             lease.expiresAt.getTime() <= nowMs
           ) {
             continue;
@@ -942,15 +1047,29 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
       await this.authRbacRepo.incrementTenantRoleVersion(tenantId);
     const client = this.getRedis();
     if (client) {
-      await client
-        .set(
-          roleVerRedisKey(tenantId),
+      const key = roleVerRedisKey(tenantId);
+      try {
+        await client.set(
+          key,
           String(nextVersion),
           'EX',
           ROLE_VER_CACHE_TTL_SECONDS,
-        )
-        .catch(() => {});
+        );
+      } catch {
+        // Evict stale role_ver key if set failed so next evaluation reloads from DB
+        await client.del(key).catch(() => {});
+      }
     }
     return nextVersion;
+  }
+
+  async invalidateTenantCache(tenantId: string): Promise<void> {
+    if (!tenantId?.trim()) {
+      return;
+    }
+    const client = this.getRedis();
+    if (client) {
+      await client.del(roleVerRedisKey(tenantId)).catch(() => {});
+    }
   }
 }
