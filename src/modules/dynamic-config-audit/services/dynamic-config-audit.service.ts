@@ -1,4 +1,5 @@
 import { Injectable, Optional } from '@nestjs/common';
+import type { BulkActionResponseDto } from '../../../common/dto/bulk-action.dto';
 import type { KnowledgeSnapshot } from '../../../core/knowledge-prep/knowledge-prep.interfaces';
 import type {
   AppendWormAuditEntryInput,
@@ -6,6 +7,7 @@ import type {
   CreateSavedFilterViewInput,
   CreateWorkflowInstanceInput,
   CustomFieldDefinitionRecord,
+  ExportWormAuditLogsQuery,
   FeatureFlagRecord,
   LayoutSurface,
   ListFilterSortQuery,
@@ -13,6 +15,7 @@ import type {
   PaginatedWormAuditLogsResult,
   ReadOnlyReportQueryInput,
   ReadOnlyReportQueryResult,
+  ReportScopeContext,
   RoleLayoutPreferenceRecord,
   RuleModuleKeyValue,
   RuleSnapshotRecord,
@@ -27,6 +30,7 @@ import type {
 } from '../data-access/interfaces/dynamic-config.repository.interface';
 import {
   ApprovalWorkflowDagService,
+  type BulkDecideApprovalsInput,
   type DecideApprovalInput,
   type DecideApprovalResult,
   type EvaluateStageTransitionInput,
@@ -47,11 +51,13 @@ import {
   type PrepareRollbackInput,
   type RunSandboxDraftInput,
   type SandboxPreviewResult,
+  type SnapshotCsvExportResult,
 } from './sub-modules/sandbox-rollback-governance.service';
 import {
   WormAuditReportBuilderService,
   type ChainVerificationResult,
   type ReportCsvExportResult,
+  type WormAuditLogsCsvExportResult,
 } from './sub-modules/worm-audit-report-builder.service';
 
 @Injectable()
@@ -71,6 +77,18 @@ export class DynamicConfigAuditService {
     options?: ListFilterSortQuery,
   ): Promise<CustomFieldDefinitionRecord[]> {
     return this.customFieldsService.listCustomFields(
+      tenantId,
+      entityType,
+      options,
+    );
+  }
+
+  exportCustomFieldsCsv(
+    tenantId: string,
+    entityType?: string,
+    options?: Omit<ListFilterSortQuery, 'limit'>,
+  ): Promise<string> {
+    return this.customFieldsService.exportCustomFieldsCsv(
       tenantId,
       entityType,
       options,
@@ -117,8 +135,13 @@ export class DynamicConfigAuditService {
   listPendingApprovals(
     tenantId: string,
     options?: ListFilterSortQuery,
+    scopeContext?: ReportScopeContext,
   ): Promise<ApprovalWorkflowInstanceRecord[]> {
-    return this.workflowDagService.listPendingApprovals(tenantId, options);
+    return this.workflowDagService.listPendingApprovals(
+      tenantId,
+      options,
+      scopeContext,
+    );
   }
 
   createWorkflowInstance(
@@ -137,12 +160,25 @@ export class DynamicConfigAuditService {
     return this.workflowDagService.decideApproval(input);
   }
 
+  bulkDecideApprovals(
+    input: BulkDecideApprovalsInput,
+  ): Promise<BulkActionResponseDto> {
+    return this.workflowDagService.bulkDecideApprovals(input);
+  }
+
   listSnapshots(
     tenantId: string,
     moduleKey?: RuleModuleKeyValue,
     options?: ListFilterSortQuery,
   ): Promise<RuleSnapshotRecord[]> {
     return this.sandboxService.listSnapshots(tenantId, moduleKey, options);
+  }
+
+  exportSnapshotCsv(
+    tenantId: string,
+    snapshotId: string,
+  ): Promise<SnapshotCsvExportResult> {
+    return this.sandboxService.exportSnapshotCsv(tenantId, snapshotId);
   }
 
   runSandboxAndSaveSnapshot(
@@ -173,6 +209,12 @@ export class DynamicConfigAuditService {
     query: ListWormAuditLogsQuery,
   ): Promise<PaginatedWormAuditLogsResult> {
     return this.wormReportService.listAuditLogs(query);
+  }
+
+  exportWormAuditLogsCsv(
+    query: Omit<ExportWormAuditLogsQuery, 'maxRows'>,
+  ): Promise<WormAuditLogsCsvExportResult> {
+    return this.wormReportService.exportWormAuditLogsCsv(query);
   }
 
   verifyTenantWormChain(tenantId: string): Promise<ChainVerificationResult> {

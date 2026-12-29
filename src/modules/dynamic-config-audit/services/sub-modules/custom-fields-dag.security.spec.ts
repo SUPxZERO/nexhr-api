@@ -161,11 +161,20 @@ describe('JsonbZodCustomFieldsService security hardening', () => {
     ).toThrow(BadRequestException);
   });
 
-  it('hardens regex checks against null bytes, named backrefs, large repeat bounds, and nested quantifiers', () => {
+  it('hardens regex checks against null bytes, named backrefs, lookarounds, large repeat bounds, nested quantifiers, and definition count cap', () => {
     expect(() => assertSafeRegexPattern('abc\0def')).toThrow(
       BadRequestException,
     );
     expect(() => assertSafeRegexPattern('(?<dup>a)\\k<dup>')).toThrow(
+      BadRequestException,
+    );
+    expect(() => assertSafeRegexPattern('(?=a+)+')).toThrow(
+      BadRequestException,
+    );
+    expect(() => assertSafeRegexPattern('(?!admin).*')).toThrow(
+      BadRequestException,
+    );
+    expect(() => assertSafeRegexPattern('(?<=foo)bar')).toThrow(
       BadRequestException,
     );
     expect(() => assertSafeRegexPattern('a{1,50000}')).toThrow(
@@ -177,6 +186,22 @@ describe('JsonbZodCustomFieldsService security hardening', () => {
     );
     expect(assertSafeRegexPattern('^[A-Z]{2,5}-\\d{3}$')).toBeInstanceOf(
       RegExp,
+    );
+
+    const tooManyDefs = Array.from({ length: 101 }, (_, i) => ({
+      fieldDefId: `fd-${i}`,
+      entityType: 'employees',
+      fieldKey: `field_${i}`,
+      labelEn: `Field ${i}`,
+      labelKh: `វាល ${i}`,
+      dataType: 'STRING' as const,
+      validationJson: null,
+      sensitivity: 'Basic' as const,
+      version: 1,
+      createdAt: new Date(),
+    }));
+    expect(() => service.compileSchema(TENANT_ID, tooManyDefs)).toThrow(
+      BadRequestException,
     );
   });
 
@@ -411,7 +436,7 @@ describe('ApprovalWorkflowDagService security hardening', () => {
     expect(res.denialKind).toBe('FORBIDDEN');
   });
 
-  it('signs and verifies approval tokens using timingSafeEqual and fails closed without secret', () => {
+  it('signs and verifies approval tokens using timingSafeEqual and fails closed on missing/weak/placeholder secrets (DCA-04)', () => {
     expect(() =>
       resolveApprovalHmacSecret({ NODE_ENV: 'production' }),
     ).toThrow(ForbiddenException);
@@ -420,6 +445,37 @@ describe('ApprovalWorkflowDagService security hardening', () => {
         NODE_ENV: 'production',
         APPROVAL_HMAC_SECRET: 'too-short',
       }),
+    ).toThrow(ForbiddenException);
+    expect(() =>
+      resolveApprovalHmacSecret({
+        NODE_ENV: 'production',
+        APPROVAL_TOKEN_SECRET: 'changeme-production-approval-token-secret-12345',
+      }),
+    ).toThrow(ForbiddenException);
+    expect(() =>
+      resolveApprovalHmacSecret({
+        NODE_ENV: 'production',
+        APPROVAL_TOKEN_SECRET: '0'.repeat(64),
+      }),
+    ).toThrow(ForbiddenException);
+    expect(
+      resolveApprovalHmacSecret({
+        NODE_ENV: 'production',
+        APPROVAL_HMAC_SECRET: '   ',
+        APPROVAL_TOKEN_SECRET: HMAC_SECRET,
+      }),
+    ).toBe(HMAC_SECRET);
+    expect(() =>
+      signApprovalToken(
+        {
+          workflowId: WORKFLOW_ID,
+          stageOrder: 1,
+          approverUserId: APPROVER_ID,
+          targetVersion: 2,
+          expiresAt: Date.now() + 60_000,
+        },
+        '   ',
+      ),
     ).toThrow(ForbiddenException);
 
     const nowMs = Date.parse('2026-06-01T00:00:00Z');

@@ -2,8 +2,11 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  NotFoundException,
 } from '@nestjs/common';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { BulkItemStatus } from '../../../common/dto/bulk-action.dto';
+import { UTF8_BOM } from '../../../common/utils/csv-export.util';
 import type { KnowledgePrepService } from '../../../core/knowledge-prep/knowledge-prep.service';
 import type { DynamicRbacEngineService } from '../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import type {
@@ -57,6 +60,12 @@ function createMockRepository(
     findWorkflowDag: vi.fn(),
     upsertWorkflowPolicy: vi.fn(),
     listPendingApprovals: vi.fn(),
+    getUserOrgScope: vi.fn().mockResolvedValue({
+      userId: REQUESTER_ID,
+      employeeId: EMP_A_ID,
+      branchId: BRANCH_A_ID,
+      departmentId: DEPT_A_ID,
+    }),
     findWorkflowInstanceById: vi.fn(),
     createWorkflowInstance: vi.fn(),
     countStageApprovals: vi.fn().mockResolvedValue(0),
@@ -76,6 +85,7 @@ function createMockRepository(
     findRulePublishWorkflowsForSnapshot: vi.fn().mockResolvedValue([]),
     saveSnapshotAndDiff: vi.fn(),
     listWormAuditLogs: vi.fn(),
+    listWormAuditLogsForExport: vi.fn(),
     listAllWormAuditLogsForVerify: vi.fn(),
     verifyWormAuditChainDb: vi.fn(),
     appendWormAuditEntry: vi.fn(),
@@ -134,6 +144,8 @@ function createMockRepository(
           mock.findWorkflowDag(actionKey, tenantId),
         getUserRoles: (userId: string) =>
           mock.getActorApprovalContext(tenantId, userId),
+        getRequesterOrgScope: (requesterId: string) =>
+          mock.getUserOrgScope(tenantId, requesterId),
         persistDecisionAndWorm: async ({ worm, decision }) => {
           const kp = knowledgePrepRef();
           const wormEntry = await kp.appendWormRecord({
@@ -473,12 +485,12 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
   });
 
   describe('Four-Eyes Approval DAG: Sybil Prevention, Stage Role/Delegation & CANCEL Auth', () => {
-    it('blocks self-approval in evaluateStageTransition and decideApproval', async () => {
+    it('blocks self-approval in evaluateStageTransition and decideApproval (case-insensitive UUID) and appends WORM SoD denial audit (DCA-01)', async () => {
       const evalRes = await service.evaluateStageTransition({
         actionKey: 'PAYROLL_RULE_CHANGE',
         tenantId: TENANT_ID,
-        requesterId: REQUESTER_ID,
-        actorUserId: REQUESTER_ID,
+        requesterId: REQUESTER_ID.toLowerCase(),
+        actorUserId: REQUESTER_ID.toUpperCase(),
         currentStageOrder: 1,
         currentState: 'PENDING',
         decision: 'APPROVE',
@@ -488,20 +500,262 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
 
       expect(evalRes.allowed).toBe(false);
       expect(evalRes.reason).toContain('Four-Eyes SoD violation');
+      expect(repo.appendWormAuditEntry).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: TENANT_ID,
+          action: 'APPROVAL_SOD_DENIED',
+          entityType: 'APPROVAL_ROUTING',
+        }),
+      );
 
+      repo.appendWormAuditEntry.mockClear();
       repo.findWorkflowInstanceById.mockResolvedValue(makeWorkflowInstance());
       await expect(
         service.decideApproval({
           tenantId: TENANT_ID,
           workflowId: WORKFLOW_ID,
-          actorUserId: REQUESTER_ID,
+          actorUserId: REQUESTER_ID.toUpperCase(),
           decision: 'APPROVE',
           actualTargetVersion: 2,
         }),
-      ).rejects.toThrow(BadRequestException);
+      ).rejects.toThrow(ForbiddenException);
 
       expect(repo.recordWorkflowDecision).not.toHaveBeenCalled();
       expect(knowledgePrep.appendWormRecord).not.toHaveBeenCalled();
+      expect(repo.appendWormAuditEntry).toHaveBeenCalledTimes(1);
+      expect(repo.appendWormAuditEntry).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: TENANT_ID,
+          workflowId: WORKFLOW_ID,
+          action: 'APPROVAL_SOD_DENIED',
+        }),
+      );
+    });
+
+    it('enforces BRANCH, GROUP, and SELF RBAC scope on listPendingApprovals, decideApproval, and evaluateStageTransition (DCA-01)', async () => {
+      const otherBranchId = 'ffffffff-1111-4111-8111-111111111111';
+      const otherDeptId = 'eeeeeeee-1111-4111-8111-111111111111';
+
+      // BRANCH actor without actorBranchId fails closed on listPendingApprovals
+      expect(() =>
+        service.listPendingApprovals(TENANT_ID, {}, {
+          effectiveScope: 'BRANCH',
+          actorUserId: APPROVER_ID,
+          actorEmployeeId: EMP_A_ID,
+          actorBranchId: null,
+          actorDepartmentId: null,
+        }),
+      ).toThrow(ForbiddenException);
+
+      // GROUP actor without actorDepartmentId fails closed
+      expect(() =>
+        service.listPendingApprovals(TENANT_ID, {}, {
+          effectiveScope: 'GROUP',
+          actorUserId: APPROVER_ID,
+          actorEmployeeId: EMP_A_ID,
+          actorBranchId: BRANCH_A_ID,
+          actorDepartmentId: null,
+        }),
+      ).toThrow(ForbiddenException);
+
+      // BRANCH actor deciding cross-branch workflow -> ForbiddenException
+      repo.findWorkflowInstanceById.mockResolvedValue(makeWorkflowInstance());
+      repo.getUserOrgScope.mockResolvedValueOnce({
+        userId: REQUESTER_ID,
+        employeeId: EMP_A_ID,
+        branchId: otherBranchId,
+        departmentId: DEPT_A_ID,
+      });
+      await expect(
+        service.decideApproval({
+          tenantId: TENANT_ID,
+          workflowId: WORKFLOW_ID,
+          actorUserId: APPROVER_ID,
+          decision: 'APPROVE',
+          actualTargetVersion: 2,
+          scopeContext: {
+            effectiveScope: 'BRANCH',
+            actorUserId: APPROVER_ID,
+            actorEmployeeId: EMP_A_ID,
+            actorBranchId: BRANCH_A_ID,
+            actorDepartmentId: null,
+          },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      // GROUP actor evaluating cross-department requester -> ForbiddenException
+      repo.getUserOrgScope.mockResolvedValueOnce({
+        userId: REQUESTER_ID,
+        employeeId: EMP_A_ID,
+        branchId: BRANCH_A_ID,
+        departmentId: otherDeptId,
+      });
+      await expect(
+        service.evaluateStageTransition({
+          actionKey: 'PAYROLL_RULE_CHANGE',
+          tenantId: TENANT_ID,
+          requesterId: REQUESTER_ID,
+          actorUserId: APPROVER_ID,
+          currentStageOrder: 1,
+          currentState: 'PENDING',
+          decision: 'APPROVE',
+          expectedTargetVersion: 1,
+          actualTargetVersion: 1,
+          scopeContext: {
+            effectiveScope: 'GROUP',
+            actorUserId: APPROVER_ID,
+            actorEmployeeId: EMP_A_ID,
+            actorBranchId: BRANCH_A_ID,
+            actorDepartmentId: DEPT_A_ID,
+          },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      // SELF scope cannot APPROVE
+      await expect(
+        service.decideApproval({
+          tenantId: TENANT_ID,
+          workflowId: WORKFLOW_ID,
+          actorUserId: APPROVER_ID,
+          decision: 'APPROVE',
+          actualTargetVersion: 2,
+          scopeContext: {
+            effectiveScope: 'SELF',
+            actorUserId: APPROVER_ID,
+            actorEmployeeId: EMP_A_ID,
+            actorBranchId: BRANCH_A_ID,
+            actorDepartmentId: DEPT_A_ID,
+          },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('bulkDecideApprovals isolates per-item RBAC scope, Four-Eyes SoD (+ WORM audit), NOT_FOUND, and ALREADY_DECIDED errors', async () => {
+      const wfOk = '55555555-5555-4555-8555-555555555501';
+      const wfSod = '55555555-5555-4555-8555-555555555502';
+      const wfCrossBranch = '55555555-5555-4555-8555-555555555503';
+      const wfMissing = '55555555-5555-4555-8555-555555555504';
+      const wfAlreadyApproved = '55555555-5555-4555-8555-555555555505';
+      const otherBranchRequester = '99999999-1111-4111-8111-111111111111';
+
+      repo.findWorkflowDag.mockResolvedValue(makeWorkflowDag());
+      repo.findWorkflowInstanceById.mockImplementation(
+        async (_t: string, id: string) => {
+          if (id === wfOk) {
+            return makeWorkflowInstance({ workflowId: wfOk, targetVersion: 4 });
+          }
+          if (id === wfSod) {
+            return makeWorkflowInstance({
+              workflowId: wfSod,
+              requesterId: APPROVER_ID.toUpperCase(),
+            });
+          }
+          if (id === wfCrossBranch) {
+            return makeWorkflowInstance({
+              workflowId: wfCrossBranch,
+              requesterId: otherBranchRequester,
+            });
+          }
+          if (id === wfAlreadyApproved) {
+            return makeWorkflowInstance({
+              workflowId: wfAlreadyApproved,
+              decision: 'APPROVED',
+            });
+          }
+          return null;
+        },
+      );
+      repo.getUserOrgScope.mockImplementation(
+        async (_t: string, uid: string) => {
+          if (uid === otherBranchRequester) {
+            return {
+              userId: uid,
+              employeeId: 'e-other',
+              branchId: 'ffffffff-1111-4111-8111-111111111111',
+              departmentId: DEPT_A_ID,
+            };
+          }
+          return {
+            userId: uid,
+            employeeId: EMP_A_ID,
+            branchId: BRANCH_A_ID,
+            departmentId: DEPT_A_ID,
+          };
+        },
+      );
+      repo.recordWorkflowDecision.mockResolvedValue({
+        instance: makeWorkflowInstance({
+          workflowId: wfOk,
+          decision: 'APPROVED',
+        }),
+        actionLog: {
+          actionLogId: 'al-bulk',
+          tenantId: TENANT_ID,
+          workflowId: wfOk,
+          stageOrder: 1,
+          actorUserId: APPROVER_ID,
+          onBehalfOfId: null,
+          decision: 'APPROVED',
+          channel: 'WEB',
+          comment: 'Approved',
+          wormAuditId: 'w-bulk',
+          decidedAt: new Date(),
+        },
+      });
+
+      const res = await service.bulkDecideApprovals({
+        tenantId: TENANT_ID,
+        actorUserId: APPROVER_ID,
+        ids: [wfOk, wfSod, wfCrossBranch, wfMissing, wfAlreadyApproved],
+        decision: 'APPROVE',
+        comment: 'Batch decision',
+        scopeContext: {
+          effectiveScope: 'BRANCH',
+          actorUserId: APPROVER_ID,
+          actorEmployeeId: EMP_A_ID,
+          actorBranchId: BRANCH_A_ID,
+          actorDepartmentId: DEPT_A_ID,
+        },
+      });
+
+      expect(res.total).toBe(5);
+      expect(res.succeeded).toBe(1);
+      expect(res.failed).toBe(4);
+      expect(res.results[0]).toMatchObject({
+        id: wfOk,
+        status: BulkItemStatus.SUCCEEDED,
+        ok: true,
+      });
+      expect(res.results[1]).toMatchObject({
+        id: wfSod,
+        status: BulkItemStatus.FAILED,
+        ok: false,
+        errorCode: 'FOUR_EYES_VIOLATION',
+      });
+      expect(res.results[2]).toMatchObject({
+        id: wfCrossBranch,
+        status: BulkItemStatus.FAILED,
+        ok: false,
+        errorCode: 'SCOPE_VIOLATION',
+      });
+      expect(res.results[3]).toMatchObject({
+        id: wfMissing,
+        status: BulkItemStatus.FAILED,
+        ok: false,
+        errorCode: 'NOT_FOUND',
+      });
+      expect(res.results[4]).toMatchObject({
+        id: wfAlreadyApproved,
+        status: BulkItemStatus.FAILED,
+        ok: false,
+        errorCode: 'ALREADY_DECIDED',
+      });
+      expect(repo.appendWormAuditEntry).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workflowId: wfSod,
+          action: 'APPROVAL_SOD_DENIED',
+        }),
+      );
     });
 
     it('approves with an eligible distinct approver, persists action log, and appends WORM record', async () => {
@@ -943,6 +1197,121 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
           rulePayload: { otRate: 1.5 },
         }),
       );
+      expect(repo.appendWormAuditEntry).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: TENANT_ID,
+          action: 'SNAPSHOT_ROLLBACK_PREPARED',
+          entityType: 'PAYROLL',
+        }),
+      );
+    });
+
+    it('rejects rollback targeting REJECTED/SANDBOXED snapshots, logs WORM on freeze SoD denial, and exports flattened UTF-8 BOM snapshot CSV', async () => {
+      repo.findSnapshotById.mockResolvedValueOnce({
+        snapshotId: SNAPSHOT_ID,
+        tenantId: TENANT_ID,
+        moduleKey: 'PAYROLL',
+        versionTag: 'v-draft',
+        rulePayload: { otRate: 1.5 },
+        validFrom: new Date('2026-01-01T00:00:00Z'),
+        validTo: null,
+        frozenHash: 'a'.repeat(64),
+        isStatutoryOverride: false,
+        status: 'SANDBOXED',
+        supersedesId: null,
+        revertOfId: null,
+        sandboxDiffJson: [],
+        version: 1,
+        createdAt: new Date('2026-01-01T00:00:00Z'),
+      });
+      await expect(
+        service.prepareRollbackSnapshot({
+          tenantId: TENANT_ID,
+          moduleKey: 'PAYROLL',
+          entityType: 'payroll_rule',
+          targetSnapshotId: SNAPSHOT_ID,
+          newVersionTag: 'v3-rb',
+          baseVersion: 2,
+          currentPayload: { otRate: 2.0 },
+          rollbackTargetPayload: { otRate: 1.5 },
+          summaryEn: 'Bad target',
+          summaryKh: 'គោលដៅមិនត្រឹមត្រូវ',
+          validFrom: new Date('2026-03-01T00:00:00Z'),
+          requestedById: APPROVER_ID,
+        }),
+      ).rejects.toThrow(ConflictException);
+
+      // Case-insensitive UUID self-freeze rejected + WORM SNAPSHOT_FREEZE_SOD_DENIED written
+      repo.findSnapshotById.mockResolvedValueOnce({
+        snapshotId: SNAPSHOT_ID,
+        tenantId: TENANT_ID,
+        moduleKey: 'PAYROLL',
+        entityType: 'statutory_policy',
+        versionTag: 'v2-draft',
+        rulePayload: { ot: { rate: '=2.0' }, label: '  +Formula' },
+        validFrom: new Date('2026-01-01T00:00:00Z'),
+        validTo: null,
+        frozenHash: 'd'.repeat(64),
+        isStatutoryOverride: false,
+        status: 'SANDBOXED',
+        supersedesId: null,
+        revertOfId: null,
+        sandboxDiffJson: [],
+        version: 2,
+        createdAt: new Date('2026-01-01T00:00:00Z'),
+        createdByUserId: REQUESTER_ID.toLowerCase(),
+      });
+      // Workflow with approverId === null must NOT satisfy Four-Eyes SoD
+      repo.findRulePublishWorkflowsForSnapshot.mockResolvedValueOnce([
+        makeWorkflowInstance({
+          targetEntityType: 'rule.publish',
+          decision: 'APPROVED',
+          approverId: null,
+        }),
+      ]);
+      await expect(
+        service.freezeSnapshotById(
+          TENANT_ID,
+          SNAPSHOT_ID,
+          REQUESTER_ID.toUpperCase(),
+        ),
+      ).rejects.toThrow(ForbiddenException);
+      expect(repo.appendWormAuditEntry).toHaveBeenCalledWith(
+        expect.objectContaining({
+          snapshotId: SNAPSHOT_ID,
+          action: 'SNAPSHOT_FREEZE_SOD_DENIED',
+        }),
+      );
+
+      // Snapshot CSV export flattens nested payload with UTF-8 BOM + CWE-1236 neutralization
+      repo.findSnapshotById.mockResolvedValueOnce({
+        snapshotId: SNAPSHOT_ID,
+        tenantId: TENANT_ID,
+        moduleKey: 'PAYROLL',
+        entityType: 'statutory_policy',
+        versionTag: 'v2.0',
+        rulePayload: { ot: { rate: '=2.0' }, label: '  +Formula' },
+        validFrom: new Date('2026-01-01T00:00:00Z'),
+        validTo: null,
+        frozenHash: 'd'.repeat(64),
+        isStatutoryOverride: false,
+        status: 'PUBLISHED',
+        supersedesId: null,
+        revertOfId: null,
+        sandboxDiffJson: [],
+        version: 2,
+        createdAt: new Date('2026-01-01T00:00:00Z'),
+      });
+      const snapExport = await service.exportSnapshotCsv(TENANT_ID, SNAPSHOT_ID);
+      expect(snapExport.csv.startsWith(UTF8_BOM)).toBe(true);
+      expect(snapExport.frozenHash).toBe('d'.repeat(64));
+      expect(snapExport.csv).toContain("ot.rate,'=2.0");
+      expect(snapExport.csv).toContain("label,'  +Formula");
+
+      repo.findSnapshotById.mockResolvedValueOnce(null);
+      await expect(
+        service.exportSnapshotCsv(TENANT_ID, SNAPSHOT_ID),
+      ).rejects.toThrow(NotFoundException);
     });
 
     it('rejects rollback when targetSnapshotId does not exist or moduleKey mismatches', async () => {
@@ -1493,21 +1862,85 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
       expect(exported.mimeType).toBe('text/csv; charset=utf-8');
       expect(exported.rowCount).toBe(2);
       expect(exported.filename).toMatch(/^employees_export_\d{8}\.csv$/);
+      expect(exported.csv.startsWith(UTF8_BOM)).toBe(true);
       expect(exported.csv).toContain("'=cmd|' /C calc'!A0");
-      expect(exported.csv).toContain('"+ACTIVE"'.replace(/"/g, '') === '+ACTIVE' ? "'+ACTIVE" : '');
+      expect(exported.csv).toContain("'+ACTIVE");
       expect(exported.csv).toContain("'-BAD");
       expect(exported.csv).toContain("'@SUM(A1:A2)");
       expect(exported.csv).toContain('"សុភា, ""តេស្ត"""');
       expect(escapeCsvCell('=1+1')).toBe("'=1+1");
+      expect(escapeCsvCell('  =SUM(A1:A2)')).toBe("'  =SUM(A1:A2)");
+      expect(escapeCsvCell('\n=1+1')).toBe("\"'\\n=1+1\"".replace('\\n', '\n'));
       expect(escapeCsvCell('+1')).toBe("'+1");
+      expect(escapeCsvCell('-1')).toBe("'-1");
       expect(escapeCsvCell('-1')).toBe("'-1");
       expect(escapeCsvCell('@user')).toBe("'@user");
       expect(escapeCsvCell('\t=1+1')).toBe("'\t=1+1");
       expect(escapeCsvCell('\r=1+1')).toBe("\"'\\r=1+1\"".replace('\\r', '\r'));
     });
+
+    it('exports WORM audit logs and custom fields as UTF-8 BOM CWE-1236 CSVs with chainHeadHash and row cap', async () => {
+      const chainHead = 'c'.repeat(64);
+      repo.listWormAuditLogsForExport.mockResolvedValueOnce({
+        chainHeadHash: chainHead,
+        items: [
+          {
+            auditId: 'a1',
+            tenantId: TENANT_ID,
+            tenantSeq: '5',
+            actorUserId: APPROVER_ID,
+            actorKind: 'HUMAN',
+            snapshotId: null,
+            changeRequestId: null,
+            workflowId: null,
+            action: 'SNAPSHOT_FROZEN',
+            entityType: 'PAYROLL',
+            entityId: SNAPSHOT_ID,
+            isStatutoryOverride: true,
+            summaryEn: '  =HYPERLINK("http://evil")',
+            summaryKh: 'សង្ខេប',
+            beforeAfterJson: {},
+            prevHash: GENESIS,
+            rowHash: chainHead,
+            createdAt: new Date('2026-06-01T00:00:00Z'),
+          },
+        ],
+      });
+
+      const auditExport = await service.exportWormAuditLogsCsv({
+        tenantId: TENANT_ID,
+        action: 'SNAPSHOT_FROZEN',
+      });
+      expect(auditExport.chainHeadHash).toBe(chainHead);
+      expect(auditExport.rowCount).toBe(1);
+      expect(auditExport.csv.startsWith(UTF8_BOM)).toBe(true);
+      expect(auditExport.csv).toContain(`"'  =HYPERLINK(""http://evil"")"`);
+      expect(auditExport.csv).toContain('សង្ខេប');
+
+      // Custom fields CSV export
+      repo.listCustomFieldDefinitions.mockResolvedValueOnce([
+        {
+          fieldDefId: 'fd-1',
+          tenantId: TENANT_ID,
+          entityType: 'employees',
+          fieldKey: 'shirt_size',
+          labelEn: '  =Shirt',
+          labelKh: 'ទំហំអាវ',
+          dataType: 'STRING',
+          validationJson: { required: true },
+          sensitivity: 'Basic',
+          version: 1,
+          createdAt: new Date('2026-06-01T00:00:00Z'),
+        },
+      ]);
+      const cfCsv = await service.exportCustomFieldsCsv(TENANT_ID, 'employees');
+      expect(cfCsv.startsWith(UTF8_BOM)).toBe(true);
+      expect(cfCsv).toContain("'  =Shirt");
+      expect(cfCsv).toContain('ទំហំអាវ');
+    });
   });
 
-  describe('MetaConfigService (SavedFilterView, FeatureFlag, RoleLayoutPreference)', () => {
+  describe('MetaConfigService (SavedFilterView DCA-02, FeatureFlag, RoleLayoutPreference)', () => {
     let metaConfig: MetaConfigService;
 
     beforeEach(() => {
@@ -1517,7 +1950,18 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
       );
     });
 
-    it('enforces owner/admin check on SavedFilterView update and delete', async () => {
+    it('enforces Dynamic RBAC (zero hardcoded role names) and private-only saved views for non-privileged users (DCA-02)', async () => {
+      const denyAll = () =>
+        Promise.resolve({
+          allowed: false,
+          effectiveScope: null,
+          roleVersion: 1,
+          decisionCode: 'DENIED_NO_MATCHING_GRANT' as const,
+          matchedAllowGrantIds: [],
+          matchedDenyGrantIds: [],
+          evaluatedRoles: ['EMPLOYEE'],
+        });
+
       const view = {
         viewId: '66666666-6666-4666-8666-666666666666',
         tenantId: TENANT_ID,
@@ -1532,39 +1976,186 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
         createdAt: new Date(),
         updatedAt: new Date(),
       };
-      repo.findSavedFilterViewById.mockResolvedValue(view);
-      repo.getActorApprovalContext.mockResolvedValue({
-        roleNames: ['EMPLOYEE'],
-        roleIds: [],
-      });
 
+      // Non-privileged employee CAN create a private view (isShared: false, isDefault: false)
+      dynamicRbac.evaluatePermission.mockImplementation(denyAll);
+      repo.createSavedFilterView.mockResolvedValueOnce(view);
+      const createdPrivate = await metaConfig.createSavedView({
+        tenantId: TENANT_ID,
+        ownerUserId: REQUESTER_ID,
+        entityKey: 'employees',
+        nameEn: 'My View',
+        nameKh: 'ទិដ្ឋភាពរបស់ខ្ញុំ',
+        queryJson: { status: 'ACTIVE' },
+      });
+      expect(createdPrivate.isShared).toBe(false);
+      expect(repo.createSavedFilterView).toHaveBeenCalledWith(
+        expect.objectContaining({ isShared: false, isDefault: false }),
+      );
+
+      // Non-privileged employee CANNOT create shared or default views (DCA-02)
+      await expect(
+        metaConfig.createSavedView({
+          tenantId: TENANT_ID,
+          ownerUserId: REQUESTER_ID,
+          entityKey: 'employees',
+          nameEn: 'Tenant Default',
+          nameKh: 'លំនាំដើម',
+          queryJson: { status: 'ACTIVE' },
+          isShared: true,
+          isDefault: true,
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Non-privileged user CANNOT modify another user's private view even if actorRoleKeys claims ['OWNER', 'HR_ADMIN']!
+      repo.findSavedFilterViewById.mockResolvedValue(view);
       await expect(
         metaConfig.updateSavedView(
           { tenantId: TENANT_ID, viewId: view.viewId, nameEn: 'Hacked' },
           SECOND_APPROVER_ID,
+          ['OWNER', 'HR_ADMIN'],
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Private owner CANNOT escalate their own private view to isShared: true or isDefault: true without RBAC permission
+      await expect(
+        metaConfig.updateSavedView(
+          { tenantId: TENANT_ID, viewId: view.viewId, isShared: true },
+          REQUESTER_ID,
           ['EMPLOYEE'],
         ),
       ).rejects.toThrow(ForbiddenException);
 
-      repo.updateSavedFilterView.mockResolvedValue({
+      // Private owner CAN update their own private view (case-insensitive UUID)
+      repo.updateSavedFilterView.mockResolvedValueOnce({
         ...view,
         nameEn: 'Updated',
       });
       const updated = await metaConfig.updateSavedView(
         { tenantId: TENANT_ID, viewId: view.viewId, nameEn: 'Updated' },
-        REQUESTER_ID,
+        REQUESTER_ID.toUpperCase(),
         ['EMPLOYEE'],
       );
       expect(updated.nameEn).toBe('Updated');
 
+      // Demoted owner CANNOT delete a shared/default view once Dynamic RBAC permission is revoked
+      repo.findSavedFilterViewById.mockResolvedValueOnce({
+        ...view,
+        isShared: true,
+      });
+      await expect(
+        metaConfig.deleteSavedView(TENANT_ID, view.viewId, REQUESTER_ID, [
+          'HR_ADMIN',
+        ]),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Custom role with Dynamic RBAC `config:views:write` CAN create shared/default views & delete views
+      dynamicRbac.evaluatePermission.mockImplementation(
+        async (req: { permissionTarget: string }) => ({
+          allowed: req.permissionTarget === 'config:views:write',
+          effectiveScope:
+            req.permissionTarget === 'config:views:write' ? 'TENANT' : null,
+          roleVersion: 1,
+          decisionCode:
+            req.permissionTarget === 'config:views:write'
+              ? 'ALLOWED'
+              : 'DENIED_NO_MATCHING_GRANT',
+          matchedAllowGrantIds:
+            req.permissionTarget === 'config:views:write' ? ['g-view'] : [],
+          matchedDenyGrantIds: [],
+          evaluatedRoles: ['CUSTOM_CONFIG_STEWARD'],
+        }),
+      );
+      repo.createSavedFilterView.mockResolvedValueOnce({
+        ...view,
+        isShared: true,
+        isDefault: true,
+      });
+      const sharedCreated = await metaConfig.createSavedView({
+        tenantId: TENANT_ID,
+        ownerUserId: APPROVER_ID,
+        entityKey: 'employees',
+        nameEn: 'Shared Default',
+        nameKh: 'លំនាំដើមរួម',
+        queryJson: {},
+        isShared: true,
+        isDefault: true,
+      });
+      expect(sharedCreated.isShared).toBe(true);
+
+      repo.findSavedFilterViewById.mockResolvedValueOnce(view);
       repo.deleteSavedFilterView.mockResolvedValue(undefined);
       const deleted = await metaConfig.deleteSavedView(
         TENANT_ID,
         view.viewId,
         APPROVER_ID,
-        ['HR_ADMIN'],
+        ['CUSTOM_CONFIG_STEWARD'],
       );
       expect(deleted).toEqual({ deleted: true, viewId: view.viewId });
+
+      // Explicit DENY on config:views:write fails closed immediately even if config:custom-fields:write is allowed
+      dynamicRbac.evaluatePermission.mockImplementation(
+        async (req: { permissionTarget: string }) => {
+          if (req.permissionTarget === 'config:views:write') {
+            return {
+              allowed: false,
+              effectiveScope: null,
+              roleVersion: 1,
+              decisionCode: 'DENIED_EXPLICIT_RULE',
+              matchedAllowGrantIds: [],
+              matchedDenyGrantIds: ['deny-views'],
+              evaluatedRoles: ['HR_ADMIN'],
+            };
+          }
+          return {
+            allowed: true,
+            effectiveScope: 'TENANT',
+            roleVersion: 1,
+            decisionCode: 'ALLOWED',
+            matchedAllowGrantIds: ['g-cf'],
+            matchedDenyGrantIds: [],
+            evaluatedRoles: ['HR_ADMIN'],
+          };
+        },
+      );
+      await expect(
+        metaConfig.createSavedView({
+          tenantId: TENANT_ID,
+          ownerUserId: APPROVER_ID,
+          entityKey: 'employees',
+          nameEn: 'Denied Shared',
+          nameKh: 'បដិសេធ',
+          queryJson: {},
+          isShared: true,
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Fail closed when DynamicRbacEngineService is unavailable (no hardcoded role bypass)
+      const metaNoRbac = new MetaConfigService(
+        repo as unknown as IDynamicConfigRepository,
+        undefined,
+      );
+      await expect(
+        metaNoRbac.createSavedView({
+          tenantId: TENANT_ID,
+          ownerUserId: APPROVER_ID,
+          entityKey: 'employees',
+          nameEn: 'No RBAC Shared',
+          nameKh: 'គ្មាន RBAC',
+          queryJson: {},
+          isShared: true,
+        }),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        metaNoRbac.upsertLayoutPreference({
+          tenantId: TENANT_ID,
+          surface: 'sidebar',
+          actorUserId: APPROVER_ID,
+          actorRoleKeys: ['OWNER'],
+          roleId: '11111111-1111-4111-8111-111111111112',
+          layoutJson: { collapsed: true },
+        }),
+      ).rejects.toThrow(ForbiddenException);
     });
 
     it('merges RoleLayoutPreference as user > role > default and enforces config:write for roleId templates', async () => {

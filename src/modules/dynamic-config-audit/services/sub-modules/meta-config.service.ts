@@ -6,6 +6,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { assertNoPrototypePollution } from '../../../../common/utils/prototype-pollution.util';
 import { DynamicRbacEngineService } from '../../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import {
   DYNAMIC_CONFIG_REPOSITORY,
@@ -19,11 +20,25 @@ import {
   type UpsertFeatureFlagInput,
 } from '../../data-access/interfaces/dynamic-config.repository.interface';
 
-const ADMIN_ROLE_NAMES = new Set(['OWNER', 'HR_ADMIN']);
+/**
+ * Dynamic RBAC permissions authorizing tenant-wide shared/default saved views
+ * and cross-owner saved-view administration (zero hardcoded role names).
+ */
+export const SAVED_VIEW_ADMIN_PERMISSIONS = [
+  'config:views:write',
+  'config:layouts:write',
+  'config:write',
+  'config:custom-fields:write',
+] as const;
+
 const ALLOWED_LAYOUT_SURFACES = new Set<string>(['sidebar', 'dashboard']);
 const DANGEROUS_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function normalizeUuid(value: string): string {
+  return value.trim().toLowerCase();
+}
 
 function assertValidLayoutSurface(surface: string): asserts surface is LayoutSurface {
   if (!ALLOWED_LAYOUT_SURFACES.has(surface)) {
@@ -106,25 +121,55 @@ export class MetaConfigService {
     return this.repository.listSavedFilterViews(tenantId, userId, entityKey);
   }
 
-  createSavedView(
+  async createSavedView(
     input: CreateSavedFilterViewInput,
   ): Promise<SavedFilterViewRecord> {
     if (!this.repository.createSavedFilterView) {
       throw new BadRequestException('Saved filter views repository is not configured.');
     }
-    return this.repository.createSavedFilterView(input);
+    assertNoPrototypePollution(input.queryJson, 'queryJson');
+    if (input.columnsJson !== undefined && input.columnsJson !== null) {
+      assertNoPrototypePollution(input.columnsJson, 'columnsJson');
+    }
+
+    const wantsSharedOrDefault =
+      input.isShared === true || input.isDefault === true;
+    if (wantsSharedOrDefault) {
+      const canManageShared = await this.hasSharedSavedViewManagePermission(
+        input.tenantId,
+        input.ownerUserId,
+      );
+      if (!canManageShared) {
+        throw new ForbiddenException(
+          'Creating shared or default saved views requires config:views:write, config:layouts:write, or config:write permission.',
+        );
+      }
+    }
+
+    return this.repository.createSavedFilterView({
+      ...input,
+      isShared: wantsSharedOrDefault ? Boolean(input.isShared) : false,
+      isDefault: wantsSharedOrDefault ? Boolean(input.isDefault) : false,
+    });
   }
 
   async updateSavedView(
     input: UpdateSavedFilterViewInput,
     actorUserId: string,
-    actorRoleKeys: string[] = [],
+    _actorRoleKeys: string[] = [],
   ): Promise<SavedFilterViewRecord> {
     if (
       !this.repository.findSavedFilterViewById ||
       !this.repository.updateSavedFilterView
     ) {
       throw new BadRequestException('Saved filter views repository is not configured.');
+    }
+
+    if (input.queryJson !== undefined) {
+      assertNoPrototypePollution(input.queryJson, 'queryJson');
+    }
+    if (input.columnsJson !== undefined && input.columnsJson !== null) {
+      assertNoPrototypePollution(input.columnsJson, 'columnsJson');
     }
 
     const existing = await this.repository.findSavedFilterViewById(
@@ -135,12 +180,27 @@ export class MetaConfigService {
       throw new NotFoundException(`Saved filter view "${input.viewId}" not found.`);
     }
 
-    await this.assertViewOwnerOrAdmin(
-      input.tenantId,
-      actorUserId,
-      existing.ownerUserId,
-      actorRoleKeys,
-    );
+    const isOwner =
+      normalizeUuid(actorUserId) === normalizeUuid(existing.ownerUserId);
+    const touchesSharedOrDefault =
+      existing.isShared ||
+      existing.isDefault ||
+      input.isShared === true ||
+      input.isDefault === true;
+
+    if (!isOwner || touchesSharedOrDefault) {
+      const canManageShared = await this.hasSharedSavedViewManagePermission(
+        input.tenantId,
+        actorUserId,
+      );
+      if (!canManageShared) {
+        throw new ForbiddenException(
+          touchesSharedOrDefault && isOwner
+            ? 'Modifying shared or default saved views requires config:views:write, config:layouts:write, or config:write permission.'
+            : 'Only the view owner (for private views) or a user with saved-view admin permission may modify this saved view.',
+        );
+      }
+    }
 
     return this.repository.updateSavedFilterView(input);
   }
@@ -149,7 +209,7 @@ export class MetaConfigService {
     tenantId: string,
     viewId: string,
     actorUserId: string,
-    actorRoleKeys: string[] = [],
+    _actorRoleKeys: string[] = [],
   ): Promise<{ deleted: true; viewId: string }> {
     if (
       !this.repository.findSavedFilterViewById ||
@@ -166,12 +226,23 @@ export class MetaConfigService {
       throw new NotFoundException(`Saved filter view "${viewId}" not found.`);
     }
 
-    await this.assertViewOwnerOrAdmin(
-      tenantId,
-      actorUserId,
-      existing.ownerUserId,
-      actorRoleKeys,
-    );
+    const isOwner =
+      normalizeUuid(actorUserId) === normalizeUuid(existing.ownerUserId);
+    const isSharedOrDefault = existing.isShared || existing.isDefault;
+
+    if (!isOwner || isSharedOrDefault) {
+      const canManageShared = await this.hasSharedSavedViewManagePermission(
+        tenantId,
+        actorUserId,
+      );
+      if (!canManageShared) {
+        throw new ForbiddenException(
+          isSharedOrDefault && isOwner
+            ? 'Deleting shared or default saved views requires config:views:write, config:layouts:write, or config:write permission.'
+            : 'Only the view owner (for private views) or a user with saved-view admin permission may delete this saved view.',
+        );
+      }
+    }
 
     await this.repository.deleteSavedFilterView(tenantId, viewId);
     return { deleted: true, viewId };
@@ -296,7 +367,6 @@ export class MetaConfigService {
       const canWriteConfig = await this.hasConfigWriteAccess(
         input.tenantId,
         input.actorUserId,
-        input.actorRoleKeys ?? [],
       );
       if (!canWriteConfig) {
         throw new ForbiddenException(
@@ -322,67 +392,47 @@ export class MetaConfigService {
     });
   }
 
-  private async assertViewOwnerOrAdmin(
+  private async hasSharedSavedViewManagePermission(
     tenantId: string,
     actorUserId: string,
-    ownerUserId: string,
-    actorRoleKeys: string[],
-  ): Promise<void> {
-    if (actorUserId === ownerUserId) {
-      return;
+  ): Promise<boolean> {
+    // Fail closed when Dynamic RBAC engine is unavailable (zero hardcoded role-name bypasses).
+    if (!this.dynamicRbac) {
+      return false;
     }
 
-    const hasAdminRoleKey = actorRoleKeys.some((r) =>
-      ADMIN_ROLE_NAMES.has(r.trim().toUpperCase()),
-    );
-    if (hasAdminRoleKey) {
-      return;
-    }
-
-    if (this.repository.getActorApprovalContext) {
-      const ctx = await this.repository.getActorApprovalContext(
+    for (const permissionTarget of SAVED_VIEW_ADMIN_PERMISSIONS) {
+      const decision = await this.dynamicRbac.evaluatePermission({
         tenantId,
-        actorUserId,
-      );
-      if (ctx.roleNames.some((r) => ADMIN_ROLE_NAMES.has(r.trim().toUpperCase()))) {
-        return;
+        userId: actorUserId,
+        permissionTarget,
+        requestedScope: 'TENANT',
+      });
+      if (decision.decisionCode === 'DENIED_EXPLICIT_RULE') {
+        return false;
+      }
+      if (decision.allowed) {
+        return true;
       }
     }
 
-    throw new ForbiddenException(
-      'Only the view owner or an administrator may modify or delete this saved view.',
-    );
+    return false;
   }
 
   private async hasConfigWriteAccess(
     tenantId: string,
     actorUserId: string,
-    actorRoleKeys: string[],
   ): Promise<boolean> {
-    if (this.dynamicRbac) {
-      const decision = await this.dynamicRbac.evaluatePermission({
-        tenantId,
-        userId: actorUserId,
-        permissionTarget: 'config:write',
-        requestedScope: 'TENANT',
-      });
-      return decision.allowed;
+    if (!this.dynamicRbac) {
+      return false;
     }
 
-    if (actorRoleKeys.some((r) => ADMIN_ROLE_NAMES.has(r.trim().toUpperCase()))) {
-      return true;
-    }
-
-    if (this.repository.getActorApprovalContext) {
-      const ctx = await this.repository.getActorApprovalContext(
-        tenantId,
-        actorUserId,
-      );
-      return ctx.roleNames.some((r) =>
-        ADMIN_ROLE_NAMES.has(r.trim().toUpperCase()),
-      );
-    }
-
-    return false;
+    const decision = await this.dynamicRbac.evaluatePermission({
+      tenantId,
+      userId: actorUserId,
+      permissionTarget: 'config:write',
+      requestedScope: 'TENANT',
+    });
+    return decision.allowed;
   }
 }

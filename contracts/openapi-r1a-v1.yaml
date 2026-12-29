@@ -8801,6 +8801,105 @@ paths:
       summary: Register or update a dynamic JSONB custom field definition
       tags:
         - dynamic-config-audit
+  /api/v1/config/custom-fields/export:
+    get:
+      operationId: DynamicConfigAuditController_exportCustomFields
+      parameters:
+        - name: entityType
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CWE-1236-safe CSV export of custom field definitions
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Export tenant custom field definitions as UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/custom-fields/validate:
+    post:
+      operationId: DynamicConfigAuditController_validateCustomFieldPayload
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ValidateCustomFieldPayloadDto'
+      responses:
+        '200':
+          description: Payload validation result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomFieldValidationResponseDto'
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Validate a JSONB payload against tenant-scoped compiled Zod custom field schemas
+      tags:
+        - dynamic-config-audit
   /api/v1/config/custom-fields/{id}:
     patch:
       operationId: DynamicConfigAuditController_updateCustomField
@@ -8810,6 +8909,7 @@ paths:
           in: path
           description: Custom field definition UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -8854,23 +8954,23 @@ paths:
       summary: Update an existing dynamic JSONB custom field definition
       tags:
         - dynamic-config-audit
-  /api/v1/config/custom-fields/validate:
+  /api/v1/config/workflows/evaluate:
     post:
-      operationId: DynamicConfigAuditController_validateCustomFieldPayload
+      operationId: DynamicConfigAuditController_evaluateWorkflow
       parameters: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ValidateCustomFieldPayloadDto'
+              $ref: '#/components/schemas/EvaluateWorkflowDto'
       responses:
         '200':
-          description: Payload validation result
+          description: Stage transition evaluation result (or persisted decision when workflowId is provided)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CustomFieldValidationResponseDto'
+                $ref: '#/components/schemas/EvaluateWorkflowResponseDto'
         '400':
           description: Invalid request parameters or body
           content:
@@ -8892,7 +8992,7 @@ paths:
       security:
         - cookieAuth: []
         - bearer: []
-      summary: Validate a JSONB payload against tenant-scoped compiled Zod custom field schemas
+      summary: Evaluate an approval stage transition with RBAC scope, Four-Eyes SoD, and targetVersion checks
       tags:
         - dynamic-config-audit
   /api/v1/config/workflows/{actionKey}:
@@ -8988,47 +9088,6 @@ paths:
       summary: Create or replace an approval workflow policy and its stages
       tags:
         - dynamic-config-audit
-  /api/v1/config/workflows/evaluate:
-    post:
-      operationId: DynamicConfigAuditController_evaluateWorkflow
-      parameters: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/EvaluateWorkflowDto'
-      responses:
-        '200':
-          description: Stage transition evaluation result (or persisted decision when workflowId is provided)
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/EvaluateWorkflowResponseDto'
-        '400':
-          description: Invalid request parameters or body
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-        '401':
-          description: Authentication required
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-        '403':
-          description: Insufficient permissions
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-      security:
-        - cookieAuth: []
-        - bearer: []
-      summary: Evaluate an approval stage transition with Four-Eyes SoD and targetVersion checks
-      tags:
-        - dynamic-config-audit
   /api/v1/config/approvals/pending:
     get:
       operationId: DynamicConfigAuditController_listPendingApprovals
@@ -9086,7 +9145,50 @@ paths:
       security:
         - cookieAuth: []
         - bearer: []
-      summary: List pending approval workflow instances for the current tenant
+      summary: List pending approval workflow instances scoped to the caller RBAC scope (BRANCH/GROUP/TENANT)
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/approvals/bulk-decide:
+    post:
+      operationId: DynamicConfigAuditController_bulkDecideApprovals
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkDecideApprovalsDto'
+      responses:
+        '200':
+          description: Canonical per-item bulk approval decision summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkActionResponseDto'
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: >-
+        Bulk approve or reject up to 200 unique pending approval workflows with per-item RBAC scope, Four-Eyes SoD, and
+        WORM audit
       tags:
         - dynamic-config-audit
   /api/v1/config/approvals/{id}/decide:
@@ -9098,6 +9200,7 @@ paths:
           in: path
           description: Approval workflow instance UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -9146,7 +9249,7 @@ paths:
         - cookieAuth: []
         - bearer: []
       summary: >-
-        Record a persisted approval decision enforcing Four-Eyes SoD, role eligibility, distinct quorum, and
+        Record a persisted approval decision enforcing RBAC scope, Four-Eyes SoD, role eligibility, distinct quorum, and
         targetVersion checks
       tags:
         - dynamic-config-audit
@@ -9256,6 +9359,104 @@ paths:
       summary: Run microdiff Dry-Run Sandbox and persist ChangeRequest + KnowledgeRuleSnapshot
       tags:
         - dynamic-config-audit
+  /api/v1/config/snapshots/rollback:
+    post:
+      operationId: DynamicConfigAuditController_prepareRollback
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrepareRollbackDto'
+      responses:
+        '201':
+          description: Forward-only rollback snapshot created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxPreviewResponseDto'
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Prepare a forward-only rollback snapshot referencing an earlier snapshot ID
+      tags:
+        - dynamic-config-audit
+  /api/v1/config/snapshots/{id}/export:
+    get:
+      operationId: DynamicConfigAuditController_exportSnapshot
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Knowledge rule snapshot UUID
+          schema:
+            format: uuid
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CWE-1236-safe CSV export of snapshot policy entries
+          headers:
+            Content-Disposition:
+              description: Sanitized attachment filename header
+              schema:
+                type: string
+            X-Snapshot-Frozen-Hash:
+              description: SHA-256 frozenHash digest of the exported snapshot
+              schema:
+                type: string
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: Snapshot not found
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Export a single knowledge rule snapshot and its flattened policy entries as UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - dynamic-config-audit
   /api/v1/config/snapshots/{id}/freeze:
     post:
       operationId: DynamicConfigAuditController_freezeSnapshot
@@ -9265,6 +9466,7 @@ paths:
           in: path
           description: Source snapshot UUID
           schema:
+            format: uuid
             type: string
       responses:
         '201':
@@ -9307,47 +9509,6 @@ paths:
         - cookieAuth: []
         - bearer: []
       summary: Promote a SANDBOXED snapshot to PUBLISHED enforcing Four-Eyes SoD and superseding prior active snapshots
-      tags:
-        - dynamic-config-audit
-  /api/v1/config/snapshots/rollback:
-    post:
-      operationId: DynamicConfigAuditController_prepareRollback
-      parameters: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/PrepareRollbackDto'
-      responses:
-        '201':
-          description: Forward-only rollback snapshot created
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SandboxPreviewResponseDto'
-        '400':
-          description: Invalid request parameters or body
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-        '401':
-          description: Authentication required
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-        '403':
-          description: Insufficient permissions
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-      security:
-        - cookieAuth: []
-        - bearer: []
-      summary: Prepare a forward-only rollback snapshot referencing an earlier snapshot ID
       tags:
         - dynamic-config-audit
   /api/v1/config/reports/query:
@@ -9403,7 +9564,7 @@ paths:
               $ref: '#/components/schemas/ReadOnlyReportQueryDto'
       responses:
         '200':
-          description: RFC 4180 CSV export payload
+          description: UTF-8 BOM RFC 4180 CSV export payload
           content:
             application/json:
               schema:
@@ -9429,7 +9590,9 @@ paths:
       security:
         - cookieAuth: []
         - bearer: []
-      summary: Export an allowlisted read-only dynamic report query as RFC 4180 CSV with formula-injection neutralization
+      summary: >-
+        Export an allowlisted read-only dynamic report query as UTF-8 BOM RFC 4180 CSV with CWE-1236 formula-injection
+        neutralization
       tags:
         - dynamic-config-audit
   /api/v1/config/saved-views:
@@ -9511,7 +9674,9 @@ paths:
       security:
         - cookieAuth: []
         - bearer: []
-      summary: Create a saved filter view for the current user
+      summary: >-
+        Create a saved filter view (private for any authenticated user; shared/default requires Dynamic RBAC config
+        write permission)
       tags:
         - dynamic-config-audit
   /api/v1/config/saved-views/{viewId}:
@@ -9523,6 +9688,7 @@ paths:
           in: path
           description: Saved filter view UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -9564,7 +9730,9 @@ paths:
       security:
         - cookieAuth: []
         - bearer: []
-      summary: Update a saved filter view (owner or admin)
+      summary: >-
+        Update a saved filter view (private view owner, or Dynamic RBAC config write permission for shared/default or
+        cross-owner views)
       tags:
         - dynamic-config-audit
     delete:
@@ -9575,6 +9743,7 @@ paths:
           in: path
           description: Saved filter view UUID
           schema:
+            format: uuid
             type: string
       responses:
         '200':
@@ -9610,7 +9779,9 @@ paths:
       security:
         - cookieAuth: []
         - bearer: []
-      summary: Delete a saved filter view (owner or admin)
+      summary: >-
+        Delete a saved filter view (private view owner, or Dynamic RBAC config write permission for shared/default or
+        cross-owner views)
       tags:
         - dynamic-config-audit
   /api/v1/config/feature-flags:
@@ -9945,6 +10116,105 @@ paths:
       summary: Append an immutable SHA-256-chained WORM audit entry (actorKind forced to HUMAN)
       tags:
         - audit-logs
+  /api/v1/audit-logs/export:
+    get:
+      operationId: AuditLogsController_exportAuditLogs
+      parameters:
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            enum:
+              - tenantSeq
+              - createdAt
+              - action
+              - entityType
+              - actorUserId
+            type: string
+        - name: actorId
+          required: false
+          in: query
+          description: Alias for actorUserId filter.
+          schema:
+            type: string
+        - name: actorUserId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: action
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: entityType
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CWE-1236-safe CSV export of WORM audit logs with X-WORM-Chain-Head digest header
+          headers:
+            X-WORM-Chain-Head:
+              description: Latest SHA-256 rowHash of the tenant WORM audit chain (or 64-zero genesis hash when empty)
+              schema:
+                type: string
+            Content-Disposition:
+              description: Sanitized attachment filename header
+              schema:
+                type: string
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: Invalid request parameters or body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Export filtered tenant WORM audit logs as UTF-8 BOM CWE-1236-safe CSV with X-WORM-Chain-Head digest header
+      tags:
+        - audit-logs
   /api/v1/audit-logs/verify:
     get:
       operationId: AuditLogsController_verifyWormChain
@@ -10036,12 +10306,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Global omnibox search across RBAC-authorized tenant entities (Ctrl+K)
-      tags:
-        - search
       security:
         - cookieAuth: []
         - bearer: []
+      summary: Global omnibox search across RBAC-authorized tenant entities (Ctrl+K)
+      tags:
+        - search
 info:
   title: NEXHR API
   description: Multi-tenant HRIS REST API (OpenAPI 3.1) following the 5-layer modular monolith architecture on Railway.
@@ -18964,32 +19234,6 @@ components:
         - labelKh
         - dataType
         - sensitivity
-    UpdateCustomFieldDto:
-      type: object
-      properties:
-        labelEn:
-          type: string
-        labelKh:
-          type: string
-        dataType:
-          type: string
-          enum:
-            - STRING
-            - NUMBER
-            - BOOLEAN
-            - DATE
-            - ENUM
-            - ARRAY
-        validationJson:
-          anyOf:
-            - $ref: '#/components/schemas/CustomFieldValidationRulesDto'
-            - type: 'null'
-        sensitivity:
-          type: string
-          enum:
-            - Basic
-            - Personal
-            - Sensitive
     ValidateCustomFieldDefinitionInputDto:
       type: object
       properties:
@@ -19080,225 +19324,32 @@ components:
             $ref: '#/components/schemas/ValidationIssueDto'
       required:
         - valid
-    ApprovalPolicyResponseDto:
+    UpdateCustomFieldDto:
       type: object
       properties:
-        policyId:
+        labelEn:
           type: string
-          format: uuid
-        tenantId:
+        labelKh:
           type: string
-          format: uuid
-        actionKey:
-          type: string
-          example: LEAVE_APPROVAL
-        requireApproval:
-          type: boolean
-        allowTelegramTap:
-          type: boolean
-        requireStepUpMfa:
-          type: boolean
-        conditionsJson:
-          type:
-            - object
-            - 'null'
-          additionalProperties: true
-        priority:
-          type: number
-          example: 100
-        validFrom:
-          type: string
-          format: date-time
-        validTo:
-          type:
-            - string
-            - 'null'
-          format: date-time
-        version:
-          type: number
-          example: 1
-      required:
-        - policyId
-        - tenantId
-        - actionKey
-        - requireApproval
-        - allowTelegramTap
-        - requireStepUpMfa
-        - conditionsJson
-        - priority
-        - validFrom
-        - validTo
-        - version
-    ApprovalStageResponseDto:
-      type: object
-      properties:
-        stageId:
-          type: string
-          format: uuid
-        tenantId:
-          type: string
-          format: uuid
-        policyId:
-          type: string
-          format: uuid
-        stageOrder:
-          type: number
-          example: 1
-        mode:
+        dataType:
           type: string
           enum:
-            - SEQ
-            - PAR_ALL
-            - PAR_ANY
-        quorum:
-          type: number
-          example: 1
-        approverType:
-          type: string
-        approverRef:
-          type: string
-        slaHours:
-          type: number
-          example: 24
-        escalateToRef:
-          type:
-            - string
-            - 'null'
-        allowInlineEdit:
-          type: boolean
-      required:
-        - stageId
-        - tenantId
-        - policyId
-        - stageOrder
-        - mode
-        - quorum
-        - approverType
-        - approverRef
-        - slaHours
-        - escalateToRef
-        - allowInlineEdit
-    ApprovalDelegationResponseDto:
-      type: object
-      properties:
-        delegationId:
-          type: string
-          format: uuid
-        tenantId:
-          type: string
-          format: uuid
-        fromUserId:
-          type: string
-          format: uuid
-        toUserId:
-          type: string
-          format: uuid
-        actionKeys:
-          type: array
-          items:
-            type: string
-        validFrom:
-          type: string
-          format: date-time
-        validTo:
-          type: string
-          format: date-time
-        isActive:
-          type: boolean
-      required:
-        - delegationId
-        - tenantId
-        - fromUserId
-        - toUserId
-        - actionKeys
-        - validFrom
-        - validTo
-        - isActive
-    WorkflowDagResponseDto:
-      type: object
-      properties:
-        policy:
-          $ref: '#/components/schemas/ApprovalPolicyResponseDto'
-        stages:
-          type: array
-          items:
-            $ref: '#/components/schemas/ApprovalStageResponseDto'
-        activeDelegations:
-          type: array
-          items:
-            $ref: '#/components/schemas/ApprovalDelegationResponseDto'
-      required:
-        - policy
-        - stages
-        - activeDelegations
-    ApprovalStageInputDto:
-      type: object
-      properties:
-        stageOrder:
-          type: number
-          example: 1
-        mode:
+            - STRING
+            - NUMBER
+            - BOOLEAN
+            - DATE
+            - ENUM
+            - ARRAY
+        validationJson:
+          anyOf:
+            - $ref: '#/components/schemas/CustomFieldValidationRulesDto'
+            - type: 'null'
+        sensitivity:
           type: string
           enum:
-            - SEQ
-            - PAR_ALL
-            - PAR_ANY
-        quorum:
-          type: number
-          example: 1
-        approverType:
-          type: string
-          example: ROLE
-        approverRef:
-          type: string
-          example: OWNER
-        slaHours:
-          type: number
-          example: 24
-        escalateToRef:
-          type:
-            - string
-            - 'null'
-        allowInlineEdit:
-          type: boolean
-      required:
-        - stageOrder
-        - mode
-        - quorum
-        - approverType
-        - approverRef
-    UpsertWorkflowPolicyDto:
-      type: object
-      properties:
-        requireApproval:
-          type: boolean
-        allowTelegramTap:
-          type: boolean
-        requireStepUpMfa:
-          type: boolean
-        conditionsJson:
-          type:
-            - object
-            - 'null'
-          additionalProperties: true
-        priority:
-          type: number
-          default: 100
-        validFrom:
-          type: string
-          format: date-time
-        validTo:
-          type:
-            - string
-            - 'null'
-          format: date-time
-        stages:
-          type: array
-          items:
-            $ref: '#/components/schemas/ApprovalStageInputDto'
-      required:
-        - requireApproval
-        - stages
+            - Basic
+            - Personal
+            - Sensitive
     EvaluateWorkflowDto:
       type: object
       properties:
@@ -19586,6 +19637,266 @@ components:
           $ref: '#/components/schemas/StageTransitionResponseDto'
         persisted:
           $ref: '#/components/schemas/RecordWorkflowDecisionResponseDto'
+    ApprovalPolicyResponseDto:
+      type: object
+      properties:
+        policyId:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        actionKey:
+          type: string
+          example: LEAVE_APPROVAL
+        requireApproval:
+          type: boolean
+        allowTelegramTap:
+          type: boolean
+        requireStepUpMfa:
+          type: boolean
+        conditionsJson:
+          type:
+            - object
+            - 'null'
+          additionalProperties: true
+        priority:
+          type: number
+          example: 100
+        validFrom:
+          type: string
+          format: date-time
+        validTo:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        version:
+          type: number
+          example: 1
+      required:
+        - policyId
+        - tenantId
+        - actionKey
+        - requireApproval
+        - allowTelegramTap
+        - requireStepUpMfa
+        - conditionsJson
+        - priority
+        - validFrom
+        - validTo
+        - version
+    ApprovalStageResponseDto:
+      type: object
+      properties:
+        stageId:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        policyId:
+          type: string
+          format: uuid
+        stageOrder:
+          type: number
+          example: 1
+        mode:
+          type: string
+          enum:
+            - SEQ
+            - PAR_ALL
+            - PAR_ANY
+        quorum:
+          type: number
+          example: 1
+        approverType:
+          type: string
+        approverRef:
+          type: string
+        slaHours:
+          type: number
+          example: 24
+        escalateToRef:
+          type:
+            - string
+            - 'null'
+        allowInlineEdit:
+          type: boolean
+      required:
+        - stageId
+        - tenantId
+        - policyId
+        - stageOrder
+        - mode
+        - quorum
+        - approverType
+        - approverRef
+        - slaHours
+        - escalateToRef
+        - allowInlineEdit
+    ApprovalDelegationResponseDto:
+      type: object
+      properties:
+        delegationId:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        fromUserId:
+          type: string
+          format: uuid
+        toUserId:
+          type: string
+          format: uuid
+        actionKeys:
+          type: array
+          items:
+            type: string
+        validFrom:
+          type: string
+          format: date-time
+        validTo:
+          type: string
+          format: date-time
+        isActive:
+          type: boolean
+      required:
+        - delegationId
+        - tenantId
+        - fromUserId
+        - toUserId
+        - actionKeys
+        - validFrom
+        - validTo
+        - isActive
+    WorkflowDagResponseDto:
+      type: object
+      properties:
+        policy:
+          $ref: '#/components/schemas/ApprovalPolicyResponseDto'
+        stages:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApprovalStageResponseDto'
+        activeDelegations:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApprovalDelegationResponseDto'
+      required:
+        - policy
+        - stages
+        - activeDelegations
+    ApprovalStageInputDto:
+      type: object
+      properties:
+        stageOrder:
+          type: number
+          example: 1
+        mode:
+          type: string
+          enum:
+            - SEQ
+            - PAR_ALL
+            - PAR_ANY
+        quorum:
+          type: number
+          example: 1
+        approverType:
+          type: string
+          example: ROLE
+        approverRef:
+          type: string
+          example: OWNER
+        slaHours:
+          type: number
+          example: 24
+        escalateToRef:
+          type:
+            - string
+            - 'null'
+        allowInlineEdit:
+          type: boolean
+      required:
+        - stageOrder
+        - mode
+        - quorum
+        - approverType
+        - approverRef
+    UpsertWorkflowPolicyDto:
+      type: object
+      properties:
+        requireApproval:
+          type: boolean
+        allowTelegramTap:
+          type: boolean
+        requireStepUpMfa:
+          type: boolean
+        conditionsJson:
+          type:
+            - object
+            - 'null'
+          additionalProperties: true
+        priority:
+          type: number
+          default: 100
+        validFrom:
+          type: string
+          format: date-time
+        validTo:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        stages:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApprovalStageInputDto'
+      required:
+        - requireApproval
+        - stages
+    BulkApprovalDecisionEnum:
+      type: string
+      enum:
+        - APPROVE
+        - REJECT
+      description: Bulk decision applied to each eligible pending approval workflow.
+    BulkDecideApprovalsDto:
+      type: object
+      properties:
+        ids:
+          minItems: 1
+          maxItems: 200
+          uniqueItems: true
+          description: Target approval workflow UUIDs (1 to 200 case-insensitive unique identifiers).
+          example:
+            - 55555555-5555-4555-8555-555555555555
+          type: array
+          items:
+            type: string
+        decision:
+          example: APPROVE
+          description: Bulk decision applied to each eligible pending approval workflow.
+          allOf:
+            - $ref: '#/components/schemas/BulkApprovalDecisionEnum'
+        comment:
+          type:
+            - string
+            - 'null'
+          maxLength: 1000
+          description: Optional decision comment recorded on each processed workflow and WORM audit entry.
+        channel:
+          type: string
+          enum:
+            - WEB
+            - TELEGRAM
+            - MOBILE
+            - API
+          default: WEB
+      required:
+        - ids
+        - decision
     DecideApprovalDto:
       type: object
       properties:
@@ -19890,53 +20201,6 @@ components:
         - hasChanges
         - frozenHash
         - persisted
-    FrozenSnapshotResponseDto:
-      type: object
-      properties:
-        snapshotId:
-          type: string
-          format: uuid
-        tenantId:
-          type: string
-          format: uuid
-        moduleKey:
-          type: string
-        version:
-          type: number
-        stage:
-          type: string
-          example: FREEZE
-        validFrom:
-          type: string
-          format: date-time
-        validTo:
-          type:
-            - string
-            - 'null'
-          format: date-time
-        frozenHash:
-          type: string
-        payload:
-          type: object
-          additionalProperties: true
-        createdBy:
-          type: string
-          format: uuid
-        createdAt:
-          type: string
-          format: date-time
-      required:
-        - snapshotId
-        - tenantId
-        - moduleKey
-        - version
-        - stage
-        - validFrom
-        - validTo
-        - frozenHash
-        - payload
-        - createdBy
-        - createdAt
     PrepareRollbackDto:
       type: object
       properties:
@@ -19989,6 +20253,53 @@ components:
         - summaryEn
         - summaryKh
         - validFrom
+    FrozenSnapshotResponseDto:
+      type: object
+      properties:
+        snapshotId:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        moduleKey:
+          type: string
+        version:
+          type: number
+        stage:
+          type: string
+          example: FREEZE
+        validFrom:
+          type: string
+          format: date-time
+        validTo:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        frozenHash:
+          type: string
+        payload:
+          type: object
+          additionalProperties: true
+        createdBy:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+      required:
+        - snapshotId
+        - tenantId
+        - moduleKey
+        - version
+        - stage
+        - validFrom
+        - validTo
+        - frozenHash
+        - payload
+        - createdBy
+        - createdAt
     ReportOrderByDto:
       type: object
       properties:

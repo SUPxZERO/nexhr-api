@@ -7,6 +7,10 @@ import {
 import safeRegex from 'safe-regex2';
 import { z, type ZodTypeAny } from 'zod';
 import {
+  DEFAULT_MAX_EXPORT_ROWS,
+  buildUtf8BomCsv,
+} from '../../../../common/utils/csv-export.util';
+import {
   DYNAMIC_CONFIG_REPOSITORY,
   type CustomFieldDataType,
   type CustomFieldDefinitionRecord,
@@ -17,6 +21,21 @@ import {
   type SensitivityTier,
   type UpdateCustomFieldDefinitionInput,
 } from '../../data-access/interfaces/dynamic-config.repository.interface';
+
+export const CUSTOM_FIELDS_EXPORT_CSV_HEADERS = [
+  'fieldDefId',
+  'entityType',
+  'fieldKey',
+  'labelEn',
+  'labelKh',
+  'dataType',
+  'sensitivity',
+  'version',
+  'validationJson',
+  'createdAt',
+] as const;
+
+const MAX_VALIDATION_DEFINITIONS = 100;
 
 const VALID_SENSITIVITY_TIERS: ReadonlySet<SensitivityTier> = new Set([
   'Basic',
@@ -324,6 +343,15 @@ function hasBackrefOrQuantifiedAlternation(pattern: string): string | null {
     }
 
     if (ch === '(') {
+      if (
+        pattern[i + 1] === '?' &&
+        (pattern[i + 2] === '=' ||
+          pattern[i + 2] === '!' ||
+          (pattern[i + 2] === '<' &&
+            (pattern[i + 3] === '=' || pattern[i + 3] === '!')))
+      ) {
+        return 'Regex lookahead and lookbehind assertions are not allowed due to ReDoS risk.';
+      }
       groupStack.push({ hasAlt: false, hasQuantifier: false });
       continue;
     }
@@ -451,6 +479,33 @@ export class JsonbZodCustomFieldsService {
     );
   }
 
+  async exportCustomFieldsCsv(
+    tenantId: string,
+    entityType?: string,
+    options?: Omit<ListFilterSortQuery, 'limit'>,
+  ): Promise<string> {
+    const definitions = await this.listCustomFields(
+      tenantId,
+      entityType,
+      options,
+    );
+    const rows = definitions.map((def) => [
+      def.fieldDefId,
+      def.entityType,
+      def.fieldKey,
+      def.labelEn,
+      def.labelKh,
+      def.dataType,
+      def.sensitivity,
+      def.version,
+      def.validationJson ? JSON.stringify(def.validationJson) : '',
+      def.createdAt,
+    ]);
+    return buildUtf8BomCsv(CUSTOM_FIELDS_EXPORT_CSV_HEADERS, rows, {
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
   async registerCustomField(
     input: SaveCustomFieldDefinitionInput,
   ): Promise<CustomFieldDefinitionRecord> {
@@ -556,10 +611,18 @@ export class JsonbZodCustomFieldsService {
     if (!tenantId?.trim()) {
       throw new BadRequestException('Active tenant context is required.');
     }
+    if (definitions.length > MAX_VALIDATION_DEFINITIONS) {
+      throw new BadRequestException(
+        `Custom field definitions exceed maximum allowed count of ${MAX_VALIDATION_DEFINITIONS}.`,
+      );
+    }
 
     const shape: Record<string, ZodTypeAny> = {};
     for (const def of definitions) {
       const safeFieldKey = assertSafeFieldKey(def.fieldKey);
+      if (def.validationJson !== null && def.validationJson !== undefined) {
+        assertSafeJsonValue(def.validationJson, 'validationJson');
+      }
       const cacheKey = `${tenantId}:${safeFieldKey}`;
       const signature = JSON.stringify({
         dataType: def.dataType,

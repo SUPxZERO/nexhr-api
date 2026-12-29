@@ -8,10 +8,19 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
+import {
+  BulkActionResponseDto,
+  BulkItemResultDto,
+  BulkItemStatus,
+  MAX_BULK_ITEMS,
+  buildBulkActionResponse,
+} from '../../../../common/dto/bulk-action.dto';
+import { assertUuidArray } from '../../../../common/utils/uuid.util';
 import { KnowledgePrepService } from '../../../../core/knowledge-prep/knowledge-prep.service';
 import {
   DYNAMIC_CONFIG_REPOSITORY,
   type ActorApprovalRoles,
+  type AppendWormAuditEntryInput,
   type ApprovalDecisionValue,
   type ApprovalStageInput,
   type ApprovalStageRecord,
@@ -21,13 +30,18 @@ import {
   type ListFilterSortQuery,
   type LockedApprovalDecisionPort,
   type RecordWorkflowDecisionResult,
+  type ReportScopeContext,
   type UpsertWorkflowPolicyInput,
+  type UserOrgScopeRecord,
   type WorkflowDagRecord,
 } from '../../data-access/interfaces/dynamic-config.repository.interface';
 
 export const DEFAULT_BACKDATE_EXTRA_STAGE_DAYS = 31;
 const MS_PER_DAY = 86_400_000;
 const MIN_HMAC_SECRET_LENGTH = 32;
+const MIN_HMAC_UNIQUE_CHARS = 8;
+const WEAK_HMAC_SECRET_PREFIX_RE =
+  /^(?:changeme|change[-_]?me|default[-_]?secret|dev[-_]?secret|test[-_]?secret|local[-_]?secret|secret|password|placeholder|nexhr[-_]?dev)/i;
 
 export type WorkflowStageNodeInput = Pick<
   ApprovalStageInput,
@@ -86,16 +100,29 @@ export function isBackdateBeyondThreshold(
 export function resolveApprovalHmacSecret(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const secret = env.APPROVAL_HMAC_SECRET ?? env.APPROVAL_TOKEN_SECRET ?? '';
-  if (!secret || secret.trim().length === 0) {
+  const hmacRaw = env.APPROVAL_HMAC_SECRET?.trim() ?? '';
+  const tokenRaw = env.APPROVAL_TOKEN_SECRET?.trim() ?? '';
+  const secret = hmacRaw || tokenRaw;
+  if (!secret) {
     throw new ForbiddenException(
       'Approval HMAC secret is not configured; refusing to verify or sign approval tokens.',
     );
   }
-  if (env.NODE_ENV === 'production' && secret.length < MIN_HMAC_SECRET_LENGTH) {
-    throw new ForbiddenException(
-      `Approval HMAC secret must be at least ${MIN_HMAC_SECRET_LENGTH} characters in production.`,
-    );
+  if (env.NODE_ENV === 'production') {
+    if (secret.length < MIN_HMAC_SECRET_LENGTH) {
+      throw new ForbiddenException(
+        `Approval HMAC secret must be at least ${MIN_HMAC_SECRET_LENGTH} characters in production.`,
+      );
+    }
+    const uniqueChars = new Set(secret).size;
+    if (
+      WEAK_HMAC_SECRET_PREFIX_RE.test(secret) ||
+      uniqueChars < MIN_HMAC_UNIQUE_CHARS
+    ) {
+      throw new ForbiddenException(
+        'Approval HMAC secret is weak or uses a placeholder value; configure a high-entropy secret in production.',
+      );
+    }
   }
   return secret;
 }
@@ -104,7 +131,13 @@ export function signApprovalToken(
   payload: ApprovalTokenPayload,
   secret?: string,
 ): string {
-  const resolvedSecret = secret ?? resolveApprovalHmacSecret();
+  const resolvedSecret =
+    secret !== undefined ? secret.trim() : resolveApprovalHmacSecret();
+  if (!resolvedSecret) {
+    throw new ForbiddenException(
+      'Approval HMAC secret is not configured; refusing to sign approval tokens.',
+    );
+  }
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString(
     'base64url',
   );
@@ -124,7 +157,15 @@ export function verifyApprovalToken(
   },
   options: { secret?: string; nowMs?: number } = {},
 ): ApprovalTokenPayload {
-  const resolvedSecret = options.secret ?? resolveApprovalHmacSecret();
+  const resolvedSecret =
+    options.secret !== undefined
+      ? options.secret.trim()
+      : resolveApprovalHmacSecret();
+  if (!resolvedSecret) {
+    throw new ForbiddenException(
+      'Approval HMAC secret is not configured; refusing to verify approval tokens.',
+    );
+  }
   const nowMs = options.nowMs ?? Date.now();
 
   if (typeof token !== 'string' || !token.includes('.')) {
@@ -395,6 +436,9 @@ export interface EvaluateStageTransitionInput {
   effectiveDate?: Date | string | null;
   referenceDate?: Date | string | null;
   extraBackdateApproved?: boolean;
+  scopeContext?: ReportScopeContext;
+  /** Internal flag set by decideApproval so SoD WORM audit is written outside the locked tx once. */
+  skipSodWormAudit?: boolean;
 }
 
 export interface DecideApprovalInput {
@@ -408,6 +452,19 @@ export interface DecideApprovalInput {
   approvalToken?: string;
   effectiveDate?: Date | string | null;
   referenceDate?: Date | string | null;
+  scopeContext?: ReportScopeContext;
+  /** Internal flag used by bulkDecideApprovals to read current targetVersion under FOR UPDATE lock. */
+  useCurrentTargetVersion?: boolean;
+}
+
+export interface BulkDecideApprovalsInput {
+  tenantId: string;
+  actorUserId: string;
+  ids: string[];
+  decision: 'APPROVE' | 'REJECT';
+  comment?: string | null;
+  channel?: string;
+  scopeContext?: ReportScopeContext;
 }
 
 export interface StageTransitionResult {
@@ -543,8 +600,24 @@ export class ApprovalWorkflowDagService {
   listPendingApprovals(
     tenantId: string,
     options?: ListFilterSortQuery,
+    scopeContext?: ReportScopeContext,
   ): Promise<ApprovalWorkflowInstanceRecord[]> {
-    return this.repository.listPendingApprovals(tenantId, options);
+    if (scopeContext) {
+      if (scopeContext.effectiveScope === 'BRANCH' && !scopeContext.actorBranchId) {
+        throw new ForbiddenException(
+          'Scope violation: BRANCH approval listing requires an assigned employee branch.',
+        );
+      }
+      if (
+        scopeContext.effectiveScope === 'GROUP' &&
+        !scopeContext.actorDepartmentId
+      ) {
+        throw new ForbiddenException(
+          'Scope violation: GROUP approval listing requires an assigned employee department.',
+        );
+      }
+    }
+    return this.repository.listPendingApprovals(tenantId, options, scopeContext);
   }
 
   createWorkflowInstance(
@@ -569,6 +642,19 @@ export class ApprovalWorkflowDagService {
   async evaluateStageTransition(
     input: EvaluateStageTransitionInput,
   ): Promise<StageTransitionResult> {
+    if (input.scopeContext) {
+      await this.assertApprovalScope({
+        tenantId: input.tenantId,
+        requesterId: input.requesterId,
+        decision: input.decision,
+        scopeContext: input.scopeContext,
+        resolveRequesterOrgScope: (requesterId) =>
+          input.tenantId && this.repository.getUserOrgScope
+            ? this.repository.getUserOrgScope(input.tenantId, requesterId)
+            : Promise.resolve(null),
+      });
+    }
+
     if (TERMINAL_STATES.has(input.currentState)) {
       return {
         allowed: false,
@@ -636,13 +722,26 @@ export class ApprovalWorkflowDagService {
 
     // 2. Strict Four-Eyes Segregation of Duties (D18): requester cannot decide their own submission
     if (actorNorm === requesterNorm) {
+      const reason =
+        'Four-Eyes SoD violation: requester cannot approve or decide their own submission.';
+      if (!input.skipSodWormAudit && input.tenantId) {
+        await this.appendSodDenialWormAudit({
+          tenantId: input.tenantId,
+          actorUserId: input.actorUserId,
+          requesterId: input.requesterId,
+          actionKey: input.actionKey,
+          stageOrder: input.currentStageOrder,
+          decision: input.decision,
+          workflowId: null,
+          reason,
+        });
+      }
       return {
         allowed: false,
         nextState: input.currentState,
         nextStageOrder: input.currentStageOrder,
         escalateToRef: null,
-        reason:
-          'Four-Eyes SoD violation: requester cannot approve or decide their own submission.',
+        reason,
         actedOnBehalfOfId: null,
         denialKind: 'FOUR_EYES',
       };
@@ -925,84 +1024,155 @@ export class ApprovalWorkflowDagService {
   async decideApproval(
     input: DecideApprovalInput,
   ): Promise<DecideApprovalResult> {
-    if (this.repository.executeLockedApprovalDecision) {
-      return this.repository.executeLockedApprovalDecision(
-        input.tenantId,
-        input.workflowId,
-        input.actorUserId,
-        (port) => this.executeDecideWithPort(input, port),
-      );
-    }
+    let pendingSodAudit: AppendWormAuditEntryInput | null = null;
 
-    // Fallback path for lightweight mock repositories in isolated unit specs
-    const instance = await this.repository.findWorkflowInstanceById(
-      input.tenantId,
-      input.workflowId,
-    );
-    const actorRoles =
-      (await this.loadActorRoles(input.tenantId, input.actorUserId)) ?? {
-        roleNames: [],
-        roleIds: [],
-      };
-
-    const fallbackPort: LockedApprovalDecisionPort = {
-      instance,
-      actorRoles,
-      getStageVoteSummary: async (stageOrder: number) => {
-        if (this.repository.getStageVoteSummary) {
-          return this.repository.getStageVoteSummary(
-            input.tenantId,
-            input.workflowId,
-            stageOrder,
-          );
-        }
-        const distinctApprovalCount = await this.repository.countStageApprovals(
+    const run = async (): Promise<DecideApprovalResult> => {
+      if (this.repository.executeLockedApprovalDecision) {
+        return this.repository.executeLockedApprovalDecision(
           input.tenantId,
           input.workflowId,
-          stageOrder,
+          input.actorUserId,
+          (port) =>
+            this.executeDecideWithPort(input, port, (audit) => {
+              pendingSodAudit = audit;
+            }),
         );
-        return {
-          distinctApprovalCount,
-          votedActorIds: [],
-          votedOnBehalfOfIds: [],
-        };
-      },
-      findWorkflowDag: (actionKey: string) =>
-        this.repository.findWorkflowDag(actionKey, input.tenantId),
-      getUserRoles: async (userId: string) =>
-        (await this.loadActorRoles(input.tenantId, userId)) ?? {
+      }
+
+      // Fallback path for lightweight mock repositories in isolated unit specs
+      const instance = await this.repository.findWorkflowInstanceById(
+        input.tenantId,
+        input.workflowId,
+      );
+      const actorRoles =
+        (await this.loadActorRoles(input.tenantId, input.actorUserId)) ?? {
           roleNames: [],
           roleIds: [],
+        };
+
+      const fallbackPort: LockedApprovalDecisionPort = {
+        instance,
+        actorRoles,
+        getStageVoteSummary: async (stageOrder: number) => {
+          if (this.repository.getStageVoteSummary) {
+            return this.repository.getStageVoteSummary(
+              input.tenantId,
+              input.workflowId,
+              stageOrder,
+            );
+          }
+          const distinctApprovalCount =
+            await this.repository.countStageApprovals(
+              input.tenantId,
+              input.workflowId,
+              stageOrder,
+            );
+          return {
+            distinctApprovalCount,
+            votedActorIds: [],
+            votedOnBehalfOfIds: [],
+          };
         },
-      persistDecisionAndWorm: async ({ worm, decision }) => {
-        const wormRecord = await this.knowledgePrep.appendWormRecord({
-          tenantId: worm.tenantId,
-          moduleKey: worm.entityType,
-          snapshotId: worm.snapshotId ?? input.workflowId,
-          workflowId: worm.workflowId,
-          changeRequestId: worm.changeRequestId,
-          action: worm.action,
-          actorId: worm.actorUserId,
-          beforeState:
-            (worm.beforeAfterJson.before as Record<string, unknown> | null) ??
-            null,
-          afterState:
-            (worm.beforeAfterJson.after as Record<string, unknown> | null) ??
-            null,
-        });
-        return this.repository.recordWorkflowDecision({
-          ...decision,
-          wormAuditId: wormRecord.entryId,
-        });
-      },
+        findWorkflowDag: (actionKey: string) =>
+          this.repository.findWorkflowDag(actionKey, input.tenantId),
+        getUserRoles: async (userId: string) =>
+          (await this.loadActorRoles(input.tenantId, userId)) ?? {
+            roleNames: [],
+            roleIds: [],
+          },
+        getRequesterOrgScope: (requesterId: string) =>
+          this.repository.getUserOrgScope
+            ? this.repository.getUserOrgScope(input.tenantId, requesterId)
+            : Promise.resolve(null),
+        persistDecisionAndWorm: async ({ worm, decision }) => {
+          const wormRecord = await this.knowledgePrep.appendWormRecord({
+            tenantId: worm.tenantId,
+            moduleKey: worm.entityType,
+            snapshotId: worm.snapshotId ?? input.workflowId,
+            workflowId: worm.workflowId,
+            changeRequestId: worm.changeRequestId,
+            action: worm.action,
+            actorId: worm.actorUserId,
+            beforeState:
+              (worm.beforeAfterJson.before as Record<string, unknown> | null) ??
+              null,
+            afterState:
+              (worm.beforeAfterJson.after as Record<string, unknown> | null) ??
+              null,
+          });
+          return this.repository.recordWorkflowDecision({
+            ...decision,
+            wormAuditId: wormRecord.entryId,
+          });
+        },
+      };
+
+      return this.executeDecideWithPort(input, fallbackPort, (audit) => {
+        pendingSodAudit = audit;
+      });
     };
 
-    return this.executeDecideWithPort(input, fallbackPort);
+    try {
+      return await run();
+    } catch (err) {
+      // Persist Four-Eyes SoD denial WORM entry AFTER the locked decision transaction
+      // rolls back so the audit record is durably committed.
+      if (pendingSodAudit) {
+        await this.persistWormAuditBestEffort(pendingSodAudit);
+      }
+      throw err;
+    }
+  }
+
+  async bulkDecideApprovals(
+    input: BulkDecideApprovalsInput,
+  ): Promise<BulkActionResponseDto> {
+    const validatedIds = assertUuidArray(input.ids, 'ids', {
+      min: 1,
+      max: MAX_BULK_ITEMS,
+      unique: true,
+    });
+
+    const results: BulkItemResultDto[] = [];
+    for (const workflowId of validatedIds) {
+      try {
+        await this.decideApproval({
+          tenantId: input.tenantId,
+          workflowId,
+          actorUserId: input.actorUserId,
+          decision: input.decision,
+          actualTargetVersion: 1,
+          useCurrentTargetVersion: true,
+          comment: input.comment ?? null,
+          channel: input.channel ?? 'WEB',
+          scopeContext: input.scopeContext,
+        });
+        results.push({
+          id: workflowId,
+          status: BulkItemStatus.SUCCEEDED,
+          ok: true,
+          errorCode: null,
+          message: null,
+        });
+      } catch (err) {
+        const mapped = this.mapBulkItemError(err);
+        results.push({
+          id: workflowId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: mapped.errorCode,
+          message: mapped.message,
+        });
+      }
+    }
+
+    return buildBulkActionResponse(results);
   }
 
   private async executeDecideWithPort(
     input: DecideApprovalInput,
     port: LockedApprovalDecisionPort,
+    onSodDenialAudit?: (audit: AppendWormAuditEntryInput) => void,
   ): Promise<DecideApprovalResult> {
     const instance = port.instance;
     if (!instance) {
@@ -1011,18 +1181,41 @@ export class ApprovalWorkflowDagService {
       );
     }
 
+    if (input.scopeContext) {
+      await this.assertApprovalScope({
+        tenantId: input.tenantId,
+        requesterId: instance.requesterId,
+        decision: input.decision,
+        scopeContext: input.scopeContext,
+        stepsSnapshot: instance.stepsSnapshot,
+        resolveRequesterOrgScope: (requesterId) => {
+          if (port.getRequesterOrgScope) {
+            return port.getRequesterOrgScope(requesterId);
+          }
+          if (this.repository.getUserOrgScope) {
+            return this.repository.getUserOrgScope(input.tenantId, requesterId);
+          }
+          return Promise.resolve(null);
+        },
+      });
+    }
+
     if (instance.decision !== 'PENDING' && instance.decision !== 'ESCALATED') {
       throw new BadRequestException(
         `Workflow "${input.workflowId}" is already in terminal state "${instance.decision}".`,
       );
     }
 
+    const effectiveActualTargetVersion = input.useCurrentTargetVersion
+      ? instance.targetVersion
+      : input.actualTargetVersion;
+
     if (input.approvalToken !== undefined) {
       verifyApprovalToken(input.approvalToken, {
         workflowId: instance.workflowId,
         stageOrder: instance.currentStage,
         approverUserId: input.actorUserId,
-        targetVersion: input.actualTargetVersion,
+        targetVersion: effectiveActualTargetVersion,
       });
     }
 
@@ -1036,7 +1229,7 @@ export class ApprovalWorkflowDagService {
       input.decision !== 'CANCEL' &&
       normalizeUserId(input.actorUserId) !==
         normalizeUserId(instance.requesterId) &&
-      instance.targetVersion === input.actualTargetVersion;
+      instance.targetVersion === effectiveActualTargetVersion;
     const preloadedDag = needsDag
       ? await port.findWorkflowDag(actionKey)
       : undefined;
@@ -1050,7 +1243,7 @@ export class ApprovalWorkflowDagService {
       currentState: instance.decision as UnifiedWorkflowState,
       decision: input.decision,
       expectedTargetVersion: instance.targetVersion,
-      actualTargetVersion: input.actualTargetVersion,
+      actualTargetVersion: effectiveActualTargetVersion,
       approvalsInStage: voteSummary.distinctApprovalCount,
       actorRoles: port.actorRoles,
       votedActorIds: voteSummary.votedActorIds,
@@ -1059,9 +1252,37 @@ export class ApprovalWorkflowDagService {
       resolveUserRoles: (userId) => port.getUserRoles(userId),
       effectiveDate: input.effectiveDate,
       referenceDate: input.referenceDate,
+      skipSodWormAudit: true,
     });
 
     if (!transition.allowed && transition.nextState !== 'INVALIDATED') {
+      if (transition.denialKind === 'FOUR_EYES') {
+        onSodDenialAudit?.({
+          tenantId: input.tenantId,
+          actorUserId: input.actorUserId,
+          actorKind: 'HUMAN',
+          snapshotId: instance.snapshotId,
+          changeRequestId: instance.changeRequestId,
+          workflowId: instance.workflowId,
+          action: 'APPROVAL_SOD_DENIED',
+          entityType: 'APPROVAL_ROUTING',
+          entityId: instance.workflowId,
+          summaryEn: transition.reason,
+          summaryKh:
+            'បដិសេធដោយសារការរំលោភគោលការណ៍ Four-Eyes SoD៖ អ្នកស្នើសុំមិនអាចសម្រេចលើសំណើរបស់ខ្លួនបានទេ។',
+          beforeAfterJson: {
+            workflowId: instance.workflowId,
+            actionKey,
+            requesterId: instance.requesterId,
+            actorUserId: input.actorUserId,
+            stageOrder: instance.currentStage,
+            decision: input.decision,
+            denialKind: 'FOUR_EYES',
+            reason: transition.reason,
+          },
+        });
+        throw new ForbiddenException(transition.reason);
+      }
       if (transition.denialKind === 'DUPLICATE_VOTE') {
         throw new ConflictException(transition.reason);
       }
@@ -1103,7 +1324,7 @@ export class ApprovalWorkflowDagService {
             workflowId: instance.workflowId,
             decision: transition.nextState,
             nextStageOrder: transition.nextStageOrder,
-            actualTargetVersion: input.actualTargetVersion,
+            actualTargetVersion: effectiveActualTargetVersion,
             actedOnBehalfOfId: transition.actedOnBehalfOfId,
             reason: transition.reason,
           },
@@ -1127,6 +1348,175 @@ export class ApprovalWorkflowDagService {
     });
 
     return { transition, persisted };
+  }
+
+  private async assertApprovalScope(params: {
+    tenantId?: string;
+    requesterId: string;
+    decision: 'APPROVE' | 'REJECT' | 'CANCEL' | 'ESCALATE';
+    scopeContext: ReportScopeContext;
+    stepsSnapshot?: Record<string, unknown> | null;
+    resolveRequesterOrgScope: (
+      requesterId: string,
+    ) => Promise<UserOrgScopeRecord | null>;
+  }): Promise<void> {
+    const { scopeContext, requesterId, decision, stepsSnapshot } = params;
+    if (scopeContext.effectiveScope === 'TENANT') {
+      return;
+    }
+
+    if (scopeContext.effectiveScope === 'SELF') {
+      if (
+        decision === 'CANCEL' &&
+        normalizeUserId(requesterId) ===
+          normalizeUserId(scopeContext.actorUserId)
+      ) {
+        return;
+      }
+      throw new ForbiddenException(
+        'Scope violation: SELF scope cannot evaluate or decide approval workflows.',
+      );
+    }
+
+    if (scopeContext.effectiveScope === 'BRANCH') {
+      if (!scopeContext.actorBranchId) {
+        throw new ForbiddenException(
+          'Scope violation: BRANCH approval action requires an assigned employee branch.',
+        );
+      }
+      const actorBranchNorm = normalizeUserId(scopeContext.actorBranchId);
+      const snapBranch = stepsSnapshot?.branchId;
+      if (
+        typeof snapBranch === 'string' &&
+        snapBranch.trim().length > 0 &&
+        normalizeUserId(snapBranch) !== actorBranchNorm
+      ) {
+        throw new ForbiddenException(
+          'Scope violation: BRANCH actor cannot decide approvals outside their assigned branch.',
+        );
+      }
+      const requesterScope = await params.resolveRequesterOrgScope(requesterId);
+      if (
+        !requesterScope?.branchId ||
+        normalizeUserId(requesterScope.branchId) !== actorBranchNorm
+      ) {
+        throw new ForbiddenException(
+          'Scope violation: BRANCH actor cannot decide approvals for requesters outside their assigned branch.',
+        );
+      }
+      return;
+    }
+
+    if (scopeContext.effectiveScope === 'GROUP') {
+      if (!scopeContext.actorDepartmentId) {
+        throw new ForbiddenException(
+          'Scope violation: GROUP approval action requires an assigned employee department.',
+        );
+      }
+      const actorDeptNorm = normalizeUserId(scopeContext.actorDepartmentId);
+      const snapDept = stepsSnapshot?.departmentId;
+      if (
+        typeof snapDept === 'string' &&
+        snapDept.trim().length > 0 &&
+        normalizeUserId(snapDept) !== actorDeptNorm
+      ) {
+        throw new ForbiddenException(
+          'Scope violation: GROUP actor cannot decide approvals outside their assigned department.',
+        );
+      }
+      const requesterScope = await params.resolveRequesterOrgScope(requesterId);
+      if (
+        !requesterScope?.departmentId ||
+        normalizeUserId(requesterScope.departmentId) !== actorDeptNorm
+      ) {
+        throw new ForbiddenException(
+          'Scope violation: GROUP actor cannot decide approvals for requesters outside their assigned department.',
+        );
+      }
+    }
+  }
+
+  private async appendSodDenialWormAudit(params: {
+    tenantId: string;
+    actorUserId: string;
+    requesterId: string;
+    actionKey: string;
+    stageOrder: number;
+    decision: 'APPROVE' | 'REJECT' | 'CANCEL' | 'ESCALATE';
+    workflowId: string | null;
+    reason: string;
+  }): Promise<void> {
+    await this.persistWormAuditBestEffort({
+      tenantId: params.tenantId,
+      actorUserId: params.actorUserId,
+      actorKind: 'HUMAN',
+      workflowId: params.workflowId,
+      action: 'APPROVAL_SOD_DENIED',
+      entityType: 'APPROVAL_ROUTING',
+      entityId: params.workflowId,
+      summaryEn: params.reason,
+      summaryKh:
+        'បដិសេធដោយសារការរំលោភគោលការណ៍ Four-Eyes SoD៖ អ្នកស្នើសុំមិនអាចសម្រេចលើសំណើរបស់ខ្លួនបានទេ។',
+      beforeAfterJson: {
+        actionKey: params.actionKey,
+        requesterId: params.requesterId,
+        actorUserId: params.actorUserId,
+        stageOrder: params.stageOrder,
+        decision: params.decision,
+        denialKind: 'FOUR_EYES',
+        reason: params.reason,
+      },
+    });
+  }
+
+  private async persistWormAuditBestEffort(
+    entry: AppendWormAuditEntryInput,
+  ): Promise<void> {
+    if (typeof this.repository.appendWormAuditEntry === 'function') {
+      await this.repository.appendWormAuditEntry(entry);
+    }
+  }
+
+  private mapBulkItemError(err: unknown): {
+    errorCode: string;
+    message: string;
+  } {
+    if (err instanceof NotFoundException) {
+      return {
+        errorCode: 'NOT_FOUND',
+        message: err.message || 'Approval workflow instance not found.',
+      };
+    }
+    if (err instanceof ConflictException) {
+      return {
+        errorCode: 'DUPLICATE_VOTE',
+        message: err.message || 'Duplicate stage vote rejected.',
+      };
+    }
+    if (err instanceof ForbiddenException) {
+      const msg = err.message || 'Forbidden.';
+      if (msg.includes('Four-Eyes')) {
+        return { errorCode: 'FOUR_EYES_VIOLATION', message: msg };
+      }
+      if (msg.includes('Scope violation')) {
+        return { errorCode: 'SCOPE_VIOLATION', message: msg };
+      }
+      if (msg.includes('backdated')) {
+        return { errorCode: 'BACKDATE_EXTRA_STAGE_REQUIRED', message: msg };
+      }
+      return { errorCode: 'FORBIDDEN', message: msg };
+    }
+    if (err instanceof BadRequestException) {
+      const msg = err.message || 'Invalid approval state.';
+      if (msg.includes('terminal state')) {
+        return { errorCode: 'ALREADY_DECIDED', message: msg };
+      }
+      return { errorCode: 'INVALID_STATE', message: msg };
+    }
+    return {
+      errorCode: 'INTERNAL_ERROR',
+      message: 'Failed to process approval decision.',
+    };
   }
 
   private async loadActorRoles(

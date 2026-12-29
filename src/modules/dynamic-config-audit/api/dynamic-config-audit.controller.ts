@@ -4,16 +4,17 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   NotFoundException,
   Param,
-  ParseUUIDPipe,
   Patch,
   Post,
   Put,
   Query,
   Req,
+  Res,
   UnauthorizedException,
 } from '@nestjs/common';
 import {
@@ -28,6 +29,7 @@ import {
   ApiOkResponse,
   ApiOperation,
   ApiParam,
+  ApiProduces,
   ApiQuery,
   ApiTags,
   ApiUnauthorizedResponse,
@@ -40,8 +42,16 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { BulkActionResponseDto } from '../../../common/dto/bulk-action.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import type { RbacContext } from '../../../common/guards/rbac.guard';
+import { buildContentDispositionHeader } from '../../../common/utils/csv-export.util';
+import {
+  OptionalUuidPipe,
+  StrictUuidPipe,
+  assertUuid,
+  parseOptionalUuid,
+} from '../../../common/utils/uuid.util';
 import type {
   ReportScopeContext,
   RuleModuleKeyValue,
@@ -49,6 +59,8 @@ import type {
 import { DynamicConfigAuditService } from '../services/dynamic-config-audit.service';
 import {
   ApprovalWorkflowInstanceResponseDto,
+  BulkDecideApprovalsDto,
+  CUSTOM_FIELDS_EXPORT_CONTENT_DISPOSITION,
   CreateSavedFilterViewDto,
   CustomFieldDefinitionResponseDto,
   CustomFieldValidationResponseDto,
@@ -68,6 +80,7 @@ import {
   RoleLayoutPreferenceResponseDto,
   RuleSnapshotResponseDto,
   RunSandboxDraftDto,
+  SNAPSHOT_EXPORT_CONTENT_DISPOSITION,
   SandboxPreviewResponseDto,
   SavedFilterViewResponseDto,
   UpdateCustomFieldDto,
@@ -77,15 +90,18 @@ import {
   UpsertWorkflowPolicyDto,
   ValidateCustomFieldPayloadDto,
   WorkflowDagResponseDto,
+  bulkDecideApprovalsSchema,
   createSavedFilterViewSchema,
   decideApprovalSchema,
   evaluateWorkflowSchema,
+  exportCustomFieldsQuerySchema,
   layoutSurfaceSchema,
+  listCustomFieldsQuerySchema,
   listFilterSortQuerySchema,
+  listSnapshotsQuerySchema,
   prepareRollbackSchema,
   readOnlyReportQuerySchema,
   registerCustomFieldSchema,
-  ruleModuleKeySchema,
   runSandboxDraftSchema,
   updateCustomFieldSchema,
   updateSavedFilterViewSchema,
@@ -97,6 +113,10 @@ import {
 
 interface RbacRequestEnvelope {
   rbacContext?: RbacContext;
+}
+
+interface HeaderSetterResponseLike {
+  setHeader?: (name: string, value: string) => void;
 }
 
 function parseOrThrow<T>(schema: ZodType<T>, input: unknown): T {
@@ -127,10 +147,7 @@ function requireUserId(user: AuthenticatedUser | undefined): string {
   return user.userId;
 }
 
-const BRANCH_ID_UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function extractReportScopeContext(
+function extractScopeContext(
   req: RbacRequestEnvelope | undefined,
   user: AuthenticatedUser | undefined,
 ): ReportScopeContext {
@@ -185,10 +202,55 @@ export class DynamicConfigAuditController {
     @Query('entityType') entityType?: string,
     @Query() query: Record<string, unknown> = {},
   ) {
-    const options = parseOrThrow(listFilterSortQuerySchema, query);
+    const parsed = parseOrThrow(listCustomFieldsQuerySchema, {
+      ...query,
+      ...(entityType !== undefined ? { entityType } : {}),
+    });
+    const { entityType: parsedEntityType, ...options } = parsed;
     return this.service.listCustomFields(
       requireTenant(tenantId),
-      entityType,
+      parsedEntityType,
+      options,
+    );
+  }
+
+  @Get('custom-fields/export')
+  @RequirePermission('config:custom-fields:read')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', CUSTOM_FIELDS_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export tenant custom field definitions as UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiProduces('text/csv')
+  @ApiQuery({ name: 'entityType', required: false, type: String })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({
+    name: 'sortDir',
+    required: false,
+    type: String,
+    enum: ['asc', 'desc'],
+  })
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CWE-1236-safe CSV export of custom field definitions',
+    schema: { type: 'string' },
+  })
+  exportCustomFields(
+    @CurrentTenant() tenantId: string | null,
+    @Query('entityType') entityType?: string,
+    @Query() query: Record<string, unknown> = {},
+  ): Promise<string> {
+    const parsed = parseOrThrow(exportCustomFieldsQuerySchema, {
+      ...query,
+      ...(entityType !== undefined ? { entityType } : {}),
+    });
+    const { entityType: parsedEntityType, ...options } = parsed;
+    return this.service.exportCustomFieldsCsv(
+      requireTenant(tenantId),
+      parsedEntityType,
       options,
     );
   }
@@ -205,40 +267,12 @@ export class DynamicConfigAuditController {
   })
   registerCustomField(
     @CurrentTenant() tenantId: string | null,
-    @Body() body: unknown,
+    @Body() body: RegisterCustomFieldDto,
   ) {
     const dto = parseOrThrow(registerCustomFieldSchema, body);
     return this.service.registerCustomField({
       ...dto,
       tenantId: requireTenant(tenantId),
-    });
-  }
-
-  @Patch('custom-fields/:id')
-  @RequirePermission('config:custom-fields:write')
-  @ApiOperation({
-    summary: 'Update an existing dynamic JSONB custom field definition',
-  })
-  @ApiParam({ name: 'id', description: 'Custom field definition UUID' })
-  @ApiBody({ type: UpdateCustomFieldDto })
-  @ApiOkResponse({
-    type: CustomFieldDefinitionResponseDto,
-    description: 'Custom field definition updated',
-  })
-  @ApiNotFoundResponse({
-    type: ProblemDetailsDto,
-    description: 'Custom field definition not found',
-  })
-  updateCustomField(
-    @CurrentTenant() tenantId: string | null,
-    @Param('id', ParseUUIDPipe) id: string,
-    @Body() body: unknown,
-  ) {
-    const dto = parseOrThrow(updateCustomFieldSchema, body);
-    return this.service.updateCustomField({
-      ...dto,
-      tenantId: requireTenant(tenantId),
-      fieldDefId: id,
     });
   }
 
@@ -256,7 +290,7 @@ export class DynamicConfigAuditController {
   })
   validateCustomFieldPayload(
     @CurrentTenant() tenantId: string | null,
-    @Body() body: unknown,
+    @Body() body: ValidateCustomFieldPayloadDto,
   ) {
     const dto = parseOrThrow(validateCustomFieldPayloadSchema, body);
     return this.service.validateCustomFieldPayload(
@@ -264,6 +298,83 @@ export class DynamicConfigAuditController {
       dto.definitions,
       dto.payload,
     );
+  }
+
+  @Patch('custom-fields/:id')
+  @RequirePermission('config:custom-fields:write')
+  @ApiOperation({
+    summary: 'Update an existing dynamic JSONB custom field definition',
+  })
+  @ApiParam({
+    name: 'id',
+    format: 'uuid',
+    description: 'Custom field definition UUID',
+  })
+  @ApiBody({ type: UpdateCustomFieldDto })
+  @ApiOkResponse({
+    type: CustomFieldDefinitionResponseDto,
+    description: 'Custom field definition updated',
+  })
+  @ApiNotFoundResponse({
+    type: ProblemDetailsDto,
+    description: 'Custom field definition not found',
+  })
+  updateCustomField(
+    @CurrentTenant() tenantId: string | null,
+    @Param('id', new StrictUuidPipe('id')) id: string,
+    @Body() body: UpdateCustomFieldDto,
+  ) {
+    const validatedId = assertUuid(id, 'id');
+    const dto = parseOrThrow(updateCustomFieldSchema, body);
+    return this.service.updateCustomField({
+      ...dto,
+      tenantId: requireTenant(tenantId),
+      fieldDefId: validatedId,
+    });
+  }
+
+  @Post('workflows/evaluate')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('approvals:decide', 'BRANCH')
+  @ApiOperation({
+    summary:
+      'Evaluate an approval stage transition with RBAC scope, Four-Eyes SoD, and targetVersion checks',
+  })
+  @ApiBody({ type: EvaluateWorkflowDto })
+  @ApiOkResponse({
+    type: EvaluateWorkflowResponseDto,
+    description:
+      'Stage transition evaluation result (or persisted decision when workflowId is provided)',
+  })
+  evaluateWorkflow(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: RbacRequestEnvelope | undefined,
+    @Body() body: EvaluateWorkflowDto,
+  ) {
+    const dto = parseOrThrow(evaluateWorkflowSchema, body);
+    const activeTenantId = requireTenant(tenantId);
+    const actorUserId = requireUserId(user);
+    const scopeContext = extractScopeContext(req, user);
+
+    if (dto.workflowId) {
+      return this.service.decideApproval({
+        tenantId: activeTenantId,
+        workflowId: dto.workflowId,
+        actorUserId,
+        decision: dto.decision,
+        actualTargetVersion: dto.actualTargetVersion,
+        comment: dto.comment,
+        scopeContext,
+      });
+    }
+
+    return this.service.evaluateStageTransition({
+      ...dto,
+      tenantId: activeTenantId,
+      actorUserId,
+      scopeContext,
+    });
   }
 
   @Get('workflows/:actionKey')
@@ -311,7 +422,7 @@ export class DynamicConfigAuditController {
   upsertWorkflowPolicy(
     @CurrentTenant() tenantId: string | null,
     @Param('actionKey') actionKey: string,
-    @Body() body: unknown,
+    @Body() body: UpsertWorkflowPolicyDto,
   ) {
     const dto = parseOrThrow(upsertWorkflowPolicySchema, body);
     return this.service.upsertWorkflowPolicy({
@@ -321,50 +432,11 @@ export class DynamicConfigAuditController {
     });
   }
 
-  @Post('workflows/evaluate')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermission('approvals:decide', 'BRANCH')
-  @ApiOperation({
-    summary:
-      'Evaluate an approval stage transition with Four-Eyes SoD and targetVersion checks',
-  })
-  @ApiBody({ type: EvaluateWorkflowDto })
-  @ApiOkResponse({
-    type: EvaluateWorkflowResponseDto,
-    description:
-      'Stage transition evaluation result (or persisted decision when workflowId is provided)',
-  })
-  evaluateWorkflow(
-    @CurrentTenant() tenantId: string | null,
-    @CurrentUser() user: AuthenticatedUser | undefined,
-    @Body() body: unknown,
-  ) {
-    const dto = parseOrThrow(evaluateWorkflowSchema, body);
-    const activeTenantId = requireTenant(tenantId);
-    const actorUserId = requireUserId(user);
-
-    if (dto.workflowId) {
-      return this.service.decideApproval({
-        tenantId: activeTenantId,
-        workflowId: dto.workflowId,
-        actorUserId,
-        decision: dto.decision,
-        actualTargetVersion: dto.actualTargetVersion,
-        comment: dto.comment,
-      });
-    }
-
-    return this.service.evaluateStageTransition({
-      ...dto,
-      tenantId: activeTenantId,
-      actorUserId,
-    });
-  }
-
   @Get('approvals/pending')
   @RequirePermission('approvals:read', 'BRANCH')
   @ApiOperation({
-    summary: 'List pending approval workflow instances for the current tenant',
+    summary:
+      'List pending approval workflow instances scoped to the caller RBAC scope (BRANCH/GROUP/TENANT)',
   })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'sortBy', required: false, type: String })
@@ -381,10 +453,48 @@ export class DynamicConfigAuditController {
   })
   listPendingApprovals(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req?: RbacRequestEnvelope,
     @Query() query: Record<string, unknown> = {},
   ) {
     const options = parseOrThrow(listFilterSortQuerySchema, query);
-    return this.service.listPendingApprovals(requireTenant(tenantId), options);
+    const scopeContext = extractScopeContext(req, user);
+    return this.service.listPendingApprovals(
+      requireTenant(tenantId),
+      options,
+      scopeContext,
+    );
+  }
+
+  @Post('approvals/bulk-decide')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('approvals:decide', 'BRANCH')
+  @ApiOperation({
+    summary:
+      'Bulk approve or reject up to 200 unique pending approval workflows with per-item RBAC scope, Four-Eyes SoD, and WORM audit',
+  })
+  @ApiBody({ type: BulkDecideApprovalsDto })
+  @ApiOkResponse({
+    type: BulkActionResponseDto,
+    description: 'Canonical per-item bulk approval decision summary',
+  })
+  bulkDecideApprovals(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: RbacRequestEnvelope | undefined,
+    @Body() body: BulkDecideApprovalsDto,
+  ): Promise<BulkActionResponseDto> {
+    const dto = parseOrThrow(bulkDecideApprovalsSchema, body);
+    const scopeContext = extractScopeContext(req, user);
+    return this.service.bulkDecideApprovals({
+      tenantId: requireTenant(tenantId),
+      actorUserId: requireUserId(user),
+      ids: dto.ids,
+      decision: dto.decision,
+      comment: dto.comment ?? null,
+      channel: dto.channel ?? 'WEB',
+      scopeContext,
+    });
   }
 
   @Post('approvals/:id/decide')
@@ -392,9 +502,13 @@ export class DynamicConfigAuditController {
   @RequirePermission('approvals:decide', 'BRANCH')
   @ApiOperation({
     summary:
-      'Record a persisted approval decision enforcing Four-Eyes SoD, role eligibility, distinct quorum, and targetVersion checks',
+      'Record a persisted approval decision enforcing RBAC scope, Four-Eyes SoD, role eligibility, distinct quorum, and targetVersion checks',
   })
-  @ApiParam({ name: 'id', description: 'Approval workflow instance UUID' })
+  @ApiParam({
+    name: 'id',
+    format: 'uuid',
+    description: 'Approval workflow instance UUID',
+  })
   @ApiBody({ type: DecideApprovalDto })
   @ApiOkResponse({
     type: DecideApprovalResponseDto,
@@ -411,18 +525,22 @@ export class DynamicConfigAuditController {
   decideApproval(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id', ParseUUIDPipe) id: string,
-    @Body() body: unknown,
+    @Req() req: RbacRequestEnvelope | undefined,
+    @Param('id', new StrictUuidPipe('id')) id: string,
+    @Body() body: DecideApprovalDto,
   ) {
+    const validatedId = assertUuid(id, 'id');
     const dto = parseOrThrow(decideApprovalSchema, body);
+    const scopeContext = extractScopeContext(req, user);
     return this.service.decideApproval({
       tenantId: requireTenant(tenantId),
-      workflowId: id,
+      workflowId: validatedId,
       actorUserId: requireUserId(user),
       decision: dto.decision,
       actualTargetVersion: dto.actualTargetVersion,
       comment: dto.comment,
       channel: dto.channel,
+      scopeContext,
     });
   }
 
@@ -450,14 +568,14 @@ export class DynamicConfigAuditController {
     @Query('moduleKey') moduleKey?: string,
     @Query() query: Record<string, unknown> = {},
   ) {
-    let parsedModuleKey: RuleModuleKeyValue | undefined;
-    if (moduleKey !== undefined) {
-      parsedModuleKey = parseOrThrow(ruleModuleKeySchema, moduleKey);
-    }
-    const options = parseOrThrow(listFilterSortQuerySchema, query);
+    const parsed = parseOrThrow(listSnapshotsQuerySchema, {
+      ...query,
+      ...(moduleKey !== undefined ? { moduleKey } : {}),
+    });
+    const { moduleKey: parsedModuleKey, ...options } = parsed;
     return this.service.listSnapshots(
       requireTenant(tenantId),
-      parsedModuleKey,
+      parsedModuleKey as RuleModuleKeyValue | undefined,
       options,
     );
   }
@@ -476,7 +594,7 @@ export class DynamicConfigAuditController {
   runSandbox(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Body() body: unknown,
+    @Body() body: RunSandboxDraftDto,
   ) {
     const dto = parseOrThrow(runSandboxDraftSchema, body);
     return this.service.runSandboxAndSaveSnapshot({
@@ -484,37 +602,6 @@ export class DynamicConfigAuditController {
       tenantId: requireTenant(tenantId),
       requestedById: requireUserId(user),
     });
-  }
-
-  @Post('snapshots/:id/freeze')
-  @RequirePermission('config:snapshots:freeze', 'TENANT', 'Sensitive')
-  @ApiOperation({
-    summary:
-      'Promote a SANDBOXED snapshot to PUBLISHED enforcing Four-Eyes SoD and superseding prior active snapshots',
-  })
-  @ApiParam({ name: 'id', description: 'Source snapshot UUID' })
-  @ApiCreatedResponse({
-    type: FrozenSnapshotResponseDto,
-    description: 'Immutable frozen snapshot promoted to PUBLISHED',
-  })
-  @ApiNotFoundResponse({
-    type: ProblemDetailsDto,
-    description: 'Source snapshot not found',
-  })
-  @ApiConflictResponse({
-    type: ProblemDetailsDto,
-    description: 'Snapshot is already frozen/published or superseded',
-  })
-  freezeSnapshot(
-    @CurrentTenant() tenantId: string | null,
-    @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id', ParseUUIDPipe) id: string,
-  ) {
-    return this.service.freezeSnapshotById(
-      requireTenant(tenantId),
-      id,
-      requireUserId(user),
-    );
   }
 
   @Post('snapshots/rollback')
@@ -531,7 +618,7 @@ export class DynamicConfigAuditController {
   prepareRollback(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Body() body: unknown,
+    @Body() body: PrepareRollbackDto,
   ) {
     const dto = parseOrThrow(prepareRollbackSchema, body);
     return this.service.prepareRollbackSnapshot({
@@ -539,6 +626,97 @@ export class DynamicConfigAuditController {
       tenantId: requireTenant(tenantId),
       requestedById: requireUserId(user),
     });
+  }
+
+  @Get('snapshots/:id/export')
+  @RequirePermission('config:snapshots:read')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', SNAPSHOT_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export a single knowledge rule snapshot and its flattened policy entries as UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiParam({
+    name: 'id',
+    format: 'uuid',
+    description: 'Knowledge rule snapshot UUID',
+  })
+  @ApiProduces('text/csv')
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CWE-1236-safe CSV export of snapshot policy entries',
+    headers: {
+      'Content-Disposition': {
+        description: 'Sanitized attachment filename header',
+        schema: { type: 'string' },
+      },
+      'X-Snapshot-Frozen-Hash': {
+        description: 'SHA-256 frozenHash digest of the exported snapshot',
+        schema: { type: 'string' },
+      },
+    },
+    schema: { type: 'string' },
+  })
+  @ApiNotFoundResponse({
+    type: ProblemDetailsDto,
+    description: 'Snapshot not found',
+  })
+  async exportSnapshot(
+    @CurrentTenant() tenantId: string | null,
+    @Param('id', new StrictUuidPipe('id')) id: string,
+    @Res({ passthrough: true }) res?: HeaderSetterResponseLike,
+  ): Promise<string> {
+    const validatedId = assertUuid(id, 'id');
+    const exported = await this.service.exportSnapshotCsv(
+      requireTenant(tenantId),
+      validatedId,
+    );
+    res?.setHeader?.(
+      'Content-Disposition',
+      buildContentDispositionHeader(
+        exported.filename,
+        'nexhr-snapshot-export.csv',
+      ),
+    );
+    res?.setHeader?.('X-Snapshot-Frozen-Hash', exported.frozenHash);
+    return exported.csv;
+  }
+
+  @Post('snapshots/:id/freeze')
+  @RequirePermission('config:snapshots:freeze', 'TENANT', 'Sensitive')
+  @ApiOperation({
+    summary:
+      'Promote a SANDBOXED snapshot to PUBLISHED enforcing Four-Eyes SoD and superseding prior active snapshots',
+  })
+  @ApiParam({
+    name: 'id',
+    format: 'uuid',
+    description: 'Source snapshot UUID',
+  })
+  @ApiCreatedResponse({
+    type: FrozenSnapshotResponseDto,
+    description: 'Immutable frozen snapshot promoted to PUBLISHED',
+  })
+  @ApiNotFoundResponse({
+    type: ProblemDetailsDto,
+    description: 'Source snapshot not found',
+  })
+  @ApiConflictResponse({
+    type: ProblemDetailsDto,
+    description: 'Snapshot is already frozen/published or superseded',
+  })
+  freezeSnapshot(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('id', new StrictUuidPipe('id')) id: string,
+  ) {
+    const validatedId = assertUuid(id, 'id');
+    return this.service.freezeSnapshotById(
+      requireTenant(tenantId),
+      validatedId,
+      requireUserId(user),
+    );
   }
 
   @Post('reports/query')
@@ -557,10 +735,10 @@ export class DynamicConfigAuditController {
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: RbacRequestEnvelope | undefined,
-    @Body() body: unknown,
+    @Body() body: ReadOnlyReportQueryDto,
   ) {
     const dto = parseOrThrow(readOnlyReportQuerySchema, body);
-    const scopeContext = extractReportScopeContext(req, user);
+    const scopeContext = extractScopeContext(req, user);
     return this.service.runReadOnlyReportQuery({
       ...dto,
       tenantId: requireTenant(tenantId),
@@ -575,21 +753,21 @@ export class DynamicConfigAuditController {
   @RequirePermission('reports:read', 'SELF')
   @ApiOperation({
     summary:
-      'Export an allowlisted read-only dynamic report query as RFC 4180 CSV with formula-injection neutralization',
+      'Export an allowlisted read-only dynamic report query as UTF-8 BOM RFC 4180 CSV with CWE-1236 formula-injection neutralization',
   })
   @ApiBody({ type: ReadOnlyReportQueryDto })
   @ApiOkResponse({
     type: ReportCsvExportResponseDto,
-    description: 'RFC 4180 CSV export payload',
+    description: 'UTF-8 BOM RFC 4180 CSV export payload',
   })
   exportReportCsv(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: RbacRequestEnvelope | undefined,
-    @Body() body: unknown,
+    @Body() body: ReadOnlyReportQueryDto,
   ) {
     const dto = parseOrThrow(readOnlyReportQuerySchema, body);
-    const scopeContext = extractReportScopeContext(req, user);
+    const scopeContext = extractScopeContext(req, user);
     return this.service.exportReportCsv({
       ...dto,
       tenantId: requireTenant(tenantId),
@@ -626,7 +804,10 @@ export class DynamicConfigAuditController {
 
   @Post('saved-views')
   @AllowAuthenticated()
-  @ApiOperation({ summary: 'Create a saved filter view for the current user' })
+  @ApiOperation({
+    summary:
+      'Create a saved filter view (private for any authenticated user; shared/default requires Dynamic RBAC config write permission)',
+  })
   @ApiBody({ type: CreateSavedFilterViewDto })
   @ApiCreatedResponse({
     type: SavedFilterViewResponseDto,
@@ -635,7 +816,7 @@ export class DynamicConfigAuditController {
   createSavedView(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Body() body: unknown,
+    @Body() body: CreateSavedFilterViewDto,
   ) {
     const dto = parseOrThrow(createSavedFilterViewSchema, body);
     return this.service.createSavedView({
@@ -647,8 +828,15 @@ export class DynamicConfigAuditController {
 
   @Patch('saved-views/:viewId')
   @AllowAuthenticated()
-  @ApiOperation({ summary: 'Update a saved filter view (owner or admin)' })
-  @ApiParam({ name: 'viewId', description: 'Saved filter view UUID' })
+  @ApiOperation({
+    summary:
+      'Update a saved filter view (private view owner, or Dynamic RBAC config write permission for shared/default or cross-owner views)',
+  })
+  @ApiParam({
+    name: 'viewId',
+    format: 'uuid',
+    description: 'Saved filter view UUID',
+  })
   @ApiBody({ type: UpdateSavedFilterViewDto })
   @ApiOkResponse({
     type: SavedFilterViewResponseDto,
@@ -661,15 +849,16 @@ export class DynamicConfigAuditController {
   updateSavedView(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('viewId', ParseUUIDPipe) viewId: string,
-    @Body() body: unknown,
+    @Param('viewId', new StrictUuidPipe('viewId')) viewId: string,
+    @Body() body: UpdateSavedFilterViewDto,
   ) {
+    const validatedViewId = assertUuid(viewId, 'viewId');
     const dto = parseOrThrow(updateSavedFilterViewSchema, body);
     return this.service.updateSavedView(
       {
         ...dto,
         tenantId: requireTenant(tenantId),
-        viewId,
+        viewId: validatedViewId,
       },
       requireUserId(user),
       user?.roleKeys ?? [],
@@ -678,8 +867,15 @@ export class DynamicConfigAuditController {
 
   @Delete('saved-views/:viewId')
   @AllowAuthenticated()
-  @ApiOperation({ summary: 'Delete a saved filter view (owner or admin)' })
-  @ApiParam({ name: 'viewId', description: 'Saved filter view UUID' })
+  @ApiOperation({
+    summary:
+      'Delete a saved filter view (private view owner, or Dynamic RBAC config write permission for shared/default or cross-owner views)',
+  })
+  @ApiParam({
+    name: 'viewId',
+    format: 'uuid',
+    description: 'Saved filter view UUID',
+  })
   @ApiOkResponse({
     type: DeleteSavedFilterViewResponseDto,
     description: 'Saved filter view deleted',
@@ -691,11 +887,12 @@ export class DynamicConfigAuditController {
   deleteSavedView(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('viewId', ParseUUIDPipe) viewId: string,
+    @Param('viewId', new StrictUuidPipe('viewId')) viewId: string,
   ) {
+    const validatedViewId = assertUuid(viewId, 'viewId');
     return this.service.deleteSavedView(
       requireTenant(tenantId),
-      viewId,
+      validatedViewId,
       requireUserId(user),
       user?.roleKeys ?? [],
     );
@@ -713,12 +910,13 @@ export class DynamicConfigAuditController {
   })
   listFeatureFlags(
     @CurrentTenant() tenantId: string | null,
-    @Query('branchId') branchId?: string,
+    @Query('branchId', new OptionalUuidPipe('branchId')) branchId?: string,
   ) {
-    if (branchId !== undefined && !BRANCH_ID_UUID_RE.test(branchId)) {
-      throw new BadRequestException('branchId must be a valid UUID.');
-    }
-    return this.service.listFeatureFlags(requireTenant(tenantId), branchId);
+    const validatedBranchId = parseOptionalUuid(branchId, 'branchId');
+    return this.service.listFeatureFlags(
+      requireTenant(tenantId),
+      validatedBranchId,
+    );
   }
 
   @Put('feature-flags/:flagKey')
@@ -737,7 +935,7 @@ export class DynamicConfigAuditController {
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Param('flagKey') flagKey: string,
-    @Body() body: unknown,
+    @Body() body: UpsertFeatureFlagDto,
   ) {
     const dto = parseOrThrow(upsertFeatureFlagSchema, body);
     return this.service.upsertFeatureFlag({
@@ -796,7 +994,7 @@ export class DynamicConfigAuditController {
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Param('surface') surface: string,
-    @Body() body: unknown,
+    @Body() body: UpsertRoleLayoutPreferenceDto,
   ) {
     const parsedSurface = parseOrThrow(layoutSurfaceSchema, surface);
     const dto = parseOrThrow(upsertRoleLayoutPreferenceSchema, body);

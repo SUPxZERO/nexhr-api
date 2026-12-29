@@ -247,6 +247,13 @@ export interface ActorApprovalRoles {
   roleIds: string[];
 }
 
+export interface UserOrgScopeRecord {
+  userId: string;
+  employeeId: string | null;
+  branchId: string | null;
+  departmentId: string | null;
+}
+
 export interface StageVoteSummary {
   distinctApprovalCount: number;
   votedActorIds: string[];
@@ -259,6 +266,7 @@ export interface LockedApprovalDecisionPort {
   getStageVoteSummary(stageOrder: number): Promise<StageVoteSummary>;
   findWorkflowDag(actionKey: string): Promise<WorkflowDagRecord | null>;
   getUserRoles(userId: string): Promise<ActorApprovalRoles>;
+  getRequesterOrgScope?(requesterId: string): Promise<UserOrgScopeRecord | null>;
   persistDecisionAndWorm(params: {
     worm: AppendWormAuditEntryInput;
     decision: Omit<RecordWorkflowDecisionInput, 'wormAuditId'>;
@@ -395,6 +403,24 @@ export interface ListWormAuditLogsQuery {
   page?: number;
   limit: number;
   includeFacets?: boolean;
+}
+
+export interface ExportWormAuditLogsQuery {
+  tenantId: string;
+  q?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  entityType?: string;
+  action?: string;
+  actorUserId?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  maxRows: number;
+}
+
+export interface ExportWormAuditLogsRepositoryResult {
+  items: WormAuditEntryRecord[];
+  chainHeadHash: string;
 }
 
 export interface ListFacetBucket {
@@ -563,7 +589,13 @@ export interface IDynamicConfigRepository {
   listPendingApprovals(
     tenantId: string,
     options?: ListFilterSortQuery,
+    scopeContext?: ReportScopeContext,
   ): Promise<ApprovalWorkflowInstanceRecord[]>;
+
+  getUserOrgScope?(
+    tenantId: string,
+    userId: string,
+  ): Promise<UserOrgScopeRecord | null>;
 
   findWorkflowInstanceById(
     tenantId: string,
@@ -626,6 +658,10 @@ export interface IDynamicConfigRepository {
   listWormAuditLogs(
     query: ListWormAuditLogsQuery,
   ): Promise<PaginatedWormAuditLogsResult>;
+
+  listWormAuditLogsForExport?(
+    query: ExportWormAuditLogsQuery,
+  ): Promise<ExportWormAuditLogsRepositoryResult>;
 
   listAllWormAuditLogsForVerify(
     tenantId: string,

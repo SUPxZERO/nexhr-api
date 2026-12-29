@@ -10,6 +10,29 @@ import type {
 
 type SearchTx = Prisma.TransactionClient;
 
+const DEFAULT_LIMIT_PER_TYPE = 5;
+const MAX_LIMIT_PER_TYPE = 10;
+
+/**
+ * Escapes PostgreSQL `LIKE` / `ILIKE` metacharacters (`\`, `%`, `_`) so
+ * user-supplied characters are matched literally inside Prisma's
+ * `{ contains, mode: 'insensitive' }` predicates (which emit `ILIKE $1`
+ * with PostgreSQL's default backslash escape character).
+ *
+ * Prevents `%` / `_` wildcard enumeration and catastrophic ILIKE backtracking DoS.
+ */
+export function escapePostgresLikePattern(raw: string): string {
+  return raw.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+}
+
+function normalizeBinding(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 @Injectable()
 export class PrismaSearchRepository implements ISearchRepository {
   constructor(private readonly prisma: TenantPrismaService) {}
@@ -21,9 +44,15 @@ export class PrismaSearchRepository implements ISearchRepository {
     limitPerType: number;
   }): Promise<SearchGroupRecord[]> {
     const { tenantId, query, targets, limitPerType } = params;
-    if (targets.length === 0) {
+    if (targets.length === 0 || typeof query !== 'string' || query.length === 0) {
       return [];
     }
+
+    const escapedQuery = escapePostgresLikePattern(query);
+    const safeLimit =
+      typeof limitPerType === 'number' && Number.isFinite(limitPerType)
+        ? Math.min(Math.max(Math.trunc(limitPerType), 1), MAX_LIMIT_PER_TYPE)
+        : DEFAULT_LIMIT_PER_TYPE;
 
     return this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as SearchTx;
@@ -33,10 +62,10 @@ export class PrismaSearchRepository implements ISearchRepository {
         const group = await this.searchSingleType(
           tx,
           tenantId,
-          query,
+          escapedQuery,
           target.entityType,
           target.scope,
-          limitPerType,
+          safeLimit,
         );
         if (group && group.items.length > 0) {
           groups.push(group);
@@ -50,28 +79,34 @@ export class PrismaSearchRepository implements ISearchRepository {
   private async searchSingleType(
     tx: SearchTx,
     tenantId: string,
-    query: string,
+    escapedQuery: string,
     entityType: SearchAuthorizedTarget['entityType'],
     scope: SearchScopeFilter,
     limit: number,
   ): Promise<SearchGroupRecord | null> {
     switch (entityType) {
       case 'employees':
-        return this.searchEmployees(tx, tenantId, query, scope, limit);
+        return this.searchEmployees(tx, tenantId, escapedQuery, scope, limit);
       case 'branches':
-        return this.searchBranches(tx, tenantId, query, scope, limit);
+        return this.searchBranches(tx, tenantId, escapedQuery, scope, limit);
       case 'departments':
-        return this.searchDepartments(tx, tenantId, query, scope, limit);
+        return this.searchDepartments(tx, tenantId, escapedQuery, scope, limit);
       case 'jobs':
-        return this.searchJobs(tx, tenantId, query, scope, limit);
+        return this.searchJobs(tx, tenantId, escapedQuery, scope, limit);
       case 'devices':
-        return this.searchDevices(tx, tenantId, query, scope, limit);
+        return this.searchDevices(tx, tenantId, escapedQuery, scope, limit);
       case 'payroll_cycles':
-        return this.searchPayrollCycles(tx, tenantId, query, scope, limit);
+        return this.searchPayrollCycles(
+          tx,
+          tenantId,
+          escapedQuery,
+          scope,
+          limit,
+        );
       case 'snapshots':
-        return this.searchSnapshots(tx, tenantId, query, scope, limit);
+        return this.searchSnapshots(tx, tenantId, escapedQuery, scope, limit);
       case 'audit_logs':
-        return this.searchAuditLogs(tx, tenantId, query, scope, limit);
+        return this.searchAuditLogs(tx, tenantId, escapedQuery, scope, limit);
       default:
         return null;
     }
@@ -80,34 +115,41 @@ export class PrismaSearchRepository implements ISearchRepository {
   private async searchEmployees(
     tx: SearchTx,
     tenantId: string,
-    query: string,
+    escapedQuery: string,
     scope: SearchScopeFilter,
     limit: number,
   ): Promise<SearchGroupRecord | null> {
     const scopeWhere: Prisma.EmployeeWhereInput = {};
+    const actorEmployeeId = normalizeBinding(scope.actorEmployeeId);
+    const actorUserId = normalizeBinding(scope.actorUserId);
+    const actorDepartmentId = normalizeBinding(scope.actorDepartmentId);
+    const actorBranchId = normalizeBinding(scope.actorBranchId);
 
     if (scope.effectiveScope === 'SELF') {
       const selfOr: Prisma.EmployeeWhereInput[] = [];
-      if (scope.actorEmployeeId) {
-        selfOr.push({ employeeId: scope.actorEmployeeId });
+      if (actorEmployeeId) {
+        selfOr.push({ employeeId: actorEmployeeId });
       }
-      if (scope.actorUserId) {
-        selfOr.push({ userId: scope.actorUserId });
+      if (actorUserId) {
+        selfOr.push({ userId: actorUserId });
       }
       if (selfOr.length === 0) {
         return null;
       }
       scopeWhere.OR = selfOr;
     } else if (scope.effectiveScope === 'GROUP') {
-      if (!scope.actorDepartmentId) {
+      if (!actorDepartmentId) {
         return null;
       }
-      scopeWhere.departmentId = scope.actorDepartmentId;
+      scopeWhere.departmentId = actorDepartmentId;
     } else if (scope.effectiveScope === 'BRANCH') {
-      if (!scope.actorBranchId) {
+      if (!actorBranchId) {
         return null;
       }
-      scopeWhere.branchId = scope.actorBranchId;
+      scopeWhere.branchId = actorBranchId;
+    } else if (scope.effectiveScope !== 'TENANT') {
+      // Fail closed on any unrecognized scope tier
+      return null;
     }
 
     const where: Prisma.EmployeeWhereInput = {
@@ -116,9 +158,9 @@ export class PrismaSearchRepository implements ISearchRepository {
         scopeWhere,
         {
           OR: [
-            { employeeCode: { contains: query, mode: 'insensitive' } },
-            { fullNameEn: { contains: query, mode: 'insensitive' } },
-            { fullNameKh: { contains: query, mode: 'insensitive' } },
+            { employeeCode: { contains: escapedQuery, mode: 'insensitive' } },
+            { fullNameEn: { contains: escapedQuery, mode: 'insensitive' } },
+            { fullNameKh: { contains: escapedQuery, mode: 'insensitive' } },
           ],
         },
       ],
@@ -128,7 +170,7 @@ export class PrismaSearchRepository implements ISearchRepository {
       tx.employee.count({ where }),
       tx.employee.findMany({
         where,
-        // Strictly omit Sensitive fields (nationalIdEnc, bankAccountEnc, opening6mWageHistory)
+        // Strictly omit Sensitive fields (nationalIdEnc, bankAccountEnc, opening6mWageHistory, contracts/salaries)
         select: {
           employeeId: true,
           employeeCode: true,
@@ -159,21 +201,25 @@ export class PrismaSearchRepository implements ISearchRepository {
   private async searchBranches(
     tx: SearchTx,
     tenantId: string,
-    query: string,
+    escapedQuery: string,
     scope: SearchScopeFilter,
     limit: number,
   ): Promise<SearchGroupRecord | null> {
-    if (scope.effectiveScope === 'SELF' || scope.effectiveScope === 'GROUP') {
+    const actorBranchId = normalizeBinding(scope.actorBranchId);
+    if (scope.effectiveScope === 'BRANCH') {
+      if (!actorBranchId) {
+        return null;
+      }
+    } else if (scope.effectiveScope !== 'TENANT') {
+      // Fail closed on SELF, GROUP, or any unrecognized scope tier
       return null;
     }
-    if (scope.effectiveScope === 'BRANCH' && !scope.actorBranchId) {
-      return null;
-    }
+
     const where: Prisma.BranchWhereInput = {
       tenantId,
-      branchName: { contains: query, mode: 'insensitive' },
+      branchName: { contains: escapedQuery, mode: 'insensitive' },
       ...(scope.effectiveScope === 'BRANCH'
-        ? { branchId: scope.actorBranchId! }
+        ? { branchId: actorBranchId! }
         : {}),
     };
 
@@ -181,6 +227,7 @@ export class PrismaSearchRepository implements ISearchRepository {
       tx.branch.count({ where }),
       tx.branch.findMany({
         where,
+        // Strictly omit internal network topology (deviceIps) & raw geofences
         select: {
           branchId: true,
           branchName: true,
@@ -205,31 +252,37 @@ export class PrismaSearchRepository implements ISearchRepository {
   private async searchDepartments(
     tx: SearchTx,
     tenantId: string,
-    query: string,
+    escapedQuery: string,
     scope: SearchScopeFilter,
     limit: number,
   ): Promise<SearchGroupRecord | null> {
-    if (scope.effectiveScope === 'SELF') {
-      return null;
-    }
-    if (scope.effectiveScope === 'GROUP' && !scope.actorDepartmentId) {
-      return null;
-    }
-    if (scope.effectiveScope === 'BRANCH' && !scope.actorBranchId) {
+    const actorDepartmentId = normalizeBinding(scope.actorDepartmentId);
+    const actorBranchId = normalizeBinding(scope.actorBranchId);
+
+    if (scope.effectiveScope === 'GROUP') {
+      if (!actorDepartmentId) {
+        return null;
+      }
+    } else if (scope.effectiveScope === 'BRANCH') {
+      if (!actorBranchId) {
+        return null;
+      }
+    } else if (scope.effectiveScope !== 'TENANT') {
+      // Fail closed on SELF or any unrecognized scope tier
       return null;
     }
 
     const where: Prisma.DepartmentWhereInput = {
       tenantId,
       ...(scope.effectiveScope === 'GROUP'
-        ? { departmentId: scope.actorDepartmentId! }
+        ? { departmentId: actorDepartmentId! }
         : {}),
       ...(scope.effectiveScope === 'BRANCH'
-        ? { branchId: scope.actorBranchId! }
+        ? { branchId: actorBranchId! }
         : {}),
       OR: [
-        { deptName: { contains: query, mode: 'insensitive' } },
-        { costCenterCode: { contains: query, mode: 'insensitive' } },
+        { deptName: { contains: escapedQuery, mode: 'insensitive' } },
+        { costCenterCode: { contains: escapedQuery, mode: 'insensitive' } },
       ],
     };
 
@@ -261,29 +314,35 @@ export class PrismaSearchRepository implements ISearchRepository {
   private async searchJobs(
     tx: SearchTx,
     tenantId: string,
-    query: string,
+    escapedQuery: string,
     scope: SearchScopeFilter,
     limit: number,
   ): Promise<SearchGroupRecord | null> {
-    if (scope.effectiveScope === 'SELF') {
-      return null;
-    }
-    if (scope.effectiveScope === 'GROUP' && !scope.actorDepartmentId) {
-      return null;
-    }
-    if (scope.effectiveScope === 'BRANCH' && !scope.actorBranchId) {
+    const actorDepartmentId = normalizeBinding(scope.actorDepartmentId);
+    const actorBranchId = normalizeBinding(scope.actorBranchId);
+
+    if (scope.effectiveScope === 'GROUP') {
+      if (!actorDepartmentId) {
+        return null;
+      }
+    } else if (scope.effectiveScope === 'BRANCH') {
+      if (!actorBranchId) {
+        return null;
+      }
+    } else if (scope.effectiveScope !== 'TENANT') {
+      // Fail closed on SELF or any unrecognized scope tier
       return null;
     }
 
     const where: Prisma.JobRequisitionWhereInput = {
       tenantId,
       ...(scope.effectiveScope === 'GROUP'
-        ? { departmentId: scope.actorDepartmentId! }
+        ? { departmentId: actorDepartmentId! }
         : {}),
       ...(scope.effectiveScope === 'BRANCH'
-        ? { department: { branchId: scope.actorBranchId! } }
+        ? { department: { tenantId, branchId: actorBranchId! } }
         : {}),
-      jobTitle: { contains: query, mode: 'insensitive' },
+      jobTitle: { contains: escapedQuery, mode: 'insensitive' },
     };
 
     const [totalEstimate, rows] = await Promise.all([
@@ -317,25 +376,29 @@ export class PrismaSearchRepository implements ISearchRepository {
   private async searchDevices(
     tx: SearchTx,
     tenantId: string,
-    query: string,
+    escapedQuery: string,
     scope: SearchScopeFilter,
     limit: number,
   ): Promise<SearchGroupRecord | null> {
-    if (scope.effectiveScope === 'SELF' || scope.effectiveScope === 'GROUP') {
-      return null;
-    }
-    if (scope.effectiveScope === 'BRANCH' && !scope.actorBranchId) {
+    const actorBranchId = normalizeBinding(scope.actorBranchId);
+
+    if (scope.effectiveScope === 'BRANCH') {
+      if (!actorBranchId) {
+        return null;
+      }
+    } else if (scope.effectiveScope !== 'TENANT') {
+      // Fail closed on SELF, GROUP, or any unrecognized scope tier
       return null;
     }
 
     const where: Prisma.BiometricDeviceWhereInput = {
       tenantId,
       ...(scope.effectiveScope === 'BRANCH'
-        ? { branchId: scope.actorBranchId! }
+        ? { branchId: actorBranchId! }
         : {}),
       OR: [
-        { serialNumber: { contains: query, mode: 'insensitive' } },
-        { modelName: { contains: query, mode: 'insensitive' } },
+        { serialNumber: { contains: escapedQuery, mode: 'insensitive' } },
+        { modelName: { contains: escapedQuery, mode: 'insensitive' } },
       ],
     };
 
@@ -343,7 +406,7 @@ export class PrismaSearchRepository implements ISearchRepository {
       tx.biometricDevice.count({ where }),
       tx.biometricDevice.findMany({
         where,
-        // Strictly omit Sensitive fields (hwFingerprint, secretHash)
+        // Strictly omit Sensitive fields (hwFingerprint, secretHash, allowedCidrs, lastSeenIp)
         select: {
           deviceId: true,
           serialNumber: true,
@@ -373,25 +436,29 @@ export class PrismaSearchRepository implements ISearchRepository {
   private async searchPayrollCycles(
     tx: SearchTx,
     tenantId: string,
-    query: string,
+    escapedQuery: string,
     scope: SearchScopeFilter,
     limit: number,
   ): Promise<SearchGroupRecord | null> {
-    if (scope.effectiveScope === 'SELF' || scope.effectiveScope === 'GROUP') {
-      return null;
-    }
-    if (scope.effectiveScope === 'BRANCH' && !scope.actorBranchId) {
+    const actorBranchId = normalizeBinding(scope.actorBranchId);
+
+    if (scope.effectiveScope === 'BRANCH') {
+      if (!actorBranchId) {
+        return null;
+      }
+    } else if (scope.effectiveScope !== 'TENANT') {
+      // Fail closed on SELF, GROUP, or any unrecognized scope tier
       return null;
     }
 
     const where: Prisma.PayrollCycleWhereInput = {
       tenantId,
       ...(scope.effectiveScope === 'BRANCH'
-        ? { branchId: scope.actorBranchId! }
+        ? { branchId: actorBranchId! }
         : {}),
       OR: [
-        { periodMonth: { contains: query, mode: 'insensitive' } },
-        { cycleCode: { contains: query, mode: 'insensitive' } },
+        { periodMonth: { contains: escapedQuery, mode: 'insensitive' } },
+        { cycleCode: { contains: escapedQuery, mode: 'insensitive' } },
       ],
     };
 
@@ -399,7 +466,7 @@ export class PrismaSearchRepository implements ISearchRepository {
       tx.payrollCycle.count({ where }),
       tx.payrollCycle.findMany({
         where,
-        // Strictly omit Sensitive field (totalDisbursement)
+        // Strictly omit Sensitive field (totalDisbursement) and employee payslips
         select: {
           cycleId: true,
           periodMonth: true,
@@ -427,7 +494,7 @@ export class PrismaSearchRepository implements ISearchRepository {
   private async searchSnapshots(
     tx: SearchTx,
     tenantId: string,
-    query: string,
+    escapedQuery: string,
     scope: SearchScopeFilter,
     limit: number,
   ): Promise<SearchGroupRecord | null> {
@@ -438,8 +505,8 @@ export class PrismaSearchRepository implements ISearchRepository {
     const where: Prisma.KnowledgeRuleSnapshotWhereInput = {
       tenantId,
       OR: [
-        { versionTag: { contains: query, mode: 'insensitive' } },
-        { status: { contains: query, mode: 'insensitive' } },
+        { versionTag: { contains: escapedQuery, mode: 'insensitive' } },
+        { status: { contains: escapedQuery, mode: 'insensitive' } },
       ],
     };
 
@@ -447,6 +514,7 @@ export class PrismaSearchRepository implements ISearchRepository {
       tx.knowledgeRuleSnapshot.count({ where }),
       tx.knowledgeRuleSnapshot.findMany({
         where,
+        // Strictly omit rulePayload, sandboxDiffJson, frozenHash
         select: {
           snapshotId: true,
           moduleKey: true,
@@ -476,7 +544,7 @@ export class PrismaSearchRepository implements ISearchRepository {
   private async searchAuditLogs(
     tx: SearchTx,
     tenantId: string,
-    query: string,
+    escapedQuery: string,
     scope: SearchScopeFilter,
     limit: number,
   ): Promise<SearchGroupRecord | null> {
@@ -487,10 +555,10 @@ export class PrismaSearchRepository implements ISearchRepository {
     const where: Prisma.WormAuditLogWhereInput = {
       tenantId,
       OR: [
-        { action: { contains: query, mode: 'insensitive' } },
-        { entityType: { contains: query, mode: 'insensitive' } },
-        { summaryEn: { contains: query, mode: 'insensitive' } },
-        { summaryKh: { contains: query, mode: 'insensitive' } },
+        { action: { contains: escapedQuery, mode: 'insensitive' } },
+        { entityType: { contains: escapedQuery, mode: 'insensitive' } },
+        { summaryEn: { contains: escapedQuery, mode: 'insensitive' } },
+        { summaryKh: { contains: escapedQuery, mode: 'insensitive' } },
       ],
     };
 
@@ -498,7 +566,7 @@ export class PrismaSearchRepository implements ISearchRepository {
       tx.wormAuditLog.count({ where }),
       tx.wormAuditLog.findMany({
         where,
-        // Strictly omit Sensitive field (beforeAfterJson)
+        // Strictly omit Sensitive field (beforeAfterJson), actorUserId, prevHash, rowHash
         select: {
           auditId: true,
           action: true,

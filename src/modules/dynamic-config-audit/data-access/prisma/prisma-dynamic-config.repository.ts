@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   decodeCursor,
   encodeCursor,
@@ -25,6 +30,8 @@ import type {
   CustomFieldDataType,
   CustomFieldDefinitionRecord,
   CustomFieldValidationRules,
+  ExportWormAuditLogsQuery,
+  ExportWormAuditLogsRepositoryResult,
   FeatureFlagRecord,
   IDynamicConfigRepository,
   LayoutSurface,
@@ -52,6 +59,7 @@ import type {
   UpsertFeatureFlagInput,
   UpsertRoleLayoutPreferenceInput,
   UpsertWorkflowPolicyInput,
+  UserOrgScopeRecord,
   WorkflowDagRecord,
   WormAuditEntryRecord,
   WormChainDbVerificationRow,
@@ -106,6 +114,7 @@ interface DynamicConfigTxClient {
   featureFlag: PrismaDelegate;
   roleLayoutPreference: PrismaDelegate;
   branch?: PrismaDelegate;
+  role?: PrismaDelegate;
   $queryRaw<T = unknown>(
     query: TemplateStringsArray,
     ...values: unknown[]
@@ -362,7 +371,7 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
       if (input.sensitivity !== undefined) data.sensitivity = input.sensitivity;
 
       const row = await client.customFieldDefinition.update({
-        where: { fieldDefId: input.fieldDefId },
+        where: { fieldDefId: input.fieldDefId, tenantId: input.tenantId },
         data,
       });
       return this.mapCustomFieldDefinition(row);
@@ -373,6 +382,9 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
     actionKey: string,
     tenantId?: string,
   ): Promise<WorkflowDagRecord | null> {
+    if (!tenantId?.trim()) {
+      throw new BadRequestException('Active tenant context is required.');
+    }
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
       return this.queryWorkflowDagInTx(client, actionKey, tenantId);
@@ -395,7 +407,10 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
       let policyRow: Record<string, unknown>;
       if (existing) {
         policyRow = await client.approvalPolicy.update({
-          where: { policyId: String(existing.policyId) },
+          where: {
+            policyId: String(existing.policyId),
+            tenantId: input.tenantId,
+          },
           data: {
             requireApproval: input.requireApproval,
             allowTelegramTap: input.allowTelegramTap ?? false,
@@ -463,6 +478,7 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
   async listPendingApprovals(
     tenantId: string,
     options?: ListFilterSortQuery,
+    scopeContext?: ReportScopeContext,
   ): Promise<ApprovalWorkflowInstanceRecord[]> {
     const q = normalizeBilingualQuery(options?.q);
     const sortDir = options?.sortDir === 'asc' ? 'asc' : 'desc';
@@ -478,10 +494,49 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
 
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
+      let scopeWhere: Record<string, unknown> | undefined;
+
+      if (scopeContext && scopeContext.effectiveScope !== 'TENANT') {
+        if (scopeContext.effectiveScope === 'SELF') {
+          scopeWhere = { requesterId: scopeContext.actorUserId };
+        } else if (scopeContext.effectiveScope === 'BRANCH') {
+          if (!scopeContext.actorBranchId) {
+            throw new ForbiddenException(
+              'BRANCH scope approval listing requires an assigned employee branch.',
+            );
+          }
+          const branchUserIds = await this.resolveApprovalScopedRequesterIdsInTx(
+            client,
+            tenantId,
+            { branchId: scopeContext.actorBranchId },
+          );
+          if (branchUserIds.length === 0) {
+            return [];
+          }
+          scopeWhere = { requesterId: { in: branchUserIds } };
+        } else if (scopeContext.effectiveScope === 'GROUP') {
+          if (!scopeContext.actorDepartmentId) {
+            throw new ForbiddenException(
+              'GROUP scope approval listing requires an assigned employee department.',
+            );
+          }
+          const deptUserIds = await this.resolveApprovalScopedRequesterIdsInTx(
+            client,
+            tenantId,
+            { departmentId: scopeContext.actorDepartmentId },
+          );
+          if (deptUserIds.length === 0) {
+            return [];
+          }
+          scopeWhere = { requesterId: { in: deptUserIds } };
+        }
+      }
+
       const rows = await client.approvalWorkflowInstance.findMany({
         where: {
           tenantId,
           decision: { in: ['PENDING', 'ESCALATED'] },
+          ...(scopeWhere ?? {}),
           ...(q
             ? {
                 OR: [
@@ -495,7 +550,48 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         orderBy: { [sortField]: sortDir },
         ...(take !== undefined ? { take } : {}),
       });
-      return rows.map((row) => this.mapWorkflowInstance(row));
+
+      const mapped = rows.map((row) => this.mapWorkflowInstance(row));
+      if (!scopeContext || scopeContext.effectiveScope === 'TENANT') {
+        return mapped;
+      }
+
+      // Defense-in-depth: if stepsSnapshot declares an explicit branchId/departmentId,
+      // reject rows whose declared org scope disagrees with the caller's scope.
+      if (scopeContext.effectiveScope === 'BRANCH' && scopeContext.actorBranchId) {
+        const expectedBranch = scopeContext.actorBranchId.trim().toLowerCase();
+        return mapped.filter((wf) => {
+          const snapBranch = wf.stepsSnapshot?.branchId;
+          return (
+            typeof snapBranch !== 'string' ||
+            snapBranch.trim().toLowerCase() === expectedBranch
+          );
+        });
+      }
+      if (
+        scopeContext.effectiveScope === 'GROUP' &&
+        scopeContext.actorDepartmentId
+      ) {
+        const expectedDept = scopeContext.actorDepartmentId.trim().toLowerCase();
+        return mapped.filter((wf) => {
+          const snapDept = wf.stepsSnapshot?.departmentId;
+          return (
+            typeof snapDept !== 'string' ||
+            snapDept.trim().toLowerCase() === expectedDept
+          );
+        });
+      }
+      return mapped;
+    }, tenantId);
+  }
+
+  async getUserOrgScope(
+    tenantId: string,
+    userId: string,
+  ): Promise<UserOrgScopeRecord | null> {
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      return this.queryUserOrgScopeInTx(client, tenantId, userId);
     }, tenantId);
   }
 
@@ -629,6 +725,8 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
           this.queryWorkflowDagInTx(client, actionKey, tenantId),
         getUserRoles: (userId: string) =>
           this.queryUserRolesInTx(client, tenantId, userId),
+        getRequesterOrgScope: (requesterId: string) =>
+          this.queryUserOrgScopeInTx(client, tenantId, requesterId),
         persistDecisionAndWorm: async ({ worm, decision }) => {
           const wormRow = await client.wormAuditLog.create({
             data: {
@@ -1002,6 +1100,76 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
     }, query.tenantId);
   }
 
+  async listWormAuditLogsForExport(
+    query: ExportWormAuditLogsQuery,
+  ): Promise<ExportWormAuditLogsRepositoryResult> {
+    const q = normalizeBilingualQuery(query.q);
+    const fromDate = parseDateBound(query.dateFrom, false);
+    const toDate = parseDateBound(query.dateTo, true);
+    const sortDir = query.sortDir === 'asc' ? 'asc' : 'desc';
+    const sortField = resolveSortField(
+      query.sortBy,
+      AUDIT_SORT_ALLOWLIST,
+      'tenantSeq',
+    );
+    const boundedMaxRows = Math.min(Math.max(1, query.maxRows), 50_000);
+
+    const where: Record<string, unknown> = {
+      tenantId: query.tenantId,
+      ...(query.entityType ? { entityType: query.entityType } : {}),
+      ...(query.action ? { action: query.action } : {}),
+      ...(query.actorUserId ? { actorUserId: query.actorUserId } : {}),
+      ...(fromDate || toDate
+        ? {
+            createdAt: {
+              ...(fromDate ? { gte: fromDate } : {}),
+              ...(toDate ? { lte: toDate } : {}),
+            },
+          }
+        : {}),
+      ...(q
+        ? {
+            OR: [
+              { action: { contains: q, mode: 'insensitive' } },
+              { entityType: { contains: q, mode: 'insensitive' } },
+              { summaryEn: { contains: q, mode: 'insensitive' } },
+              { summaryKh: { contains: q, mode: 'insensitive' } },
+              ...(AUDIT_UUID_RE.test(q) ? [{ entityId: { equals: q } }] : []),
+            ],
+          }
+        : {}),
+    };
+
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      const [rows, headRow] = await Promise.all([
+        client.wormAuditLog.findMany({
+          where,
+          orderBy:
+            sortField === 'tenantSeq'
+              ? { tenantSeq: sortDir }
+              : [{ [sortField]: sortDir }, { tenantSeq: sortDir }],
+          take: boundedMaxRows + 1,
+        }),
+        client.wormAuditLog.findFirst({
+          where: { tenantId: query.tenantId },
+          orderBy: { tenantSeq: 'desc' },
+          select: { rowHash: true },
+        }),
+      ]);
+
+      const chainHeadHash =
+        headRow?.rowHash != null && String(headRow.rowHash).trim().length > 0
+          ? String(headRow.rowHash).trim()
+          : GENESIS_HASH;
+
+      return {
+        items: rows.map((row) => this.mapWormAuditEntry(row)),
+        chainHeadHash,
+      };
+    }, query.tenantId);
+  }
+
   async listAllWormAuditLogsForVerify(
     tenantId: string,
   ): Promise<WormAuditEntryRecord[]> {
@@ -1237,7 +1405,9 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
           where: {
             tenantId: input.tenantId,
             entityKey: input.entityKey,
-            ownerUserId: input.ownerUserId,
+            ...(input.isShared
+              ? { isShared: true }
+              : { ownerUserId: input.ownerUserId }),
             isDefault: true,
           },
           data: { isDefault: false },
@@ -1274,12 +1444,16 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         );
       }
 
+      const effectiveIsShared =
+        input.isShared !== undefined ? input.isShared : Boolean(current.isShared);
       if (input.isDefault && typeof client.savedFilterView.updateMany === 'function') {
         await client.savedFilterView.updateMany({
           where: {
             tenantId: input.tenantId,
             entityKey: input.entityKey ?? String(current.entityKey),
-            ownerUserId: String(current.ownerUserId),
+            ...(effectiveIsShared
+              ? { isShared: true }
+              : { ownerUserId: String(current.ownerUserId) }),
             isDefault: true,
           },
           data: { isDefault: false },
@@ -1296,7 +1470,7 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
       if (input.isDefault !== undefined) data.isDefault = input.isDefault;
 
       const row = await client.savedFilterView.update({
-        where: { viewId: input.viewId },
+        where: { viewId: input.viewId, tenantId: input.tenantId },
         data,
       });
       return this.mapSavedFilterView(row);
@@ -1364,7 +1538,10 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
 
       const savedRow = existing
         ? await client.featureFlag.update({
-            where: { flagId: String(existing.flagId) },
+            where: {
+              flagId: String(existing.flagId),
+              tenantId: input.tenantId,
+            },
             data: {
               enabled: input.enabled,
               ...(input.configJson !== undefined
@@ -1448,6 +1625,19 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
     }
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
+
+      if (normalizedRoleId !== null && client.role) {
+        const role = await client.role.findFirst({
+          where: { tenantId: input.tenantId, roleId: normalizedRoleId },
+          select: { roleId: true },
+        });
+        if (!role) {
+          throw new NotFoundException(
+            `Role "${normalizedRoleId}" not found in active tenant.`,
+          );
+        }
+      }
+
       const existing = await client.roleLayoutPreference.findFirst({
         where: {
           tenantId: input.tenantId,
@@ -1459,7 +1649,10 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
 
       const savedRow = existing
         ? await client.roleLayoutPreference.update({
-            where: { layoutId: String(existing.layoutId) },
+            where: {
+              layoutId: String(existing.layoutId),
+              tenantId: input.tenantId,
+            },
             data: { layoutJson: input.layoutJson },
           })
         : await client.roleLayoutPreference.create({
@@ -1616,16 +1809,64 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
     return Array.from(set);
   }
 
+  private async resolveApprovalScopedRequesterIdsInTx(
+    client: DynamicConfigTxClient,
+    tenantId: string,
+    filter: { branchId?: string | null; departmentId?: string | null },
+  ): Promise<string[]> {
+    const empRows = await client.employee.findMany({
+      where: {
+        tenantId,
+        userId: { not: null },
+        ...(filter.branchId !== undefined ? { branchId: filter.branchId } : {}),
+        ...(filter.departmentId !== undefined
+          ? { departmentId: filter.departmentId }
+          : {}),
+      },
+      select: { userId: true },
+    });
+    const set = new Set<string>();
+    for (const row of empRows) {
+      if (row.userId != null) {
+        set.add(String(row.userId));
+      }
+    }
+    return Array.from(set);
+  }
+
+  private async queryUserOrgScopeInTx(
+    client: DynamicConfigTxClient,
+    tenantId: string,
+    userId: string,
+  ): Promise<UserOrgScopeRecord | null> {
+    if (!client.employee) {
+      return null;
+    }
+    const emp = await client.employee.findFirst({
+      where: { tenantId, userId },
+      select: { employeeId: true, branchId: true, departmentId: true },
+    });
+    if (!emp) {
+      return null;
+    }
+    return {
+      userId,
+      employeeId: emp.employeeId != null ? String(emp.employeeId) : null,
+      branchId: emp.branchId != null ? String(emp.branchId) : null,
+      departmentId: emp.departmentId != null ? String(emp.departmentId) : null,
+    };
+  }
+
   private async queryWorkflowDagInTx(
     client: DynamicConfigTxClient,
     actionKey: string,
-    tenantId?: string,
+    tenantId: string,
   ): Promise<WorkflowDagRecord | null> {
     const now = new Date();
 
     const policyRow = await client.approvalPolicy.findFirst({
       where: {
-        ...(tenantId ? { tenantId } : {}),
+        tenantId,
         actionKey,
         validFrom: { lte: now },
         OR: [{ validTo: null }, { validTo: { gte: now } }],
@@ -1769,7 +2010,8 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
     // when the requester cancels their own workflow or triggers stale-version invalidation.
     const isRequesterSelfNonApproval =
       existingInstance !== null &&
-      existingInstance.requesterId === input.actorUserId &&
+      existingInstance.requesterId.trim().toLowerCase() ===
+        input.actorUserId.trim().toLowerCase() &&
       (input.nextDecision === 'CANCELLED' ||
         input.nextDecision === 'INVALIDATED');
 
@@ -1778,7 +2020,7 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
       : input.actorUserId;
 
     const updatedRow = await client.approvalWorkflowInstance.update({
-      where: { workflowId: input.workflowId },
+      where: { workflowId: input.workflowId, tenantId: input.tenantId },
       data: {
         approverId: resolvedApproverId,
         delegatedFromId: input.onBehalfOfId ?? null,

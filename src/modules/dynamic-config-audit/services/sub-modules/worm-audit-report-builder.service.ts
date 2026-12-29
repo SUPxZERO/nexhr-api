@@ -5,11 +5,17 @@ import {
   Injectable,
   Optional,
 } from '@nestjs/common';
+import {
+  DEFAULT_MAX_EXPORT_ROWS,
+  buildUtf8BomCsv,
+  sanitizeCsvCell,
+} from '../../../../common/utils/csv-export.util';
 import { DynamicRbacEngineService } from '../../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import {
   DYNAMIC_CONFIG_REPOSITORY,
   type AllowedReportEntity,
   type AppendWormAuditEntryInput,
+  type ExportWormAuditLogsQuery,
   type IDynamicConfigRepository,
   type ListWormAuditLogsQuery,
   type PaginatedWormAuditLogsResult,
@@ -401,52 +407,49 @@ export interface ReportCsvExportResult {
   csv: string;
 }
 
-const FORMULA_INJECTION_PREFIX_RE = /^[=+\-@\t\r]/;
-
-/**
- * Neutralizes spreadsheet formula injection by prefixing cells that start
- * with `=`, `+`, `-`, `@`, tab (`\t`), or CR (`\r`) with a single quote,
- * then formats per RFC 4180.
- */
-export function escapeCsvCell(value: unknown): string {
-  if (value === null || value === undefined) {
-    return '';
-  }
-
-  let text: string;
-  if (value instanceof Date) {
-    text = value.toISOString();
-  } else if (typeof value === 'object') {
-    text = JSON.stringify(value);
-  } else {
-    text = String(value);
-  }
-
-  if (FORMULA_INJECTION_PREFIX_RE.test(text)) {
-    text = `'${text}`;
-  }
-
-  if (
-    text.includes('"') ||
-    text.includes(',') ||
-    text.includes('\n') ||
-    text.includes('\r')
-  ) {
-    return `"${text.replace(/"/g, '""')}"`;
-  }
-
-  return text;
+export interface WormAuditLogsCsvExportResult {
+  filename: string;
+  mimeType: 'text/csv; charset=utf-8';
+  rowCount: number;
+  chainHeadHash: string;
+  csv: string;
 }
 
+export const WORM_AUDIT_EXPORT_CSV_HEADERS = [
+  'tenantSeq',
+  'auditId',
+  'createdAt',
+  'action',
+  'entityType',
+  'entityId',
+  'actorUserId',
+  'actorKind',
+  'isStatutoryOverride',
+  'summaryEn',
+  'summaryKh',
+  'prevHash',
+  'rowHash',
+] as const;
+
+/**
+ * Neutralizes CWE-1236 spreadsheet formula injection (including leading whitespace,
+ * tabs, CR, and LF) and applies RFC 4180 quoting using the canonical Wave 1 utility.
+ */
+export function escapeCsvCell(value: unknown): string {
+  return sanitizeCsvCell(value);
+}
+
+/**
+ * Builds an RFC 4180 CSV with an explicit leading UTF-8 BOM (`\uFEFF`) and
+ * CWE-1236 neutralization via the canonical Wave 1 `buildUtf8BomCsv` helper.
+ */
 export function buildRfc4180Csv(
   columns: readonly string[],
   rows: readonly Record<string, unknown>[],
+  maxRows: number = DEFAULT_MAX_EXPORT_ROWS,
 ): string {
-  const headerLine = columns.map((col) => escapeCsvCell(col)).join(',');
-  const dataLines = rows.map((row) =>
-    columns.map((col) => escapeCsvCell(row[col])).join(','),
-  );
-  return [headerLine, ...dataLines].join('\r\n');
+  const matrix = rows.map((row) => columns.map((col) => row[col]));
+  return buildUtf8BomCsv(columns, matrix, { maxRows });
 }
 
 @Injectable()
@@ -466,6 +469,60 @@ export class WormAuditReportBuilderService {
       ...(query.page !== undefined ? { page: Math.max(1, query.page) } : {}),
       limit: Math.min(Math.max(1, query.limit), MAX_REPORT_LIMIT),
     });
+  }
+
+  async exportWormAuditLogsCsv(
+    query: Omit<ExportWormAuditLogsQuery, 'maxRows'>,
+  ): Promise<WormAuditLogsCsvExportResult> {
+    let items: WormAuditEntryRecord[];
+    let chainHeadHash: string;
+
+    if (this.repository.listWormAuditLogsForExport) {
+      const exported = await this.repository.listWormAuditLogsForExport({
+        ...query,
+        maxRows: DEFAULT_MAX_EXPORT_ROWS,
+      });
+      items = exported.items;
+      chainHeadHash = exported.chainHeadHash;
+    } else {
+      const [page, verify] = await Promise.all([
+        this.repository.listWormAuditLogs({
+          ...query,
+          limit: MAX_REPORT_LIMIT,
+        }),
+        this.verifyTenantWormChain(query.tenantId),
+      ]);
+      items = page.items;
+      chainHeadHash = verify.headHash ?? GENESIS_HASH;
+    }
+
+    const rows = items.map((item) => [
+      item.tenantSeq,
+      item.auditId,
+      item.createdAt,
+      item.action,
+      item.entityType,
+      item.entityId ?? '',
+      item.actorUserId,
+      item.actorKind,
+      item.isStatutoryOverride ? 'true' : 'false',
+      item.summaryEn ?? '',
+      item.summaryKh ?? '',
+      item.prevHash,
+      item.rowHash,
+    ]);
+
+    const csv = buildUtf8BomCsv(WORM_AUDIT_EXPORT_CSV_HEADERS, rows, {
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+
+    return {
+      filename: 'nexhr-worm-audit-logs.csv',
+      mimeType: 'text/csv; charset=utf-8',
+      rowCount: items.length,
+      chainHeadHash,
+      csv,
+    };
   }
 
   async exportReportCsv(

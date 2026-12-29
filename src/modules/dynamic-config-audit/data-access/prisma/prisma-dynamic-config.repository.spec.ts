@@ -480,4 +480,169 @@ describe('PrismaDynamicConfigRepository (Layer 4 Data Access Hardening)', () => 
       }),
     ).rejects.toThrow(/mutually exclusive/i);
   });
+
+  it('scopes listPendingApprovals by BRANCH/GROUP/SELF and includes explicit tenantId in all update WHERE clauses (DCA-01 & tenant isolation)', async () => {
+    const otherBranchId = 'ffffffff-1111-4111-8111-111111111111';
+    const txClient = {
+      employee: {
+        findMany: vi
+          .fn()
+          .mockResolvedValue([{ userId: REQUESTER_ID }]),
+        findFirst: vi.fn().mockResolvedValue({
+          employeeId: EMP_A_ID,
+          branchId: BRANCH_A_ID,
+          departmentId: DEPT_A_ID,
+        }),
+      },
+      approvalWorkflowInstance: {
+        findMany: vi.fn().mockResolvedValue([
+          makeInstance(),
+          {
+            ...makeInstance(),
+            workflowId: '55555555-5555-4555-8555-555555555599',
+            stepsSnapshot: { branchId: otherBranchId },
+          },
+        ]),
+      },
+      customFieldDefinition: {
+        findFirst: vi.fn().mockResolvedValue({ fieldDefId: 'fd-1' }),
+        update: vi.fn().mockResolvedValue({
+          fieldDefId: 'fd-1',
+          tenantId: TENANT_ID,
+          entityType: 'employees',
+          fieldKey: 'shirt_size',
+          labelEn: 'Updated',
+          labelKh: 'កែប្រែ',
+          dataType: 'STRING',
+          validationJson: null,
+          sensitivity: 'Basic',
+          version: 2,
+          createdAt: new Date(),
+        }),
+      },
+      savedFilterView: {
+        findFirst: vi.fn().mockResolvedValue({
+          viewId: 'v-1',
+          tenantId: TENANT_ID,
+          ownerUserId: REQUESTER_ID,
+          entityKey: 'employees',
+          isShared: false,
+        }),
+        update: vi.fn().mockResolvedValue({
+          viewId: 'v-1',
+          tenantId: TENANT_ID,
+          ownerUserId: REQUESTER_ID,
+          entityKey: 'employees',
+          nameEn: 'Updated',
+          nameKh: 'កែប្រែ',
+          queryJson: {},
+          columnsJson: null,
+          isShared: false,
+          isDefault: false,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }),
+      },
+      wormAuditLog: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            auditId: '10000000-0000-4000-8000-000000000001',
+            tenantId: TENANT_ID,
+            tenantSeq: 1n,
+            actorUserId: APPROVER_ID,
+            actorKind: 'HUMAN',
+            snapshotId: null,
+            changeRequestId: null,
+            workflowId: null,
+            action: 'SNAPSHOT_FROZEN',
+            entityType: 'PAYROLL',
+            entityId: SNAPSHOT_ID,
+            isStatutoryOverride: false,
+            summaryEn: 'Frozen',
+            summaryKh: 'បង្កក',
+            beforeAfterJson: {},
+            prevHash: '0'.repeat(64),
+            rowHash: 'a'.repeat(64),
+            createdAt: new Date('2026-05-01T00:00:00Z'),
+          },
+        ]),
+        findFirst: vi.fn().mockResolvedValue({ rowHash: `${'b'.repeat(64)} ` }),
+      },
+    };
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async (fn: (tx: unknown) => Promise<unknown>) => fn(txClient),
+      ),
+    } as unknown as TenantPrismaService;
+
+    const prismaRepo = new PrismaDynamicConfigRepository(tenantPrisma);
+
+    const branchScoped = await prismaRepo.listPendingApprovals(
+      TENANT_ID,
+      {},
+      {
+        effectiveScope: 'BRANCH',
+        actorUserId: APPROVER_ID,
+        actorEmployeeId: EMP_A_ID,
+        actorBranchId: BRANCH_A_ID,
+        actorDepartmentId: DEPT_A_ID,
+      },
+    );
+    expect(txClient.employee.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          tenantId: TENANT_ID,
+          branchId: BRANCH_A_ID,
+        }),
+      }),
+    );
+    expect(txClient.approvalWorkflowInstance.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          tenantId: TENANT_ID,
+          requesterId: { in: [REQUESTER_ID] },
+        }),
+      }),
+    );
+    // Row with conflicting stepsSnapshot.branchId filtered out
+    expect(branchScoped).toHaveLength(1);
+    expect(branchScoped[0].workflowId).toBe(WORKFLOW_ID);
+
+    // Explicit tenantId in update WHERE clauses
+    await prismaRepo.updateCustomFieldDefinition({
+      tenantId: TENANT_ID,
+      fieldDefId: 'fd-1',
+      labelEn: 'Updated',
+    });
+    expect(txClient.customFieldDefinition.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { fieldDefId: 'fd-1', tenantId: TENANT_ID },
+      }),
+    );
+
+    await prismaRepo.updateSavedFilterView({
+      tenantId: TENANT_ID,
+      viewId: 'v-1',
+      nameEn: 'Updated',
+    });
+    expect(txClient.savedFilterView.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { viewId: 'v-1', tenantId: TENANT_ID },
+      }),
+    );
+
+    // findWorkflowDag fails closed without tenantId
+    await expect(prismaRepo.findWorkflowDag('LEAVE_APPROVAL')).rejects.toThrow(
+      /Active tenant context is required/i,
+    );
+
+    // listWormAuditLogsForExport returns filtered rows + trimmed chainHeadHash
+    const exported = await prismaRepo.listWormAuditLogsForExport({
+      tenantId: TENANT_ID,
+      action: 'SNAPSHOT_FROZEN',
+      maxRows: 10_000,
+    });
+    expect(exported.items).toHaveLength(1);
+    expect(exported.chainHeadHash).toBe('b'.repeat(64));
+  });
 });
