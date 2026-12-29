@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -18,6 +19,8 @@ import {
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiParam,
+  ApiProduces,
   ApiQuery,
   ApiTags,
   ApiUnauthorizedResponse,
@@ -33,13 +36,23 @@ import {
   normalizeBilingualQuery,
   resolveSortField,
 } from '../../../common/utils/bilingual-search.util';
+import { StrictUuidPipe, assertUuid } from '../../../common/utils/uuid.util';
 import { CoreHrService } from '../services/core-hr.service';
 import {
   parseBody,
+  parseBoundedLimit,
+  parseBoundedQueryString,
+  parseSortDirection,
+  requireActorUser,
   requireTenant,
   resolveRbacContext,
+  type CoreHrRbacContext,
   type CoreHrRequestLike,
 } from './core-hr-context.util';
+import {
+  BRANCHES_EXPORT_CONTENT_DISPOSITION,
+  buildBranchesExportCsv,
+} from './dto/core-hr-export.dto';
 import {
   BranchResponseDto,
   CreateBranchDto,
@@ -48,12 +61,73 @@ import {
   updateBranchSchema,
 } from './dto/core-hr.dto';
 
+const BRANCH_SORT_ALLOWLIST = {
+  branchName: 'branchName',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt',
+  radiusMeters: 'radiusMeters',
+  isPilot: 'isPilot',
+} as const;
+
 @ApiTags('branches')
 @ApiUnauthorizedResponse({ type: ProblemDetailsDto })
 @ApiForbiddenResponse({ type: ProblemDetailsDto })
 @Controller('branches')
 export class BranchesController {
   constructor(private readonly coreHrService: CoreHrService) {}
+
+  private async loadVisibleBranches(
+    tenantId: string,
+    rbac: CoreHrRbacContext,
+    rawQ?: string,
+    sortBy?: string,
+    sortDir?: string,
+  ): Promise<BranchResponseDto[]> {
+    const boundedQ = parseBoundedQueryString(rawQ, 'q', 200);
+    const boundedSortBy = parseBoundedQueryString(sortBy, 'sortBy', 64);
+    const resolvedDir = parseSortDirection(sortDir, 'asc');
+
+    const branches = await this.coreHrService.listBranches(tenantId);
+    let visible = branches;
+    if (rbac.effectiveScope === 'BRANCH') {
+      visible = branches.filter((b) => b.branchId === rbac.actorBranchId);
+    } else if (
+      rbac.effectiveScope === 'GROUP' ||
+      rbac.effectiveScope === 'SELF'
+    ) {
+      visible = rbac.actorBranchId
+        ? branches.filter((b) => b.branchId === rbac.actorBranchId)
+        : [];
+    }
+
+    const q = normalizeBilingualQuery(boundedQ)?.toLowerCase();
+    if (q) {
+      visible = visible.filter((b) =>
+        b.branchName.normalize('NFC').toLowerCase().includes(q),
+      );
+    }
+
+    const sortField = resolveSortField(
+      boundedSortBy,
+      BRANCH_SORT_ALLOWLIST,
+      'createdAt',
+    );
+    const dir = resolvedDir === 'desc' ? -1 : 1;
+    return [...visible].sort((a, b) => {
+      const av = a[sortField];
+      const bv = b[sortField];
+      if (av instanceof Date && bv instanceof Date) {
+        return (av.getTime() - bv.getTime()) * dir;
+      }
+      if (typeof av === 'number' && typeof bv === 'number') {
+        return (av - bv) * dir;
+      }
+      if (typeof av === 'boolean' && typeof bv === 'boolean') {
+        return (Number(av) - Number(bv)) * dir;
+      }
+      return String(av).localeCompare(String(bv)) * dir;
+    });
+  }
 
   @Get()
   @RequirePermission('core-hr:branches:read', 'SELF')
@@ -75,6 +149,7 @@ export class BranchesController {
   })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({ type: [BranchResponseDto] })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   async listBranches(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
@@ -86,61 +161,63 @@ export class BranchesController {
   ): Promise<BranchResponseDto[]> {
     const resolvedTenantId = requireTenant(tenantId);
     const rbac = resolveRbacContext(req, user);
-    const branches = await this.coreHrService.listBranches(resolvedTenantId);
-    let visible = branches;
-    if (rbac.effectiveScope === 'BRANCH') {
-      visible = branches.filter((b) => b.branchId === rbac.actorBranchId);
-    } else if (
-      rbac.effectiveScope === 'GROUP' ||
-      rbac.effectiveScope === 'SELF'
-    ) {
-      visible = rbac.actorBranchId
-        ? branches.filter((b) => b.branchId === rbac.actorBranchId)
-        : [];
-    }
-
-    const q = normalizeBilingualQuery(rawQ)?.toLowerCase();
-    if (q) {
-      visible = visible.filter((b) =>
-        b.branchName.normalize('NFC').toLowerCase().includes(q),
-      );
-    }
-
-    const sortField = resolveSortField(
+    const limit = parseBoundedLimit(rawLimit, 200);
+    const visible = await this.loadVisibleBranches(
+      resolvedTenantId,
+      rbac,
+      rawQ,
       sortBy,
-      {
-        branchName: 'branchName',
-        createdAt: 'createdAt',
-        updatedAt: 'updatedAt',
-        radiusMeters: 'radiusMeters',
-        isPilot: 'isPilot',
-      } as const,
-      'createdAt',
+      sortDir,
     );
-    const dir = sortDir?.trim().toLowerCase() === 'desc' ? -1 : 1;
-    visible = [...visible].sort((a, b) => {
-      const av = a[sortField];
-      const bv = b[sortField];
-      if (av instanceof Date && bv instanceof Date) {
-        return (av.getTime() - bv.getTime()) * dir;
-      }
-      if (typeof av === 'number' && typeof bv === 'number') {
-        return (av - bv) * dir;
-      }
-      if (typeof av === 'boolean' && typeof bv === 'boolean') {
-        return (Number(av) - Number(bv)) * dir;
-      }
-      return String(av).localeCompare(String(bv)) * dir;
-    });
+    return limit !== undefined ? visible.slice(0, limit) : visible;
+  }
 
-    if (rawLimit !== undefined && rawLimit !== '') {
-      const parsedLimit = Number(rawLimit);
-      if (Number.isFinite(parsedLimit) && parsedLimit >= 1) {
-        visible = visible.slice(0, Math.min(200, Math.trunc(parsedLimit)));
-      }
-    }
-
-    return visible;
+  @Get('export')
+  @RequirePermission('core-hr:branches:read', 'SELF')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', BRANCHES_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary: 'Export visible branches as a UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({
+    name: 'sortBy',
+    required: false,
+    enum: ['branchName', 'createdAt', 'updatedAt', 'radiusMeters', 'isPilot'],
+    type: String,
+  })
+  @ApiQuery({
+    name: 'sortDir',
+    required: false,
+    enum: ['asc', 'desc'],
+    type: String,
+  })
+  @ApiProduces('text/csv')
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV export of branches visible to caller scope',
+    schema: { type: 'string' },
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  async exportBranches(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
+    @Query('q') rawQ?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortDir') sortDir?: string,
+  ): Promise<string> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const rbac = resolveRbacContext(req, user);
+    const visible = await this.loadVisibleBranches(
+      resolvedTenantId,
+      rbac,
+      rawQ,
+      sortBy,
+      sortDir,
+    );
+    return buildBranchesExportCsv(resolvedTenantId, visible);
   }
 
   @Post()
@@ -152,9 +229,11 @@ export class BranchesController {
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   createBranch(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
     @Body() body: unknown,
   ): Promise<BranchResponseDto> {
     const resolvedTenantId = requireTenant(tenantId);
+    const actor = requireActorUser(user);
     const dto = parseBody(createBranchSchema, body);
     return this.coreHrService.createBranch({
       tenantId: resolvedTenantId,
@@ -165,24 +244,34 @@ export class BranchesController {
       latitude: dto.latitude,
       longitude: dto.longitude,
       geofencePolygon: dto.geofencePolygon,
+      actorUserId: actor.userId,
     });
   }
 
   @Patch(':id')
   @RequirePermission('core-hr:branches:write', 'TENANT')
   @ApiOperation({ summary: 'Update a branch in the active tenant' })
+  @ApiParam({
+    name: 'id',
+    type: String,
+    format: 'uuid',
+    description: 'Branch UUID',
+  })
   @ApiBody({ type: UpdateBranchDto })
   @ApiOkResponse({ type: BranchResponseDto })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiNotFoundResponse({ type: ProblemDetailsDto })
   updateBranch(
     @CurrentTenant() tenantId: string | null,
-    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('id', new StrictUuidPipe('id')) id: string,
     @Body() body: unknown,
   ): Promise<BranchResponseDto> {
     const resolvedTenantId = requireTenant(tenantId);
+    const actor = requireActorUser(user);
+    const branchId = assertUuid(id, 'id');
     const dto = parseBody(updateBranchSchema, body);
-    return this.coreHrService.updateBranch(resolvedTenantId, id, {
+    return this.coreHrService.updateBranch(resolvedTenantId, branchId, {
       branchName: dto.branchName,
       isPilot: dto.isPilot,
       radiusMeters: dto.radiusMeters,
@@ -190,6 +279,7 @@ export class BranchesController {
       latitude: dto.latitude,
       longitude: dto.longitude,
       geofencePolygon: dto.geofencePolygon,
+      actorUserId: actor.userId,
     });
   }
 }

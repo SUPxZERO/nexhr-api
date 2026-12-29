@@ -1,16 +1,31 @@
 import 'reflect-metadata';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import {
+  HEADERS_METADATA,
+  PATH_METADATA,
+  ROUTE_ARGS_METADATA,
+} from '@nestjs/common/constants';
 import { describe, expect, it, vi } from 'vitest';
 import {
   REQUIRE_PERMISSION_KEY,
   type AuthenticatedUser,
   type PermissionRequirement,
 } from '../../../common/decorators';
+import {
+  BulkItemStatus,
+  MAX_BULK_ITEMS,
+} from '../../../common/dto/bulk-action.dto';
+import { UTF8_BOM } from '../../../common/utils/csv-export.util';
+import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import { CoreHrService } from '../services/core-hr.service';
 import { ContractsController } from './contracts.controller';
-import { resolveRbacContext, requireTenant, requireActorUser } from './core-hr-context.util';
+import {
+  resolveRbacContext,
+  requireTenant,
+  requireActorUser,
+} from './core-hr-context.util';
 import * as CoreHrDtos from './dto/core-hr.dto';
 import { EmployeesController } from './employees.controller';
 
@@ -323,6 +338,381 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
       }
 
       expect(violations).toEqual([]);
+    });
+  });
+
+  describe('Wave 3: COM-01 StrictUuidPipe, CHR-04 Audit/Masking, Route Order, Exports/Templates & Bulk Actions', () => {
+    it('registers static routes (export, import-template, opening-balances/template, bulk) BEFORE parameterized :id routes', () => {
+      const methodNames = Object.getOwnPropertyNames(
+        EmployeesController.prototype,
+      ).filter((name) => name !== 'constructor');
+      const paths = methodNames
+        .map((name) => ({
+          name,
+          path: Reflect.getMetadata(
+            PATH_METADATA,
+            (EmployeesController.prototype as unknown as Record<string, object>)[
+              name
+            ],
+          ) as string | undefined,
+        }))
+        .filter((entry) => entry.path !== undefined);
+
+      const idIndex = paths.findIndex((p) => p.path === ':id');
+      expect(idIndex).toBeGreaterThan(0);
+
+      for (const staticPath of [
+        'export',
+        'import-template',
+        'opening-balances/template',
+        'bulk',
+        'import-csv',
+        'opening-balances/import',
+      ]) {
+        const idx = paths.findIndex((p) => p.path === staticPath);
+        expect(idx).toBeGreaterThanOrEqual(0);
+        expect(idx).toBeLessThan(idIndex);
+      }
+    });
+
+    it('binds StrictUuidPipe on all :id routes and rejects malformed UUIDs with 400 BadRequestException (COM-01)', async () => {
+      const idMethods = [
+        'getEmployeeById',
+        'updateEmployee',
+        'evaluateFdcTenure',
+        'saveOpeningBalances',
+        'executeOffboardingBundle',
+      ] as const;
+
+      for (const method of idMethods) {
+        const routeArgs = Reflect.getMetadata(
+          ROUTE_ARGS_METADATA,
+          EmployeesController,
+          method,
+        ) as Record<string, { pipes?: unknown[] }> | undefined;
+        const pipes = Object.values(routeArgs ?? {}).flatMap(
+          (arg) => arg.pipes ?? [],
+        );
+        expect(
+          pipes.some((pipe) => pipe instanceof StrictUuidPipe),
+        ).toBe(true);
+      }
+
+      const controller = new EmployeesController({} as unknown as CoreHrService);
+      const tenantRbacReq = {
+        rbacContext: { effectiveScope: 'TENANT' as const, actorUserId: USER_A },
+      };
+
+      await expect(
+        controller.getEmployeeById(TENANT_ID, mockUser, tenantRbacReq, 'bad-id'),
+      ).rejects.toThrow(BadRequestException);
+      expect(() =>
+        controller.updateEmployee(TENANT_ID, mockUser, 'bad-id', {}),
+      ).toThrow(BadRequestException);
+      await expect(
+        controller.evaluateFdcTenure(
+          TENANT_ID,
+          mockUser,
+          tenantRbacReq,
+          'bad-id',
+        ),
+      ).rejects.toThrow(BadRequestException);
+      expect(() =>
+        controller.saveOpeningBalances(TENANT_ID, mockUser, 'bad-id', {
+          opening6mWageHistory: [],
+          openingWorkedDaysInSemester: 0,
+          openingLeaveBalances: [],
+        }),
+      ).toThrow(BadRequestException);
+      expect(() =>
+        controller.executeOffboardingBundle(
+          TENANT_ID,
+          mockUser,
+          tenantRbacReq,
+          'bad-id',
+          { terminationDate: '2026-12-31', departureReason: 'RESIGNATION' },
+        ),
+      ).toThrow(BadRequestException);
+    });
+
+    it('declares safe CSV headers and enforces RBAC scoping + Dynamic RBAC salary masking on GET /employees/export', async () => {
+      const exportEmployeesCsv = vi.fn().mockResolvedValue(`${UTF8_BOM}h\r\nv`);
+      const controller = new EmployeesController({
+        exportEmployeesCsv,
+      } as unknown as CoreHrService);
+
+      const headers = Reflect.getMetadata(
+        HEADERS_METADATA,
+        EmployeesController.prototype.exportEmployees,
+      ) as Array<{ name: string; value: string }>;
+      const headerMap = new Map(headers.map((h) => [h.name, h.value]));
+      expect(headerMap.get('Content-Type')).toBe('text/csv; charset=utf-8');
+      expect(headerMap.get('Cache-Control')).toBe('no-store');
+      expect(headerMap.get('X-Content-Type-Options')).toBe('nosniff');
+      expect(headerMap.get('Content-Disposition')).toContain(
+        'nexhr-employees.csv',
+      );
+
+      const perm = Reflect.getMetadata(
+        REQUIRE_PERMISSION_KEY,
+        EmployeesController.prototype.exportEmployees,
+      ) as PermissionRequirement;
+      expect(perm.target).toBe('core-hr:employees:read');
+      expect(perm.scope).toBe('SELF');
+
+      // BRANCH actor gets forced branchId and includeSensitive=false when no Sensitive grant
+      const csv = await controller.exportEmployees(
+        TENANT_ID,
+        mockUser,
+        {
+          rbacContext: {
+            effectiveScope: 'BRANCH',
+            actorUserId: USER_A,
+            actorBranchId: BRANCH_A,
+            hasSensitiveSalaryGrant: false,
+          },
+        },
+        { q: 'សុខ', status: 'ACTIVE' },
+      );
+      expect(csv.startsWith(UTF8_BOM)).toBe(true);
+      expect(exportEmployeesCsv).toHaveBeenCalledWith(
+        TENANT_ID,
+        expect.objectContaining({
+          branchId: BRANCH_A,
+          q: 'សុខ',
+          status: 'ACTIVE',
+        }),
+        { includeSensitive: false },
+      );
+
+      // BRANCH actor attempting to export BRANCH_B fails closed (403)
+      expect(() =>
+        controller.exportEmployees(
+          TENANT_ID,
+          mockUser,
+          {
+            rbacContext: {
+              effectiveScope: 'BRANCH',
+              actorUserId: USER_A,
+              actorBranchId: BRANCH_A,
+            },
+          },
+          { branchId: BRANCH_B },
+        ),
+      ).toThrow(ForbiddenException);
+
+      // Malformed query UUID rejected with 400
+      expect(() =>
+        controller.exportEmployees(
+          TENANT_ID,
+          mockUser,
+          {
+            rbacContext: {
+              effectiveScope: 'TENANT',
+              actorUserId: USER_A,
+            },
+          },
+          { branchId: 'not-a-uuid' },
+        ),
+      ).toThrow(BadRequestException);
+    });
+
+    it('serves UTF-8 BOM CSV templates with no-store/nosniff headers for import-template and opening-balances/template', () => {
+      const getEmployeesImportTemplateCsv = vi
+        .fn()
+        .mockReturnValue(`${UTF8_BOM}employeeCode,fullNameKh\r\nEMP-0101,សុខ`);
+      const getOpeningBalancesTemplateCsv = vi
+        .fn()
+        .mockReturnValue(
+          `${UTF8_BOM}employeeCode,openingWorkedDaysInSemester\r\nEMP-0001,78`,
+        );
+      const controller = new EmployeesController({
+        getEmployeesImportTemplateCsv,
+        getOpeningBalancesTemplateCsv,
+      } as unknown as CoreHrService);
+
+      for (const method of [
+        'downloadImportTemplate',
+        'downloadOpeningBalancesTemplate',
+      ] as const) {
+        const perm = Reflect.getMetadata(
+          REQUIRE_PERMISSION_KEY,
+          EmployeesController.prototype[method],
+        ) as PermissionRequirement;
+        expect(perm.target).toBe('core-hr:employees:read');
+        expect(perm.scope).toBe('SELF');
+
+        const headers = Reflect.getMetadata(
+          HEADERS_METADATA,
+          EmployeesController.prototype[method],
+        ) as Array<{ name: string; value: string }>;
+        const headerMap = new Map(headers.map((h) => [h.name, h.value]));
+        expect(headerMap.get('Content-Type')).toBe('text/csv; charset=utf-8');
+        expect(headerMap.get('Cache-Control')).toBe('no-store');
+        expect(headerMap.get('X-Content-Type-Options')).toBe('nosniff');
+      }
+
+      expect(controller.downloadImportTemplate(TENANT_ID)).toContain(
+        'employeeCode',
+      );
+      expect(controller.downloadOpeningBalancesTemplate(TENANT_ID)).toContain(
+        'openingWorkedDaysInSemester',
+      );
+      expect(() => controller.downloadImportTemplate(null)).toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it('validates BulkEmployeesActionDto strictly and enforces BRANCH permission on POST /employees/bulk', async () => {
+      const perm = Reflect.getMetadata(
+        REQUIRE_PERMISSION_KEY,
+        EmployeesController.prototype.bulkUpdateEmployees,
+      ) as PermissionRequirement;
+      expect(perm.target).toBe('core-hr:employees:write');
+      expect(perm.scope).toBe('BRANCH');
+
+      const bulkUpdateEmployees = vi.fn().mockResolvedValue({
+        total: 1,
+        succeeded: 1,
+        failed: 0,
+        results: [
+          {
+            id: EMP_A,
+            status: BulkItemStatus.SUCCEEDED,
+            ok: true,
+            errorCode: null,
+            message: null,
+          },
+        ],
+      });
+      const controller = new EmployeesController({
+        bulkUpdateEmployees,
+      } as unknown as CoreHrService);
+
+      const req = {
+        rbacContext: {
+          effectiveScope: 'BRANCH' as const,
+          actorUserId: USER_A,
+          actorBranchId: BRANCH_A,
+        },
+      };
+
+      // Rejects case-insensitive duplicate UUIDs
+      expect(() =>
+        controller.bulkUpdateEmployees(TENANT_ID, mockUser, req, {
+          ids: [EMP_A.toLowerCase(), EMP_A.toUpperCase()],
+          action: 'CHANGE_STATUS',
+          targetStatus: 'SUSPENDED',
+        }),
+      ).toThrow(BadRequestException);
+
+      // Rejects > MAX_BULK_ITEMS (200)
+      const overLimitIds = Array.from(
+        { length: MAX_BULK_ITEMS + 1 },
+        (_, i) => `44444444-4444-4444-8444-${String(i).padStart(12, '0')}`,
+      );
+      expect(() =>
+        controller.bulkUpdateEmployees(TENANT_ID, mockUser, req, {
+          ids: overLimitIds,
+          action: 'CHANGE_STATUS',
+          targetStatus: 'ACTIVE',
+        }),
+      ).toThrow(BadRequestException);
+
+      // Rejects missing targetBranchId for TRANSFER_BRANCH
+      expect(() =>
+        controller.bulkUpdateEmployees(TENANT_ID, mockUser, req, {
+          ids: [EMP_A],
+          action: 'TRANSFER_BRANCH',
+        }),
+      ).toThrow(BadRequestException);
+
+      // Valid request forwards RBAC context & payload
+      const res = await controller.bulkUpdateEmployees(
+        TENANT_ID,
+        mockUser,
+        req,
+        {
+          ids: [EMP_A],
+          action: 'CHANGE_STATUS',
+          targetStatus: 'ON_LEAVE',
+          reason: 'Annual leave batch',
+        },
+      );
+      expect(res.succeeded).toBe(1);
+      expect(bulkUpdateEmployees).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: TENANT_ID,
+          ids: [EMP_A],
+          action: 'CHANGE_STATUS',
+          targetStatus: 'ON_LEAVE',
+          reason: 'Annual leave batch',
+          rbac: expect.objectContaining({
+            effectiveScope: 'BRANCH',
+            actorBranchId: BRANCH_A,
+          }),
+        }),
+      );
+    });
+
+    it('forwards actorUserId on POST/PATCH/PUT and returns masked PII from saveOpeningBalancesView (CHR-04)', async () => {
+      const createEmployee = vi.fn().mockResolvedValue({ employeeId: EMP_A });
+      const updateEmployee = vi.fn().mockResolvedValue({ employeeId: EMP_A });
+      const saveOpeningBalancesView = vi.fn().mockResolvedValue({
+        employeeId: EMP_A,
+        nationalIdMasked: '******6789',
+        bankAccountMasked: '******4321',
+      });
+      const controller = new EmployeesController({
+        createEmployee,
+        updateEmployee,
+        saveOpeningBalancesView,
+      } as unknown as CoreHrService);
+
+      await controller.createEmployee(TENANT_ID, mockUser, {
+        branchId: BRANCH_A,
+        departmentId: DEPT_A,
+        employeeCode: 'JL-500',
+        fullNameEn: 'Dara',
+        fullNameKh: 'ដារ៉ា',
+        hireDate: '2026-01-01',
+      });
+      expect(createEmployee).toHaveBeenCalledWith(
+        expect.objectContaining({ actorUserId: USER_A }),
+      );
+
+      await controller.updateEmployee(TENANT_ID, mockUser, EMP_A, {
+        fullNameEn: 'Dara Updated',
+      });
+      expect(updateEmployee).toHaveBeenCalledWith(
+        TENANT_ID,
+        EMP_A,
+        expect.objectContaining({
+          fullNameEn: 'Dara Updated',
+          actorUserId: USER_A,
+        }),
+      );
+
+      const saved = await controller.saveOpeningBalances(
+        TENANT_ID,
+        mockUser,
+        EMP_A,
+        {
+          opening6mWageHistory: [],
+          openingWorkedDaysInSemester: 78,
+          openingLeaveBalances: [],
+        },
+      );
+      expect(saveOpeningBalancesView).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: TENANT_ID,
+          employeeId: EMP_A,
+          actorUserId: USER_A,
+        }),
+        { includeSensitive: true },
+      );
+      expect(saved.nationalIdMasked).toBe('******6789');
+      expect(saved.bankAccountMasked).toBe('******4321');
     });
   });
 });

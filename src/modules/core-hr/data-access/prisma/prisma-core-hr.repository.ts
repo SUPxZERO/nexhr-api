@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -56,6 +57,7 @@ import type {
   UpdateTenantInput,
   UpsertBranchInput,
   UpsertEmployeeInput,
+  WriteCoreHrAuditLogInput,
 } from '../interfaces/core-hr.repository.interface';
 
 const UUID_CURSOR_RE =
@@ -984,11 +986,22 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     rows: CsvImportAtomicRowInput[],
     actorUserId: string,
   ): Promise<ImportEmployeesAtomicResult> {
+    if (rows.length === 0) {
+      throw new BadRequestException(
+        'CSV employee import requires at least one valid row.',
+      );
+    }
+
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as Prisma.TransactionClient;
-      const codes = rows.map((r) => r.employee.employeeCode);
+      const codes = rows.map((r) => r.employee.employeeCode.trim());
       const existing = await db.employee.findMany({
-        where: { tenantId, employeeCode: { in: codes } },
+        where: {
+          tenantId,
+          OR: codes.map((code) => ({
+            employeeCode: { equals: code, mode: 'insensitive' as const },
+          })),
+        },
         select: { employeeCode: true },
       });
       if (existing.length > 0) {
@@ -999,34 +1012,46 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
       }
 
       const createdEmployees: EmployeeRecord[] = [];
-      for (const item of rows) {
-        const empRow = await db.employee.create({
-          data: this.buildEmployeeCreateData(item.employee),
-        });
-        await db.employmentContract.create({
-          data: {
-            tenantId,
-            employeeId: empRow.employeeId,
-            contractType: item.contract.contractType,
-            payBasis: item.contract.payBasis,
-            baseSalaryEnc: item.contract.baseSalaryEnc,
-            salaryCurrency: item.contract.salaryCurrency ?? 'USD',
-            validFrom: item.contract.validFrom,
-            validTo: item.contract.validTo ?? null,
-            supersedesContractId: null,
-            cumulativeFdcMonths: item.contract.cumulativeFdcMonths ?? 0,
-            priorCumulativeFdcMonths:
-              item.contract.priorCumulativeFdcMonths ?? 0,
-            priorFdcStartDate: item.contract.priorFdcStartDate ?? null,
-            priorFdcGrossWagesTotal:
-              item.contract.priorFdcGrossWagesTotal ?? 0,
-            probationMonths: item.contract.probationMonths ?? 3,
-            tacitUdcConversionPending:
-              item.contract.tacitUdcConversionPending ?? false,
-            status: item.contract.status ?? 'RUNNING',
-          },
-        });
-        createdEmployees.push(mapEmployee(empRow));
+      try {
+        for (const item of rows) {
+          const empRow = await db.employee.create({
+            data: this.buildEmployeeCreateData(item.employee),
+          });
+          await db.employmentContract.create({
+            data: {
+              tenantId,
+              employeeId: empRow.employeeId,
+              contractType: item.contract.contractType,
+              payBasis: item.contract.payBasis,
+              baseSalaryEnc: item.contract.baseSalaryEnc,
+              salaryCurrency: item.contract.salaryCurrency ?? 'USD',
+              validFrom: item.contract.validFrom,
+              validTo: item.contract.validTo ?? null,
+              supersedesContractId: null,
+              cumulativeFdcMonths: item.contract.cumulativeFdcMonths ?? 0,
+              priorCumulativeFdcMonths:
+                item.contract.priorCumulativeFdcMonths ?? 0,
+              priorFdcStartDate: item.contract.priorFdcStartDate ?? null,
+              priorFdcGrossWagesTotal:
+                item.contract.priorFdcGrossWagesTotal ?? 0,
+              probationMonths: item.contract.probationMonths ?? 3,
+              tacitUdcConversionPending:
+                item.contract.tacitUdcConversionPending ?? false,
+              status: item.contract.status ?? 'RUNNING',
+            },
+          });
+          createdEmployees.push(mapEmployee(empRow));
+        }
+      } catch (err) {
+        if (
+          err instanceof Prisma.PrismaClientKnownRequestError &&
+          err.code === 'P2002'
+        ) {
+          throw new ConflictException(
+            'One or more employee records in this CSV batch already exist in the active tenant.',
+          );
+        }
+        throw err;
       }
 
       const audit = await db.wormAuditLog.create({
@@ -1468,6 +1493,11 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
           `Employee ${existing.employeeCode} is already TERMINATED.`,
         );
       }
+      if (existing.userId && existing.userId === input.actorUserId) {
+        throw new ForbiddenException(
+          'Four-eyes control violation: actors cannot offboard their own linked employee record.',
+        );
+      }
 
       const employee = await db.employee.update({
         where: { employeeId: input.employeeId, tenantId: input.tenantId },
@@ -1616,5 +1646,26 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
         auditId: audit.auditId,
       };
     }, input.tenantId);
+  }
+
+  async writeAuditLog(entry: WriteCoreHrAuditLogInput): Promise<string> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as Prisma.TransactionClient;
+      const audit = await db.wormAuditLog.create({
+        data: {
+          tenantId: entry.tenantId,
+          actorUserId: entry.actorUserId,
+          actorKind: entry.actorKind ?? 'HUMAN',
+          action: entry.action,
+          entityType: entry.entityType,
+          entityId: entry.entityId ?? null,
+          summaryEn: entry.summaryEn ?? null,
+          summaryKh: entry.summaryKh ?? null,
+          beforeAfterJson: entry.beforeAfterJson as Prisma.InputJsonValue,
+        },
+        select: { auditId: true },
+      });
+      return audit.auditId;
+    }, entry.tenantId);
   }
 }

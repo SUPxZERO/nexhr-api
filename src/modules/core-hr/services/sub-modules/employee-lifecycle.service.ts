@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   NotFoundException,
@@ -9,21 +10,37 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import safeRegex from 'safe-regex2';
 import { z, type ZodTypeAny } from 'zod';
 import { FieldEncryptionService } from '../../../../core/crypto/field-encryption.service';
+import {
+  BulkItemStatus,
+  MAX_BULK_ITEMS,
+  buildBulkActionResponse,
+  type BulkActionResponseDto,
+  type BulkItemResultDto,
+} from '../../../../common/dto/bulk-action.dto';
 import type { ListEnvelope } from '../../../../common/dto/list-query.dto';
 import {
   buildFacetBuckets,
   normalizeBilingualQuery,
 } from '../../../../common/utils/bilingual-search.util';
 import {
+  buildUtf8BomCsv,
+  parseCsvText,
+} from '../../../../common/utils/csv-export.util';
+import { assertUuidArray } from '../../../../common/utils/uuid.util';
+import {
+  BULK_EMPLOYEE_ACTIONS,
   CONTRACT_TYPES,
   CORE_HR_REPOSITORY,
+  EMPLOYEE_STATUSES,
   type BranchRecord,
+  type BulkEmployeeActionValue,
   type ContractTypeValue,
   type ContractWithPriorTenureRecord,
   type CoreHrCustomFieldDefinitionRecord,
   type CsvImportAtomicRowInput,
   type DepartmentRecord,
   type EmployeeRecord,
+  type EmployeeStatusValue,
   type ICoreHrRepository,
   type ListEmployeesQuery,
   type OffboardingBundleInput,
@@ -46,8 +63,13 @@ import { isValidCalendarIsoDate } from './migration-opening-balances.service';
 export const EMPLOYEE_OFFBOARDED_EVENT = 'core-hr.employee.offboarded';
 
 const MAX_CUSTOM_REGEX_LENGTH = 200;
-const MAX_CSV_IMPORT_ROWS = 500;
-const REQUIRED_CSV_HEADERS = [
+export const MAX_CSV_IMPORT_BYTES = 2_000_000;
+export const MAX_CSV_IMPORT_ROWS = 500;
+const STRICT_SALARY_DECIMAL_RE = /^\d{1,12}(?:\.\d{1,4})?$/;
+const CURRENCY_CODE_RE = /^[A-Za-z]{3,8}$/;
+const MAX_CSV_SALARY_AMOUNT = 999_999_999_999.99;
+
+export const REQUIRED_CSV_HEADERS = [
   'employeeCode',
   'fullNameKh',
   'fullNameEn',
@@ -60,6 +82,39 @@ const REQUIRED_CSV_HEADERS = [
   'validTo',
   'baseSalary',
   'salaryCurrency',
+] as const;
+
+export const EMPLOYEES_EXPORT_CSV_HEADERS = [
+  'employeeCode',
+  'fullNameEn',
+  'fullNameKh',
+  'status',
+  'branchName',
+  'departmentName',
+  'hireDate',
+  'terminationDate',
+  'residencyStatus',
+  'dependentsCount',
+  'nssfId',
+  'bankCode',
+  'nationalIdMasked',
+  'bankAccountMasked',
+  'activeContractType',
+  'payBasis',
+  'baseSalary',
+  'salaryCurrency',
+  'fdcCumulativeMonths',
+  'fdcCapAlert',
+] as const;
+
+export const OPENING_BALANCES_TEMPLATE_HEADERS = [
+  'employeeCode',
+  'openingWorkedDaysInSemester',
+  'priorCumulativeFdcMonths',
+  'priorFdcStartDate',
+  'priorFdcGrossWagesTotal',
+  'annualLeaveDays',
+  'leaveAsOfDate',
 ] as const;
 
 const KNOWN_BRANCH_CODE_ALIASES: Readonly<Record<string, string>> = {
@@ -202,6 +257,55 @@ export interface ImportEmployeesCsvResult {
   rows: CsvImportRowPreview[];
 }
 
+export interface BulkEmployeesActionCommand {
+  tenantId: string;
+  ids: string[];
+  action: BulkEmployeeActionValue;
+  targetStatus?: EmployeeStatusValue;
+  targetBranchId?: string;
+  targetDepartmentId?: string;
+  reason?: string;
+  rbac: OrgTreeScopeFilter;
+}
+
+function isEmployeeInScope(
+  rbac: OrgTreeScopeFilter,
+  employee: Pick<
+    EmployeeRecord,
+    'employeeId' | 'userId' | 'branchId' | 'departmentId'
+  >,
+): boolean {
+  if (rbac.effectiveScope === 'TENANT') {
+    return true;
+  }
+  if (rbac.effectiveScope === 'BRANCH') {
+    return (
+      Boolean(rbac.actorBranchId) && employee.branchId === rbac.actorBranchId
+    );
+  }
+  if (rbac.effectiveScope === 'GROUP') {
+    return (
+      Boolean(rbac.actorDepartmentId) &&
+      employee.departmentId === rbac.actorDepartmentId
+    );
+  }
+  const matchesEmployee =
+    Boolean(rbac.actorEmployeeId) &&
+    employee.employeeId === rbac.actorEmployeeId;
+  const matchesUser =
+    Boolean(rbac.actorUserId) &&
+    Boolean(employee.userId) &&
+    employee.userId === rbac.actorUserId;
+  return matchesEmployee || matchesUser;
+}
+
+function formatIsoDateOnly(value: Date | null | undefined): string {
+  if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
+    return '';
+  }
+  return value.toISOString().slice(0, 10);
+}
+
 function maskTail(
   value: string | null | undefined,
   visibleChars = 4,
@@ -340,69 +444,6 @@ function filterCustomFieldsByClearance(
     }
   }
   return filtered;
-}
-
-/**
- * RFC 4180-compliant UTF-8 CSV parser handling BOM, CRLF/LF, quoted commas/newlines, and escaped `""`.
- */
-export function parseCsvRecords(csvText: string): string[][] {
-  const clean = csvText.replace(/^\uFEFF/, '');
-  const rows: string[][] = [];
-  let currentRow: string[] = [];
-  let currentCell = '';
-  let inQuotes = false;
-
-  for (let i = 0; i < clean.length; i += 1) {
-    const ch = clean[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (clean[i + 1] === '"') {
-          currentCell += '"';
-          i += 1;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        currentCell += ch;
-      }
-      continue;
-    }
-
-    if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ',') {
-      currentRow.push(currentCell);
-      currentCell = '';
-    } else if (ch === '\r') {
-      if (clean[i + 1] === '\n') {
-        i += 1;
-      }
-      currentRow.push(currentCell);
-      rows.push(currentRow);
-      currentRow = [];
-      currentCell = '';
-    } else if (ch === '\n') {
-      currentRow.push(currentCell);
-      rows.push(currentRow);
-      currentRow = [];
-      currentCell = '';
-    } else {
-      currentCell += ch;
-    }
-  }
-
-  if (inQuotes) {
-    throw new BadRequestException(
-      'Malformed CSV: unterminated double-quoted field.',
-    );
-  }
-
-  if (currentCell.length > 0 || currentRow.length > 0) {
-    currentRow.push(currentCell);
-    rows.push(currentRow);
-  }
-
-  return rows.filter((r) => r.some((cell) => cell.trim().length > 0));
 }
 
 function resolveBranchByCode(
@@ -584,6 +625,22 @@ export class EmployeeLifecycleService {
         ? { fdcAlert: options.fdcAlert }
         : {}),
     };
+  }
+
+  async toEmployeePublicView(
+    row: EmployeeRecord,
+    options?: { fdcAlert?: FdcAlertSummary; includeSensitive?: boolean },
+  ): Promise<EmployeePublicView> {
+    const definitions =
+      (await this.repository.listCustomFieldDefinitions(
+        row.tenantId,
+        'employees',
+      )) ?? [];
+    return this.toPublicView(row, {
+      fdcAlert: options?.fdcAlert,
+      definitions,
+      includeSensitive: options?.includeSensitive ?? false,
+    });
   }
 
   private async verifyUserMembershipIfLinked(
@@ -1041,7 +1098,7 @@ export class EmployeeLifecycleService {
         'create',
       );
 
-    const { initialContract, ...employeeData } = input;
+    const { initialContract, actorUserId, ...employeeData } = input;
     const preparedEmployee: UpsertEmployeeInput = {
       ...employeeData,
       customFields: validatedCustomFields,
@@ -1068,6 +1125,33 @@ export class EmployeeLifecycleService {
           employee: preparedEmployee,
           initialContract: preparedContract,
         });
+      if (actorUserId && actorUserId.trim().length > 0) {
+        await this.repository.writeAuditLog?.({
+          tenantId: input.tenantId,
+          actorUserId: actorUserId.trim(),
+          actorKind: 'HUMAN',
+          action: 'EMPLOYEE_CREATED',
+          entityType: 'Employee',
+          entityId: atomicResult.employee.employeeId,
+          summaryEn: `Created employee ${atomicResult.employee.employeeCode} with initial ${atomicResult.contract.contractType} contract`,
+          summaryKh: `បានបង្កើតបុគ្គលិក ${atomicResult.employee.employeeCode} និងកិច្ចសន្យាដំបូង`,
+          beforeAfterJson: {
+            after: {
+              employeeId: atomicResult.employee.employeeId,
+              employeeCode: atomicResult.employee.employeeCode,
+              branchId: atomicResult.employee.branchId,
+              departmentId: atomicResult.employee.departmentId,
+              managerId: atomicResult.employee.managerId,
+              status: atomicResult.employee.status,
+              hireDate: atomicResult.employee.hireDate.toISOString(),
+              initialContractId: atomicResult.contract.contractId,
+              initialContractType: atomicResult.contract.contractType,
+              hasNationalId: Boolean(atomicResult.employee.nationalIdEnc),
+              hasBankAccount: Boolean(atomicResult.employee.bankAccountEnc),
+            },
+          },
+        });
+      }
       return this.toPublicView(atomicResult.employee, {
         fdcAlert: buildFdcAlertSummary([atomicResult.contract]),
         definitions,
@@ -1076,6 +1160,32 @@ export class EmployeeLifecycleService {
     }
 
     const created = await this.repository.createEmployee(preparedEmployee);
+    if (actorUserId && actorUserId.trim().length > 0) {
+      await this.repository.writeAuditLog?.({
+        tenantId: input.tenantId,
+        actorUserId: actorUserId.trim(),
+        actorKind: 'HUMAN',
+        action: 'EMPLOYEE_CREATED',
+        entityType: 'Employee',
+        entityId: created.employeeId,
+        summaryEn: `Created employee ${created.employeeCode} (${created.fullNameEn})`,
+        summaryKh: `បានបង្កើតបុគ្គលិក ${created.employeeCode}`,
+        beforeAfterJson: {
+          after: {
+            employeeId: created.employeeId,
+            employeeCode: created.employeeCode,
+            branchId: created.branchId,
+            departmentId: created.departmentId,
+            managerId: created.managerId,
+            status: created.status,
+            hireDate: created.hireDate.toISOString(),
+            hasInitialContract: false,
+            hasNationalId: Boolean(created.nationalIdEnc),
+            hasBankAccount: Boolean(created.bankAccountEnc),
+          },
+        },
+      });
+    }
     return this.toPublicView(created, {
       definitions,
       includeSensitive: true,
@@ -1087,6 +1197,7 @@ export class EmployeeLifecycleService {
     employeeId: string,
     input: UpdateEmployeeInput,
   ): Promise<EmployeePublicView> {
+    const { actorUserId, ...updateFields } = input;
     const existing = await this.repository.findEmployeeById(
       tenantId,
       employeeId,
@@ -1095,22 +1206,26 @@ export class EmployeeLifecycleService {
       throw new NotFoundException(`Employee ${employeeId} not found`);
     }
 
-    if (input.status === 'TERMINATED' && existing.status !== 'TERMINATED') {
+    if (
+      updateFields.status === 'TERMINATED' &&
+      existing.status !== 'TERMINATED'
+    ) {
       throw new BadRequestException(
         'Use POST /employees/:id/offboard to terminate an employee so contracts, sessions, biometric enrollments, and WORM audit logs are processed atomically.',
       );
     }
 
-    if (input.userId !== undefined) {
-      await this.verifyUserMembershipIfLinked(tenantId, input.userId);
+    if (updateFields.userId !== undefined) {
+      await this.verifyUserMembershipIfLinked(tenantId, updateFields.userId);
     }
 
-    const nextBranchId = input.branchId ?? existing.branchId;
-    const nextDepartmentId = input.departmentId ?? existing.departmentId;
+    const nextBranchId = updateFields.branchId ?? existing.branchId;
+    const nextDepartmentId = updateFields.departmentId ?? existing.departmentId;
     const shouldCheckBranchDept =
-      input.branchId !== undefined || input.departmentId !== undefined;
+      updateFields.branchId !== undefined ||
+      updateFields.departmentId !== undefined;
     const shouldCheckManager =
-      input.managerId !== undefined && input.managerId !== null;
+      updateFields.managerId !== undefined && updateFields.managerId !== null;
 
     if (shouldCheckBranchDept || shouldCheckManager) {
       await this.validateOrgPlacementAndManager({
@@ -1119,7 +1234,9 @@ export class EmployeeLifecycleService {
         branchId: nextBranchId,
         departmentId: nextDepartmentId,
         managerId:
-          input.managerId === undefined ? existing.managerId : input.managerId,
+          updateFields.managerId === undefined
+            ? existing.managerId
+            : updateFields.managerId,
         checkBranchAndDept: shouldCheckBranchDept,
         checkManager: shouldCheckManager,
       });
@@ -1128,24 +1245,73 @@ export class EmployeeLifecycleService {
     const { validated: validatedCustomFields, definitions } =
       await this.validateCustomFieldsForWrite(
         tenantId,
-        input.customFields,
+        updateFields.customFields,
         'update',
       );
 
     const updated = await this.repository.updateEmployee(tenantId, employeeId, {
-      ...input,
+      ...updateFields,
       customFields: validatedCustomFields,
       nationalIdEnc: this.encryptPiiField(
         tenantId,
         'national_id_enc',
-        input.nationalIdEnc,
+        updateFields.nationalIdEnc,
       ),
       bankAccountEnc: this.encryptPiiField(
         tenantId,
         'bank_account_enc',
-        input.bankAccountEnc,
+        updateFields.bankAccountEnc,
       ),
     });
+
+    if (actorUserId && actorUserId.trim().length > 0) {
+      await this.repository.writeAuditLog?.({
+        tenantId,
+        actorUserId: actorUserId.trim(),
+        actorKind: 'HUMAN',
+        action: 'EMPLOYEE_UPDATED',
+        entityType: 'Employee',
+        entityId: updated.employeeId,
+        summaryEn: `Updated employee ${updated.employeeCode} (${updated.fullNameEn})`,
+        summaryKh: `បានកែប្រែព័ត៌មានបុគ្គលិក ${updated.employeeCode}`,
+        beforeAfterJson: {
+          before: {
+            branchId: existing.branchId,
+            departmentId: existing.departmentId,
+            managerId: existing.managerId,
+            userId: existing.userId,
+            fullNameEn: existing.fullNameEn,
+            fullNameKh: existing.fullNameKh,
+            status: existing.status,
+            dependentsCount: existing.dependentsCount,
+            residencyStatus: existing.residencyStatus,
+            enableSalaryTax: existing.enableSalaryTax,
+            enableSeniority: existing.enableSeniority,
+            payGroupId: existing.payGroupId,
+          },
+          after: {
+            branchId: updated.branchId,
+            departmentId: updated.departmentId,
+            managerId: updated.managerId,
+            userId: updated.userId,
+            fullNameEn: updated.fullNameEn,
+            fullNameKh: updated.fullNameKh,
+            status: updated.status,
+            dependentsCount: updated.dependentsCount,
+            residencyStatus: updated.residencyStatus,
+            enableSalaryTax: updated.enableSalaryTax,
+            enableSeniority: updated.enableSeniority,
+            payGroupId: updated.payGroupId,
+            piiRotated: {
+              nationalId: updateFields.nationalIdEnc !== undefined,
+              bankAccount: updateFields.bankAccountEnc !== undefined,
+              devicePin: updateFields.devicePin !== undefined,
+            },
+          },
+        },
+      });
+    }
+
     return this.toPublicView(updated, {
       definitions,
       includeSensitive: true,
@@ -1189,8 +1355,8 @@ export class EmployeeLifecycleService {
 
   /**
    * Builds hierarchical Org Tree (`PEO-08`: Branches -> Departments -> Manager/Direct-Report nodes)
-   * plus unfiltered tenant-wide status summary counts (`activeCount`, `probationCount`,
-   * `terminatedCount`, `fdcWarningCount`).
+   * plus actor-scoped status summary counts (`activeCount`, `probationCount`,
+   * `terminatedCount`, `fdcWarningCount`) — strictly bounded to caller RBAC scope (`CHR-02`).
    */
   async getOrgTree(
     tenantId: string,
@@ -1203,16 +1369,41 @@ export class EmployeeLifecycleService {
       this.repository.listEmployees(tenantId, {}),
     ]);
 
-    const allContracts =
-      allEmployees.length > 0
+    // CHR-02: Scope visible employees FIRST so KPI summary counts NEVER leak out-of-scope tenant totals.
+    const scopedEmployees = allEmployees.filter((emp) => {
+      if (scope.effectiveScope === 'TENANT') return true;
+      if (scope.effectiveScope === 'BRANCH') {
+        return (
+          Boolean(scope.actorBranchId) && emp.branchId === scope.actorBranchId
+        );
+      }
+      if (scope.effectiveScope === 'GROUP') {
+        return (
+          Boolean(scope.actorDepartmentId) &&
+          emp.departmentId === scope.actorDepartmentId
+        );
+      }
+      // SELF: employee + direct reports of self
+      const isSelf =
+        (Boolean(scope.actorEmployeeId) &&
+          emp.employeeId === scope.actorEmployeeId) ||
+        emp.userId === scope.actorUserId;
+      const isDirectReport =
+        Boolean(scope.actorEmployeeId) &&
+        emp.managerId === scope.actorEmployeeId;
+      return isSelf || isDirectReport;
+    });
+
+    const scopedContracts =
+      scopedEmployees.length > 0
         ? await this.repository.listContractsByEmployeeIds(
             tenantId,
-            allEmployees.map((e) => e.employeeId),
+            scopedEmployees.map((e) => e.employeeId),
           )
         : [];
 
     const contractsByEmp = new Map<string, ContractWithPriorTenureRecord[]>();
-    for (const c of allContracts) {
+    for (const c of scopedContracts) {
       const arr = contractsByEmp.get(c.employeeId);
       if (arr) {
         arr.push(c);
@@ -1229,7 +1420,7 @@ export class EmployeeLifecycleService {
     let terminatedCount = 0;
     let fdcWarningCount = 0;
 
-    for (const emp of allEmployees) {
+    for (const emp of scopedEmployees) {
       const alert = buildFdcAlertSummary(
         contractsByEmp.get(emp.employeeId) ?? [],
       );
@@ -1261,7 +1452,7 @@ export class EmployeeLifecycleService {
     }
 
     const summary: OrgTreeStatusSummary = {
-      totalCount: allEmployees.length,
+      totalCount: scopedEmployees.length,
       activeCount,
       probationCount,
       onLeaveCount,
@@ -1269,29 +1460,6 @@ export class EmployeeLifecycleService {
       terminatedCount,
       fdcWarningCount,
     };
-
-    // Scope visible employees, departments, and branches
-    const scopedEmployees = allEmployees.filter((emp) => {
-      if (scope.effectiveScope === 'TENANT') return true;
-      if (scope.effectiveScope === 'BRANCH') {
-        return Boolean(scope.actorBranchId) && emp.branchId === scope.actorBranchId;
-      }
-      if (scope.effectiveScope === 'GROUP') {
-        return (
-          Boolean(scope.actorDepartmentId) &&
-          emp.departmentId === scope.actorDepartmentId
-        );
-      }
-      // SELF: employee + direct reports of self
-      const isSelf =
-        (Boolean(scope.actorEmployeeId) &&
-          emp.employeeId === scope.actorEmployeeId) ||
-        emp.userId === scope.actorUserId;
-      const isDirectReport =
-        Boolean(scope.actorEmployeeId) &&
-        emp.managerId === scope.actorEmployeeId;
-      return isSelf || isDirectReport;
-    });
 
     const normalizedQ = normalizeBilingualQuery(q)?.toLowerCase();
     let visibleEmployees = scopedEmployees;
@@ -1508,6 +1676,569 @@ export class EmployeeLifecycleService {
     };
   }
 
+  async exportEmployeesCsv(
+    tenantId: string,
+    query: ListEmployeesQuery,
+    options?: { includeSensitive?: boolean },
+  ): Promise<string> {
+    const includeSensitive = options?.includeSensitive ?? false;
+    const { fdcAlert: fdcAlertFilter, ...repoQuery } = query;
+
+    const [rawEmployees, branches, departments] = await Promise.all([
+      this.repository.listEmployees(tenantId, repoQuery),
+      this.repository.listBranches(tenantId),
+      this.repository.listDepartments(tenantId),
+    ]);
+
+    const tenantEmployees = (rawEmployees ?? []).filter(
+      (emp) => emp.tenantId === tenantId,
+    );
+
+    const allContracts =
+      tenantEmployees.length > 0
+        ? await this.repository.listContractsByEmployeeIds(
+            tenantId,
+            tenantEmployees.map((e) => e.employeeId),
+          )
+        : [];
+
+    const contractsByEmp = new Map<string, ContractWithPriorTenureRecord[]>();
+    for (const contract of allContracts) {
+      const list = contractsByEmp.get(contract.employeeId);
+      if (list) {
+        list.push(contract);
+      } else {
+        contractsByEmp.set(contract.employeeId, [contract]);
+      }
+    }
+
+    const branchNameById = new Map(
+      (branches ?? []).map((b) => [b.branchId, b.branchName]),
+    );
+    const deptNameById = new Map(
+      (departments ?? []).map((d) => [d.departmentId, d.deptName]),
+    );
+
+    const filtered = fdcAlertFilter
+      ? tenantEmployees.filter((emp) => {
+          const alert = buildFdcAlertSummary(
+            contractsByEmp.get(emp.employeeId) ?? [],
+          );
+          return (alert.fdcCapAlert ?? 'NONE') === fdcAlertFilter;
+        })
+      : tenantEmployees;
+
+    const sortDir = query.sortDir === 'desc' ? -1 : 1;
+    const sortBy = query.sortBy ?? 'employeeCode';
+    const sorted = [...filtered].sort((a, b) => {
+      let cmp = 0;
+      switch (sortBy) {
+        case 'hireDate':
+          cmp = a.hireDate.getTime() - b.hireDate.getTime();
+          break;
+        case 'createdAt':
+          cmp = a.createdAt.getTime() - b.createdAt.getTime();
+          break;
+        case 'fullNameEn':
+          cmp = a.fullNameEn.localeCompare(b.fullNameEn);
+          break;
+        case 'fullNameKh':
+          cmp = a.fullNameKh.localeCompare(b.fullNameKh);
+          break;
+        case 'status':
+          cmp = a.status.localeCompare(b.status);
+          break;
+        case 'employeeCode':
+        default:
+          cmp = a.employeeCode.localeCompare(b.employeeCode);
+          break;
+      }
+      if (cmp !== 0) return cmp * sortDir;
+      return a.employeeId.localeCompare(b.employeeId) * sortDir;
+    });
+
+    const salaryAad = FieldEncryptionService.formatAad(
+      tenantId,
+      'employment_contracts',
+      'base_salary_enc',
+    );
+
+    const csvRows = sorted.map((emp) => {
+      const empContracts = contractsByEmp.get(emp.employeeId) ?? [];
+      const activeContract =
+        empContracts.find(
+          (c) => c.status === 'RUNNING' || c.status === 'ACTIVE',
+        ) ??
+        empContracts[0] ??
+        null;
+      const fdcAlert = buildFdcAlertSummary(empContracts);
+
+      let decryptedSalary = '';
+      if (includeSensitive && activeContract) {
+        try {
+          decryptedSalary = this.fieldEncryption.decrypt(
+            activeContract.baseSalaryEnc,
+            salaryAad,
+          );
+        } catch {
+          decryptedSalary = '****';
+        }
+      }
+
+      return [
+        emp.employeeCode,
+        emp.fullNameEn,
+        emp.fullNameKh,
+        emp.status,
+        branchNameById.get(emp.branchId) ?? '',
+        deptNameById.get(emp.departmentId) ?? '',
+        formatIsoDateOnly(emp.hireDate),
+        formatIsoDateOnly(emp.terminationDate),
+        emp.residencyStatus,
+        emp.dependentsCount,
+        includeSensitive ? (emp.nssfId ?? '') : '',
+        includeSensitive ? (emp.bankCode ?? '') : '',
+        includeSensitive
+          ? (this.decryptToMask(
+              emp.tenantId,
+              'national_id_enc',
+              emp.nationalIdEnc,
+            ) ?? '')
+          : '',
+        includeSensitive
+          ? (this.decryptToMask(
+              emp.tenantId,
+              'bank_account_enc',
+              emp.bankAccountEnc,
+            ) ?? '')
+          : '',
+        activeContract?.contractType ?? '',
+        activeContract?.payBasis ?? '',
+        decryptedSalary,
+        includeSensitive ? (activeContract?.salaryCurrency ?? '') : '',
+        fdcAlert.totalCumulativeFdcMonths,
+        fdcAlert.fdcCapAlert ?? '',
+      ];
+    });
+
+    return buildUtf8BomCsv(EMPLOYEES_EXPORT_CSV_HEADERS, csvRows);
+  }
+
+  getEmployeesImportTemplateCsv(): string {
+    return buildUtf8BomCsv(REQUIRED_CSV_HEADERS, [
+      [
+        'EMP-0101',
+        'សុខ ដារ៉ា',
+        'Sok Dara',
+        'M',
+        '2026-01-15',
+        'JL-PP-HQ',
+        'CC-PRODUCTION',
+        'FDC',
+        '2026-01-15',
+        '2026-12-31',
+        '450.00',
+        'USD',
+      ],
+    ]);
+  }
+
+  getOpeningBalancesTemplateCsv(): string {
+    return buildUtf8BomCsv(OPENING_BALANCES_TEMPLATE_HEADERS, [
+      ['EMP-0001', '78', '6', '2025-07-01', '2100.00', '9', '2026-01-01'],
+    ]);
+  }
+
+  async bulkUpdateEmployees(
+    command: BulkEmployeesActionCommand,
+  ): Promise<BulkActionResponseDto> {
+    const {
+      tenantId,
+      action,
+      targetStatus,
+      targetBranchId,
+      targetDepartmentId,
+      reason,
+      rbac,
+    } = command;
+
+    const validatedIds = assertUuidArray(command.ids, 'ids', {
+      min: 1,
+      max: MAX_BULK_ITEMS,
+      unique: true,
+    });
+
+    if (!(BULK_EMPLOYEE_ACTIONS as readonly string[]).includes(action)) {
+      throw new BadRequestException(`Unsupported bulk action "${action}".`);
+    }
+
+    let targetDepartment: DepartmentRecord | null = null;
+
+    if (action === 'CHANGE_STATUS') {
+      if (
+        !targetStatus ||
+        !(EMPLOYEE_STATUSES as readonly string[]).includes(targetStatus)
+      ) {
+        throw new BadRequestException(
+          'targetStatus must be a valid employee status when action is CHANGE_STATUS.',
+        );
+      }
+    } else if (action === 'TRANSFER_BRANCH') {
+      if (!targetBranchId) {
+        throw new BadRequestException(
+          'targetBranchId is required when action is TRANSFER_BRANCH.',
+        );
+      }
+      if (rbac.effectiveScope === 'SELF' || rbac.effectiveScope === 'GROUP') {
+        throw new ForbiddenException(
+          'Access denied: insufficient scope to transfer employees across branches.',
+        );
+      }
+      if (
+        rbac.effectiveScope === 'BRANCH' &&
+        targetBranchId !== rbac.actorBranchId
+      ) {
+        throw new ForbiddenException(
+          'Access denied: BRANCH-scoped actors cannot transfer employees outside their assigned branch.',
+        );
+      }
+
+      const targetBranch = await this.repository.findBranchById(
+        tenantId,
+        targetBranchId,
+      );
+      if (!targetBranch) {
+        throw new BadRequestException(
+          `Target branch ${targetBranchId} not found in active tenant.`,
+        );
+      }
+
+      if (targetDepartmentId) {
+        targetDepartment = await this.repository.findDepartmentById(
+          tenantId,
+          targetDepartmentId,
+        );
+        if (!targetDepartment) {
+          throw new BadRequestException(
+            `Target department ${targetDepartmentId} not found in active tenant.`,
+          );
+        }
+        if (
+          targetDepartment.branchId !== null &&
+          targetDepartment.branchId !== targetBranchId
+        ) {
+          throw new BadRequestException(
+            `Target department ${targetDepartmentId} belongs to branch ${targetDepartment.branchId}, not target branch ${targetBranchId}.`,
+          );
+        }
+      }
+    } else if (action === 'TRANSFER_DEPARTMENT') {
+      if (!targetDepartmentId) {
+        throw new BadRequestException(
+          'targetDepartmentId is required when action is TRANSFER_DEPARTMENT.',
+        );
+      }
+      if (rbac.effectiveScope === 'SELF') {
+        throw new ForbiddenException(
+          'Access denied: SELF-scoped actors cannot transfer employees between departments.',
+        );
+      }
+
+      targetDepartment = await this.repository.findDepartmentById(
+        tenantId,
+        targetDepartmentId,
+      );
+      if (!targetDepartment) {
+        throw new BadRequestException(
+          `Target department ${targetDepartmentId} not found in active tenant.`,
+        );
+      }
+
+      if (
+        rbac.effectiveScope === 'GROUP' &&
+        targetDepartment.departmentId !== rbac.actorDepartmentId
+      ) {
+        throw new ForbiddenException(
+          'Access denied: GROUP-scoped actors cannot transfer employees outside their assigned department.',
+        );
+      }
+      if (
+        rbac.effectiveScope === 'BRANCH' &&
+        targetDepartment.branchId !== null &&
+        targetDepartment.branchId !== rbac.actorBranchId
+      ) {
+        throw new ForbiddenException(
+          'Access denied: BRANCH-scoped actors cannot transfer employees to a department outside their assigned branch.',
+        );
+      }
+
+      if (targetBranchId) {
+        if (
+          rbac.effectiveScope === 'BRANCH' &&
+          targetBranchId !== rbac.actorBranchId
+        ) {
+          throw new ForbiddenException(
+            'Access denied: BRANCH-scoped actors cannot transfer employees outside their assigned branch.',
+          );
+        }
+        const targetBranch = await this.repository.findBranchById(
+          tenantId,
+          targetBranchId,
+        );
+        if (!targetBranch) {
+          throw new BadRequestException(
+            `Target branch ${targetBranchId} not found in active tenant.`,
+          );
+        }
+        if (
+          targetDepartment.branchId !== null &&
+          targetDepartment.branchId !== targetBranchId
+        ) {
+          throw new BadRequestException(
+            `Target department ${targetDepartmentId} belongs to branch ${targetDepartment.branchId}, not target branch ${targetBranchId}.`,
+          );
+        }
+      }
+    }
+
+    const [loadedEmployees, allDepartments] = await Promise.all([
+      this.repository.listEmployees(tenantId, { employeeIds: validatedIds }),
+      this.repository.listDepartments(tenantId),
+    ]);
+
+    const empById = new Map<string, EmployeeRecord>(
+      (loadedEmployees ?? [])
+        .filter((e) => e.tenantId === tenantId)
+        .map((e) => [e.employeeId.toLowerCase(), e]),
+    );
+    const deptById = new Map<string, DepartmentRecord>(
+      (allDepartments ?? []).map((d) => [d.departmentId, d]),
+    );
+
+    const results: BulkItemResultDto[] = [];
+
+    for (const rawId of validatedIds) {
+      const employee = empById.get(rawId.toLowerCase());
+      if (!employee) {
+        results.push({
+          id: rawId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'NOT_FOUND',
+          message: 'Employee not found in active tenant.',
+        });
+        continue;
+      }
+
+      if (!isEmployeeInScope(rbac, employee)) {
+        results.push({
+          id: rawId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'OUT_OF_SCOPE',
+          message: 'Employee is outside actor RBAC scope.',
+        });
+        continue;
+      }
+
+      if (action === 'CHANGE_STATUS') {
+        if (targetStatus === 'TERMINATED') {
+          const isSelf =
+            (Boolean(employee.userId) &&
+              employee.userId === rbac.actorUserId) ||
+            (Boolean(rbac.actorEmployeeId) &&
+              employee.employeeId === rbac.actorEmployeeId);
+          if (isSelf) {
+            results.push({
+              id: rawId,
+              status: BulkItemStatus.FAILED,
+              ok: false,
+              errorCode: 'SELF_TERMINATION_FORBIDDEN',
+              message:
+                'Four-eyes control violation: actors cannot terminate their own employee record.',
+            });
+            continue;
+          }
+          results.push({
+            id: rawId,
+            status: BulkItemStatus.FAILED,
+            ok: false,
+            errorCode: 'OFFBOARDING_REQUIRED',
+            message:
+              'Use POST /employees/:id/offboard to terminate employees atomically so contracts, sessions, and biometric enrollments are revoked.',
+          });
+          continue;
+        }
+
+        if (employee.status === 'TERMINATED') {
+          results.push({
+            id: rawId,
+            status: BulkItemStatus.FAILED,
+            ok: false,
+            errorCode: 'EMPLOYEE_TERMINATED',
+            message:
+              'Cannot modify status of an already TERMINATED employee via bulk action.',
+          });
+          continue;
+        }
+
+        try {
+          await this.repository.updateEmployee(tenantId, employee.employeeId, {
+            status: targetStatus,
+          });
+          results.push({
+            id: rawId,
+            status: BulkItemStatus.SUCCEEDED,
+            ok: true,
+            errorCode: null,
+            message: null,
+          });
+        } catch (err) {
+          results.push({
+            id: rawId,
+            status: BulkItemStatus.FAILED,
+            ok: false,
+            errorCode: 'UPDATE_FAILED',
+            message:
+              err instanceof Error ? err.message : 'Failed to update employee.',
+          });
+        }
+        continue;
+      }
+
+      if (employee.status === 'TERMINATED') {
+        results.push({
+          id: rawId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'EMPLOYEE_TERMINATED',
+          message: 'Cannot transfer an already TERMINATED employee.',
+        });
+        continue;
+      }
+
+      if (action === 'TRANSFER_BRANCH') {
+        const nextDepartmentId = targetDepartmentId ?? employee.departmentId;
+        const nextDept = targetDepartment ?? deptById.get(nextDepartmentId);
+        if (
+          !nextDept ||
+          (nextDept.branchId !== null && nextDept.branchId !== targetBranchId)
+        ) {
+          results.push({
+            id: rawId,
+            status: BulkItemStatus.FAILED,
+            ok: false,
+            errorCode: 'DEPARTMENT_BRANCH_MISMATCH',
+            message:
+              'Employee current department belongs to another branch; specify a compatible targetDepartmentId.',
+          });
+          continue;
+        }
+
+        try {
+          await this.repository.updateEmployee(tenantId, employee.employeeId, {
+            branchId: targetBranchId,
+            ...(targetDepartmentId ? { departmentId: targetDepartmentId } : {}),
+          });
+          results.push({
+            id: rawId,
+            status: BulkItemStatus.SUCCEEDED,
+            ok: true,
+            errorCode: null,
+            message: null,
+          });
+        } catch (err) {
+          results.push({
+            id: rawId,
+            status: BulkItemStatus.FAILED,
+            ok: false,
+            errorCode: 'UPDATE_FAILED',
+            message:
+              err instanceof Error
+                ? err.message
+                : 'Failed to transfer employee branch.',
+          });
+        }
+        continue;
+      }
+
+      // action === 'TRANSFER_DEPARTMENT'
+      const nextBranchId = targetBranchId ?? employee.branchId;
+      if (
+        targetDepartment!.branchId !== null &&
+        targetDepartment!.branchId !== nextBranchId
+      ) {
+        results.push({
+          id: rawId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'DEPARTMENT_BRANCH_MISMATCH',
+          message:
+            'Target department belongs to a different branch than the employee.',
+        });
+        continue;
+      }
+
+      try {
+        await this.repository.updateEmployee(tenantId, employee.employeeId, {
+          departmentId: targetDepartmentId,
+          ...(targetBranchId ? { branchId: targetBranchId } : {}),
+        });
+        results.push({
+          id: rawId,
+          status: BulkItemStatus.SUCCEEDED,
+          ok: true,
+          errorCode: null,
+          message: null,
+        });
+      } catch (err) {
+        results.push({
+          id: rawId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'UPDATE_FAILED',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Failed to transfer employee department.',
+        });
+      }
+    }
+
+    const response = buildBulkActionResponse(results);
+
+    await this.repository.writeAuditLog?.({
+      tenantId,
+      actorUserId: rbac.actorUserId,
+      actorKind: 'HUMAN',
+      action: 'EMPLOYEES_BULK_ACTION',
+      entityType: 'Employee',
+      entityId: null,
+      summaryEn: `Bulk ${action}: ${response.succeeded}/${response.total} succeeded, ${response.failed} failed`,
+      summaryKh: `សកម្មភាពជាក្រុម ${action}: ជោគជ័យ ${response.succeeded}/${response.total}`,
+      beforeAfterJson: {
+        after: {
+          action,
+          targetStatus: targetStatus ?? null,
+          targetBranchId: targetBranchId ?? null,
+          targetDepartmentId: targetDepartmentId ?? null,
+          reason: reason ?? null,
+          total: response.total,
+          succeeded: response.succeeded,
+          failed: response.failed,
+          succeededIds: response.results
+            .filter((r) => r.ok)
+            .map((r) => r.id),
+          failedItems: response.results
+            .filter((r) => !r.ok)
+            .map((r) => ({ id: r.id, errorCode: r.errorCode })),
+        },
+      },
+    });
+
+    return response;
+  }
+
   /**
    * Bulk CSV employee + initial `RUNNING` contract importer (`PEO-05`).
    * Parses `employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency`
@@ -1520,32 +2251,16 @@ export class EmployeeLifecycleService {
     actorUserId: string,
   ): Promise<ImportEmployeesCsvResult> {
     const dryRun = Boolean(command.dryRun);
-    const records = parseCsvRecords(command.csvText);
-    if (records.length < 2) {
-      throw new BadRequestException(
-        'CSV must contain a header row and at least one employee data row.',
-      );
-    }
-
-    const headerCells = records[0].map((h) => h.trim());
-    const dataRows = records.slice(1);
-    if (dataRows.length > MAX_CSV_IMPORT_ROWS) {
-      throw new BadRequestException(
-        `CSV import exceeds maximum batch size of ${MAX_CSV_IMPORT_ROWS} rows.`,
-      );
-    }
-
-    const colIndexByLower = new Map<string, number>();
-    headerCells.forEach((h, idx) => {
-      colIndexByLower.set(h.toLowerCase(), idx);
+    const parsedCsv = parseCsvText(command.csvText, {
+      maxBytes: MAX_CSV_IMPORT_BYTES,
+      maxRows: MAX_CSV_IMPORT_ROWS,
+      normalizeHeaders: true,
+      requiredHeaders: REQUIRED_CSV_HEADERS,
     });
 
-    const missingHeaders = REQUIRED_CSV_HEADERS.filter(
-      (reqHeader) => !colIndexByLower.has(reqHeader.toLowerCase()),
-    );
-    if (missingHeaders.length > 0) {
+    if (parsedCsv.rows.length === 0) {
       throw new BadRequestException(
-        `CSV is missing required column header(s): ${missingHeaders.join(', ')}.`,
+        'CSV must contain a header row and at least one employee data row.',
       );
     }
 
@@ -1564,32 +2279,32 @@ export class EmployeeLifecycleService {
     );
     const seenBatchCodesUpper = new Set<string>();
 
-    const getCell = (row: string[], headerName: string): string => {
-      const idx = colIndexByLower.get(headerName.toLowerCase());
-      return idx !== undefined && idx < row.length ? row[idx].trim() : '';
-    };
+    const getCell = (
+      values: Record<string, string>,
+      headerName: string,
+    ): string => (values[headerName.toLowerCase()] ?? '').trim();
 
     const previews: CsvImportRowPreview[] = [];
     const atomicPayloads: CsvImportAtomicRowInput[] = [];
 
-    for (let i = 0; i < dataRows.length; i += 1) {
-      const row = dataRows[i];
-      const rowNumber = i + 2; // 1-based line number (header is line 1)
+    for (const parsedRow of parsedCsv.rows) {
+      const rowValues = parsedRow.values;
+      const rowNumber = parsedRow.lineNumber;
       const errors: string[] = [];
 
-      const employeeCode = getCell(row, 'employeeCode');
-      const fullNameKh = getCell(row, 'fullNameKh');
-      const fullNameEn = getCell(row, 'fullNameEn');
-      const rawGender = getCell(row, 'gender');
-      const hireDateStr = getCell(row, 'hireDate');
-      const branchCode = getCell(row, 'branchCode');
-      const departmentCode = getCell(row, 'departmentCode');
-      const contractTypeStr = getCell(row, 'contractType').toUpperCase();
-      const validFromStr = getCell(row, 'validFrom');
-      const validToStr = getCell(row, 'validTo');
-      const baseSalaryStr = getCell(row, 'baseSalary');
+      const employeeCode = getCell(rowValues, 'employeeCode');
+      const fullNameKh = getCell(rowValues, 'fullNameKh');
+      const fullNameEn = getCell(rowValues, 'fullNameEn');
+      const rawGender = getCell(rowValues, 'gender');
+      const hireDateStr = getCell(rowValues, 'hireDate');
+      const branchCode = getCell(rowValues, 'branchCode');
+      const departmentCode = getCell(rowValues, 'departmentCode');
+      const contractTypeStr = getCell(rowValues, 'contractType').toUpperCase();
+      const validFromStr = getCell(rowValues, 'validFrom');
+      const validToStr = getCell(rowValues, 'validTo');
+      const baseSalaryStr = getCell(rowValues, 'baseSalary');
       const salaryCurrencyStr =
-        getCell(row, 'salaryCurrency').toUpperCase() || 'USD';
+        getCell(rowValues, 'salaryCurrency').toUpperCase() || 'USD';
 
       if (!employeeCode || employeeCode.length > 64) {
         errors.push('employeeCode is required (1-64 chars).');
@@ -1708,17 +2423,19 @@ export class EmployeeLifecycleService {
       const parsedSalary = Number(baseSalaryStr);
       if (
         !baseSalaryStr ||
+        !STRICT_SALARY_DECIMAL_RE.test(baseSalaryStr) ||
         !Number.isFinite(parsedSalary) ||
-        parsedSalary < 0
+        parsedSalary < 0 ||
+        parsedSalary > MAX_CSV_SALARY_AMOUNT
       ) {
         errors.push(
-          `Invalid baseSalary "${baseSalaryStr}"; expected non-negative number.`,
+          `Invalid baseSalary "${baseSalaryStr}"; expected non-negative decimal (up to 4 decimal places).`,
         );
       }
 
-      if (salaryCurrencyStr.length < 3 || salaryCurrencyStr.length > 8) {
+      if (!CURRENCY_CODE_RE.test(salaryCurrencyStr)) {
         errors.push(
-          `Invalid salaryCurrency "${salaryCurrencyStr}"; expected 3-8 char currency code (e.g. USD or KHR).`,
+          `Invalid salaryCurrency "${salaryCurrencyStr}"; expected 3-8 letter currency code (e.g. USD or KHR).`,
         );
       }
 
@@ -1729,7 +2446,7 @@ export class EmployeeLifecycleService {
           rowCustomFields.gender = normalizedGender;
           continue;
         }
-        const cellVal = getCell(row, def.fieldKey);
+        const cellVal = getCell(rowValues, def.fieldKey);
         if (cellVal !== '') {
           rowCustomFields[def.fieldKey] = coerceCsvCustomFieldValue(
             cellVal,
@@ -1897,6 +2614,36 @@ export class EmployeeLifecycleService {
         `Employee ${input.employeeId} not found in tenant ${input.tenantId}`,
       );
     }
+
+    // CHR-03: Four-Eyes / Anti-self-offboarding SoD control (fail closed + WORM audit).
+    const isSelfOffboard =
+      (Boolean(existing.userId) && existing.userId === input.actorUserId) ||
+      (Boolean(input.actorEmployeeId) &&
+        existing.employeeId === input.actorEmployeeId);
+    if (isSelfOffboard) {
+      await this.repository.writeAuditLog?.({
+        tenantId: input.tenantId,
+        actorUserId: input.actorUserId,
+        actorKind: 'HUMAN',
+        action: 'EMPLOYEE_SELF_OFFBOARD_DENIED',
+        entityType: 'Employee',
+        entityId: existing.employeeId,
+        summaryEn: `Blocked self-offboarding attempt on employee ${existing.employeeCode} (Four-Eyes SoD violation)`,
+        summaryKh: `បានរារាំងការបញ្ចប់កិច្ចសន្យាខ្លួនឯងសម្រាប់បុគ្គលិក ${existing.employeeCode}`,
+        beforeAfterJson: {
+          denied: true,
+          reason: 'FOUR_EYES_SELF_OFFBOARDING_FORBIDDEN',
+          employeeId: existing.employeeId,
+          employeeCode: existing.employeeCode,
+          departureReason: input.departureReason,
+          terminationDate: input.terminationDate.toISOString(),
+        },
+      });
+      throw new ForbiddenException(
+        'Four-eyes control violation: actors cannot offboard their own linked employee record.',
+      );
+    }
+
     if (existing.status === 'TERMINATED') {
       throw new ConflictException(
         `Employee ${existing.employeeCode} is already TERMINATED.`,

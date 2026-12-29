@@ -10,10 +10,19 @@ import {
   ApiUnauthorizedResponse,
   ApiUnprocessableEntityResponse,
 } from '@nestjs/swagger';
-import { CurrentTenant, RequirePermission } from '../../../common/decorators';
+import {
+  CurrentTenant,
+  CurrentUser,
+  RequirePermission,
+  type AuthenticatedUser,
+} from '../../../common/decorators';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { CoreHrService } from '../services/core-hr.service';
-import { parseBody, requireTenant } from './core-hr-context.util';
+import {
+  parseBody,
+  requireActorUser,
+  requireTenant,
+} from './core-hr-context.util';
 import {
   TenantResponseDto,
   TenantSummaryResponseDto,
@@ -49,11 +58,16 @@ export class TenantsController {
   @ApiNotFoundResponse({ type: ProblemDetailsDto })
   updateCurrentTenant(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
     @Body() body: unknown,
   ): Promise<TenantResponseDto> {
     const resolvedTenantId = requireTenant(tenantId);
+    const actor = requireActorUser(user);
     const dto = parseBody(updateTenantSchema, body);
-    return this.coreHrService.updateTenant(resolvedTenantId, dto);
+    return this.coreHrService.updateTenant(resolvedTenantId, {
+      ...dto,
+      actorUserId: actor.userId,
+    });
   }
 
   @Get('current/summary')

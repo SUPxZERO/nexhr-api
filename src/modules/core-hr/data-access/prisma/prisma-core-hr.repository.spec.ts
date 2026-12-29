@@ -1,4 +1,8 @@
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+} from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import type { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
@@ -517,5 +521,122 @@ describe('PrismaCoreHrRepository', () => {
         ],
       }).success,
     ).toBe(false);
+  });
+
+  it('writes WORM audit logs inside runInTenantTransaction via writeAuditLog', async () => {
+    const createSpy = vi.fn(async () => ({
+      auditId: '99999999-9999-4999-8999-999999999999',
+    }));
+    const repo = buildRepoWithMockTx({
+      wormAuditLog: { create: createSpy },
+    });
+
+    const auditId = await repo.writeAuditLog({
+      tenantId: TENANT_ID,
+      actorUserId: '55555555-5555-4555-8555-555555555555',
+      action: 'EMPLOYEE_UPDATED',
+      entityType: 'Employee',
+      entityId: EMP_ID,
+      summaryEn: 'Updated employee',
+      beforeAfterJson: { after: { status: 'ACTIVE' } },
+    });
+
+    expect(auditId).toBe('99999999-9999-4999-8999-999999999999');
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          tenantId: TENANT_ID,
+          actorUserId: '55555555-5555-4555-8555-555555555555',
+          actorKind: 'HUMAN',
+          action: 'EMPLOYEE_UPDATED',
+          entityType: 'Employee',
+          entityId: EMP_ID,
+        }),
+      }),
+    );
+  });
+
+  it('enforces defense-in-depth anti-self-offboarding in executeOffboardingBundle (CHR-03)', async () => {
+    const actorUserId = '55555555-5555-4555-8555-555555555555';
+    const repo = buildRepoWithMockTx({
+      employee: {
+        findFirst: vi.fn(async () => ({
+          employeeId: EMP_ID,
+          employeeCode: 'JL-001',
+          userId: actorUserId,
+          status: 'ACTIVE',
+        })),
+      },
+    });
+
+    await expect(
+      repo.executeOffboardingBundle({
+        tenantId: TENANT_ID,
+        employeeId: EMP_ID,
+        terminationDate: new Date('2026-12-31T00:00:00.000Z'),
+        departureReason: 'RESIGNATION',
+        actorUserId,
+      }),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('checks duplicate employeeCode case-insensitively and maps Prisma P2002 to ConflictException on CSV import', async () => {
+    const findMany = vi
+      .fn()
+      .mockResolvedValueOnce([{ employeeCode: 'jl-101' }])
+      .mockResolvedValueOnce([]);
+    const p2002Err = new Prisma.PrismaClientKnownRequestError(
+      'Unique constraint failed',
+      { code: 'P2002', clientVersion: '6.6.0' },
+    );
+    const repo = buildRepoWithMockTx({
+      employee: {
+        findMany,
+        create: vi.fn().mockRejectedValue(p2002Err),
+      },
+    });
+
+    const row = {
+      employee: {
+        tenantId: TENANT_ID,
+        branchId: '22222222-2222-4222-8222-222222222222',
+        departmentId: '33333333-3333-4333-8333-333333333333',
+        employeeCode: 'JL-101',
+        fullNameEn: 'Sok Dara',
+        fullNameKh: 'សុខ ដារ៉ា',
+        hireDate: new Date('2026-01-01T00:00:00.000Z'),
+      },
+      contract: {
+        tenantId: TENANT_ID,
+        contractType: 'UDC' as const,
+        payBasis: 'MONTHLY_FIXED' as const,
+        baseSalaryEnc: 'v2:iv:tag:ct',
+        validFrom: new Date('2026-01-01T00:00:00.000Z'),
+      },
+    };
+
+    await expect(
+      repo.importEmployeesWithContractsAtomic(
+        TENANT_ID,
+        [row],
+        '55555555-5555-4555-8555-555555555555',
+      ),
+    ).rejects.toThrow(ConflictException);
+
+    await expect(
+      repo.importEmployeesWithContractsAtomic(
+        TENANT_ID,
+        [row],
+        '55555555-5555-4555-8555-555555555555',
+      ),
+    ).rejects.toThrow(ConflictException);
+
+    await expect(
+      repo.importEmployeesWithContractsAtomic(
+        TENANT_ID,
+        [],
+        '55555555-5555-4555-8555-555555555555',
+      ),
+    ).rejects.toThrow(BadRequestException);
   });
 });

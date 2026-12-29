@@ -36,6 +36,7 @@ function makeMockRepo(): ICoreHrRepository {
         })),
       }),
     ),
+    writeAuditLog: vi.fn().mockResolvedValue('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'),
   } as unknown as ICoreHrRepository;
 }
 
@@ -306,5 +307,74 @@ describe('MigrationOpeningBalancesService', () => {
       ],
       ACTOR_ID,
     );
+  });
+
+  it('writes OPENING_BALANCES_UPDATED WORM audit log when actorUserId is provided and strips actorUserId from repo payload (CHR-04)', async () => {
+    const repo = makeMockRepo();
+    const service = new MigrationOpeningBalancesService(repo);
+
+    await service.saveOpeningBalances({
+      tenantId: TENANT_ID,
+      employeeId: EMP_ID_1,
+      opening6mWageHistory: [
+        { period: '2025-12', grossWage: 500, currency: 'USD', workedDays: 26 },
+      ],
+      openingWorkedDaysInSemester: 78,
+      openingLeaveBalances: [
+        { leaveTypeCode: 'AL', balanceDays: 9, asOfDate: '2026-01-01' },
+      ],
+      actorUserId: ACTOR_ID,
+    });
+
+    const repoCallArg = vi.mocked(repo.saveOpeningBalances).mock.calls[0][0];
+    expect('actorUserId' in repoCallArg).toBe(false);
+    expect(repo.writeAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId: TENANT_ID,
+        actorUserId: ACTOR_ID,
+        action: 'OPENING_BALANCES_UPDATED',
+        entityType: 'Employee',
+        entityId: EMP_ID_1,
+      }),
+    );
+  });
+
+  it('rejects duplicate (leaveTypeCode, year) entries and case-insensitive duplicate employeeId UUIDs', async () => {
+    const repo = makeMockRepo();
+    const service = new MigrationOpeningBalancesService(repo);
+
+    await expect(
+      service.saveOpeningBalances({
+        tenantId: TENANT_ID,
+        employeeId: EMP_ID_1,
+        opening6mWageHistory: [],
+        openingWorkedDaysInSemester: 50,
+        openingLeaveBalances: [
+          { leaveTypeCode: 'AL', balanceDays: 10, asOfDate: '2026-01-01' },
+          { leaveTypeCode: 'al', balanceDays: 12, asOfDate: '2026-06-01' },
+        ],
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.importOpeningBalances(
+        TENANT_ID,
+        [
+          {
+            employeeId: EMP_ID_1.toLowerCase(),
+            opening6mWageHistory: [],
+            openingWorkedDaysInSemester: 10,
+            openingLeaveBalances: [],
+          },
+          {
+            employeeId: EMP_ID_1.toUpperCase(),
+            opening6mWageHistory: [],
+            openingWorkedDaysInSemester: 20,
+            openingLeaveBalances: [],
+          },
+        ],
+        ACTOR_ID,
+      ),
+    ).rejects.toThrow(BadRequestException);
   });
 });

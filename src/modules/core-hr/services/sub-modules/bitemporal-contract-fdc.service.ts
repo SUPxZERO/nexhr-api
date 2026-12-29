@@ -6,6 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import Decimal from 'decimal.js';
+import { isValidUuid } from '../../../../common/utils/uuid.util';
 import { FieldEncryptionService } from '../../../../core/crypto/field-encryption.service';
 import {
   CONTRACT_STATUSES,
@@ -26,6 +27,82 @@ const MAX_STATUTORY_OVERRIDE_FDC_MONTHS = 120;
 const MAX_FDC_MONTHS_BOUND = 600;
 const MAX_CONTRACT_MONETARY_AMOUNT = new Decimal('999999999999.99');
 const STRICT_DECIMAL_REGEX = /^\d+(?:\.\d{1,4})?$/;
+const STRICT_ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const SALARY_CURRENCY_REGEX = /^[A-Za-z]{3,8}$/;
+const EMPLOYMENT_CONTRACTS_TABLE = 'employment_contracts';
+const BASE_SALARY_ENC_COLUMN = 'base_salary_enc';
+
+/**
+ * Parses a strict ISO `YYYY-MM-DD` calendar date into a UTC midnight `Date`,
+ * rejecting impossible calendar dates such as `2026-02-31` or `2026-02-29`
+ * that V8 `new Date(...)` would otherwise silently roll over.
+ */
+export function parseStrictIsoCalendarDate(
+  value: string,
+  fieldName = 'date',
+): Date {
+  if (typeof value !== 'string' || !STRICT_ISO_DATE_REGEX.test(value)) {
+    throw new BadRequestException(
+      `Invalid ${fieldName}: expected ISO calendar date YYYY-MM-DD.`,
+    );
+  }
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() !== m - 1 ||
+    dt.getUTCDate() !== d
+  ) {
+    throw new BadRequestException(
+      `Invalid ${fieldName} "${value}": nonexistent calendar date.`,
+    );
+  }
+  return dt;
+}
+
+function toUtcDateMs(date: Date): number {
+  return Date.UTC(
+    date.getUTCFullYear(),
+    date.getUTCMonth(),
+    date.getUTCDate(),
+  );
+}
+
+function normalizeOptionalSalaryCurrency(
+  currency: string | undefined,
+): string | undefined {
+  if (currency === undefined) return undefined;
+  const normalized = currency.trim().toUpperCase();
+  if (!SALARY_CURRENCY_REGEX.test(normalized)) {
+    throw new BadRequestException(
+      'salaryCurrency must be a 3-8 letter currency code (e.g. USD, KHR).',
+    );
+  }
+  return normalized;
+}
+
+function summarizeContractForAudit(
+  record: ContractWithPriorTenureRecord,
+  extra?: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    contractId: record.contractId,
+    employeeId: record.employeeId,
+    contractType: record.contractType,
+    payBasis: record.payBasis,
+    salaryCurrency: record.salaryCurrency,
+    validFrom: record.validFrom.toISOString().slice(0, 10),
+    validTo: record.validTo ? record.validTo.toISOString().slice(0, 10) : null,
+    supersedesContractId: record.supersedesContractId,
+    version: record.version,
+    cumulativeFdcMonths: record.cumulativeFdcMonths,
+    priorCumulativeFdcMonths: record.priorCumulativeFdcMonths,
+    probationMonths: record.probationMonths,
+    tacitUdcConversionPending: record.tacitUdcConversionPending,
+    status: record.status,
+    ...extra,
+  };
+}
 
 export interface CoreHrRuleSnapshot {
   snapshotId?: string;
@@ -181,6 +258,7 @@ export interface CreateContractCommand extends InitialContractCommand {
   supersedesContractId?: string | null;
   /** Ignored on write in favor of server-computed duration from `validFrom..validTo`. */
   cumulativeFdcMonths?: number;
+  actorUserId?: string;
 }
 
 export interface UpdateContractCommand {
@@ -198,6 +276,7 @@ export interface UpdateContractCommand {
   probationMonths?: number;
   tacitUdcConversionPending?: boolean;
   status?: string;
+  actorUserId?: string;
 }
 
 export interface FdcTenureEvaluation extends FdcAlertSummary {
@@ -354,20 +433,20 @@ export function computeTotalCumulativeFdcMonths(
   if (fdcContracts.length === 0) {
     return 0;
   }
-  const priorMonths = fdcContracts.reduce(
-    (max, c) => Math.max(max, c.priorCumulativeFdcMonths),
-    0,
-  );
+  const priorMonths = fdcContracts.reduce((max, c) => {
+    const val = c.priorCumulativeFdcMonths;
+    return Number.isFinite(val) && val > 0 ? Decimal.max(max, val) : max;
+  }, new Decimal(0));
   const currentContractsMonths = fdcContracts.reduce((sum, c) => {
     const ownMonths =
-      c.cumulativeFdcMonths > 0
+      Number.isFinite(c.cumulativeFdcMonths) && c.cumulativeFdcMonths > 0
         ? c.cumulativeFdcMonths
         : c.validFrom && c.validTo
           ? computeFdcDurationMonths(c.validFrom, c.validTo)
           : 0;
     return sum.plus(ownMonths);
   }, new Decimal(0));
-  return new Decimal(priorMonths)
+  return priorMonths
     .plus(currentContractsMonths)
     .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
     .toNumber();
@@ -397,9 +476,15 @@ export function buildFdcAlertSummary(
   )
     .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
     .toNumber();
-  const hasTacitFlag = contracts.some(
-    (c) => c.contractType === 'FDC' && c.tacitUdcConversionPending,
-  );
+  const hasTacitFlag = contracts.some((c) => {
+    const st = c.status === 'ACTIVE' ? 'RUNNING' : c.status;
+    return (
+      c.contractType === 'FDC' &&
+      st !== 'SUPERSEDED' &&
+      st !== 'CANCELLED' &&
+      c.tacitUdcConversionPending
+    );
+  });
   const fdcCapAlert = classifyFdcCapAlert(
     totalCumulativeFdcMonths,
     hasTacitFlag,
@@ -500,7 +585,7 @@ function assertValidDateRange(validFrom: Date, validTo: Date | null): void {
   ) {
     throw new BadRequestException('Invalid contract validFrom or validTo date.');
   }
-  if (validTo !== null && validFrom.getTime() > validTo.getTime()) {
+  if (validTo !== null && toUtcDateMs(validFrom) > toUtcDateMs(validTo)) {
     throw new BadRequestException(
       'Contract validFrom date must be on or before validTo date.',
     );
@@ -524,9 +609,11 @@ function datesOverlap(
   bStart: Date,
   bEnd: Date | null,
 ): boolean {
-  const aEndMs = aEnd ? aEnd.getTime() : Number.POSITIVE_INFINITY;
-  const bEndMs = bEnd ? bEnd.getTime() : Number.POSITIVE_INFINITY;
-  return aStart.getTime() <= bEndMs && bStart.getTime() <= aEndMs;
+  const aStartDay = toUtcDateMs(aStart);
+  const bStartDay = toUtcDateMs(bStart);
+  const aEndDay = aEnd ? toUtcDateMs(aEnd) : Number.POSITIVE_INFINITY;
+  const bEndDay = bEnd ? toUtcDateMs(bEnd) : Number.POSITIVE_INFINITY;
+  return aStartDay <= bEndDay && bStartDay <= aEndDay;
 }
 
 @Injectable()
@@ -541,7 +628,30 @@ export class BiTemporalContractFdcService {
     return PROBATION_MONTHS[workerClass];
   }
 
-  private encryptSalary(baseSalary: string): string {
+  private buildSalaryAad(tenantId: string): string {
+    return FieldEncryptionService.formatAad(
+      tenantId,
+      EMPLOYMENT_CONTRACTS_TABLE,
+      BASE_SALARY_ENC_COLUMN,
+    );
+  }
+
+  private encryptSalary(tenantId: string, baseSalary: string): string {
+    const aad = this.buildSalaryAad(tenantId);
+
+    if (this.fieldEncryption.isV2Encrypted(baseSalary)) {
+      let decrypted: string;
+      try {
+        decrypted = this.fieldEncryption.decryptStrict(baseSalary, aad);
+      } catch {
+        throw new BadRequestException(
+          'Invalid encrypted baseSalary payload for active tenant/column context.',
+        );
+      }
+      assertValidMonetarySalaryString(decrypted);
+      return baseSalary;
+    }
+
     if (this.fieldEncryption.isEncrypted(baseSalary)) {
       let decrypted: string | null = null;
       try {
@@ -550,12 +660,43 @@ export class BiTemporalContractFdcService {
         decrypted = null;
       }
       if (decrypted !== null) {
-        assertValidMonetarySalaryString(decrypted);
-        return baseSalary;
+        const validatedLegacy = assertValidMonetarySalaryString(decrypted);
+        // Always upgrade legacy v1 ciphertext to AAD-bound v2 on write.
+        return this.fieldEncryption.encrypt(validatedLegacy, aad);
       }
     }
+
     const validated = assertValidMonetarySalaryString(baseSalary);
-    return this.fieldEncryption.encrypt(validated);
+    return this.fieldEncryption.encrypt(validated, aad);
+  }
+
+  private async recordContractAuditIfAvailable(params: {
+    tenantId: string;
+    actorUserId?: string;
+    action: string;
+    entityId: string;
+    summaryEn: string;
+    summaryKh: string;
+    beforeAfterJson: Record<string, unknown>;
+  }): Promise<void> {
+    if (
+      !this.repository.writeAuditLog ||
+      !params.actorUserId ||
+      !isValidUuid(params.actorUserId)
+    ) {
+      return;
+    }
+    await this.repository.writeAuditLog({
+      tenantId: params.tenantId,
+      actorUserId: params.actorUserId,
+      actorKind: 'HUMAN',
+      action: params.action,
+      entityType: 'EmploymentContract',
+      entityId: params.entityId,
+      summaryEn: params.summaryEn,
+      summaryKh: params.summaryKh,
+      beforeAfterJson: params.beforeAfterJson,
+    });
   }
 
   private toDecryptedView(
@@ -567,6 +708,9 @@ export class BiTemporalContractFdcService {
       : record.status === 'ACTIVE'
         ? 'RUNNING'
         : 'RUNNING';
+    const salaryAad = includeSalary
+      ? this.buildSalaryAad(record.tenantId)
+      : undefined;
 
     return {
       contractId: record.contractId,
@@ -575,7 +719,7 @@ export class BiTemporalContractFdcService {
       contractType: record.contractType,
       payBasis: record.payBasis,
       baseSalary: includeSalary
-        ? this.fieldEncryption.decrypt(record.baseSalaryEnc)
+        ? this.fieldEncryption.decrypt(record.baseSalaryEnc, salaryAad)
         : null,
       salaryCurrency: includeSalary ? record.salaryCurrency : null,
       validFrom: record.validFrom,
@@ -647,8 +791,8 @@ export class BiTemporalContractFdcService {
       tenantId,
       contractType: command.contractType,
       payBasis: command.payBasis,
-      baseSalaryEnc: this.encryptSalary(command.baseSalary),
-      salaryCurrency: command.salaryCurrency ?? 'USD',
+      baseSalaryEnc: this.encryptSalary(tenantId, command.baseSalary),
+      salaryCurrency: normalizeOptionalSalaryCurrency(command.salaryCurrency) ?? 'USD',
       validFrom: command.validFrom,
       validTo,
       supersedesContractId: null,
@@ -715,6 +859,12 @@ export class BiTemporalContractFdcService {
           `supersedesContractId ${command.supersedesContractId} does not belong to employee ${command.employeeId}.`,
         );
       }
+      const targetStatus = normalizeContractStatus(supersededTarget.status);
+      if (targetStatus !== 'RUNNING') {
+        throw new ConflictException(
+          `Cannot supersede non-RUNNING contract ${command.supersedesContractId} (current status: ${targetStatus}).`,
+        );
+      }
     }
 
     if (nextStatus === 'RUNNING') {
@@ -755,7 +905,13 @@ export class BiTemporalContractFdcService {
       );
     }
 
-    const baseSalaryEnc = this.encryptSalary(command.baseSalary);
+    const salaryCurrency = normalizeOptionalSalaryCurrency(
+      command.salaryCurrency,
+    );
+    const baseSalaryEnc = this.encryptSalary(
+      command.tenantId,
+      command.baseSalary,
+    );
 
     const created = await this.repository.createContract({
       tenantId: command.tenantId,
@@ -763,7 +919,7 @@ export class BiTemporalContractFdcService {
       contractType: command.contractType,
       payBasis: command.payBasis,
       baseSalaryEnc,
-      salaryCurrency: command.salaryCurrency,
+      salaryCurrency,
       validFrom: command.validFrom,
       validTo,
       supersedesContractId: command.supersedesContractId ?? null,
@@ -774,6 +930,19 @@ export class BiTemporalContractFdcService {
       probationMonths: command.probationMonths,
       tacitUdcConversionPending: false,
       status: nextStatus,
+    });
+
+    await this.recordContractAuditIfAvailable({
+      tenantId: command.tenantId,
+      actorUserId: command.actorUserId,
+      action: 'CONTRACT_CREATED',
+      entityId: created.contractId,
+      summaryEn: `Created ${created.contractType} contract (${created.status}) for employee ${created.employeeId}`,
+      summaryKh: `បានបង្កើតកិច្ចសន្យា ${created.contractType} សម្រាប់បុគ្គលិក ${created.employeeId}`,
+      beforeAfterJson: {
+        before: null,
+        after: summarizeContractForAudit(created),
+      },
     });
 
     return this.toDecryptedView(created, true);
@@ -872,9 +1041,12 @@ export class BiTemporalContractFdcService {
       );
     }
 
+    const salaryCurrency = normalizeOptionalSalaryCurrency(
+      command.salaryCurrency,
+    );
     const baseSalaryEnc =
       command.baseSalary !== undefined
-        ? this.encryptSalary(command.baseSalary)
+        ? this.encryptSalary(tenantId, command.baseSalary)
         : undefined;
 
     const updated = await this.repository.updateContract(
@@ -885,7 +1057,7 @@ export class BiTemporalContractFdcService {
         contractType: command.contractType,
         payBasis: command.payBasis,
         baseSalaryEnc,
-        salaryCurrency: command.salaryCurrency,
+        salaryCurrency,
         validFrom: command.validFrom,
         validTo: command.validTo,
         cumulativeFdcMonths: computedFdcMonths,
@@ -897,6 +1069,21 @@ export class BiTemporalContractFdcService {
         status: nextStatus,
       },
     );
+
+    await this.recordContractAuditIfAvailable({
+      tenantId,
+      actorUserId: command.actorUserId,
+      action: 'CONTRACT_UPDATED',
+      entityId: contractId,
+      summaryEn: `Updated ${updated.contractType} contract (${updated.status}) for employee ${employeeId}`,
+      summaryKh: `បានកែប្រែកិច្ចសន្យា ${updated.contractType} សម្រាប់បុគ្គលិក ${employeeId}`,
+      beforeAfterJson: {
+        before: summarizeContractForAudit(existing),
+        after: summarizeContractForAudit(updated, {
+          salaryUpdated: command.baseSalary !== undefined,
+        }),
+      },
+    });
 
     return this.toDecryptedView(updated, true);
   }
@@ -913,9 +1100,11 @@ export class BiTemporalContractFdcService {
     );
     const summary = buildFdcAlertSummary(contracts, ruleSnapshot);
 
-    const remainingDaysApprox = summary.remainingMonths * 30;
+    const remainingDaysApprox = new Decimal(summary.remainingMonths).mul(30);
     const alertThresholdDays =
-      FDC_ALERT_THRESHOLDS_DAYS.find((d) => remainingDaysApprox <= d) ?? null;
+      [...FDC_ALERT_THRESHOLDS_DAYS]
+        .sort((a, b) => a - b)
+        .find((d) => remainingDaysApprox.lte(d)) ?? null;
 
     return {
       employeeId,

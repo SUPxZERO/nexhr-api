@@ -1163,6 +1163,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/BranchResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: ''
           content:
@@ -1222,6 +1228,65 @@ paths:
         - cookieAuth: []
           csrfHeader: []
         - bearer: []
+  /api/v1/branches/export:
+    get:
+      operationId: BranchesController_exportBranches
+      parameters:
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            enum:
+              - branchName
+              - createdAt
+              - updatedAt
+              - radiusMeters
+              - isPilot
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of branches visible to caller scope
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export visible branches as a UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - branches
+      security:
+        - cookieAuth: []
+        - bearer: []
   /api/v1/branches/{id}:
     patch:
       operationId: BranchesController_updateBranch
@@ -1229,7 +1294,9 @@ paths:
         - name: id
           required: true
           in: path
+          description: Branch UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -1307,6 +1374,16 @@ paths:
           in: query
           schema:
             type: number
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: parentDeptId
+          required: false
+          in: query
+          schema:
+            type: string
       responses:
         '200':
           description: ''
@@ -1316,6 +1393,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/DepartmentResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: ''
           content:
@@ -1375,6 +1458,74 @@ paths:
         - cookieAuth: []
           csrfHeader: []
         - bearer: []
+  /api/v1/departments/export:
+    get:
+      operationId: DepartmentsController_exportDepartments
+      parameters:
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: parentDeptId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            enum:
+              - deptName
+              - costCenterCode
+              - createdAt
+              - updatedAt
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of departments visible to caller scope
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export visible departments as a UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - departments
+      security:
+        - cookieAuth: []
+        - bearer: []
   /api/v1/departments/{id}:
     patch:
       operationId: DepartmentsController_updateDepartment
@@ -1382,7 +1533,9 @@ paths:
         - name: id
           required: true
           in: path
+          description: Department UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -1611,6 +1764,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OrgTreeResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: ''
           content:
@@ -1624,8 +1783,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       summary: >-
-        Get hierarchical branches -> departments -> manager/direct-report org tree plus tenant status summary counts
-        (PEO-08)
+        Get hierarchical branches -> departments -> manager/direct-report org tree plus actor-scoped status summary
+        counts (PEO-08)
       tags:
         - employees
       security:
@@ -1661,6 +1820,211 @@ paths:
         - employees
       security:
         - cookieAuth: []
+        - bearer: []
+  /api/v1/employees/export:
+    get:
+      operationId: EmployeesController_exportEmployees
+      parameters:
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            enum:
+              - employeeCode
+              - hireDate
+              - fullNameEn
+              - fullNameKh
+              - status
+              - createdAt
+            type: string
+        - name: search
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          description: Bilingual EN/KH search across employeeCode, fullNameEn, fullNameKh, and linked userAccount.email.
+          schema:
+            type: string
+        - name: fdcAlert
+          required: false
+          in: query
+          schema:
+            enum:
+              - NONE
+              - WARN_90D_CAP
+              - TACIT_UDC_CONVERSION_PENDING
+            type: string
+        - name: contractType
+          required: false
+          in: query
+          schema:
+            enum:
+              - UDC
+              - FDC
+            type: string
+        - name: status
+          required: false
+          in: query
+          schema:
+            enum:
+              - ACTIVE
+              - PROBATION
+              - ON_LEAVE
+              - SUSPENDED
+              - TERMINATED
+            type: string
+        - name: departmentId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of RBAC-scoped and filtered employees (PII/salary masked unless authorized)
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export RBAC-scoped and server-filtered employees as a UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - employees
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/employees/import-template:
+    get:
+      operationId: EmployeesController_downloadImportTemplate
+      parameters: []
+      responses:
+        '200':
+          description: UTF-8 BOM CSV template matching POST /employees/import-csv parser columns
+          content:
+            text/csv:
+              schema:
+                type: string
+        '401':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Download UTF-8 BOM CSV import template with exact 12 headers and 1 bilingual sample row
+      tags:
+        - employees
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/employees/opening-balances/template:
+    get:
+      operationId: EmployeesController_downloadOpeningBalancesTemplate
+      parameters: []
+      responses:
+        '200':
+          description: UTF-8 BOM CSV template for Day-1 migration opening balances import
+          content:
+            text/csv:
+              schema:
+                type: string
+        '401':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Download UTF-8 BOM CSV template with expected columns and 1 sample row for Day-1 opening balances import
+      tags:
+        - employees
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/employees/bulk:
+    post:
+      operationId: EmployeesController_bulkUpdateEmployees
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkEmployeesActionDto'
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkActionResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Execute RBAC-scoped bulk status change or branch/department transfer across up to 200 employees with WORM audit
+      tags:
+        - employees
+      security:
+        - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/employees/import-csv:
     post:
@@ -1765,7 +2129,9 @@ paths:
         - name: id
           required: true
           in: path
+          description: Employee UUID
           schema:
+            format: uuid
             type: string
       responses:
         '200':
@@ -1774,6 +2140,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/EmployeeDetailResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: ''
           content:
@@ -1804,7 +2176,9 @@ paths:
         - name: id
           required: true
           in: path
+          description: Employee UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -1857,7 +2231,9 @@ paths:
         - name: id
           required: true
           in: path
+          description: Employee UUID
           schema:
+            format: uuid
             type: string
       responses:
         '200':
@@ -1866,6 +2242,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FdcTenureEvaluationResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: ''
           content:
@@ -1897,7 +2279,9 @@ paths:
         - name: id
           required: true
           in: path
+          description: Employee UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -1950,7 +2334,9 @@ paths:
         - name: id
           required: true
           in: path
+          description: Employee UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -2009,7 +2395,9 @@ paths:
         - name: employeeId
           required: true
           in: path
+          description: Employee UUID
           schema:
+            format: uuid
             type: string
         - name: q
           required: false
@@ -2050,6 +2438,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/ContractResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: ''
           content:
@@ -2080,7 +2474,9 @@ paths:
         - name: employeeId
           required: true
           in: path
+          description: Employee UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -2126,6 +2522,79 @@ paths:
         - cookieAuth: []
           csrfHeader: []
         - bearer: []
+  /api/v1/employees/{employeeId}/contracts/export:
+    get:
+      operationId: ContractsController_exportContracts
+      parameters:
+        - name: employeeId
+          required: true
+          in: path
+          description: Employee UUID
+          schema:
+            format: uuid
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            enum:
+              - validFrom
+              - validTo
+              - contractType
+              - status
+              - createdAt
+              - version
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of employee contracts (salary strictly masked unless caller holds Sensitive grant)
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export bi-temporal UDC/FDC contracts for an employee as a UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - contracts
+      security:
+        - cookieAuth: []
+        - bearer: []
   /api/v1/employees/{employeeId}/contracts/{contractId}:
     patch:
       operationId: ContractsController_updateContract
@@ -2133,12 +2602,16 @@ paths:
         - name: employeeId
           required: true
           in: path
+          description: Employee UUID
           schema:
+            format: uuid
             type: string
         - name: contractId
           required: true
           in: path
+          description: Contract UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -8885,28 +9358,37 @@ components:
           type:
             - string
             - 'null'
+          maxLength: 32
           example: '#1E40AF'
         logoObjectKey:
           type:
             - string
             - 'null'
+          maxLength: 512
           example: tenants/jl-enterprise/logo.png
     UpdateTenantDto:
       type: object
       properties:
         companyName:
           type: string
+          minLength: 1
+          maxLength: 200
           example: JL Enterprise Co., Ltd.
         khmerName:
           type: string
+          minLength: 1
+          maxLength: 200
           example: សិប្បកម្ម ជេអិល
         taxId:
           type:
             - string
             - 'null'
+          maxLength: 64
           example: K001-901234567
         defaultCurrency:
           type: string
+          minLength: 3
+          maxLength: 8
           example: USD
         retentionPolicyJson:
           type:
@@ -9055,6 +9537,8 @@ components:
       properties:
         branchName:
           type: string
+          minLength: 1
+          maxLength: 200
           example: Phnom Penh HQ
         isPilot:
           type: boolean
@@ -9062,7 +9546,10 @@ components:
         radiusMeters:
           type: number
           default: 150
+          minimum: 10
+          maximum: 50000
         deviceIps:
+          maxItems: 200
           type: array
           items:
             type: string
@@ -9070,11 +9557,15 @@ components:
           type:
             - number
             - 'null'
+          minimum: -90
+          maximum: 90
           example: 11.5564
         longitude:
           type:
             - number
             - 'null'
+          minimum: -180
+          maximum: 180
           example: 104.9282
         geofencePolygon:
           type:
@@ -9088,12 +9579,17 @@ components:
       properties:
         branchName:
           type: string
+          minLength: 1
+          maxLength: 200
           example: Phnom Penh HQ - Main
         isPilot:
           type: boolean
         radiusMeters:
           type: number
+          minimum: 10
+          maximum: 50000
         deviceIps:
+          maxItems: 200
           type: array
           items:
             type: string
@@ -9101,11 +9597,15 @@ components:
           type:
             - number
             - 'null'
+          minimum: -90
+          maximum: 90
           example: 11.5564
         longitude:
           type:
             - number
             - 'null'
+          minimum: -180
+          maximum: 180
           example: 104.9282
         geofencePolygon:
           type:
@@ -9164,11 +9664,14 @@ components:
           format: uuid
         deptName:
           type: string
+          minLength: 1
+          maxLength: 200
           example: Production Operations
         costCenterCode:
           type:
             - string
             - 'null'
+          maxLength: 64
           example: CC-PROD-01
       required:
         - deptName
@@ -9187,11 +9690,14 @@ components:
           format: uuid
         deptName:
           type: string
+          minLength: 1
+          maxLength: 200
           example: Production & QA
         costCenterCode:
           type:
             - string
             - 'null'
+          maxLength: 64
           example: CC-PROD-02
     FdcAlertSummaryDto:
       type: object
@@ -9623,11 +10129,127 @@ components:
         - code
         - name
         - phase
+    BulkEmployeesActionDto:
+      type: object
+      properties:
+        ids:
+          minItems: 1
+          maxItems: 200
+          uniqueItems: true
+          description: Target record UUIDs (1 to 200 unique identifiers).
+          example:
+            - 44444444-4444-4444-8444-444444444441
+          type: array
+          items:
+            type: string
+        action:
+          type: string
+          enum:
+            - CHANGE_STATUS
+            - TRANSFER_BRANCH
+            - TRANSFER_DEPARTMENT
+          description: Bulk operation to apply across validated in-scope employee IDs.
+          example: CHANGE_STATUS
+        targetStatus:
+          type: string
+          enum:
+            - ACTIVE
+            - PROBATION
+            - ON_LEAVE
+            - SUSPENDED
+            - TERMINATED
+          description: Target employee status (required when action=CHANGE_STATUS).
+          example: ACTIVE
+        targetBranchId:
+          type: string
+          format: uuid
+          description: Target branch UUID in active tenant (required when action=TRANSFER_BRANCH).
+        targetDepartmentId:
+          type: string
+          format: uuid
+          description: >-
+            Target department UUID in active tenant (required when action=TRANSFER_DEPARTMENT; optional compatible
+            department when action=TRANSFER_BRANCH).
+        reason:
+          type: string
+          maxLength: 500
+          description: Optional audit reason recorded in the WORM audit log.
+          example: Quarterly branch realignment
+      required:
+        - ids
+        - action
+    BulkItemStatus:
+      type: string
+      enum:
+        - SUCCEEDED
+        - FAILED
+        - SKIPPED
+    BulkItemResultDto:
+      type: object
+      properties:
+        id:
+          type: string
+          description: Identifier of the processed item (UUID, code, or row reference).
+          example: 44444444-4444-4444-8444-444444444441
+        status:
+          example: SUCCEEDED
+          allOf:
+            - $ref: '#/components/schemas/BulkItemStatus'
+        ok:
+          type: boolean
+          description: True when status === SUCCEEDED.
+          example: true
+        errorCode:
+          type:
+            - string
+            - 'null'
+          description: Stable machine-readable error code when status is FAILED or SKIPPED.
+          example: null
+        message:
+          type:
+            - string
+            - 'null'
+          description: Human-readable diagnostic message when status is FAILED or SKIPPED.
+          example: null
+      required:
+        - id
+        - status
+        - ok
+    BulkActionResponseDto:
+      type: object
+      properties:
+        total:
+          type: number
+          minimum: 0
+          maximum: 200
+          example: 10
+        succeeded:
+          type: number
+          minimum: 0
+          maximum: 200
+          example: 9
+        failed:
+          type: number
+          minimum: 0
+          maximum: 200
+          example: 1
+        results:
+          description: Ordered per-item execution results.
+          type: array
+          items:
+            $ref: '#/components/schemas/BulkItemResultDto'
+      required:
+        - total
+        - succeeded
+        - failed
+        - results
     ImportEmployeesCsvDto:
       type: object
       properties:
         csvText:
           type: string
+          minLength: 1
+          maxLength: 2000000
           description: >-
             UTF-8 CSV text with header:
             employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency
@@ -9760,12 +10382,18 @@ components:
           example: 2025-12
         grossWage:
           type: number
+          minimum: 0
+          maximum: 100000000
           example: 500
         currency:
           type: string
+          minLength: 3
+          maxLength: 8
           example: USD
         workedDays:
           type: number
+          minimum: 0
+          maximum: 156
           example: 26
       required:
         - period
@@ -9777,9 +10405,13 @@ components:
       properties:
         leaveTypeCode:
           type: string
+          minLength: 1
+          maxLength: 32
           example: AL
         balanceDays:
           type: number
+          minimum: 0
+          maximum: 3650
           example: 18
         asOfDate:
           type: string
@@ -9793,6 +10425,7 @@ components:
       type: object
       properties:
         opening6mWageHistory:
+          maxItems: 60
           type: array
           items:
             $ref: '#/components/schemas/OpeningWageHistoryEntryDto'
@@ -9802,11 +10435,14 @@ components:
           minimum: 0
           maximum: 156
         openingLeaveBalances:
+          maxItems: 50
           type: array
           items:
             $ref: '#/components/schemas/OpeningLeaveBalanceEntryDto'
         priorCumulativeFdcMonths:
           type: number
+          minimum: 0
+          maximum: 600
           example: 6
         priorFdcStartDate:
           type:
@@ -9816,12 +10452,16 @@ components:
           example: '2025-07-01'
         priorFdcGrossWagesTotal:
           type: number
+          minimum: 0
+          maximum: 100000000
           example: 1800
         employeeId:
           type: string
           format: uuid
         employeeCode:
           type: string
+          minLength: 1
+          maxLength: 64
           example: JL-001
       required:
         - opening6mWageHistory
@@ -9831,6 +10471,8 @@ components:
       type: object
       properties:
         items:
+          minItems: 1
+          maxItems: 500
           type: array
           items:
             $ref: '#/components/schemas/ImportOpeningBalanceItemDto'
@@ -10161,10 +10803,13 @@ components:
           default: MONTHLY_FIXED
         baseSalary:
           type: string
+          maxLength: 32
           example: '450.00'
           description: Encrypted server-side with AES-256-GCM
         salaryCurrency:
           type: string
+          minLength: 3
+          maxLength: 8
           default: USD
         validFrom:
           type: string
@@ -10178,6 +10823,8 @@ components:
           example: '2026-12-31'
         priorCumulativeFdcMonths:
           type: number
+          minimum: 0
+          maximum: 600
           example: 0
         priorFdcStartDate:
           type:
@@ -10186,6 +10833,8 @@ components:
           format: date
         priorFdcGrossWagesTotal:
           type: number
+          minimum: 0
+          maximum: 100000000
           example: 0
         probationMonths:
           type: number
@@ -10226,41 +10875,53 @@ components:
           format: uuid
         employeeCode:
           type: string
+          minLength: 1
+          maxLength: 64
           example: EMP-0001
         fullNameEn:
           type: string
+          minLength: 1
+          maxLength: 200
           example: Sok Dara
         fullNameKh:
           type: string
+          minLength: 1
+          maxLength: 200
           example: សុខ ដារ៉ា
         nationalId:
           type:
             - string
             - 'null'
+          maxLength: 128
           description: Plaintext national ID (encrypted server-side via AES-256-GCM with AAD)
         nationalIdEnc:
           type:
             - string
             - 'null'
+          maxLength: 1024
           description: Legacy alias for nationalId (encrypted server-side if plaintext)
         nssfId:
           type:
             - string
             - 'null'
+          maxLength: 64
         bankCode:
           type:
             - string
             - 'null'
+          maxLength: 32
           example: ABA
         bankAccount:
           type:
             - string
             - 'null'
+          maxLength: 128
           description: Plaintext bank account number (encrypted server-side via AES-256-GCM with AAD)
         bankAccountEnc:
           type:
             - string
             - 'null'
+          maxLength: 1024
           description: Legacy alias for bankAccount (encrypted server-side if plaintext)
         dependentsCount:
           type: number
@@ -10340,32 +11001,42 @@ components:
           format: uuid
         fullNameEn:
           type: string
+          minLength: 1
+          maxLength: 200
         fullNameKh:
           type: string
+          minLength: 1
+          maxLength: 200
         nationalId:
           type:
             - string
             - 'null'
+          maxLength: 128
         nationalIdEnc:
           type:
             - string
             - 'null'
+          maxLength: 1024
         nssfId:
           type:
             - string
             - 'null'
+          maxLength: 64
         bankCode:
           type:
             - string
             - 'null'
+          maxLength: 32
         bankAccount:
           type:
             - string
             - 'null'
+          maxLength: 128
         bankAccountEnc:
           type:
             - string
             - 'null'
+          maxLength: 1024
         dependentsCount:
           type: number
           minimum: 0
@@ -10406,6 +11077,7 @@ components:
       type: object
       properties:
         opening6mWageHistory:
+          maxItems: 60
           type: array
           items:
             $ref: '#/components/schemas/OpeningWageHistoryEntryDto'
@@ -10415,11 +11087,14 @@ components:
           minimum: 0
           maximum: 156
         openingLeaveBalances:
+          maxItems: 50
           type: array
           items:
             $ref: '#/components/schemas/OpeningLeaveBalanceEntryDto'
         priorCumulativeFdcMonths:
           type: number
+          minimum: 0
+          maximum: 600
           example: 6
         priorFdcStartDate:
           type:
@@ -10429,6 +11104,8 @@ components:
           example: '2025-07-01'
         priorFdcGrossWagesTotal:
           type: number
+          minimum: 0
+          maximum: 100000000
           example: 1800
       required:
         - opening6mWageHistory
@@ -10453,6 +11130,7 @@ components:
             - PROBATION_FAIL
         reasonNote:
           type: string
+          maxLength: 1000
       required:
         - terminationDate
         - departureReason
@@ -10525,10 +11203,13 @@ components:
           default: MONTHLY_FIXED
         baseSalary:
           type: string
+          maxLength: 32
           example: '450.00'
           description: Encrypted server-side with AES-256-GCM
         salaryCurrency:
           type: string
+          minLength: 3
+          maxLength: 8
           default: USD
         validFrom:
           type: string
@@ -10547,10 +11228,14 @@ components:
           format: uuid
         cumulativeFdcMonths:
           type: number
+          minimum: 0
+          maximum: 600
           example: 12
           description: Server-computed from validFrom..validTo for FDC contracts
         priorCumulativeFdcMonths:
           type: number
+          minimum: 0
+          maximum: 600
           example: 0
         priorFdcStartDate:
           type:
@@ -10559,6 +11244,8 @@ components:
           format: date
         priorFdcGrossWagesTotal:
           type: number
+          minimum: 0
+          maximum: 100000000
           example: 0
         probationMonths:
           type: number
@@ -10598,9 +11285,12 @@ components:
             - HYBRID
         baseSalary:
           type: string
+          maxLength: 32
           example: '500.00'
         salaryCurrency:
           type: string
+          minLength: 3
+          maxLength: 8
         validFrom:
           type: string
           format: date
@@ -10611,8 +11301,12 @@ components:
           format: date
         cumulativeFdcMonths:
           type: number
+          minimum: 0
+          maximum: 600
         priorCumulativeFdcMonths:
           type: number
+          minimum: 0
+          maximum: 600
         priorFdcStartDate:
           type:
             - string
@@ -10620,6 +11314,8 @@ components:
           format: date
         priorFdcGrossWagesTotal:
           type: number
+          minimum: 0
+          maximum: 100000000
         probationMonths:
           type: number
           minimum: 0

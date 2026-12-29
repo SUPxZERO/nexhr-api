@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import type { BulkActionResponseDto } from '../../../common/dto/bulk-action.dto';
 import type { ListEnvelope } from '../../../common/dto/list-query.dto';
 import type {
   BranchRecord,
@@ -29,6 +30,7 @@ import {
 } from './sub-modules/bitemporal-contract-fdc.service';
 import {
   EmployeeLifecycleService,
+  type BulkEmployeesActionCommand,
   type CreateEmployeeCommand,
   type EmployeeDetailView,
   type EmployeePublicView,
@@ -137,6 +139,28 @@ export class CoreHrService {
     return this.employeeLifecycle.getOrgTree(tenantId, scope, q);
   }
 
+  exportEmployeesCsv(
+    tenantId: string,
+    query: ListEmployeesQuery,
+    options?: { includeSensitive?: boolean },
+  ): Promise<string> {
+    return this.employeeLifecycle.exportEmployeesCsv(tenantId, query, options);
+  }
+
+  getEmployeesImportTemplateCsv(): string {
+    return this.employeeLifecycle.getEmployeesImportTemplateCsv();
+  }
+
+  getOpeningBalancesTemplateCsv(): string {
+    return this.employeeLifecycle.getOpeningBalancesTemplateCsv();
+  }
+
+  bulkUpdateEmployees(
+    command: BulkEmployeesActionCommand,
+  ): Promise<BulkActionResponseDto> {
+    return this.employeeLifecycle.bulkUpdateEmployees(command);
+  }
+
   getEmployeeById(
     tenantId: string,
     employeeId: string,
@@ -228,6 +252,15 @@ export class CoreHrService {
     input: SaveOpeningBalancesInput,
   ): Promise<EmployeeRecord> {
     return this.migrationOpeningBalances.saveOpeningBalances(input);
+  }
+
+  async saveOpeningBalancesView(
+    input: SaveOpeningBalancesInput,
+    options?: { includeSensitive?: boolean },
+  ): Promise<EmployeePublicView> {
+    const saved =
+      await this.migrationOpeningBalances.saveOpeningBalances(input);
+    return this.employeeLifecycle.toEmployeePublicView(saved, options);
   }
 
   importOpeningBalances(

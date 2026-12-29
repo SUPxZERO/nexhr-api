@@ -6,6 +6,8 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { validateTenantBranding } from '../../../../common/utils/contrast-guard.util';
+import { assertNoPrototypePollution } from '../../../../common/utils/prototype-pollution.util';
+import { isValidUuid } from '../../../../common/utils/uuid.util';
 import {
   CORE_HR_REPOSITORY,
   type BranchRecord,
@@ -21,12 +23,253 @@ import {
   type UpsertBranchInput,
 } from '../../data-access/interfaces/core-hr.repository.interface';
 
+const MIN_GEOFENCE_RADIUS_METERS = 10;
+const MAX_GEOFENCE_RADIUS_METERS = 50_000;
+const MAX_DEVICE_IPS = 200;
+const MAX_DEVICE_IP_LENGTH = 64;
+const MAX_GEOFENCE_VERTICES = 2_000;
+const CURRENCY_CODE_REGEX = /^[A-Za-z]{3,8}$/;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function assertTrimmedNonEmpty(
+  value: string,
+  fieldName: string,
+  maxLength = 200,
+): string {
+  if (typeof value !== 'string') {
+    throw new BadRequestException(`${fieldName} must be a non-empty string.`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > maxLength) {
+    throw new BadRequestException(
+      `${fieldName} must be between 1 and ${maxLength} non-whitespace characters.`,
+    );
+  }
+  return trimmed;
+}
+
+function assertValidRadiusMeters(radiusMeters: number | undefined): void {
+  if (radiusMeters === undefined) return;
+  if (
+    typeof radiusMeters !== 'number' ||
+    !Number.isFinite(radiusMeters) ||
+    !Number.isInteger(radiusMeters) ||
+    radiusMeters < MIN_GEOFENCE_RADIUS_METERS ||
+    radiusMeters > MAX_GEOFENCE_RADIUS_METERS
+  ) {
+    throw new BadRequestException(
+      `radiusMeters must be an integer between ${MIN_GEOFENCE_RADIUS_METERS} and ${MAX_GEOFENCE_RADIUS_METERS}.`,
+    );
+  }
+}
+
+function assertValidCoordinate(
+  value: number | null | undefined,
+  fieldName: 'latitude' | 'longitude',
+  min: number,
+  max: number,
+): void {
+  if (value === undefined || value === null) return;
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new BadRequestException(
+      `${fieldName} must be a finite number between ${min} and ${max}.`,
+    );
+  }
+}
+
+function assertValidDeviceIps(deviceIps: string[] | undefined): string[] | undefined {
+  if (deviceIps === undefined) return undefined;
+  if (!Array.isArray(deviceIps) || deviceIps.length > MAX_DEVICE_IPS) {
+    throw new BadRequestException(
+      `deviceIps must be an array of at most ${MAX_DEVICE_IPS} entries.`,
+    );
+  }
+  const sanitized: string[] = [];
+  for (let i = 0; i < deviceIps.length; i += 1) {
+    const raw = deviceIps[i];
+    if (typeof raw !== 'string') {
+      throw new BadRequestException(`deviceIps[${i}] must be a string.`);
+    }
+    const trimmed = raw.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.length > MAX_DEVICE_IP_LENGTH ||
+      CONTROL_CHAR_RE.test(trimmed)
+    ) {
+      throw new BadRequestException(
+        `deviceIps[${i}] must be a non-empty string up to ${MAX_DEVICE_IP_LENGTH} characters without control characters.`,
+      );
+    }
+    sanitized.push(trimmed);
+  }
+  return sanitized;
+}
+
+function validatePolygonRings(
+  rings: unknown,
+  state: { vertices: number },
+): void {
+  if (!Array.isArray(rings) || rings.length === 0) {
+    throw new BadRequestException(
+      'geofencePolygon coordinates must contain at least one linear ring.',
+    );
+  }
+  for (const ring of rings) {
+    if (!Array.isArray(ring) || ring.length < 4) {
+      throw new BadRequestException(
+        'Each geofencePolygon linear ring must have at least 4 [longitude, latitude] positions.',
+      );
+    }
+    state.vertices += ring.length;
+    if (state.vertices > MAX_GEOFENCE_VERTICES) {
+      throw new BadRequestException(
+        `geofencePolygon cannot exceed ${MAX_GEOFENCE_VERTICES} total vertices.`,
+      );
+    }
+    for (const pos of ring) {
+      if (
+        !Array.isArray(pos) ||
+        pos.length < 2 ||
+        typeof pos[0] !== 'number' ||
+        typeof pos[1] !== 'number' ||
+        !Number.isFinite(pos[0]) ||
+        !Number.isFinite(pos[1]) ||
+        pos[0] < -180 ||
+        pos[0] > 180 ||
+        pos[1] < -90 ||
+        pos[1] > 90
+      ) {
+        throw new BadRequestException(
+          'geofencePolygon positions must be finite [longitude, latitude] pairs within [-180, 180] and [-90, 90].',
+        );
+      }
+    }
+    const first = ring[0] as [number, number];
+    const last = ring[ring.length - 1] as [number, number];
+    if (first[0] !== last[0] || first[1] !== last[1]) {
+      throw new BadRequestException(
+        'Each geofencePolygon linear ring must be closed (first position must equal last position).',
+      );
+    }
+  }
+}
+
+function assertValidGeofencePolygon(
+  polygon: Record<string, unknown> | null | undefined,
+): void {
+  if (polygon === undefined || polygon === null) return;
+  if (typeof polygon !== 'object' || Array.isArray(polygon)) {
+    throw new BadRequestException(
+      'geofencePolygon must be a GeoJSON Polygon or MultiPolygon object.',
+    );
+  }
+  assertNoPrototypePollution(polygon, 'geofencePolygon', 8);
+
+  const geoType = polygon.type;
+  const coordinates = polygon.coordinates;
+  const state = { vertices: 0 };
+
+  if (geoType === 'Polygon') {
+    validatePolygonRings(coordinates, state);
+    return;
+  }
+
+  if (geoType === 'MultiPolygon') {
+    if (!Array.isArray(coordinates) || coordinates.length === 0) {
+      throw new BadRequestException(
+        'geofencePolygon MultiPolygon must contain at least one polygon.',
+      );
+    }
+    for (const poly of coordinates) {
+      validatePolygonRings(poly, state);
+    }
+    return;
+  }
+
+  throw new BadRequestException(
+    'geofencePolygon.type must be "Polygon" or "MultiPolygon".',
+  );
+}
+
+function summarizeBranchForAudit(branch: BranchRecord): Record<string, unknown> {
+  return {
+    branchId: branch.branchId,
+    branchName: branch.branchName,
+    isPilot: branch.isPilot,
+    radiusMeters: branch.radiusMeters,
+    latitude: branch.latitude,
+    longitude: branch.longitude,
+    deviceIpsCount: branch.deviceIps.length,
+    hasGeofencePolygon: branch.geofencePolygon !== null,
+  };
+}
+
+function summarizeDepartmentForAudit(
+  dept: DepartmentRecord,
+): Record<string, unknown> {
+  return {
+    departmentId: dept.departmentId,
+    deptName: dept.deptName,
+    branchId: dept.branchId,
+    parentDeptId: dept.parentDeptId,
+    costCenterCode: dept.costCenterCode,
+  };
+}
+
+function summarizeTenantForAudit(tenant: TenantRecord): Record<string, unknown> {
+  return {
+    tenantId: tenant.tenantId,
+    companyName: tenant.companyName,
+    khmerName: tenant.khmerName,
+    taxId: tenant.taxId,
+    defaultCurrency: tenant.defaultCurrency,
+    hasBrandingJson: tenant.brandingJson !== null,
+    hasRetentionPolicyJson: tenant.retentionPolicyJson !== null,
+  };
+}
+
 @Injectable()
 export class TenantOrgHierarchyService {
   constructor(
     @Inject(CORE_HR_REPOSITORY)
     private readonly repository: ICoreHrRepository,
   ) {}
+
+  private async recordAuditIfAvailable(params: {
+    tenantId: string;
+    actorUserId?: string;
+    action: string;
+    entityType: string;
+    entityId?: string | null;
+    summaryEn: string;
+    summaryKh: string;
+    beforeAfterJson: Record<string, unknown>;
+  }): Promise<void> {
+    if (
+      !this.repository.writeAuditLog ||
+      !params.actorUserId ||
+      !isValidUuid(params.actorUserId)
+    ) {
+      return;
+    }
+    await this.repository.writeAuditLog({
+      tenantId: params.tenantId,
+      actorUserId: params.actorUserId,
+      actorKind: 'HUMAN',
+      action: params.action,
+      entityType: params.entityType,
+      entityId: params.entityId ?? null,
+      summaryEn: params.summaryEn,
+      summaryKh: params.summaryKh,
+      beforeAfterJson: params.beforeAfterJson,
+    });
+  }
 
   async getTenantOrFail(tenantId: string): Promise<TenantRecord> {
     const tenant = await this.repository.findTenantById(tenantId);
@@ -40,11 +283,43 @@ export class TenantOrgHierarchyService {
     tenantId: string,
     input: UpdateTenantInput,
   ): Promise<TenantRecord> {
-    await this.getTenantOrFail(tenantId);
+    const existing = await this.getTenantOrFail(tenantId);
+    const { actorUserId, ...rawInput } = input;
 
-    let sanitizedInput = input;
-    if (input.brandingJson && typeof input.brandingJson === 'object') {
-      const validation = validateTenantBranding(input.brandingJson);
+    if (rawInput.companyName !== undefined) {
+      rawInput.companyName = assertTrimmedNonEmpty(
+        rawInput.companyName,
+        'companyName',
+        200,
+      );
+    }
+    if (rawInput.khmerName !== undefined) {
+      rawInput.khmerName = assertTrimmedNonEmpty(
+        rawInput.khmerName,
+        'khmerName',
+        200,
+      );
+    }
+    if (rawInput.defaultCurrency !== undefined) {
+      const normalizedCurrency = rawInput.defaultCurrency.trim().toUpperCase();
+      if (!CURRENCY_CODE_REGEX.test(normalizedCurrency)) {
+        throw new BadRequestException(
+          'defaultCurrency must be a 3-8 letter currency code.',
+        );
+      }
+      rawInput.defaultCurrency = normalizedCurrency;
+    }
+    if (rawInput.retentionPolicyJson) {
+      assertNoPrototypePollution(
+        rawInput.retentionPolicyJson,
+        'retentionPolicyJson',
+      );
+    }
+
+    let sanitizedInput: UpdateTenantInput = rawInput;
+    if (rawInput.brandingJson && typeof rawInput.brandingJson === 'object') {
+      assertNoPrototypePollution(rawInput.brandingJson, 'brandingJson');
+      const validation = validateTenantBranding(rawInput.brandingJson);
       if (
         !validation.valid ||
         (validation.darkRatio !== undefined && validation.darkRatio < 4.5)
@@ -55,9 +330,9 @@ export class TenantOrgHierarchyService {
         );
       }
       sanitizedInput = {
-        ...input,
+        ...rawInput,
         brandingJson: {
-          ...input.brandingJson,
+          ...rawInput.brandingJson,
           ...(validation.primaryHex
             ? { primaryHex: validation.primaryHex }
             : {}),
@@ -65,7 +340,23 @@ export class TenantOrgHierarchyService {
       };
     }
 
-    return this.repository.updateTenant(tenantId, sanitizedInput);
+    const updated = await this.repository.updateTenant(tenantId, sanitizedInput);
+
+    await this.recordAuditIfAvailable({
+      tenantId,
+      actorUserId,
+      action: 'TENANT_UPDATED',
+      entityType: 'Tenant',
+      entityId: tenantId,
+      summaryEn: `Updated organization profile for ${updated.companyName}`,
+      summaryKh: `បានធ្វើបច្ចុប្បន្នភាពព័ត៌មានអង្គភាព ${updated.khmerName}`,
+      beforeAfterJson: {
+        before: summarizeTenantForAudit(existing),
+        after: summarizeTenantForAudit(updated),
+      },
+    });
+
+    return updated;
   }
 
   async getTenantSummary(tenantId: string): Promise<TenantSummaryRecord> {
@@ -79,7 +370,48 @@ export class TenantOrgHierarchyService {
 
   async createBranch(input: CreateBranchInput): Promise<BranchRecord> {
     await this.getTenantOrFail(input.tenantId);
-    return this.repository.createBranch(input);
+    const { actorUserId, ...rawInput } = input;
+    const branchName = assertTrimmedNonEmpty(
+      rawInput.branchName,
+      'branchName',
+      200,
+    );
+    assertValidRadiusMeters(rawInput.radiusMeters);
+    assertValidCoordinate(rawInput.latitude, 'latitude', -90, 90);
+    assertValidCoordinate(rawInput.longitude, 'longitude', -180, 180);
+
+    const hasLat = typeof rawInput.latitude === 'number';
+    const hasLng = typeof rawInput.longitude === 'number';
+    if (hasLat !== hasLng) {
+      throw new BadRequestException(
+        'Both latitude and longitude must be provided together (or both omitted/null).',
+      );
+    }
+
+    const deviceIps = assertValidDeviceIps(rawInput.deviceIps);
+    assertValidGeofencePolygon(rawInput.geofencePolygon);
+
+    const created = await this.repository.createBranch({
+      ...rawInput,
+      branchName,
+      ...(deviceIps !== undefined ? { deviceIps } : {}),
+    });
+
+    await this.recordAuditIfAvailable({
+      tenantId: input.tenantId,
+      actorUserId,
+      action: 'BRANCH_CREATED',
+      entityType: 'Branch',
+      entityId: created.branchId,
+      summaryEn: `Created branch ${created.branchName}`,
+      summaryKh: `បានបង្កើតសាខា ${created.branchName}`,
+      beforeAfterJson: {
+        before: null,
+        after: summarizeBranchForAudit(created),
+      },
+    });
+
+    return created;
   }
 
   async updateBranch(
@@ -91,12 +423,93 @@ export class TenantOrgHierarchyService {
     if (!existing) {
       throw new NotFoundException(`Branch ${branchId} not found`);
     }
-    return this.repository.updateBranch(tenantId, branchId, input);
+
+    const { actorUserId, ...rawInput } = input;
+    const sanitized: UpdateBranchInput = { ...rawInput };
+
+    if (sanitized.branchName !== undefined) {
+      sanitized.branchName = assertTrimmedNonEmpty(
+        sanitized.branchName,
+        'branchName',
+        200,
+      );
+    }
+    assertValidRadiusMeters(sanitized.radiusMeters);
+    assertValidCoordinate(sanitized.latitude, 'latitude', -90, 90);
+    assertValidCoordinate(sanitized.longitude, 'longitude', -180, 180);
+
+    const latProvided = sanitized.latitude !== undefined;
+    const lngProvided = sanitized.longitude !== undefined;
+    if (latProvided || lngProvided) {
+      const nextLat = latProvided ? sanitized.latitude : existing.latitude;
+      const nextLng = lngProvided ? sanitized.longitude : existing.longitude;
+      const nextHasLat = typeof nextLat === 'number';
+      const nextHasLng = typeof nextLng === 'number';
+      if (nextHasLat !== nextHasLng) {
+        throw new BadRequestException(
+          'Both latitude and longitude must be set together (or both cleared to null).',
+        );
+      }
+      // Forward both coordinates so repository updates PostGIS center_point atomically
+      sanitized.latitude = nextLat ?? null;
+      sanitized.longitude = nextLng ?? null;
+    }
+
+    if (sanitized.deviceIps !== undefined) {
+      sanitized.deviceIps = assertValidDeviceIps(sanitized.deviceIps);
+    }
+    assertValidGeofencePolygon(sanitized.geofencePolygon);
+
+    const updated = await this.repository.updateBranch(
+      tenantId,
+      branchId,
+      sanitized,
+    );
+
+    await this.recordAuditIfAvailable({
+      tenantId,
+      actorUserId,
+      action: 'BRANCH_UPDATED',
+      entityType: 'Branch',
+      entityId: branchId,
+      summaryEn: `Updated branch ${updated.branchName}`,
+      summaryKh: `បានកែប្រែសាខា ${updated.branchName}`,
+      beforeAfterJson: {
+        before: summarizeBranchForAudit(existing),
+        after: summarizeBranchForAudit(updated),
+      },
+    });
+
+    return updated;
   }
 
   async upsertBranch(input: UpsertBranchInput): Promise<BranchRecord> {
     await this.getTenantOrFail(input.tenantId);
-    return this.repository.upsertBranch(input);
+    const branchName = assertTrimmedNonEmpty(
+      input.branchName,
+      'branchName',
+      200,
+    );
+    assertValidRadiusMeters(input.radiusMeters);
+    assertValidCoordinate(input.latitude, 'latitude', -90, 90);
+    assertValidCoordinate(input.longitude, 'longitude', -180, 180);
+
+    const hasLat = typeof input.latitude === 'number';
+    const hasLng = typeof input.longitude === 'number';
+    if (hasLat !== hasLng) {
+      throw new BadRequestException(
+        'Both latitude and longitude must be provided together (or both omitted/null).',
+      );
+    }
+
+    const deviceIps = assertValidDeviceIps(input.deviceIps);
+    assertValidGeofencePolygon(input.geofencePolygon);
+
+    return this.repository.upsertBranch({
+      ...input,
+      branchName,
+      ...(deviceIps !== undefined ? { deviceIps } : {}),
+    });
   }
 
   async listDepartments(tenantId: string): Promise<DepartmentRecord[]> {
@@ -107,41 +520,62 @@ export class TenantOrgHierarchyService {
     input: CreateDepartmentInput,
   ): Promise<DepartmentRecord> {
     await this.getTenantOrFail(input.tenantId);
+    const { actorUserId, ...rawInput } = input;
+    const deptName = assertTrimmedNonEmpty(rawInput.deptName, 'deptName', 200);
 
-    if (input.branchId) {
+    if (rawInput.branchId) {
       const branch = await this.repository.findBranchById(
-        input.tenantId,
-        input.branchId,
+        rawInput.tenantId,
+        rawInput.branchId,
       );
       if (!branch) {
         throw new BadRequestException(
-          `Branch ${input.branchId} not found in active tenant.`,
+          `Branch ${rawInput.branchId} not found in active tenant.`,
         );
       }
     }
 
-    if (input.parentDeptId) {
+    if (rawInput.parentDeptId) {
       const parent = await this.repository.findDepartmentById(
-        input.tenantId,
-        input.parentDeptId,
+        rawInput.tenantId,
+        rawInput.parentDeptId,
       );
       if (!parent) {
         throw new BadRequestException(
-          `Parent department ${input.parentDeptId} not found in active tenant.`,
+          `Parent department ${rawInput.parentDeptId} not found in active tenant.`,
         );
       }
       if (
-        input.branchId &&
+        rawInput.branchId &&
         parent.branchId &&
-        parent.branchId !== input.branchId
+        parent.branchId !== rawInput.branchId
       ) {
         throw new BadRequestException(
-          `Parent department ${input.parentDeptId} belongs to branch ${parent.branchId}, which does not match department branch ${input.branchId}.`,
+          `Parent department ${rawInput.parentDeptId} belongs to branch ${parent.branchId}, which does not match department branch ${rawInput.branchId}.`,
         );
       }
     }
 
-    return this.repository.createDepartment(input);
+    const created = await this.repository.createDepartment({
+      ...rawInput,
+      deptName,
+    });
+
+    await this.recordAuditIfAvailable({
+      tenantId: input.tenantId,
+      actorUserId,
+      action: 'DEPARTMENT_CREATED',
+      entityType: 'Department',
+      entityId: created.departmentId,
+      summaryEn: `Created department ${created.deptName}`,
+      summaryKh: `បានបង្កើតផ្នែក ${created.deptName}`,
+      beforeAfterJson: {
+        before: null,
+        after: summarizeDepartmentForAudit(created),
+      },
+    });
+
+    return created;
   }
 
   async updateDepartment(
@@ -157,26 +591,37 @@ export class TenantOrgHierarchyService {
       throw new NotFoundException(`Department ${departmentId} not found`);
     }
 
+    const { actorUserId, ...rawInput } = input;
+    const sanitized: UpdateDepartmentInput = { ...rawInput };
+    if (sanitized.deptName !== undefined) {
+      sanitized.deptName = assertTrimmedNonEmpty(
+        sanitized.deptName,
+        'deptName',
+        200,
+      );
+    }
+
     const nextBranchId =
-      input.branchId === undefined ? existing.branchId : input.branchId;
-    if (input.branchId !== undefined && input.branchId !== null) {
+      sanitized.branchId === undefined ? existing.branchId : sanitized.branchId;
+    if (sanitized.branchId !== undefined && sanitized.branchId !== null) {
       const branch = await this.repository.findBranchById(
         tenantId,
-        input.branchId,
+        sanitized.branchId,
       );
       if (!branch) {
         throw new BadRequestException(
-          `Branch ${input.branchId} not found in active tenant.`,
+          `Branch ${sanitized.branchId} not found in active tenant.`,
         );
       }
     }
 
     const nextParentDeptId =
-      input.parentDeptId === undefined
+      sanitized.parentDeptId === undefined
         ? existing.parentDeptId
-        : input.parentDeptId;
+        : sanitized.parentDeptId;
     const branchChanged =
-      input.branchId !== undefined && input.branchId !== existing.branchId;
+      sanitized.branchId !== undefined &&
+      sanitized.branchId !== existing.branchId;
 
     let cachedDepartments: DepartmentRecord[] | null = null;
     const loadDepartments = async (): Promise<DepartmentRecord[]> => {
@@ -188,16 +633,36 @@ export class TenantOrgHierarchyService {
 
     if (branchChanged && nextBranchId !== null) {
       const allDepartments = await loadDepartments();
-      const mismatchedChild = allDepartments.find(
-        (d) =>
-          d.parentDeptId === departmentId &&
-          d.branchId !== null &&
-          d.branchId !== nextBranchId,
-      );
-      if (mismatchedChild) {
-        throw new BadRequestException(
-          `Cannot move department ${departmentId} to branch ${nextBranchId}: child department ${mismatchedChild.departmentId} belongs to branch ${mismatchedChild.branchId}.`,
-        );
+      const childrenByParent = new Map<string, DepartmentRecord[]>();
+      for (const dept of allDepartments) {
+        if (!dept.parentDeptId) continue;
+        const list = childrenByParent.get(dept.parentDeptId) ?? [];
+        list.push(dept);
+        childrenByParent.set(dept.parentDeptId, list);
+      }
+
+      // Traverse all direct and transitive descendants (with cycle guard)
+      const queue: DepartmentRecord[] = [
+        ...(childrenByParent.get(departmentId) ?? []),
+      ];
+      const visitedDesc = new Set<string>([departmentId]);
+      while (queue.length > 0) {
+        const descendant = queue.shift()!;
+        if (visitedDesc.has(descendant.departmentId)) continue;
+        visitedDesc.add(descendant.departmentId);
+
+        if (
+          descendant.branchId !== null &&
+          descendant.branchId !== nextBranchId
+        ) {
+          throw new BadRequestException(
+            `Cannot move department ${departmentId} to branch ${nextBranchId}: descendant department ${descendant.departmentId} belongs to branch ${descendant.branchId}.`,
+          );
+        }
+        const grandChildren = childrenByParent.get(descendant.departmentId);
+        if (grandChildren) {
+          queue.push(...grandChildren);
+        }
       }
     }
 
@@ -242,6 +707,26 @@ export class TenantOrgHierarchyService {
       }
     }
 
-    return this.repository.updateDepartment(tenantId, departmentId, input);
+    const updated = await this.repository.updateDepartment(
+      tenantId,
+      departmentId,
+      sanitized,
+    );
+
+    await this.recordAuditIfAvailable({
+      tenantId,
+      actorUserId,
+      action: 'DEPARTMENT_UPDATED',
+      entityType: 'Department',
+      entityId: departmentId,
+      summaryEn: `Updated department ${updated.deptName}`,
+      summaryKh: `បានកែប្រែផ្នែក ${updated.deptName}`,
+      beforeAfterJson: {
+        before: summarizeDepartmentForAudit(existing),
+        after: summarizeDepartmentForAudit(updated),
+      },
+    });
+
+    return updated;
   }
 }

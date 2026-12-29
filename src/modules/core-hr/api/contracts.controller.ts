@@ -1,8 +1,8 @@
 import {
-  BadRequestException,
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -20,6 +20,8 @@ import {
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiParam,
+  ApiProduces,
   ApiQuery,
   ApiTags,
   ApiUnauthorizedResponse,
@@ -35,16 +37,27 @@ import {
   normalizeBilingualQuery,
   resolveSortField,
 } from '../../../common/utils/bilingual-search.util';
+import { StrictUuidPipe, assertUuid } from '../../../common/utils/uuid.util';
 import { CoreHrService } from '../services/core-hr.service';
-import type { DecryptedContractView } from '../services/sub-modules/bitemporal-contract-fdc.service';
+import {
+  parseStrictIsoCalendarDate,
+  type DecryptedContractView,
+} from '../services/sub-modules/bitemporal-contract-fdc.service';
 import {
   assertEmployeeInRbacScope,
   canViewSensitiveSalary,
   parseBody,
+  parseBoundedLimit,
+  parseBoundedQueryString,
+  parseSortDirection,
   requireTenant,
   resolveRbacContext,
   type CoreHrRequestLike,
 } from './core-hr-context.util';
+import {
+  CONTRACTS_EXPORT_CONTENT_DISPOSITION,
+  buildContractsExportCsv,
+} from './dto/core-hr-export.dto';
 import {
   ContractResponseDto,
   CreateContractDto,
@@ -54,28 +67,15 @@ import {
 } from './dto/core-hr.dto';
 
 const MAX_CONTRACTS_LIMIT = 200;
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function assertUuidParam(value: string, fieldName: string): string {
-  if (!UUID_REGEX.test(value)) {
-    throw new BadRequestException(`${fieldName} must be a valid UUID.`);
-  }
-  return value;
-}
-
-function parseContractsLimit(rawLimit?: string): number {
-  if (rawLimit === undefined || rawLimit.trim() === '') {
-    return MAX_CONTRACTS_LIMIT;
-  }
-  const parsed = Number(rawLimit);
-  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1) {
-    throw new BadRequestException(
-      'limit must be a positive integer between 1 and 200.',
-    );
-  }
-  return Math.min(MAX_CONTRACTS_LIMIT, parsed);
-}
+const CONTRACT_SORT_ALLOWLIST = {
+  validFrom: 'validFrom',
+  validTo: 'validTo',
+  contractType: 'contractType',
+  status: 'status',
+  createdAt: 'createdAt',
+  version: 'version',
+} as const;
 
 @ApiTags('contracts')
 @ApiUnauthorizedResponse({ type: ProblemDetailsDto })
@@ -100,56 +100,25 @@ export class ContractsController {
     return rbac;
   }
 
-  @Get()
-  @RequirePermission('core-hr:contracts:read', 'SELF', 'Personal')
-  @ApiOperation({
-    summary: 'List bi-temporal UDC/FDC contracts for an employee',
-  })
-  @ApiQuery({ name: 'q', required: false, type: String })
-  @ApiQuery({
-    name: 'sortBy',
-    required: false,
-    enum: ['validFrom', 'validTo', 'contractType', 'status', 'createdAt', 'version'],
-    type: String,
-  })
-  @ApiQuery({
-    name: 'sortDir',
-    required: false,
-    enum: ['asc', 'desc'],
-    type: String,
-  })
-  @ApiQuery({ name: 'limit', required: false, type: Number })
-  @ApiOkResponse({ type: [ContractResponseDto] })
-  @ApiNotFoundResponse({ type: ProblemDetailsDto })
-  async listContracts(
-    @CurrentTenant() tenantId: string | null,
-    @CurrentUser() user: AuthenticatedUser | undefined,
-    @Req() req: CoreHrRequestLike,
-    @Param('employeeId') employeeId: string,
-    @Query('q') rawQ?: string,
-    @Query('sortBy') sortBy?: string,
-    @Query('sortDir') sortDir?: string,
-    @Query('limit') rawLimit?: string,
+  private async loadFilteredContracts(
+    tenantId: string,
+    employeeId: string,
+    includeSalary: boolean,
+    rawQ?: string,
+    sortBy?: string,
+    sortDir?: string,
   ): Promise<DecryptedContractView[]> {
-    const resolvedTenantId = requireTenant(tenantId);
-    assertUuidParam(employeeId, 'employeeId');
-    const limit = parseContractsLimit(rawLimit);
-    const rbac = await this.assertEmployeeInScope(
-      resolvedTenantId,
-      employeeId,
-      req,
-      user,
-    );
-    const includeSalary = canViewSensitiveSalary(rbac, user);
+    const boundedQ = parseBoundedQueryString(rawQ, 'q', 200);
+    const boundedSortBy = parseBoundedQueryString(sortBy, 'sortBy', 64);
+    const resolvedDir = parseSortDirection(sortDir, 'desc');
+
     let contracts = await this.coreHrService.listContracts(
-      resolvedTenantId,
+      tenantId,
       employeeId,
-      {
-        includeSalary,
-      },
+      { includeSalary },
     );
 
-    const q = normalizeBilingualQuery(rawQ)?.toLowerCase();
+    const q = normalizeBilingualQuery(boundedQ)?.toLowerCase();
     if (q) {
       contracts = contracts.filter(
         (c) =>
@@ -160,19 +129,12 @@ export class ContractsController {
     }
 
     const sortField = resolveSortField(
-      sortBy,
-      {
-        validFrom: 'validFrom',
-        validTo: 'validTo',
-        contractType: 'contractType',
-        status: 'status',
-        createdAt: 'createdAt',
-        version: 'version',
-      } as const,
+      boundedSortBy,
+      CONTRACT_SORT_ALLOWLIST,
       'validFrom',
     );
-    const dir = sortDir?.trim().toLowerCase() === 'asc' ? 1 : -1;
-    contracts = [...contracts].sort((a, b) => {
+    const dir = resolvedDir === 'asc' ? 1 : -1;
+    return [...contracts].sort((a, b) => {
       const av = a[sortField];
       const bv = b[sortField];
       if (av === null && bv === null) return 0;
@@ -186,8 +148,153 @@ export class ContractsController {
       }
       return String(av ?? '').localeCompare(String(bv ?? '')) * dir;
     });
+  }
+
+  @Get()
+  @RequirePermission('core-hr:contracts:read', 'SELF', 'Personal')
+  @ApiOperation({
+    summary: 'List bi-temporal UDC/FDC contracts for an employee',
+  })
+  @ApiParam({
+    name: 'employeeId',
+    type: String,
+    format: 'uuid',
+    description: 'Employee UUID',
+  })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({
+    name: 'sortBy',
+    required: false,
+    enum: [
+      'validFrom',
+      'validTo',
+      'contractType',
+      'status',
+      'createdAt',
+      'version',
+    ],
+    type: String,
+  })
+  @ApiQuery({
+    name: 'sortDir',
+    required: false,
+    enum: ['asc', 'desc'],
+    type: String,
+  })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiOkResponse({ type: [ContractResponseDto] })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  async listContracts(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
+    @Param('employeeId', new StrictUuidPipe('employeeId')) employeeId: string,
+    @Query('q') rawQ?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortDir') sortDir?: string,
+    @Query('limit') rawLimit?: string,
+  ): Promise<DecryptedContractView[]> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const validatedEmployeeId = assertUuid(employeeId, 'employeeId');
+    const limit =
+      parseBoundedLimit(rawLimit, MAX_CONTRACTS_LIMIT) ?? MAX_CONTRACTS_LIMIT;
+    const rbac = await this.assertEmployeeInScope(
+      resolvedTenantId,
+      validatedEmployeeId,
+      req,
+      user,
+    );
+    const includeSalary = canViewSensitiveSalary(rbac, user);
+    const contracts = await this.loadFilteredContracts(
+      resolvedTenantId,
+      validatedEmployeeId,
+      includeSalary,
+      rawQ,
+      sortBy,
+      sortDir,
+    );
 
     return contracts.slice(0, limit);
+  }
+
+  @Get('export')
+  @RequirePermission('core-hr:contracts:read', 'SELF', 'Personal')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', CONTRACTS_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export bi-temporal UDC/FDC contracts for an employee as a UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiParam({
+    name: 'employeeId',
+    type: String,
+    format: 'uuid',
+    description: 'Employee UUID',
+  })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({
+    name: 'sortBy',
+    required: false,
+    enum: [
+      'validFrom',
+      'validTo',
+      'contractType',
+      'status',
+      'createdAt',
+      'version',
+    ],
+    type: String,
+  })
+  @ApiQuery({
+    name: 'sortDir',
+    required: false,
+    enum: ['asc', 'desc'],
+    type: String,
+  })
+  @ApiProduces('text/csv')
+  @ApiOkResponse({
+    description:
+      'UTF-8 BOM CSV export of employee contracts (salary strictly masked unless caller holds Sensitive grant)',
+    schema: { type: 'string' },
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  async exportContracts(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
+    @Param('employeeId', new StrictUuidPipe('employeeId')) employeeId: string,
+    @Query('q') rawQ?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortDir') sortDir?: string,
+  ): Promise<string> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const validatedEmployeeId = assertUuid(employeeId, 'employeeId');
+    const rbac = await this.assertEmployeeInScope(
+      resolvedTenantId,
+      validatedEmployeeId,
+      req,
+      user,
+    );
+    const includeSalary = canViewSensitiveSalary(rbac, user);
+    const contracts = await this.loadFilteredContracts(
+      resolvedTenantId,
+      validatedEmployeeId,
+      includeSalary,
+      rawQ,
+      sortBy,
+      sortDir,
+    );
+
+    return buildContractsExportCsv(
+      resolvedTenantId,
+      validatedEmployeeId,
+      contracts,
+      includeSalary,
+    );
   }
 
   @Post()
@@ -197,6 +304,12 @@ export class ContractsController {
     summary:
       'Create a bi-temporal UDC/FDC contract (salary encrypted server-side)',
   })
+  @ApiParam({
+    name: 'employeeId',
+    type: String,
+    format: 'uuid',
+    description: 'Employee UUID',
+  })
   @ApiBody({ type: CreateContractDto })
   @ApiCreatedResponse({ type: ContractResponseDto })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
@@ -205,31 +318,39 @@ export class ContractsController {
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: CoreHrRequestLike,
-    @Param('employeeId') employeeId: string,
+    @Param('employeeId', new StrictUuidPipe('employeeId')) employeeId: string,
     @Body() body: unknown,
   ): Promise<DecryptedContractView> {
     const resolvedTenantId = requireTenant(tenantId);
-    assertUuidParam(employeeId, 'employeeId');
-    await this.assertEmployeeInScope(resolvedTenantId, employeeId, req, user);
+    const validatedEmployeeId = assertUuid(employeeId, 'employeeId');
+    const rbac = await this.assertEmployeeInScope(
+      resolvedTenantId,
+      validatedEmployeeId,
+      req,
+      user,
+    );
     const dto = parseBody(createContractSchema, body);
     return this.coreHrService.createContract({
       tenantId: resolvedTenantId,
-      employeeId,
+      employeeId: validatedEmployeeId,
       contractType: dto.contractType,
       payBasis: dto.payBasis ?? 'MONTHLY_FIXED',
       baseSalary: String(dto.baseSalary),
       salaryCurrency: dto.salaryCurrency,
-      validFrom: new Date(`${dto.validFrom}T00:00:00.000Z`),
-      validTo: dto.validTo ? new Date(`${dto.validTo}T00:00:00.000Z`) : null,
+      validFrom: parseStrictIsoCalendarDate(dto.validFrom, 'validFrom'),
+      validTo: dto.validTo
+        ? parseStrictIsoCalendarDate(dto.validTo, 'validTo')
+        : null,
       supersedesContractId: dto.supersedesContractId ?? null,
       cumulativeFdcMonths: dto.cumulativeFdcMonths,
       priorCumulativeFdcMonths: dto.priorCumulativeFdcMonths,
       priorFdcStartDate: dto.priorFdcStartDate
-        ? new Date(`${dto.priorFdcStartDate}T00:00:00.000Z`)
+        ? parseStrictIsoCalendarDate(dto.priorFdcStartDate, 'priorFdcStartDate')
         : null,
       priorFdcGrossWagesTotal: dto.priorFdcGrossWagesTotal,
       probationMonths: dto.probationMonths,
       status: dto.status,
+      actorUserId: rbac.actorUserId,
     });
   }
 
@@ -237,6 +358,18 @@ export class ContractsController {
   @RequirePermission('core-hr:contracts:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary: 'Update a bi-temporal UDC/FDC contract',
+  })
+  @ApiParam({
+    name: 'employeeId',
+    type: String,
+    format: 'uuid',
+    description: 'Employee UUID',
+  })
+  @ApiParam({
+    name: 'contractId',
+    type: String,
+    format: 'uuid',
+    description: 'Contract UUID',
   })
   @ApiBody({ type: UpdateContractDto })
   @ApiOkResponse({ type: ContractResponseDto })
@@ -247,19 +380,24 @@ export class ContractsController {
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
     @Req() req: CoreHrRequestLike,
-    @Param('employeeId') employeeId: string,
-    @Param('contractId') contractId: string,
+    @Param('employeeId', new StrictUuidPipe('employeeId')) employeeId: string,
+    @Param('contractId', new StrictUuidPipe('contractId')) contractId: string,
     @Body() body: unknown,
   ): Promise<DecryptedContractView> {
     const resolvedTenantId = requireTenant(tenantId);
-    assertUuidParam(employeeId, 'employeeId');
-    assertUuidParam(contractId, 'contractId');
-    await this.assertEmployeeInScope(resolvedTenantId, employeeId, req, user);
+    const validatedEmployeeId = assertUuid(employeeId, 'employeeId');
+    const validatedContractId = assertUuid(contractId, 'contractId');
+    const rbac = await this.assertEmployeeInScope(
+      resolvedTenantId,
+      validatedEmployeeId,
+      req,
+      user,
+    );
     const dto = parseBody(updateContractSchema, body);
     return this.coreHrService.updateContract(
       resolvedTenantId,
-      employeeId,
-      contractId,
+      validatedEmployeeId,
+      validatedContractId,
       {
         contractType: dto.contractType,
         payBasis: dto.payBasis,
@@ -267,14 +405,14 @@ export class ContractsController {
           dto.baseSalary !== undefined ? String(dto.baseSalary) : undefined,
         salaryCurrency: dto.salaryCurrency,
         validFrom: dto.validFrom
-          ? new Date(`${dto.validFrom}T00:00:00.000Z`)
+          ? parseStrictIsoCalendarDate(dto.validFrom, 'validFrom')
           : undefined,
         validTo:
           dto.validTo === undefined
             ? undefined
             : dto.validTo === null
               ? null
-              : new Date(`${dto.validTo}T00:00:00.000Z`),
+              : parseStrictIsoCalendarDate(dto.validTo, 'validTo'),
         cumulativeFdcMonths: dto.cumulativeFdcMonths,
         priorCumulativeFdcMonths: dto.priorCumulativeFdcMonths,
         priorFdcStartDate:
@@ -282,11 +420,15 @@ export class ContractsController {
             ? undefined
             : dto.priorFdcStartDate === null
               ? null
-              : new Date(`${dto.priorFdcStartDate}T00:00:00.000Z`),
+              : parseStrictIsoCalendarDate(
+                  dto.priorFdcStartDate,
+                  'priorFdcStartDate',
+                ),
         priorFdcGrossWagesTotal: dto.priorFdcGrossWagesTotal,
         probationMonths: dto.probationMonths,
         tacitUdcConversionPending: dto.tacitUdcConversionPending,
         status: dto.status,
+        actorUserId: rbac.actorUserId,
       },
     );
   }

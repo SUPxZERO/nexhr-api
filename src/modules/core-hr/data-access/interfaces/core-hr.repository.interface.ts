@@ -21,6 +21,13 @@ export const EMPLOYEE_STATUSES = [
 ] as const;
 export type EmployeeStatusValue = (typeof EMPLOYEE_STATUSES)[number];
 
+export const BULK_EMPLOYEE_ACTIONS = [
+  'CHANGE_STATUS',
+  'TRANSFER_BRANCH',
+  'TRANSFER_DEPARTMENT',
+] as const;
+export type BulkEmployeeActionValue = (typeof BULK_EMPLOYEE_ACTIONS)[number];
+
 export const RESIDENCY_STATUSES = ['RESIDENT', 'NON_RESIDENT'] as const;
 export type ResidencyStatusValue = (typeof RESIDENCY_STATUSES)[number];
 
@@ -109,6 +116,18 @@ export interface TenantRecord {
   updatedAt: Date;
 }
 
+export interface WriteCoreHrAuditLogInput {
+  tenantId: string;
+  actorUserId: string;
+  actorKind?: 'HUMAN' | 'SYSTEM';
+  action: string;
+  entityType: string;
+  entityId?: string | null;
+  summaryEn?: string | null;
+  summaryKh?: string | null;
+  beforeAfterJson: Record<string, unknown>;
+}
+
 export interface UpdateTenantInput {
   companyName?: string;
   khmerName?: string;
@@ -116,6 +135,7 @@ export interface UpdateTenantInput {
   defaultCurrency?: string;
   retentionPolicyJson?: Record<string, unknown> | null;
   brandingJson?: Record<string, unknown> | null;
+  actorUserId?: string;
 }
 
 export interface AuditEntrySummary {
@@ -168,6 +188,7 @@ export interface CreateBranchInput {
   latitude?: number | null;
   longitude?: number | null;
   geofencePolygon?: Record<string, unknown> | null;
+  actorUserId?: string;
 }
 
 export interface UpdateBranchInput {
@@ -178,6 +199,7 @@ export interface UpdateBranchInput {
   latitude?: number | null;
   longitude?: number | null;
   geofencePolygon?: Record<string, unknown> | null;
+  actorUserId?: string;
 }
 
 export interface UpsertBranchInput {
@@ -209,6 +231,7 @@ export interface CreateDepartmentInput {
   parentDeptId?: string | null;
   deptName: string;
   costCenterCode?: string | null;
+  actorUserId?: string;
 }
 
 export interface UpdateDepartmentInput {
@@ -216,6 +239,7 @@ export interface UpdateDepartmentInput {
   parentDeptId?: string | null;
   deptName?: string;
   costCenterCode?: string | null;
+  actorUserId?: string;
 }
 
 export interface EmployeeRecord {
@@ -314,6 +338,7 @@ export interface UpsertEmployeeInput {
   hireDate: Date;
   status?: string;
   customFields?: Record<string, unknown> | null;
+  actorUserId?: string;
 }
 
 export interface UpdateEmployeeInput {
@@ -335,6 +360,7 @@ export interface UpdateEmployeeInput {
   devicePin?: string | null;
   status?: string;
   customFields?: Record<string, unknown> | null;
+  actorUserId?: string;
 }
 
 export interface ContractWithPriorTenureRecord {
@@ -440,6 +466,7 @@ export interface SaveOpeningBalancesInput {
   priorCumulativeFdcMonths?: number;
   priorFdcStartDate?: Date | null;
   priorFdcGrossWagesTotal?: number;
+  actorUserId?: string;
 }
 
 export interface ImportOpeningBalancesAtomicResult {
@@ -461,6 +488,7 @@ export interface OffboardingBundleInput {
   terminationDate: Date;
   departureReason: DepartureReasonValue;
   actorUserId: string;
+  actorEmployeeId?: string | null;
   reasonNote?: string;
 }
 
@@ -580,4 +608,5 @@ export interface ICoreHrRepository {
   executeOffboardingBundle(
     input: OffboardingBundleInput,
   ): Promise<OffboardingBundleResult>;
+  writeAuditLog?(entry: WriteCoreHrAuditLogInput): Promise<string>;
 }

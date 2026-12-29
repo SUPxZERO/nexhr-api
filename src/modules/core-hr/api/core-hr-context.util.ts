@@ -28,16 +28,6 @@ export interface CoreHrRequestLike {
   };
 }
 
-const SENSITIVE_SALARY_ROLES = new Set([
-  'OWNER',
-  'TENANT_OWNER',
-  'HR_ADMIN',
-  'PAYROLL_OFFICER',
-  'PAYROLL_ADMIN',
-  'SUPER_ADMIN',
-  'ADMIN',
-]);
-
 export function requireTenant(tenantId: string | null): string {
   const normalized = typeof tenantId === 'string' ? tenantId.trim() : '';
   if (!normalized) {
@@ -127,7 +117,7 @@ export function resolveRbacContext(
     actorEmployeeId,
     actorBranchId,
     actorDepartmentId,
-    hasSensitiveSalaryGrant: request.rbacContext?.hasSensitiveSalaryGrant,
+    hasSensitiveSalaryGrant: request.rbacContext?.hasSensitiveSalaryGrant === true,
   };
 }
 
@@ -175,19 +165,84 @@ export function assertEmployeeInRbacScope(
   }
 }
 
+/**
+ * CHR-01: Sensitive salary/PII unmasking is derived STRICTLY from Dynamic RBAC
+ * (`rbacContext.hasSensitiveSalaryGrant === true`). Hardcoded role-name fallbacks
+ * are forbidden so custom Sensitive roles are allowed and revoked named roles fail closed.
+ */
 export function canViewSensitiveSalary(
-  rbacContext: CoreHrRbacContext,
-  user: AuthenticatedUser | undefined,
+  rbacContext: Pick<CoreHrRbacContext, 'hasSensitiveSalaryGrant'>,
+  _user?: AuthenticatedUser,
 ): boolean {
-  if (typeof rbacContext.hasSensitiveSalaryGrant === 'boolean') {
-    return rbacContext.hasSensitiveSalaryGrant;
+  return rbacContext.hasSensitiveSalaryGrant === true;
+}
+
+export function parseBoundedQueryString(
+  raw: unknown,
+  fieldName: string,
+  maxLength = 200,
+): string | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
   }
-  if (!user?.roleKeys || user.roleKeys.length === 0) {
-    return false;
+  if (typeof raw !== 'string') {
+    throw new BadRequestException(`${fieldName} must be a string.`);
   }
-  return user.roleKeys.some((role) =>
-    SENSITIVE_SALARY_ROLES.has(role.toUpperCase()),
-  );
+  if (raw.length > maxLength) {
+    throw new BadRequestException(
+      `${fieldName} must not exceed ${maxLength} characters.`,
+    );
+  }
+  return raw;
+}
+
+export function parseSortDirection(
+  raw: unknown,
+  defaultDir: 'asc' | 'desc',
+): 'asc' | 'desc' {
+  if (raw === undefined || raw === null) {
+    return defaultDir;
+  }
+  if (typeof raw !== 'string') {
+    throw new BadRequestException('sortDir must be "asc" or "desc".');
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === '') {
+    return defaultDir;
+  }
+  if (normalized !== 'asc' && normalized !== 'desc') {
+    throw new BadRequestException('sortDir must be "asc" or "desc".');
+  }
+  return normalized;
+}
+
+export function parseBoundedLimit(
+  raw: unknown,
+  maxLimit = 200,
+): number | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw === 'string' && raw.trim() === '') {
+    return undefined;
+  }
+  if (typeof raw !== 'string' && typeof raw !== 'number') {
+    throw new BadRequestException(
+      `limit must be a positive integer between 1 and ${maxLimit}.`,
+    );
+  }
+  const parsed = typeof raw === 'number' ? raw : Number(raw.trim());
+  if (
+    !Number.isFinite(parsed) ||
+    !Number.isInteger(parsed) ||
+    parsed < 1 ||
+    parsed > maxLimit
+  ) {
+    throw new BadRequestException(
+      `limit must be a positive integer between 1 and ${maxLimit}.`,
+    );
+  }
+  return parsed;
 }
 
 export function parseBody<S extends z.ZodTypeAny>(

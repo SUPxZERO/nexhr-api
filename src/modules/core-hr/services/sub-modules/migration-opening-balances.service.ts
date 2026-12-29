@@ -210,6 +210,7 @@ function validateAndNormalizeOpeningBalanceItem(
     );
   }
 
+  const seenLeaveKeys = new Set<string>();
   const openingLeaveBalances: OpeningLeaveBalanceEntry[] =
     item.openingLeaveBalances.map((leave, idx) => {
       const leaveTypeCode =
@@ -236,6 +237,13 @@ function validateAndNormalizeOpeningBalanceItem(
           `Invalid non-ISO asOfDate "${leave.asOfDate}"; expected YYYY-MM-DD.`,
         );
       }
+      const leaveKey = `${leaveTypeCode.toUpperCase()}:${leave.asOfDate.slice(0, 4)}`;
+      if (seenLeaveKeys.has(leaveKey)) {
+        throw new BadRequestException(
+          `Duplicate opening leave balance entry for "${leaveTypeCode}" in year ${leave.asOfDate.slice(0, 4)}.`,
+        );
+      }
+      seenLeaveKeys.add(leaveKey);
       return {
         leaveTypeCode,
         balanceDays: normalizeDecimalField(
@@ -267,11 +275,40 @@ export class MigrationOpeningBalancesService {
   async saveOpeningBalances(
     input: SaveOpeningBalancesInput,
   ): Promise<EmployeeRecord> {
-    const validated = validateAndNormalizeOpeningBalanceItem(input);
-    return this.repository.saveOpeningBalances({
-      ...input,
+    const { actorUserId, ...saveFields } = input;
+    const validated = validateAndNormalizeOpeningBalanceItem(saveFields);
+    const saved = await this.repository.saveOpeningBalances({
+      ...saveFields,
       ...validated,
     });
+
+    if (actorUserId && actorUserId.trim().length > 0) {
+      await this.repository.writeAuditLog?.({
+        tenantId: input.tenantId,
+        actorUserId: actorUserId.trim(),
+        actorKind: 'HUMAN',
+        action: 'OPENING_BALANCES_UPDATED',
+        entityType: 'Employee',
+        entityId: saved.employeeId,
+        summaryEn: `Saved Day-1 opening balances for employee ${saved.employeeCode}`,
+        summaryKh: `បានរក្សាទុកសមតុល្យបើកសម្រាប់បុគ្គលិក ${saved.employeeCode}`,
+        beforeAfterJson: {
+          after: {
+            employeeId: saved.employeeId,
+            employeeCode: saved.employeeCode,
+            openingWorkedDaysInSemester: validated.openingWorkedDaysInSemester,
+            wageHistoryCount: validated.opening6mWageHistory.length,
+            leaveBalancesCount: validated.openingLeaveBalances.length,
+            priorCumulativeFdcMonths: validated.priorCumulativeFdcMonths ?? null,
+            priorFdcStartDate: validated.priorFdcStartDate
+              ? validated.priorFdcStartDate.toISOString()
+              : null,
+          },
+        },
+      });
+    }
+
+    return saved;
   }
 
   /**
@@ -335,12 +372,13 @@ export class MigrationOpeningBalancesService {
         resolvedEmployeeId = found.employeeId;
       }
 
-      if (seenEmployeeIds.has(resolvedEmployeeId!)) {
+      const normalizedEmpKey = resolvedEmployeeId!.toLowerCase();
+      if (seenEmployeeIds.has(normalizedEmpKey)) {
         throw new BadRequestException(
           `Duplicate opening balance entry for employee "${trimmedCode ?? resolvedEmployeeId}" in the same batch.`,
         );
       }
-      seenEmployeeIds.add(resolvedEmployeeId!);
+      seenEmployeeIds.add(normalizedEmpKey);
 
       normalized.push({
         tenantId,

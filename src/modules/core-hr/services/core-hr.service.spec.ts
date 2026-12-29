@@ -1,12 +1,15 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { describe, expect, it, vi } from 'vitest';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
+import { BulkItemStatus } from '../../../common/dto/bulk-action.dto';
+import { UTF8_BOM } from '../../../common/utils/csv-export.util';
 import type {
   BranchRecord,
   ContractWithPriorTenureRecord,
@@ -132,6 +135,7 @@ function createMockRepository(): ICoreHrRepository {
     saveOpeningBalances: vi.fn(),
     importOpeningBalancesAtomic: vi.fn(),
     executeOffboardingBundle: vi.fn(),
+    writeAuditLog: vi.fn().mockResolvedValue('99999999-9999-4999-8999-999999999991'),
   };
 }
 
@@ -1602,6 +1606,577 @@ describe('CoreHrService', () => {
       expect(overrideEval.maxAllowedMonths).toBe(36);
       expect(overrideEval.remainingMonths).toBe(12);
       expect(overrideEval.tacitUdcConversionPending).toBe(false);
+    });
+  });
+
+  describe('Wave 3: CHR-02 Scoped Org-Tree KPI, CHR-03 Anti-Self-Offboarding, CHR-04 WORM/Masking, Exports, Templates & Bulk Actions', () => {
+    it('CHR-02: computes getOrgTree summary KPI strictly over actor-scoped employees (BRANCH, GROUP, SELF)', async () => {
+      const { service, repository, fieldEncryption } = buildService();
+      const dept2Id = '33333333-3333-4333-8333-333333333339';
+      vi.mocked(repository.listBranches).mockResolvedValue([
+        makeBranch({ branchId: BRANCH_ID, branchName: 'HQ' }),
+        makeBranch({ branchId: BRANCH_2_ID, branchName: 'Province' }),
+      ]);
+      vi.mocked(repository.listDepartments).mockResolvedValue([
+        makeDepartment({ departmentId: DEPT_ID, branchId: BRANCH_ID }),
+        makeDepartment({ departmentId: dept2Id, branchId: BRANCH_2_ID }),
+      ]);
+
+      const empBranch1 = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000301',
+        employeeCode: 'HQ-01',
+        branchId: BRANCH_ID,
+        departmentId: DEPT_ID,
+        userId: ACTOR_ID,
+        status: 'ACTIVE',
+      });
+      const empBranch2Active = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000302',
+        employeeCode: 'PV-01',
+        branchId: BRANCH_2_ID,
+        departmentId: dept2Id,
+        userId: USER_ID,
+        status: 'PROBATION',
+      });
+      const empBranch2Term = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000303',
+        employeeCode: 'PV-02',
+        branchId: BRANCH_2_ID,
+        departmentId: dept2Id,
+        userId: null,
+        status: 'TERMINATED',
+      });
+
+      vi.mocked(repository.listEmployees).mockResolvedValue([
+        empBranch1,
+        empBranch2Active,
+        empBranch2Term,
+      ]);
+      vi.mocked(repository.listContractsByEmployeeIds).mockImplementation(
+        async (_t, ids) =>
+          ids.includes(empBranch2Active.employeeId)
+            ? [
+                makeContract(
+                  {
+                    employeeId: empBranch2Active.employeeId,
+                    cumulativeFdcMonths: 23,
+                  },
+                  fieldEncryption,
+                ),
+              ]
+            : [],
+      );
+
+      // BRANCH actor in BRANCH_ID must ONLY see 1 active employee (0 probation, 0 terminated, 0 fdcWarning!)
+      const branchTree = await service.getOrgTree(TENANT_ID, {
+        effectiveScope: 'BRANCH',
+        actorUserId: ACTOR_ID,
+        actorEmployeeId: empBranch1.employeeId,
+        actorBranchId: BRANCH_ID,
+        actorDepartmentId: DEPT_ID,
+      });
+      expect(branchTree.summary).toEqual({
+        totalCount: 1,
+        activeCount: 1,
+        probationCount: 0,
+        onLeaveCount: 0,
+        suspendedCount: 0,
+        terminatedCount: 0,
+        fdcWarningCount: 0,
+      });
+      expect(branchTree.totalCount).toBe(1);
+      expect(repository.listContractsByEmployeeIds).toHaveBeenCalledWith(
+        TENANT_ID,
+        [empBranch1.employeeId],
+      );
+
+      // GROUP actor in dept2Id must see ONLY dept2Id's 2 employees (1 probation, 1 terminated, 1 fdcWarning)
+      const groupTree = await service.getOrgTree(TENANT_ID, {
+        effectiveScope: 'GROUP',
+        actorUserId: USER_ID,
+        actorEmployeeId: empBranch2Active.employeeId,
+        actorBranchId: BRANCH_2_ID,
+        actorDepartmentId: dept2Id,
+      });
+      expect(groupTree.summary).toEqual({
+        totalCount: 2,
+        activeCount: 0,
+        probationCount: 1,
+        onLeaveCount: 0,
+        suspendedCount: 0,
+        terminatedCount: 1,
+        fdcWarningCount: 1,
+      });
+
+      // SELF actor sees only self + direct reports
+      const selfTree = await service.getOrgTree(TENANT_ID, {
+        effectiveScope: 'SELF',
+        actorUserId: ACTOR_ID,
+        actorEmployeeId: empBranch1.employeeId,
+        actorBranchId: BRANCH_ID,
+        actorDepartmentId: DEPT_ID,
+      });
+      expect(selfTree.summary.totalCount).toBe(1);
+      expect(selfTree.summary.activeCount).toBe(1);
+    });
+
+    it('CHR-03: blocks self-offboarding with 403 ForbiddenException and records WORM audit entry without mutating', async () => {
+      const { service, repository, eventEmitter } = buildService();
+      vi.mocked(repository.findEmployeeById).mockResolvedValue(
+        makeEmployee({
+          employeeId: EMP_ID,
+          employeeCode: 'JL-SELF',
+          userId: ACTOR_ID,
+          status: 'ACTIVE',
+        }),
+      );
+
+      const emitted: unknown[] = [];
+      eventEmitter.on(EMPLOYEE_OFFBOARDED_EVENT, (p) => emitted.push(p));
+
+      await expect(
+        service.executeOffboardingBundle({
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+          terminationDate: new Date('2026-12-31T00:00:00.000Z'),
+          departureReason: 'RESIGNATION',
+          actorUserId: ACTOR_ID,
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      expect(repository.writeAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: TENANT_ID,
+          actorUserId: ACTOR_ID,
+          action: 'EMPLOYEE_SELF_OFFBOARD_DENIED',
+          entityType: 'Employee',
+          entityId: EMP_ID,
+        }),
+      );
+      expect(repository.executeOffboardingBundle).not.toHaveBeenCalled();
+      expect(emitted).toHaveLength(0);
+    });
+
+    it('CHR-04: writes WORM audit logs on create/update/saveOpeningBalancesView and returns real masked PII', async () => {
+      const { service, repository, fieldEncryption } = buildService();
+      const natAad = FieldEncryptionService.formatAad(
+        TENANT_ID,
+        'employees',
+        'national_id_enc',
+      );
+      const bankAad = FieldEncryptionService.formatAad(
+        TENANT_ID,
+        'employees',
+        'bank_account_enc',
+      );
+      const encryptedRow = makeEmployee({
+        nationalIdEnc: fieldEncryption.encrypt('0123456789', natAad),
+        bankAccountEnc: fieldEncryption.encrypt('0009994321', bankAad),
+      });
+
+      vi.mocked(repository.createEmployee).mockResolvedValue(encryptedRow);
+      vi.mocked(repository.findEmployeeById).mockResolvedValue(encryptedRow);
+      vi.mocked(repository.updateEmployee).mockResolvedValue({
+        ...encryptedRow,
+        fullNameEn: 'Sok Dara II',
+      });
+      vi.mocked(repository.saveOpeningBalances).mockResolvedValue(encryptedRow);
+
+      await service.createEmployee({
+        tenantId: TENANT_ID,
+        branchId: BRANCH_ID,
+        departmentId: DEPT_ID,
+        employeeCode: 'EMP-0001',
+        fullNameEn: 'Sok Dara',
+        fullNameKh: 'សុខ ដារ៉ា',
+        nationalIdEnc: '0123456789',
+        bankAccountEnc: '0009994321',
+        hireDate: new Date('2026-01-01T00:00:00.000Z'),
+        actorUserId: ACTOR_ID,
+      });
+      expect(repository.writeAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'EMPLOYEE_CREATED',
+          actorUserId: ACTOR_ID,
+          entityId: EMP_ID,
+        }),
+      );
+      const createAuditPayload = JSON.stringify(
+        vi.mocked(repository.writeAuditLog!).mock.calls[0][0].beforeAfterJson,
+      );
+      expect(createAuditPayload).not.toContain('0123456789');
+      expect(createAuditPayload).not.toContain('0009994321');
+
+      await service.updateEmployee(TENANT_ID, EMP_ID, {
+        fullNameEn: 'Sok Dara II',
+        actorUserId: ACTOR_ID,
+      });
+      expect(repository.writeAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'EMPLOYEE_UPDATED',
+          actorUserId: ACTOR_ID,
+          entityId: EMP_ID,
+        }),
+      );
+
+      const savedView = await service.saveOpeningBalancesView(
+        {
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+          opening6mWageHistory: [],
+          openingWorkedDaysInSemester: 78,
+          openingLeaveBalances: [],
+          actorUserId: ACTOR_ID,
+        },
+        { includeSensitive: true },
+      );
+      expect(savedView.nationalIdMasked).toBe('******6789');
+      expect(savedView.bankAccountMasked).toBe('******4321');
+      expect(repository.writeAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'OPENING_BALANCES_UPDATED',
+          actorUserId: ACTOR_ID,
+          entityId: EMP_ID,
+        }),
+      );
+    });
+
+    it('exports UTF-8 BOM CWE-1236-safe CSV and masks PII/salary unless includeSensitive is true', async () => {
+      const { service, repository, fieldEncryption } = buildService();
+      const natAad = FieldEncryptionService.formatAad(
+        TENANT_ID,
+        'employees',
+        'national_id_enc',
+      );
+      const bankAad = FieldEncryptionService.formatAad(
+        TENANT_ID,
+        'employees',
+        'bank_account_enc',
+      );
+      const salaryAad = FieldEncryptionService.formatAad(
+        TENANT_ID,
+        'employment_contracts',
+        'base_salary_enc',
+      );
+
+      vi.mocked(repository.listEmployees).mockResolvedValue([
+        makeEmployee({
+          employeeCode: 'JL-001',
+          fullNameEn: '=HYPERLINK("http://evil","Click")',
+          fullNameKh: 'សុខ ដារ៉ា',
+          nssfId: 'NSSF-999',
+          bankCode: 'ABA',
+          nationalIdEnc: fieldEncryption.encrypt('0123456789', natAad),
+          bankAccountEnc: fieldEncryption.encrypt('0009994321', bankAad),
+        }),
+      ]);
+      vi.mocked(repository.listContractsByEmployeeIds).mockResolvedValue([
+        makeContract(
+          {
+            baseSalaryEnc: fieldEncryption.encrypt('750.00', salaryAad),
+            salaryCurrency: 'USD',
+            cumulativeFdcMonths: 22,
+          },
+          fieldEncryption,
+        ),
+      ]);
+
+      const maskedCsv = await service.exportEmployeesCsv(
+        TENANT_ID,
+        {},
+        { includeSensitive: false },
+      );
+      expect(maskedCsv.startsWith(UTF8_BOM)).toBe(true);
+      expect(maskedCsv).toContain("'=HYPERLINK");
+      expect(maskedCsv).toContain('សុខ ដារ៉ា');
+      expect(maskedCsv).not.toContain('750.00');
+      expect(maskedCsv).not.toContain('NSSF-999');
+      expect(maskedCsv).not.toContain('6789');
+      expect(maskedCsv).not.toContain('4321');
+
+      const authorizedCsv = await service.exportEmployeesCsv(
+        TENANT_ID,
+        {},
+        { includeSensitive: true },
+      );
+      expect(authorizedCsv).toContain('750.00');
+      expect(authorizedCsv).toContain('NSSF-999');
+      expect(authorizedCsv).toContain('******6789');
+      expect(authorizedCsv).toContain('******4321');
+      expect(authorizedCsv).not.toContain('0123456789');
+      expect(authorizedCsv).not.toContain('0009994321');
+    });
+
+    it('generates UTF-8 BOM import templates that round-trip cleanly through importEmployeesCsv dryRun and rejects malformed/oversized CSVs', async () => {
+      const { service } = buildService();
+
+      const empTemplate = service.getEmployeesImportTemplateCsv();
+      expect(empTemplate.startsWith(UTF8_BOM)).toBe(true);
+      const preview = await service.importEmployeesCsv(
+        TENANT_ID,
+        { csvText: empTemplate, dryRun: true },
+        ACTOR_ID,
+      );
+      expect(preview.valid).toBe(true);
+      expect(preview.totalRows).toBe(1);
+      expect(preview.rows[0].fullNameKh).toBe('សុខ ដារ៉ា');
+
+      const obTemplate = service.getOpeningBalancesTemplateCsv();
+      expect(obTemplate.startsWith(UTF8_BOM)).toBe(true);
+      expect(obTemplate).toContain(
+        'employeeCode,openingWorkedDaysInSemester,priorCumulativeFdcMonths,priorFdcStartDate,priorFdcGrossWagesTotal,annualLeaveDays,leaveAsOfDate',
+      );
+
+      // Rejects prototype-pollution header & binary NUL bytes
+      await expect(
+        service.importEmployeesCsv(
+          TENANT_ID,
+          {
+            csvText:
+              'employeeCode,__proto__,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency\nE1,x,ក,A,M,2026-01-01,JL-PP-HQ,CC-PRODUCTION,UDC,2026-01-01,,500,USD',
+            dryRun: true,
+          },
+          ACTOR_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.importEmployeesCsv(
+          TENANT_ID,
+          { csvText: `${empTemplate}\0`, dryRun: true },
+          ACTOR_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      // Rejects scientific notation salary & invalid currency as clean dryRun row errors
+      const badSalaryPreview = await service.importEmployeesCsv(
+        TENANT_ID,
+        {
+          csvText: [
+            'employeeCode,fullNameKh,fullNameEn,gender,hireDate,branchCode,departmentCode,contractType,validFrom,validTo,baseSalary,salaryCurrency',
+            'JL-901,សុខ,Sok,M,2026-01-01,JL-PP-HQ,CC-PRODUCTION,UDC,2026-01-01,,1e50,=USD',
+          ].join('\n'),
+          dryRun: true,
+        },
+        ACTOR_ID,
+      );
+      expect(badSalaryPreview.valid).toBe(false);
+      expect(badSalaryPreview.rows[0].errors.join(' ')).toContain('baseSalary');
+      expect(badSalaryPreview.rows[0].errors.join(' ')).toContain(
+        'salaryCurrency',
+      );
+    });
+
+    it('bulkUpdateEmployees enforces per-item RBAC scope, cross-branch rejection, anti-self-termination, partial failures, and WORM audit', async () => {
+      const { service, repository } = buildService();
+      const deptBranch2 = makeDepartment({
+        departmentId: '33333333-3333-4333-8333-333333333339',
+        branchId: BRANCH_2_ID,
+        deptName: 'Province Ops',
+      });
+      const deptGlobal = makeDepartment({
+        departmentId: '33333333-3333-4333-8333-333333333338',
+        branchId: null,
+        deptName: 'Shared Services',
+      });
+      vi.mocked(repository.findBranchById).mockImplementation(async (_t, id) =>
+        id === BRANCH_ID
+          ? makeBranch({ branchId: BRANCH_ID })
+          : id === BRANCH_2_ID
+            ? makeBranch({ branchId: BRANCH_2_ID, branchName: 'Province' })
+            : null,
+      );
+      vi.mocked(repository.findDepartmentById).mockImplementation(
+        async (_t, id) =>
+          id === DEPT_ID
+            ? makeDepartment({ departmentId: DEPT_ID, branchId: BRANCH_ID })
+            : id === deptBranch2.departmentId
+              ? deptBranch2
+              : id === deptGlobal.departmentId
+                ? deptGlobal
+                : null,
+      );
+      vi.mocked(repository.listDepartments).mockResolvedValue([
+        makeDepartment({ departmentId: DEPT_ID, branchId: BRANCH_ID }),
+        deptBranch2,
+        deptGlobal,
+      ]);
+
+      const empInBranch = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000401',
+        branchId: BRANCH_ID,
+        departmentId: DEPT_ID,
+        userId: USER_ID,
+        status: 'ACTIVE',
+      });
+      const empOutOfBranch = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000402',
+        branchId: BRANCH_2_ID,
+        departmentId: deptBranch2.departmentId,
+        userId: null,
+        status: 'ACTIVE',
+      });
+      const empSelf = makeEmployee({
+        employeeId: '40000000-0000-4000-8000-000000000403',
+        branchId: BRANCH_ID,
+        departmentId: DEPT_ID,
+        userId: ACTOR_ID,
+        status: 'ACTIVE',
+      });
+      const missingId = '40000000-0000-4000-8000-000000000499';
+
+      vi.mocked(repository.listEmployees).mockResolvedValue([
+        empInBranch,
+        empOutOfBranch,
+        empSelf,
+      ]);
+      vi.mocked(repository.updateEmployee).mockImplementation(
+        async (_t, id, data) => makeEmployee({ employeeId: id, ...data }),
+      );
+
+      // 1) BRANCH actor sneaking out-of-scope employee ID + missing ID gets partial result
+      const partialRes = await service.bulkUpdateEmployees({
+        tenantId: TENANT_ID,
+        ids: [empInBranch.employeeId, empOutOfBranch.employeeId, missingId],
+        action: 'CHANGE_STATUS',
+        targetStatus: 'ON_LEAVE',
+        reason: 'Holiday scheduling',
+        rbac: {
+          effectiveScope: 'BRANCH',
+          actorUserId: ACTOR_ID,
+          actorEmployeeId: empSelf.employeeId,
+          actorBranchId: BRANCH_ID,
+          actorDepartmentId: DEPT_ID,
+        },
+      });
+      expect(partialRes.total).toBe(3);
+      expect(partialRes.succeeded).toBe(1);
+      expect(partialRes.failed).toBe(2);
+      expect(partialRes.results[0]).toMatchObject({
+        id: empInBranch.employeeId,
+        status: BulkItemStatus.SUCCEEDED,
+        ok: true,
+      });
+      expect(partialRes.results[1]).toMatchObject({
+        id: empOutOfBranch.employeeId,
+        status: BulkItemStatus.FAILED,
+        ok: false,
+        errorCode: 'OUT_OF_SCOPE',
+      });
+      expect(partialRes.results[2]).toMatchObject({
+        id: missingId,
+        status: BulkItemStatus.FAILED,
+        ok: false,
+        errorCode: 'NOT_FOUND',
+      });
+      expect(repository.updateEmployee).toHaveBeenCalledTimes(1);
+      expect(repository.updateEmployee).toHaveBeenCalledWith(
+        TENANT_ID,
+        empInBranch.employeeId,
+        { status: 'ON_LEAVE' },
+      );
+      expect(repository.writeAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'EMPLOYEES_BULK_ACTION',
+          actorUserId: ACTOR_ID,
+        }),
+      );
+
+      // 2) Anti-self-termination & offboarding boundary on CHANGE_STATUS -> TERMINATED
+      vi.mocked(repository.updateEmployee).mockClear();
+      const termRes = await service.bulkUpdateEmployees({
+        tenantId: TENANT_ID,
+        ids: [empSelf.employeeId, empInBranch.employeeId],
+        action: 'CHANGE_STATUS',
+        targetStatus: 'TERMINATED',
+        rbac: {
+          effectiveScope: 'TENANT',
+          actorUserId: ACTOR_ID,
+          actorEmployeeId: empSelf.employeeId,
+          actorBranchId: BRANCH_ID,
+          actorDepartmentId: DEPT_ID,
+        },
+      });
+      expect(termRes.succeeded).toBe(0);
+      expect(termRes.failed).toBe(2);
+      expect(termRes.results[0].errorCode).toBe('SELF_TERMINATION_FORBIDDEN');
+      expect(termRes.results[1].errorCode).toBe('OFFBOARDING_REQUIRED');
+      expect(repository.updateEmployee).not.toHaveBeenCalled();
+
+      // 3) BRANCH actor cannot transfer to another branch OR another branch's department
+      await expect(
+        service.bulkUpdateEmployees({
+          tenantId: TENANT_ID,
+          ids: [empInBranch.employeeId],
+          action: 'TRANSFER_BRANCH',
+          targetBranchId: BRANCH_2_ID,
+          rbac: {
+            effectiveScope: 'BRANCH',
+            actorUserId: ACTOR_ID,
+            actorEmployeeId: empSelf.employeeId,
+            actorBranchId: BRANCH_ID,
+            actorDepartmentId: DEPT_ID,
+          },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        service.bulkUpdateEmployees({
+          tenantId: TENANT_ID,
+          ids: [empInBranch.employeeId],
+          action: 'TRANSFER_DEPARTMENT',
+          targetDepartmentId: deptBranch2.departmentId,
+          rbac: {
+            effectiveScope: 'BRANCH',
+            actorUserId: ACTOR_ID,
+            actorEmployeeId: empSelf.employeeId,
+            actorBranchId: BRANCH_ID,
+            actorDepartmentId: DEPT_ID,
+          },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      // 4) TENANT actor transferring to BRANCH_2 fails per-item if dept belongs to BRANCH_ID, succeeds with compatible targetDepartmentId
+      const mismatchTransfer = await service.bulkUpdateEmployees({
+        tenantId: TENANT_ID,
+        ids: [empInBranch.employeeId],
+        action: 'TRANSFER_BRANCH',
+        targetBranchId: BRANCH_2_ID,
+        rbac: {
+          effectiveScope: 'TENANT',
+          actorUserId: ACTOR_ID,
+          actorEmployeeId: empSelf.employeeId,
+          actorBranchId: BRANCH_ID,
+          actorDepartmentId: DEPT_ID,
+        },
+      });
+      expect(mismatchTransfer.results[0].errorCode).toBe(
+        'DEPARTMENT_BRANCH_MISMATCH',
+      );
+
+      const okTransfer = await service.bulkUpdateEmployees({
+        tenantId: TENANT_ID,
+        ids: [empInBranch.employeeId],
+        action: 'TRANSFER_BRANCH',
+        targetBranchId: BRANCH_2_ID,
+        targetDepartmentId: deptBranch2.departmentId,
+        rbac: {
+          effectiveScope: 'TENANT',
+          actorUserId: ACTOR_ID,
+          actorEmployeeId: empSelf.employeeId,
+          actorBranchId: BRANCH_ID,
+          actorDepartmentId: DEPT_ID,
+        },
+      });
+      expect(okTransfer.succeeded).toBe(1);
+      expect(repository.updateEmployee).toHaveBeenCalledWith(
+        TENANT_ID,
+        empInBranch.employeeId,
+        {
+          branchId: BRANCH_2_ID,
+          departmentId: deptBranch2.departmentId,
+        },
+      );
     });
   });
 });
