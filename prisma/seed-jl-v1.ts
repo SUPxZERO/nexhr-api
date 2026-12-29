@@ -426,6 +426,25 @@ const KH_HOLIDAYS_2026: Array<{
   { date: '2026-11-24', nameEn: 'Water Festival (Bon Om Touk)', nameKh: 'ព្រះរាជពិធីបុណ្យអុំទូក' },
 ];
 
+const KH_HOLIDAYS_2027: Array<{
+  date: string;
+  nameEn: string;
+  nameKh: string;
+}> = [
+  { date: '2027-01-01', nameEn: 'International New Year Day', nameKh: 'ទិវាចូលឆ្នាំសកល' },
+  { date: '2027-01-07', nameEn: 'Victory over Genocide Day', nameKh: 'ទិវាជ័យជម្នះលើរបបប្រល័យពូជសាសន៍' },
+  { date: '2027-03-08', nameEn: "International Women's Day", nameKh: 'ទិវានារីអន្តរជាតិ' },
+  { date: '2027-04-14', nameEn: 'Khmer New Year (Day 1)', nameKh: 'បុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ (ថ្ងៃទី១)' },
+  { date: '2027-04-15', nameEn: 'Khmer New Year (Day 2)', nameKh: 'បុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ (ថ្ងៃទី២)' },
+  { date: '2027-04-16', nameEn: 'Khmer New Year (Day 3)', nameKh: 'បុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ (ថ្ងៃទី៣)' },
+  { date: '2027-05-01', nameEn: 'International Labor Day', nameKh: 'ទិវាពលកម្មអន្តរជាតិ' },
+  { date: '2027-05-14', nameEn: "King Norodom Sihamoni's Birthday", nameKh: 'ព្រះរាជពិធីបុណ្យចម្រើនព្រះជន្មព្រះមហាក្សត្រ' },
+  { date: '2027-09-24', nameEn: 'Constitutional Day', nameKh: 'ទិវាប្រកាសរដ្ឋធម្មនុញ្ញ' },
+  { date: '2027-09-30', nameEn: 'Pchum Ben Festival (Day 1)', nameKh: 'ពិធីបុណ្យភ្ជុំបិណ្ឌ' },
+  { date: '2027-11-09', nameEn: 'Independence Day', nameKh: 'ទិវាបុណ្យឯករាជ្យជាតិ' },
+  { date: '2027-11-13', nameEn: 'Water Festival (Bon Om Touk)', nameKh: 'ព្រះរាជពិធីបុណ្យអុំទូក' },
+];
+
 const OPENING_WAGE_PERIODS = ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'] as const;
 const CLEAN_CV_CHANNELS = ['LinkedIn', 'CamHR', 'Referral', 'Website'] as const;
 const VALID_CV_STAGES = ['SCREENING', 'INTERVIEW', 'OFFER'] as const;
@@ -1242,7 +1261,7 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
             baseSalaryEnc: encryptAesGcm(String(row.baseSalaryNative), piiKey),
             salaryCurrency: row.salaryCurrency,
             validFrom: new Date(`${row.hireDate}T00:00:00.000Z`),
-            validTo: row.contractType === 'FDC' ? new Date('2026-12-31T00:00:00.000Z') : null,
+            validTo: row.contractType === 'FDC' ? new Date('2027-12-31T00:00:00.000Z') : null,
             cumulativeFdcMonths: row.currentFdcMonths,
             priorCumulativeFdcMonths: row.priorCumulativeFdcMonths,
             priorFdcStartDate: row.contractType === 'FDC' ? new Date(`${row.hireDate}T00:00:00.000Z`) : null,
@@ -1252,17 +1271,33 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
             status: 'RUNNING',
           },
         });
-      } else if (
-        row.contractType === 'FDC' &&
-        Number(existingContract.cumulativeFdcMonths) !== row.currentFdcMonths
-      ) {
-        await tx.employmentContract.update({
-          where: { contractId: existingContract.contractId },
-          data: {
-            cumulativeFdcMonths: row.currentFdcMonths,
-            priorCumulativeFdcMonths: row.priorCumulativeFdcMonths,
-          },
-        });
+      } else if (row.contractType === 'FDC') {
+        const needsFdcMonthsSync =
+          Number(existingContract.cumulativeFdcMonths) !== row.currentFdcMonths ||
+          Number(existingContract.priorCumulativeFdcMonths) !== row.priorCumulativeFdcMonths;
+        const legacyValidToIso = existingContract.validTo?.toISOString().slice(0, 10);
+        const needsValidToExtend =
+          existingContract.contractType === ContractType.FDC &&
+          legacyValidToIso === '2026-12-31';
+
+        if (needsFdcMonthsSync || needsValidToExtend) {
+          await tx.employmentContract.update({
+            where: { contractId: existingContract.contractId },
+            data: {
+              ...(needsFdcMonthsSync
+                ? {
+                    cumulativeFdcMonths: row.currentFdcMonths,
+                    priorCumulativeFdcMonths: row.priorCumulativeFdcMonths,
+                  }
+                : {}),
+              ...(needsValidToExtend
+                ? {
+                    validTo: new Date('2027-12-31T00:00:00.000Z'),
+                  }
+                : {}),
+            },
+          });
+        }
       }
 
       // 30 EmployeeDeviceEnrollment rows (enrollId 101..130 mapped by branch device)
@@ -1292,49 +1327,51 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
         });
       }
 
-      // Opening Leave Balances (2026)
-      await tx.leaveBalance.upsert({
-        where: {
-          tenantId_employeeId_leaveTypeId_year: {
+      // Opening Leave Balances (2026 & 2027)
+      for (const year of [2026, 2027] as const) {
+        await tx.leaveBalance.upsert({
+          where: {
+            tenantId_employeeId_leaveTypeId_year: {
+              tenantId,
+              employeeId: emp.employeeId,
+              leaveTypeId: alType.leaveTypeId,
+              year,
+            },
+          },
+          update: {},
+          create: {
             tenantId,
             employeeId: emp.employeeId,
             leaveTypeId: alType.leaveTypeId,
-            year: 2026,
+            year,
+            openingDays: 18,
+            accruedDays: 0,
+            usedDays: 0,
+            carriedDays: 0,
           },
-        },
-        update: {},
-        create: {
-          tenantId,
-          employeeId: emp.employeeId,
-          leaveTypeId: alType.leaveTypeId,
-          year: 2026,
-          openingDays: 18,
-          accruedDays: 0,
-          usedDays: 0,
-          carriedDays: 0,
-        },
-      });
-      await tx.leaveBalance.upsert({
-        where: {
-          tenantId_employeeId_leaveTypeId_year: {
+        });
+        await tx.leaveBalance.upsert({
+          where: {
+            tenantId_employeeId_leaveTypeId_year: {
+              tenantId,
+              employeeId: emp.employeeId,
+              leaveTypeId: slType.leaveTypeId,
+              year,
+            },
+          },
+          update: {},
+          create: {
             tenantId,
             employeeId: emp.employeeId,
             leaveTypeId: slType.leaveTypeId,
-            year: 2026,
+            year,
+            openingDays: 180,
+            accruedDays: 0,
+            usedDays: 0,
+            carriedDays: 0,
           },
-        },
-        update: {},
-        create: {
-          tenantId,
-          employeeId: emp.employeeId,
-          leaveTypeId: slType.leaveTypeId,
-          year: 2026,
-          openingDays: 180,
-          accruedDays: 0,
-          usedDays: 0,
-          carriedDays: 0,
-        },
-      });
+        });
+      }
     }
 
     // 60 Attendance & Leave Fixtures -> RuleExecutionTrace (exact 60/60 coverage, composite PK idempotency)
@@ -1387,25 +1424,34 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
       }
     }
 
-    // 2026 Cambodia HolidayCalendar (12 official public holidays)
-    for (const hol of KH_HOLIDAYS_2026) {
-      const officialDate = new Date(`${hol.date}T00:00:00.000Z`);
-      const existingHol = await tx.holidayCalendar.findFirst({
-        where: { tenantId, year: 2026, officialKhDate: officialDate },
-      });
-      if (!existingHol) {
-        await tx.holidayCalendar.create({
-          data: {
-            tenantId,
-            officialKhDate: officialDate,
-            observedDate: officialDate,
-            holidayNameKh: hol.nameKh,
-            holidayNameEn: hol.nameEn,
-            calendarMode: 'FOLLOW',
-            clashRules: { weekend_policy: 'OBSERVE_NEXT_WORKDAY', ot_multiplier: 2.0 },
-            year: 2026,
-          },
+    // 2026 & 2027 Cambodia HolidayCalendar (12 + 12 official public holidays)
+    const holidaySeedBatches: Array<{
+      year: number;
+      holidays: ReadonlyArray<{ date: string; nameEn: string; nameKh: string }>;
+    }> = [
+      { year: 2026, holidays: KH_HOLIDAYS_2026 },
+      { year: 2027, holidays: KH_HOLIDAYS_2027 },
+    ];
+    for (const batch of holidaySeedBatches) {
+      for (const hol of batch.holidays) {
+        const officialDate = new Date(`${hol.date}T00:00:00.000Z`);
+        const existingHol = await tx.holidayCalendar.findFirst({
+          where: { tenantId, year: batch.year, officialKhDate: officialDate },
         });
+        if (!existingHol) {
+          await tx.holidayCalendar.create({
+            data: {
+              tenantId,
+              officialKhDate: officialDate,
+              observedDate: officialDate,
+              holidayNameKh: hol.nameKh,
+              holidayNameEn: hol.nameEn,
+              calendarMode: 'FOLLOW',
+              clashRules: { weekend_policy: 'OBSERVE_NEXT_WORKDAY', ot_multiplier: 2.0 },
+              year: batch.year,
+            },
+          });
+        }
       }
     }
 
@@ -1554,31 +1600,60 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
       }
     }
 
-    // Today's NBC FX rate (stored in StatutoryParameterTable with paramKey = 'NBC_USD_KHR_RATE')
-    const todayIso = new Date().toISOString().slice(0, 10);
-    const fxStart = new Date(`${todayIso}T00:00:00.000Z`);
-    const fxEnd = new Date(`${todayIso}T23:59:59.999Z`);
-    const existingFx = await tx.statutoryParameterTable.findFirst({
+    // 2026-2027 NBC FX rate (stored in StatutoryParameterTable with paramKey = 'NBC_USD_KHR_RATE')
+    const fxStart = new Date('2026-01-01T00:00:00.000Z');
+    const fxEnd = new Date('2027-12-31T23:59:59.999Z');
+    const existingPublishedFxRows = await tx.statutoryParameterTable.findMany({
       where: {
         tenantId,
         paramKey: 'NBC_USD_KHR_RATE',
         status: 'PUBLISHED',
-        validFrom: { lte: fxStart },
-        OR: [{ validTo: null }, { validTo: { gte: fxStart } }],
       },
+      orderBy: [{ validFrom: 'asc' }, { version: 'desc' }],
     });
-    if (!existingFx) {
-      await tx.statutoryParameterTable.create({
-        data: {
-          tenantId,
-          paramKey: 'NBC_USD_KHR_RATE',
-          valueJson: { usdToKhr: '4050', source: 'NBC_DAILY_FX', effectiveDate: todayIso },
-          validFrom: fxStart,
-          validTo: fxEnd,
-          status: 'PUBLISHED',
-          version: 1,
-        },
+    const hasFullWindowFx = existingPublishedFxRows.some(
+      (row) =>
+        row.validFrom.getTime() <= fxStart.getTime() &&
+        (row.validTo === null || row.validTo.getTime() >= fxEnd.getTime()),
+    );
+    if (!hasFullWindowFx) {
+      const overlappingFxRows = existingPublishedFxRows.filter((row) => {
+        const rowEnd = row.validTo ? row.validTo.getTime() : Number.POSITIVE_INFINITY;
+        return row.validFrom.getTime() < fxEnd.getTime() && rowEnd > fxStart.getTime();
       });
+      if (overlappingFxRows.length === 0) {
+        await tx.statutoryParameterTable.create({
+          data: {
+            tenantId,
+            paramKey: 'NBC_USD_KHR_RATE',
+            valueJson: { usdToKhr: '4050', source: 'NBC_DAILY_FX', effectiveDate: '2026-01-01' },
+            validFrom: fxStart,
+            validTo: fxEnd,
+            status: 'PUBLISHED',
+            version: 1,
+          },
+        });
+      } else {
+        const [primaryRow, ...extraRows] = overlappingFxRows;
+        if (extraRows.length > 0) {
+          await tx.statutoryParameterTable.updateMany({
+            where: {
+              tenantId,
+              paramId: { in: extraRows.map((row) => row.paramId) },
+            },
+            data: { status: 'SUPERSEDED' },
+          });
+        }
+        await tx.statutoryParameterTable.update({
+          where: { paramId: primaryRow.paramId },
+          data: {
+            valueJson: { usdToKhr: '4050', source: 'NBC_DAILY_FX', effectiveDate: '2026-01-01' },
+            validFrom: fxStart,
+            validTo: fxEnd,
+            status: 'PUBLISHED',
+          },
+        });
+      }
     }
 
     // 1 LOCKED PayrollCycle (2026-11, JL-SEED-V1-PARITY totaling 118,390,525 KHR) + 30 Payslips + LineItems
@@ -1904,6 +1979,7 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
       { action: 'DEVICE_PN_ENROLLED', entityType: 'BiometricDevice', entityId: deviceIdBySn.get('SN-JL-PN-02')!, summaryEn: 'Activated TM-AI06F biometric terminal SN-JL-PN-02.', summaryKh: 'បានបើកដំណើរការម៉ាស៊ីនស្កេន SN-JL-PN-02។', actorId: ownerUserId, payload: { sn: 'SN-JL-PN-02' } },
       { action: 'DEVICE_NL_ENROLLED', entityType: 'BiometricDevice', entityId: deviceIdBySn.get('SN-JL-NL-03')!, summaryEn: 'Activated TM20 biometric terminal SN-JL-NL-03.', summaryKh: 'បានបើកដំណើរការម៉ាស៊ីនស្កេន SN-JL-NL-03។', actorId: ownerUserId, payload: { sn: 'SN-JL-NL-03' } },
       { action: 'HOLIDAY_CALENDAR_2026_LOADED', entityType: 'HolidayCalendar', entityId: null, summaryEn: 'Loaded 12 official Cambodia 2026 public holidays.', summaryKh: 'បានបញ្ចូលថ្ងៃឈប់សម្រាកបុណ្យជាតិឆ្នាំ ២០២៦។', actorId: hrUserId, payload: { year: 2026, count: KH_HOLIDAYS_2026.length } },
+      { action: 'HOLIDAY_CALENDAR_2027_LOADED', entityType: 'HolidayCalendar', entityId: null, summaryEn: 'Loaded 12 official Cambodia 2027 public holidays.', summaryKh: 'បានបញ្ចូលថ្ងៃឈប់សម្រាកបុណ្យជាតិឆ្នាំ ២០២៧។', actorId: hrUserId, payload: { year: 2027, count: KH_HOLIDAYS_2027.length } },
       { action: 'NBC_FX_RATE_PUBLISHED', entityType: 'StatutoryParameterTable', entityId: null, summaryEn: 'Published NBC USD/KHR reference rate 4050.', summaryKh: 'បានកំណត់អត្រាប្តូរប្រាក់ NBC 4050។', actorId: ownerUserId, payload: { usdToKhr: '4050' } },
       { action: 'ATTENDANCE_SUMMARIES_GENERATED', entityType: 'DailyAttendanceSummary', entityId: null, summaryEn: 'Generated 15 daily attendance summaries including 22:00-05:00 night OT.', summaryKh: 'បានបង្កើតសង្ខេបវត្តមាន ១៥ ថ្ងៃ។', actorId: managerUserId, payload: { count: 15 } },
       { action: 'ATTENDANCE_EXCEPTIONS_FLAGGED', entityType: 'AttendanceException', entityId: null, summaryEn: 'Flagged 3 attendance exceptions for supervisor review.', summaryKh: 'បានរកឃើញបញ្ហាវត្តមាន ៣ ករណី។', actorId: managerUserId, payload: { count: 3 } },
