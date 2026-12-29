@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import {
   ATTENDANCE_MODES,
   N_SCAN_PRESENCE_DEFAULTS,
@@ -47,7 +47,9 @@ export interface IAttendanceModeHandler {
 }
 
 function diffMinutes(a: Date, b: Date): number {
-  return Math.max(0, Math.round((b.getTime() - a.getTime()) / 60000));
+  const deltaMs = b.getTime() - a.getTime();
+  if (!Number.isFinite(deltaMs)) return 0;
+  return Math.max(0, Math.round(deltaMs / 60000));
 }
 
 function sortPunches(punches: PunchTimestampSample[]): PunchTimestampSample[] {
@@ -309,10 +311,14 @@ export class AttendanceModeRegistry {
         const firstPunch = sorted[0].punchedAt;
         const punchMinutes =
           firstPunch.getUTCHours() * 60 + firstPunch.getUTCMinutes();
+        const circularDelta = (a: number, b: number) => {
+          const raw = Math.abs(a - b);
+          return Math.min(raw, 1440 - raw);
+        };
         let best = pool[0];
-        let bestDelta = Math.abs(punchMinutes - best.startMinutes);
+        let bestDelta = circularDelta(punchMinutes, best.startMinutes);
         for (let i = 1; i < pool.length; i += 1) {
-          const delta = Math.abs(punchMinutes - pool[i].startMinutes);
+          const delta = circularDelta(punchMinutes, pool[i].startMinutes);
           if (delta < bestDelta) {
             best = pool[i];
             bestDelta = delta;
@@ -394,6 +400,22 @@ export class AttendanceModeRegistry {
   }
 
   evaluate(input: AttendanceModeEvalInput): AttendanceModeEvalResult {
+    if (
+      !(input.workDate instanceof Date) ||
+      !Number.isFinite(input.workDate.getTime())
+    ) {
+      throw new BadRequestException('workDate must be a valid Date.');
+    }
+    for (const sample of input.punches) {
+      if (
+        !(sample.punchedAt instanceof Date) ||
+        !Number.isFinite(sample.punchedAt.getTime())
+      ) {
+        throw new BadRequestException(
+          'Every punch sample must have a valid punchedAt Date.',
+        );
+      }
+    }
     return this.getHandler(input.mode).evaluate(input);
   }
 }

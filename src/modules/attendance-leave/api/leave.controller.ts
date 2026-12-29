@@ -3,16 +3,17 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
-  ParseUUIDPipe,
   Post,
   Query,
   Req,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
+  ApiBody,
   ApiConflictResponse,
   ApiCreatedResponse,
   ApiForbiddenResponse,
@@ -20,6 +21,7 @@ import {
   ApiOkResponse,
   ApiOperation,
   ApiParam,
+  ApiProduces,
   ApiQuery,
   ApiTags,
 } from '@nestjs/swagger';
@@ -29,11 +31,18 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { BulkActionResponseDto } from '../../../common/dto/bulk-action.dto';
 import {
   parseListQuery,
   SortDirection,
 } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { buildContentDispositionHeader } from '../../../common/utils/csv-export.util';
+import {
+  StrictUuidPipe,
+  assertUuid,
+  parseOptionalUuid,
+} from '../../../common/utils/uuid.util';
 import type { LeaveStatusKey } from '../data-access/interfaces/attendance.repository.interface';
 import { AttendanceLeaveService } from '../services/attendance-leave.service';
 import {
@@ -43,20 +52,21 @@ import {
   enforceLeaveDecisionScope,
   parseAttendanceDto,
   parseDateBound,
-  parseOptionalLimit,
-  parseOptionalSortDir,
   requireActor,
   requireTenant,
   type AttendanceRequestLike,
 } from './attendance-scope.util';
 import {
   ApproveLeaveRequestResponseDto,
+  BulkDecideLeaveRequestsDto,
   CancelLeaveRequestDto,
   CancelLeaveRequestResponseDto,
   CreateHolidayDto,
   CreateHolidayResponseDto,
   CreateLeaveRequestDto,
   HolidayCalendarResponseDto,
+  ImportHolidaysCsvDto,
+  ImportHolidaysCsvResponseDto,
   LeaveBalanceResponseDto,
   LeaveDecisionDto,
   LeaveEntitlementResponseDto,
@@ -65,9 +75,12 @@ import {
   LeaveRequestResponseDto,
   LeaveTypeResponseDto,
   OverlappingLeaveResponseDto,
+  bulkDecideLeaveRequestsSchema,
   cancelLeaveRequestSchema,
   createHolidaySchema,
   createLeaveRequestSchema,
+  importHolidaysCsvSchema,
+  isValidStrictIsoDate,
   leaveDecisionSchema,
   leaveOverlapCheckSchema,
 } from './dto/attendance-leave.dto';
@@ -80,13 +93,67 @@ const VALID_LEAVE_STATUSES = new Set<LeaveStatusKey>([
   'CANCELLED',
 ]);
 
-const QUERY_UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HOLIDAY_SORT_FIELDS = new Set([
+  'observedDate',
+  'officialKhDate',
+  'holidayNameEn',
+  'holidayNameKh',
+]);
 
-function parseOptionalYear(raw: string | undefined): number | undefined {
+const LEAVE_TYPE_SORT_FIELDS = new Set([
+  'code',
+  'nameEn',
+  'nameKh',
+  'annualQuotaDays',
+]);
+
+const LEAVE_BALANCE_SORT_FIELDS = new Set([
+  'year',
+  'usedDays',
+  'openingDays',
+  'accruedDays',
+]);
+
+const LEAVE_REQUEST_SORT_FIELDS = new Set([
+  'createdAt',
+  'startDate',
+  'endDate',
+  'status',
+  'leaveType',
+  'totalDays',
+]);
+
+const MAX_LIST_LIMIT = 200;
+const STRICT_YEAR_REGEX = /^\d{4}$/;
+const STRICT_INT_REGEX = /^\d+$/;
+
+const HOLIDAYS_EXPORT_DISPOSITION = buildContentDispositionHeader(
+  'nexhr-holidays.csv',
+);
+const HOLIDAYS_IMPORT_TEMPLATE_DISPOSITION = buildContentDispositionHeader(
+  'nexhr-holidays-import-template.csv',
+);
+const LEAVE_BALANCES_EXPORT_DISPOSITION = buildContentDispositionHeader(
+  'nexhr-leave-balances.csv',
+);
+const LEAVE_REQUESTS_EXPORT_DISPOSITION = buildContentDispositionHeader(
+  'nexhr-leave-requests.csv',
+);
+
+function parseOptionalYear(raw: unknown): number | undefined {
   if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new BadRequestException(
+      'year must be an integer between 1970 and 2100.',
+    );
+  }
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
+  if (!STRICT_YEAR_REGEX.test(trimmed)) {
+    throw new BadRequestException(
+      'year must be an integer between 1970 and 2100.',
+    );
+  }
   const num = Number(trimmed);
   if (!Number.isInteger(num) || num < 1970 || num > 2100) {
     throw new BadRequestException(
@@ -96,23 +163,13 @@ function parseOptionalYear(raw: string | undefined): number | undefined {
   return num;
 }
 
-function parseOptionalUuid(
-  raw: string | undefined,
-  fieldName: string,
-): string | undefined {
+function parseOptionalLeaveStatus(raw: unknown): LeaveStatusKey | undefined {
   if (raw === undefined || raw === null) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (!QUERY_UUID_REGEX.test(trimmed)) {
-    throw new BadRequestException(`${fieldName} must be a valid UUID.`);
+  if (typeof raw !== 'string') {
+    throw new BadRequestException(
+      `status must be one of: ${Array.from(VALID_LEAVE_STATUSES).join(', ')}.`,
+    );
   }
-  return trimmed;
-}
-
-function parseOptionalLeaveStatus(
-  raw: unknown,
-): LeaveStatusKey | undefined {
-  if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim().toUpperCase();
   if (!trimmed) return undefined;
   if (!VALID_LEAVE_STATUSES.has(trimmed as LeaveStatusKey)) {
@@ -123,9 +180,128 @@ function parseOptionalLeaveStatus(
   return trimmed as LeaveStatusKey;
 }
 
-function parseYearsOfService(raw: string | undefined): number {
-  if (raw === undefined || raw === null) return 0;
+function parseOptionalBoundedString(
+  raw: unknown,
+  fieldName: string,
+  maxLength: number,
+): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new BadRequestException(`${fieldName} must be a string.`);
+  }
   const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > maxLength) {
+    throw new BadRequestException(
+      `${fieldName} must not exceed ${maxLength} characters.`,
+    );
+  }
+  return trimmed;
+}
+
+function parseStrictSortBy(
+  raw: unknown,
+  allowlist: ReadonlySet<string>,
+): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new BadRequestException(
+      `sortBy must be one of: ${Array.from(allowlist).join(', ')}.`,
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!allowlist.has(trimmed)) {
+    throw new BadRequestException(
+      `sortBy must be one of: ${Array.from(allowlist).join(', ')}.`,
+    );
+  }
+  return trimmed;
+}
+
+function parseStrictSortDir(raw: unknown): SortDirection | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new BadRequestException('sortDir must be "asc" or "desc".');
+  }
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return undefined;
+  if (lower === SortDirection.ASC) return SortDirection.ASC;
+  if (lower === SortDirection.DESC) return SortDirection.DESC;
+  throw new BadRequestException('sortDir must be "asc" or "desc".');
+}
+
+function parseStrictOptionalLimit(
+  raw: unknown,
+  max = MAX_LIST_LIMIT,
+): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string' && typeof raw !== 'number') {
+    throw new BadRequestException(
+      `limit must be an integer between 1 and ${max}.`,
+    );
+  }
+  const trimmed = String(raw).trim();
+  if (!trimmed) return undefined;
+  if (!STRICT_INT_REGEX.test(trimmed)) {
+    throw new BadRequestException(
+      `limit must be an integer between 1 and ${max}.`,
+    );
+  }
+  const num = Number(trimmed);
+  if (!Number.isInteger(num) || num < 1 || num > max) {
+    throw new BadRequestException(
+      `limit must be an integer between 1 and ${max}.`,
+    );
+  }
+  return num;
+}
+
+function parseStrictQueryDateBound(
+  raw: unknown,
+  fieldName: string,
+  isEnd: boolean,
+): Date | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new BadRequestException(
+      `${fieldName} must be a valid ISO-8601 calendar date/time.`,
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!isValidStrictIsoDate(trimmed)) {
+    throw new BadRequestException(
+      `${fieldName} must be a valid ISO-8601 calendar date/time (no impossible dates such as 2026-02-31).`,
+    );
+  }
+  return parseDateBound(trimmed, isEnd);
+}
+
+function parseStrictOptionalBoolean(
+  raw: unknown,
+  fieldName: string,
+): boolean | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw !== 'string') {
+    throw new BadRequestException(`${fieldName} must be "true" or "false".`);
+  }
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return undefined;
+  if (lower === 'true' || lower === '1') return true;
+  if (lower === 'false' || lower === '0') return false;
+  throw new BadRequestException(`${fieldName} must be "true" or "false".`);
+}
+
+function parseYearsOfService(raw: unknown): number {
+  if (raw === undefined || raw === null) return 0;
+  if (typeof raw !== 'string' && typeof raw !== 'number') {
+    throw new BadRequestException(
+      'yearsOfService must be a finite number between 0 and 100.',
+    );
+  }
+  const trimmed = String(raw).trim();
   if (!trimmed) return 0;
   const num = Number(trimmed);
   if (!Number.isFinite(num) || num < 0 || num > 100) {
@@ -134,6 +310,67 @@ function parseYearsOfService(raw: string | undefined): number {
     );
   }
   return num;
+}
+
+function parseValidatedLeaveRequestFilters(rawQuery: Record<string, unknown>) {
+  const employeeId = parseOptionalUuid(rawQuery.employeeId, 'employeeId');
+  const branchId = parseOptionalUuid(rawQuery.branchId, 'branchId');
+  const status = parseOptionalLeaveStatus(rawQuery.status);
+  const leaveType = parseOptionalBoundedString(
+    rawQuery.leaveType,
+    'leaveType',
+    64,
+  );
+  const rawDateFrom =
+    rawQuery.dateFrom !== undefined ? rawQuery.dateFrom : rawQuery.fromDate;
+  const rawDateTo =
+    rawQuery.dateTo !== undefined ? rawQuery.dateTo : rawQuery.toDate;
+  const dateFrom = parseStrictQueryDateBound(rawDateFrom, 'dateFrom', false);
+  const dateTo = parseStrictQueryDateBound(rawDateTo, 'dateTo', true);
+  if (dateFrom && dateTo && dateTo.getTime() < dateFrom.getTime()) {
+    throw new BadRequestException('dateTo must be on or after dateFrom.');
+  }
+  const sortBy = parseStrictSortBy(rawQuery.sortBy, LEAVE_REQUEST_SORT_FIELDS);
+  const sortDir = parseStrictSortDir(rawQuery.sortDir);
+  const limit = parseStrictOptionalLimit(rawQuery.limit, MAX_LIST_LIMIT);
+  const includeFacets = parseStrictOptionalBoolean(
+    rawQuery.includeFacets,
+    'includeFacets',
+  );
+  if (
+    rawQuery.q !== undefined &&
+    rawQuery.q !== null &&
+    typeof rawQuery.q !== 'string'
+  ) {
+    throw new BadRequestException('q must be a string.');
+  }
+  if (typeof rawQuery.q === 'string' && rawQuery.q.trim().length > 200) {
+    throw new BadRequestException('q must not exceed 200 characters.');
+  }
+  if (
+    rawQuery.cursor !== undefined &&
+    rawQuery.cursor !== null &&
+    (typeof rawQuery.cursor !== 'string' || rawQuery.cursor.length > 512)
+  ) {
+    throw new BadRequestException(
+      'cursor must be a valid string (max 512 chars).',
+    );
+  }
+  const listQuery = parseListQuery(rawQuery);
+  return {
+    employeeId,
+    branchId,
+    status,
+    leaveType,
+    q: listQuery.q,
+    dateFrom,
+    dateTo,
+    sortBy,
+    sortDir: sortDir ?? listQuery.sortDir,
+    cursor: listQuery.cursor,
+    limit: limit ?? listQuery.limit,
+    includeFacets: includeFacets ?? listQuery.includeFacets,
+  };
 }
 
 /**
@@ -159,6 +396,7 @@ export class LeaveController {
     description: 'Tenant holiday calendar entries',
     type: [HolidayCalendarResponseDto],
   })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   getHolidayCalendar(
     @CurrentTenant() tenantId: string | null,
@@ -174,12 +412,77 @@ export class LeaveController {
       resolvedTenantId,
       resolvedYear,
       {
-        q,
-        sortBy,
-        sortDir: parseOptionalSortDir(sortDir),
-        limit: parseOptionalLimit(limit),
+        q: parseOptionalBoundedString(q, 'q', 200),
+        sortBy: parseStrictSortBy(sortBy, HOLIDAY_SORT_FIELDS),
+        sortDir: parseStrictSortDir(sortDir),
+        limit: parseStrictOptionalLimit(limit),
       },
     );
+  }
+
+  @Get('holidays/export')
+  @RequirePermission('holidays:read', 'SELF')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', HOLIDAYS_EXPORT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export tenant holiday calendar entries for a given year as a UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiProduces('text/csv')
+  @ApiQuery({ name: 'year', required: false, type: Number })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV export of tenant holiday calendar entries',
+    schema: { type: 'string' },
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  exportHolidays(
+    @CurrentTenant() tenantId: string | null,
+    @Query('year') year?: string,
+    @Query('q') q?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortDir') sortDir?: string,
+  ): Promise<string> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const resolvedYear = parseOptionalYear(year) ?? new Date().getUTCFullYear();
+    return this.attendanceService.exportHolidaysCsv(
+      resolvedTenantId,
+      resolvedYear,
+      {
+        q: parseOptionalBoundedString(q, 'q', 200),
+        sortBy: parseStrictSortBy(sortBy, HOLIDAY_SORT_FIELDS),
+        sortDir: parseStrictSortDir(sortDir),
+      },
+    );
+  }
+
+  @Get('holidays/import-template')
+  @RequirePermission('holidays:read', 'SELF')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', HOLIDAYS_IMPORT_TEMPLATE_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Download UTF-8 BOM CSV import template with exact holiday columns and 1 Cambodian public holiday sample row',
+  })
+  @ApiProduces('text/csv')
+  @ApiOkResponse({
+    description:
+      'UTF-8 BOM CSV template matching POST /holidays/import columns',
+    schema: { type: 'string' },
+  })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  downloadHolidayImportTemplate(
+    @CurrentTenant() tenantId: string | null,
+  ): string {
+    requireTenant(tenantId);
+    return this.attendanceService.getHolidayImportTemplateCsv();
   }
 
   @Post('holidays')
@@ -215,10 +518,39 @@ export class LeaveController {
     });
   }
 
+  @Post('holidays/import')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('holidays:write', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Import tenant holidays from UTF-8 CSV with dry-run preview, strict calendar date validation, idempotent date upsert, and WORM audit',
+  })
+  @ApiBody({ type: ImportHolidaysCsvDto })
+  @ApiOkResponse({
+    description: 'Holiday CSV dry-run preview or committed import summary',
+    type: ImportHolidaysCsvResponseDto,
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  importHolidaysCsv(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Body() rawDto: ImportHolidaysCsvDto,
+  ) {
+    const resolvedTenantId = requireTenant(tenantId);
+    const actorUserId = requireActor(user);
+    const dto = parseAttendanceDto(importHolidaysCsvSchema, rawDto);
+    return this.attendanceService.importHolidaysCsv(
+      resolvedTenantId,
+      actorUserId,
+      dto,
+    );
+  }
+
   @Get('leave/types')
   @RequirePermission('leave:types:read', 'SELF')
   @ApiOperation({
-    summary: 'List tenant leave types catalog',
+    summary: 'List tenant leave types catalog (accessible to SELF-scoped employees)',
   })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'sortBy', required: false, type: String })
@@ -228,6 +560,7 @@ export class LeaveController {
     description: 'List of leave types',
     type: [LeaveTypeResponseDto],
   })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   listLeaveTypes(
     @CurrentTenant() tenantId: string | null,
@@ -238,10 +571,10 @@ export class LeaveController {
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     return this.attendanceService.listLeaveTypes(resolvedTenantId, {
-      q,
-      sortBy,
-      sortDir: parseOptionalSortDir(sortDir),
-      limit: parseOptionalLimit(limit),
+      q: parseOptionalBoundedString(q, 'q', 200),
+      sortBy: parseStrictSortBy(sortBy, LEAVE_TYPE_SORT_FIELDS),
+      sortDir: parseStrictSortDir(sortDir),
+      limit: parseStrictOptionalLimit(limit),
     });
   }
 
@@ -262,6 +595,7 @@ export class LeaveController {
     description: 'List of leave balance ledgers',
     type: [LeaveBalanceResponseDto],
   })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   async listLeaveBalances(
     @CurrentTenant() tenantId: string | null,
@@ -279,6 +613,13 @@ export class LeaveController {
     const validatedEmployeeId = parseOptionalUuid(employeeId, 'employeeId');
     const validatedLeaveTypeId = parseOptionalUuid(leaveTypeId, 'leaveTypeId');
     const validatedYear = parseOptionalYear(year);
+    const validatedQ = parseOptionalBoundedString(q, 'q', 200);
+    const validatedSortBy = parseStrictSortBy(
+      sortBy,
+      LEAVE_BALANCE_SORT_FIELDS,
+    );
+    const validatedSortDir = parseStrictSortDir(sortDir);
+    const validatedLimit = parseStrictOptionalLimit(limit);
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
       resolvedTenantId,
@@ -295,10 +636,76 @@ export class LeaveController {
       managerEmployeeId: scoped.managerEmployeeId,
       leaveTypeId: validatedLeaveTypeId,
       year: validatedYear,
-      q,
+      q: validatedQ,
+      sortBy: validatedSortBy,
+      sortDir: validatedSortDir,
+      limit: validatedLimit,
+    });
+  }
+
+  @Get('leave/balances/export')
+  @RequirePermission('leave:balances:read', 'SELF')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', LEAVE_BALANCES_EXPORT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export RBAC-scoped and filtered leave balances as a UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiProduces('text/csv')
+  @ApiQuery({ name: 'employeeId', required: false, type: String })
+  @ApiQuery({ name: 'leaveTypeId', required: false, type: String })
+  @ApiQuery({ name: 'year', required: false, type: Number })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV export of RBAC-scoped leave balance ledgers',
+    schema: { type: 'string' },
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  async exportLeaveBalances(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Query('employeeId') employeeId?: string,
+    @Query('leaveTypeId') leaveTypeId?: string,
+    @Query('year') year?: string,
+    @Query('q') q?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortDir') sortDir?: string,
+    @Req() req?: AttendanceRequestLike,
+  ): Promise<string> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const validatedEmployeeId = parseOptionalUuid(employeeId, 'employeeId');
+    const validatedLeaveTypeId = parseOptionalUuid(leaveTypeId, 'leaveTypeId');
+    const validatedYear = parseOptionalYear(year);
+    const validatedQ = parseOptionalBoundedString(q, 'q', 200);
+    const validatedSortBy = parseStrictSortBy(
       sortBy,
-      sortDir: parseOptionalSortDir(sortDir),
-      limit: parseOptionalLimit(limit),
+      LEAVE_BALANCE_SORT_FIELDS,
+    );
+    const validatedSortDir = parseStrictSortDir(sortDir);
+    const scoped = await enforceEmployeeReadScope(
+      this.attendanceService,
+      resolvedTenantId,
+      user,
+      validatedEmployeeId,
+      undefined,
+      req,
+    );
+    return this.attendanceService.exportLeaveBalancesCsv({
+      tenantId: resolvedTenantId,
+      employeeId: scoped.employeeId,
+      branchId: scoped.branchId,
+      departmentId: scoped.departmentId,
+      managerEmployeeId: scoped.managerEmployeeId,
+      leaveTypeId: validatedLeaveTypeId,
+      year: validatedYear,
+      q: validatedQ,
+      sortBy: validatedSortBy,
+      sortDir: validatedSortDir,
     });
   }
 
@@ -326,6 +733,7 @@ export class LeaveController {
     description: 'Paginated list envelope of leave requests',
     type: LeaveRequestListEnvelopeDto,
   })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   async listLeaveRequests(
     @CurrentTenant() tenantId: string | null,
@@ -334,26 +742,13 @@ export class LeaveController {
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
-    const listQuery = parseListQuery(rawQuery);
-    const employeeId =
-      typeof rawQuery.employeeId === 'string'
-        ? parseOptionalUuid(rawQuery.employeeId, 'employeeId')
-        : undefined;
-    const branchId =
-      typeof rawQuery.branchId === 'string'
-        ? parseOptionalUuid(rawQuery.branchId, 'branchId')
-        : undefined;
-    const status = parseOptionalLeaveStatus(rawQuery.status);
-    const leaveType =
-      typeof rawQuery.leaveType === 'string' && rawQuery.leaveType.trim()
-        ? rawQuery.leaveType.trim()
-        : undefined;
+    const filters = parseValidatedLeaveRequestFilters(rawQuery);
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
       resolvedTenantId,
       user,
-      employeeId,
-      branchId,
+      filters.employeeId,
+      filters.branchId,
       req,
     );
     return this.attendanceService.listLeaveRequests({
@@ -362,16 +757,76 @@ export class LeaveController {
       branchId: scoped.branchId,
       departmentId: scoped.departmentId,
       managerEmployeeId: scoped.managerEmployeeId,
-      status,
-      leaveType,
-      q: listQuery.q,
-      dateFrom: parseDateBound(listQuery.dateFrom, false),
-      dateTo: parseDateBound(listQuery.dateTo, true),
-      sortBy: listQuery.sortBy,
-      sortDir: listQuery.sortDir,
-      cursor: listQuery.cursor,
-      limit: listQuery.limit,
-      includeFacets: listQuery.includeFacets,
+      status: filters.status,
+      leaveType: filters.leaveType,
+      q: filters.q,
+      dateFrom: filters.dateFrom,
+      dateTo: filters.dateTo,
+      sortBy: filters.sortBy,
+      sortDir: filters.sortDir,
+      cursor: filters.cursor,
+      limit: filters.limit,
+      includeFacets: filters.includeFacets,
+    });
+  }
+
+  @Get('leave/requests/export')
+  @RequirePermission('leave:requests:read', 'SELF')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', LEAVE_REQUESTS_EXPORT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export RBAC-scoped and server-filtered leave requests as a UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiProduces('text/csv')
+  @ApiQuery({ name: 'employeeId', required: false, type: String })
+  @ApiQuery({ name: 'branchId', required: false, type: String })
+  @ApiQuery({ name: 'status', required: false, type: String })
+  @ApiQuery({ name: 'leaveType', required: false, type: String })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'dateFrom', required: false, type: String })
+  @ApiQuery({ name: 'dateTo', required: false, type: String })
+  @ApiQuery({ name: 'fromDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'toDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV export of RBAC-scoped leave requests',
+    schema: { type: 'string' },
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  async exportLeaveRequests(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Query() rawQuery: Record<string, unknown> = {},
+    @Req() req?: AttendanceRequestLike,
+  ): Promise<string> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const filters = parseValidatedLeaveRequestFilters(rawQuery);
+    const scoped = await enforceEmployeeReadScope(
+      this.attendanceService,
+      resolvedTenantId,
+      user,
+      filters.employeeId,
+      filters.branchId,
+      req,
+    );
+    return this.attendanceService.exportLeaveRequestsCsv({
+      tenantId: resolvedTenantId,
+      employeeId: scoped.employeeId,
+      branchId: scoped.branchId,
+      departmentId: scoped.departmentId,
+      managerEmployeeId: scoped.managerEmployeeId,
+      status: filters.status,
+      leaveType: filters.leaveType,
+      q: filters.q,
+      dateFrom: filters.dateFrom,
+      dateTo: filters.dateTo,
+      sortBy: filters.sortBy,
+      sortDir: filters.sortDir,
     });
   }
 
@@ -419,6 +874,46 @@ export class LeaveController {
     });
   }
 
+  @Post('leave/requests/bulk-decide')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('leave:requests:approve', 'GROUP')
+  @ApiOperation({
+    summary:
+      'Bulk approve or reject up to 200 unique PENDING leave requests with per-item RBAC scope, Four-Eyes SoD, FSM validation, and WORM audit',
+  })
+  @ApiBody({ type: BulkDecideLeaveRequestsDto })
+  @ApiOkResponse({
+    description: 'Canonical per-item bulk decision summary',
+    type: BulkActionResponseDto,
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  async bulkDecideLeaveRequests(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Body() rawDto: BulkDecideLeaveRequestsDto,
+    @Req() req?: AttendanceRequestLike,
+  ): Promise<BulkActionResponseDto> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const actorUserId = requireActor(user);
+    const dto = parseAttendanceDto(bulkDecideLeaveRequestsSchema, rawDto);
+    return this.attendanceService.bulkDecideLeaveRequests({
+      tenantId: resolvedTenantId,
+      actorUserId,
+      ids: dto.ids,
+      decision: dto.decision,
+      reason: dto.reason ?? dto.comment,
+      authorizeItemScope: (leaveId) =>
+        enforceLeaveDecisionScope(
+          this.attendanceService,
+          resolvedTenantId,
+          user,
+          leaveId,
+          req,
+        ),
+    });
+  }
+
   @Post('leave/requests/:id/approve')
   @HttpCode(HttpStatus.OK)
   @RequirePermission('leave:requests:approve', 'GROUP')
@@ -438,23 +933,24 @@ export class LeaveController {
   async approveLeaveRequest(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id', ParseUUIDPipe) leaveId: string,
+    @Param('id', new StrictUuidPipe('id')) leaveId: string,
     @Body() rawDto: LeaveDecisionDto,
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const actorUserId = requireActor(user);
+    const validatedLeaveId = assertUuid(leaveId, 'id');
     const dto = parseAttendanceDto(leaveDecisionSchema, rawDto ?? {});
     await enforceLeaveDecisionScope(
       this.attendanceService,
       resolvedTenantId,
       user,
-      leaveId,
+      validatedLeaveId,
       req,
     );
     return this.attendanceService.approveLeaveRequest(
       resolvedTenantId,
-      leaveId,
+      validatedLeaveId,
       actorUserId,
       dto.comment,
     );
@@ -479,23 +975,24 @@ export class LeaveController {
   async rejectLeaveRequest(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id', ParseUUIDPipe) leaveId: string,
+    @Param('id', new StrictUuidPipe('id')) leaveId: string,
     @Body() rawDto: LeaveDecisionDto,
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const actorUserId = requireActor(user);
+    const validatedLeaveId = assertUuid(leaveId, 'id');
     const dto = parseAttendanceDto(leaveDecisionSchema, rawDto ?? {});
     await enforceLeaveDecisionScope(
       this.attendanceService,
       resolvedTenantId,
       user,
-      leaveId,
+      validatedLeaveId,
       req,
     );
     return this.attendanceService.rejectLeaveRequest(
       resolvedTenantId,
-      leaveId,
+      validatedLeaveId,
       actorUserId,
       dto.comment,
     );
@@ -515,7 +1012,8 @@ export class LeaveController {
     format: 'uuid',
   })
   @ApiOkResponse({
-    description: 'Leave request cancelled (with atomic balance refund if APPROVED)',
+    description:
+      'Leave request cancelled (with atomic balance refund if APPROVED)',
     type: CancelLeaveRequestResponseDto,
   })
   @ApiBadRequestResponse({ type: ProblemDetailsDto })
@@ -525,23 +1023,24 @@ export class LeaveController {
   async cancelLeaveRequest(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('leaveId', ParseUUIDPipe) leaveId: string,
+    @Param('leaveId', new StrictUuidPipe('leaveId')) leaveId: string,
     @Body() rawDto?: CancelLeaveRequestDto,
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const actorUserId = requireActor(user);
+    const validatedLeaveId = assertUuid(leaveId, 'leaveId');
     const dto = parseAttendanceDto(cancelLeaveRequestSchema, rawDto ?? {});
     const { allowApprovedCancel } = await authorizeLeaveCancelScope(
       this.attendanceService,
       resolvedTenantId,
       user,
-      leaveId,
+      validatedLeaveId,
       req,
     );
     return this.attendanceService.cancelLeaveRequest({
       tenantId: resolvedTenantId,
-      leaveId,
+      leaveId: validatedLeaveId,
       actorUserId,
       allowApprovedCancel,
       reason: dto.reason ?? dto.comment,
@@ -596,6 +1095,7 @@ export class LeaveController {
     description: 'Annual leave entitlement estimate',
     type: LeaveEntitlementResponseDto,
   })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   estimateLeaveEntitlement(@Query('yearsOfService') yearsOfService?: string) {
     return this.attendanceService.estimateAnnualLeaveEntitlement(

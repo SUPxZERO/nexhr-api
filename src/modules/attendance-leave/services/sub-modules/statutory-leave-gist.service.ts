@@ -49,13 +49,15 @@ export class StatutoryLeaveGistService {
   ): LeaveEntitlementEstimate {
     if (
       typeof completedYearsOfService !== 'number' ||
-      !Number.isFinite(completedYearsOfService)
+      !Number.isFinite(completedYearsOfService) ||
+      completedYearsOfService < 0 ||
+      completedYearsOfService > 100
     ) {
       throw new BadRequestException(
-        'completedYearsOfService must be a finite number.',
+        'completedYearsOfService must be a finite number between 0 and 100.',
       );
     }
-    const safeYears = Decimal.max(0, new Decimal(completedYearsOfService).floor());
+    const safeYears = new Decimal(completedYearsOfService).floor();
     const intervalYears = Decimal.max(
       1,
       new Decimal(

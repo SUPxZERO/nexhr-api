@@ -2763,11 +2763,13 @@ paths:
           required: false
           in: query
           schema:
+            format: uuid
             type: string
         - name: employeeId
           required: false
           in: query
           schema:
+            format: uuid
             type: string
       responses:
         '200':
@@ -2776,6 +2778,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AttendancePunchListEnvelopeDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -2833,6 +2841,99 @@ paths:
         - cookieAuth: []
           csrfHeader: []
         - bearer: []
+  /api/v1/attendance/punches/export:
+    get:
+      operationId: AttendanceController_exportPunches
+      parameters:
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: toDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: fromDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: source
+          required: false
+          in: query
+          schema:
+            enum:
+              - DEVICE_WS
+              - TCP
+              - PWA
+              - QR
+              - TELEGRAM
+              - MANUAL_ADJUSTED
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            format: uuid
+            type: string
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            format: uuid
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of filtered attendance punches
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export RBAC-scoped and server-filtered attendance punches as a UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - attendance
+      security:
+        - cookieAuth: []
+        - bearer: []
   /api/v1/attendance/punches/sync:
     post:
       operationId: AttendanceController_syncOfflinePunches
@@ -2877,6 +2978,7 @@ paths:
           required: true
           in: query
           schema:
+            format: uuid
             type: string
       responses:
         '200':
@@ -3007,11 +3109,13 @@ paths:
           required: false
           in: query
           schema:
+            format: uuid
             type: string
         - name: employeeId
           required: false
           in: query
           schema:
+            format: uuid
             type: string
       responses:
         '200':
@@ -3020,6 +3124,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DailyAttendanceSummaryListEnvelopeDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -3029,6 +3139,92 @@ paths:
       summary: >-
         List canonical daily attendance summaries enriched with employee names (ListEnvelope pagination, bilingual
         search, sorting, optional facets)
+      tags:
+        - attendance
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/attendance/summaries/export:
+    get:
+      operationId: AttendanceController_exportSummaries
+      parameters:
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: toDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: fromDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: status
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            format: uuid
+            type: string
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            format: uuid
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of filtered daily attendance summaries
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export RBAC-scoped and server-filtered daily attendance summaries as a UTF-8 BOM CWE-1236-safe CSV
       tags:
         - attendance
       security:
@@ -3107,11 +3303,13 @@ paths:
           required: false
           in: query
           schema:
+            format: uuid
             type: string
         - name: employeeId
           required: false
           in: query
           schema:
+            format: uuid
             type: string
       responses:
         '200':
@@ -3120,6 +3318,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AttendanceExceptionListEnvelopeDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -3133,6 +3337,135 @@ paths:
         - attendance
       security:
         - cookieAuth: []
+        - bearer: []
+  /api/v1/attendance/exceptions/export:
+    get:
+      operationId: AttendanceController_exportExceptions
+      parameters:
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: toDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: fromDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: exceptionType
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: status
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            format: uuid
+            type: string
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            format: uuid
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of filtered attendance exceptions
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export RBAC-scoped and server-filtered attendance exceptions as a UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - attendance
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/attendance/exceptions/bulk-resolve:
+    post:
+      operationId: AttendanceController_bulkResolveExceptions
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkResolveAttendanceExceptionsDto'
+      responses:
+        '200':
+          description: Per-item bulk exception resolution results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkActionResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Bulk approve or reject up to 200 quarantined attendance exceptions with per-item RBAC scope checks and
+        partial-failure isolation
+      tags:
+        - attendance
+      security:
+        - cookieAuth: []
+          csrfHeader: []
         - bearer: []
   /api/v1/attendance/exceptions/{exceptionId}/resolve:
     patch:
@@ -3197,6 +3530,7 @@ paths:
           required: false
           in: query
           schema:
+            format: uuid
             type: string
         - name: q
           required: false
@@ -3230,6 +3564,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/ShiftScheduleTemplateResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -3277,6 +3617,59 @@ paths:
         - cookieAuth: []
           csrfHeader: []
         - bearer: []
+  /api/v1/schedules/templates/export:
+    get:
+      operationId: SchedulesController_exportTemplates
+      parameters:
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            format: uuid
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of shift schedule templates
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export RBAC-scoped and filtered shift schedule templates as a UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - schedules
+      security:
+        - cookieAuth: []
+        - bearer: []
   /api/v1/schedules/daily:
     get:
       operationId: SchedulesController_listDailySchedules
@@ -3285,6 +3678,7 @@ paths:
           required: false
           in: query
           schema:
+            format: uuid
             type: string
         - name: fromDate
           required: false
@@ -3319,6 +3713,12 @@ paths:
           in: query
           schema:
             type: number
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            format: uuid
+            type: string
       responses:
         '200':
           description: List of daily schedule snapshots
@@ -3328,6 +3728,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/SavedDailyScheduleResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -3381,6 +3787,138 @@ paths:
         - cookieAuth: []
           csrfHeader: []
         - bearer: []
+  /api/v1/schedules/daily/export:
+    get:
+      operationId: SchedulesController_exportDailySchedules
+      parameters:
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            format: uuid
+            type: string
+        - name: fromDate
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: toDate
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            format: uuid
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of daily schedule snapshots
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export RBAC-scoped and server-filtered materialized daily schedule snapshots as a UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - schedules
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/schedules/daily/import-template:
+    get:
+      operationId: SchedulesController_downloadDailyImportTemplate
+      parameters: []
+      responses:
+        '200':
+          description: UTF-8 BOM CSV template matching POST /schedules/daily/bulk-upsert roster columns
+          content:
+            text/csv:
+              schema:
+                type: string
+        '403':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Download UTF-8 BOM CSV template with exact daily roster columns and 1 sample row for bulk daily schedule
+        assignment
+      tags:
+        - schedules
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/schedules/daily/bulk-upsert:
+    post:
+      operationId: SchedulesController_bulkUpsertDailySchedules
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkUpsertDailySchedulesDto'
+      responses:
+        '200':
+          description: Per-item bulk daily schedule upsert results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkActionResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Bulk upsert up to 200 daily schedule assignments with per-item RBAC scope checks, Art. 144 (22:00-05:00) night
+        detection, and partial-failure isolation
+      tags:
+        - schedules
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearer: []
   /api/v1/holidays:
     get:
       operationId: LeaveController_getHolidayCalendar
@@ -3422,6 +3960,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/HolidayCalendarResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -3469,6 +4013,119 @@ paths:
         - cookieAuth: []
           csrfHeader: []
         - bearer: []
+  /api/v1/holidays/export:
+    get:
+      operationId: LeaveController_exportHolidays
+      parameters:
+        - name: year
+          required: false
+          in: query
+          schema:
+            type: number
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of tenant holiday calendar entries
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export tenant holiday calendar entries for a given year as a UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - leave-holidays
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/holidays/import-template:
+    get:
+      operationId: LeaveController_downloadHolidayImportTemplate
+      parameters: []
+      responses:
+        '200':
+          description: UTF-8 BOM CSV template matching POST /holidays/import columns
+          content:
+            text/csv:
+              schema:
+                type: string
+        '403':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Download UTF-8 BOM CSV import template with exact holiday columns and 1 Cambodian public holiday sample row
+      tags:
+        - leave-holidays
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/holidays/import:
+    post:
+      operationId: LeaveController_importHolidaysCsv
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportHolidaysCsvDto'
+      responses:
+        '200':
+          description: Holiday CSV dry-run preview or committed import summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportHolidaysCsvResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Import tenant holidays from UTF-8 CSV with dry-run preview, strict calendar date validation, idempotent date
+        upsert, and WORM audit
+      tags:
+        - leave-holidays
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearer: []
   /api/v1/leave/types:
     get:
       operationId: LeaveController_listLeaveTypes
@@ -3505,13 +4162,19 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/LeaveTypeResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: List tenant leave types catalog
+      summary: List tenant leave types catalog (accessible to SELF-scoped employees)
       tags:
         - leave-holidays
       security:
@@ -3568,6 +4231,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/LeaveBalanceResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -3575,6 +4244,68 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
       summary: List leave balances with computed remainingDays, leaveType metadata, and employee name/code
+      tags:
+        - leave-holidays
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/leave/balances/export:
+    get:
+      operationId: LeaveController_exportLeaveBalances
+      parameters:
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: leaveTypeId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: year
+          required: false
+          in: query
+          schema:
+            type: number
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of RBAC-scoped leave balance ledgers
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export RBAC-scoped and filtered leave balances as a UTF-8 BOM CWE-1236-safe CSV
       tags:
         - leave-holidays
       security:
@@ -3666,6 +4397,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/LeaveRequestListEnvelopeDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -3717,6 +4454,133 @@ paths:
       summary: >-
         Submit a new leave request with holiday exclusion, balance verification, GiST overlap check, and
         ApprovalWorkflowInstance creation
+      tags:
+        - leave-holidays
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearer: []
+  /api/v1/leave/requests/export:
+    get:
+      operationId: LeaveController_exportLeaveRequests
+      parameters:
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: toDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: fromDate
+          required: false
+          in: query
+          deprecated: true
+          schema:
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: dateFrom
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: leaveType
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: status
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          schema:
+            type: string
+        - name: employeeId
+          required: false
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of RBAC-scoped leave requests
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export RBAC-scoped and server-filtered leave requests as a UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - leave-holidays
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/leave/requests/bulk-decide:
+    post:
+      operationId: LeaveController_bulkDecideLeaveRequests
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkDecideLeaveRequestsDto'
+      responses:
+        '200':
+          description: Canonical per-item bulk decision summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkActionResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Bulk approve or reject up to 200 unique PENDING leave requests with per-item RBAC scope, Four-Eyes SoD, FSM
+        validation, and WORM audit
       tags:
         - leave-holidays
       security:
@@ -3944,6 +4808,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/LeaveEntitlementResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -11938,6 +12808,40 @@ components:
       required:
         - items
         - pageInfo
+    BulkExceptionResolutionStatus:
+      type: string
+      enum:
+        - APPROVED
+        - REJECTED
+      description: Target resolution status applied to each eligible OPEN exception.
+    BulkResolveAttendanceExceptionsDto:
+      type: object
+      properties:
+        ids:
+          minItems: 1
+          maxItems: 200
+          uniqueItems: true
+          description: Target attendance exception UUIDs (1 to 200 case-insensitive unique identifiers).
+          example:
+            - 44444444-4444-4444-8444-444444444441
+          type: array
+          items:
+            type: string
+        resolutionStatus:
+          example: APPROVED
+          description: Target resolution status applied to each eligible OPEN exception.
+          allOf:
+            - $ref: '#/components/schemas/BulkExceptionResolutionStatus'
+        note:
+          type: string
+          maxLength: 1000
+          example: Verified shift attendance with branch supervisor.
+          description: >-
+            Optional resolution audit note recorded in WORM audit log (defaults to a standardized bulk-resolution note
+            when omitted).
+      required:
+        - ids
+        - resolutionStatus
     ResolveAttendanceExceptionDto:
       type: object
       properties:
@@ -12143,6 +13047,55 @@ components:
         - resolvedShiftSnap
         - isNight2205
         - isLocked
+    BulkDailyScheduleAssignmentDto:
+      type: object
+      properties:
+        employeeId:
+          type: string
+          format: uuid
+        shiftTemplateId:
+          type: string
+          format: uuid
+        workDate:
+          type: string
+          example: '2026-12-28'
+          description: Strict ISO-8601 calendar date (YYYY-MM-DD).
+        branchId:
+          type: string
+          format: uuid
+        attendanceMode:
+          type: string
+          enum:
+            - FIXED_SHIFT
+            - MULTI_SEGMENT_SPLIT
+            - CROSS_DAY_CONTINUOUS
+            - OPEN_FLEX_HOURS
+            - SINGLE_SCAN_PRESENCE
+            - N_SCAN_PRESENCE
+            - AUTO_MATCH_SHIFT_POOL
+            - EXEMPT_AUTO_PRESENT
+          default: FIXED_SHIFT
+        isNight2205:
+          type: boolean
+          description: >-
+            Optional override; when omitted, computed automatically from the shift template against Cambodia Labor Law
+            Art. 144 (22:00-05:00).
+      required:
+        - employeeId
+        - shiftTemplateId
+        - workDate
+    BulkUpsertDailySchedulesDto:
+      type: object
+      properties:
+        assignments:
+          minItems: 1
+          maxItems: 200
+          description: Daily roster assignments to materialize (1 to 200 unique employee/date pairs).
+          type: array
+          items:
+            $ref: '#/components/schemas/BulkDailyScheduleAssignmentDto'
+      required:
+        - assignments
     UpsertDailyScheduleDto:
       type: object
       properties:
@@ -12261,6 +13214,7 @@ components:
         weekendRestDayIndexes:
           example:
             - 0
+          maxItems: 6
           type: array
           items:
             type: number
@@ -12339,6 +13293,135 @@ components:
         - clashRules
         - year
         - clashResolution
+    ImportHolidaysCsvDto:
+      type: object
+      properties:
+        csvText:
+          type: string
+          minLength: 1
+          maxLength: 500000
+          description: >-
+            UTF-8 CSV text with required headers: officialKhDate,holidayNameKh,holidayNameEn (optional:
+            calendarMode,isAnnualLeaveOverlap,isConsecutiveHoliday,hasRestDaySwap,isCustomTenantOverride)
+          example: |-
+            officialKhDate,holidayNameKh,holidayNameEn,calendarMode,isAnnualLeaveOverlap,isConsecutiveHoliday,hasRestDaySwap,isCustomTenantOverride
+            2026-04-14,ពិធីបុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ,Khmer New Year Day 1,FOLLOW,false,false,false,false
+        dryRun:
+          type: boolean
+          default: false
+      required:
+        - csvText
+    HolidayImportRowPreviewDto:
+      type: object
+      properties:
+        rowNumber:
+          type: number
+          example: 1
+        lineNumber:
+          type: number
+          example: 2
+        officialKhDate:
+          type: string
+          example: '2026-04-14'
+        observedDate:
+          type:
+            - string
+            - 'null'
+          example: '2026-04-14'
+        year:
+          type:
+            - number
+            - 'null'
+          example: 2026
+        holidayNameKh:
+          type: string
+          example: ពិធីបុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ
+        holidayNameEn:
+          type: string
+          example: Khmer New Year Day 1
+        calendarMode:
+          type: string
+          example: FOLLOW
+        clashCase:
+          type:
+            - string
+            - 'null'
+          enum:
+            - WEEKDAY_NORMAL
+            - SATURDAY_HALF_REST
+            - SUNDAY_FULL_REST
+            - CONSECUTIVE_HOLIDAY_BRIDGE
+            - OVERLAPPING_ANNUAL_LEAVE
+            - REST_DAY_SWAP
+            - TENANT_CUSTOM_OVERRIDE
+            - null
+        action:
+          type: string
+          enum:
+            - CREATE
+            - UPDATE
+            - INVALID
+          example: CREATE
+        valid:
+          type: boolean
+          example: true
+        errors:
+          example: []
+          type: array
+          items:
+            type: string
+      required:
+        - rowNumber
+        - lineNumber
+        - officialKhDate
+        - holidayNameKh
+        - holidayNameEn
+        - calendarMode
+        - action
+        - valid
+        - errors
+    ImportHolidaysCsvResponseDto:
+      type: object
+      properties:
+        dryRun:
+          type: boolean
+          example: false
+        valid:
+          type: boolean
+          example: true
+        totalRows:
+          type: number
+          example: 12
+        validRows:
+          type: number
+          example: 12
+        invalidRows:
+          type: number
+          example: 0
+        createdCount:
+          type: number
+          example: 10
+        updatedCount:
+          type: number
+          example: 2
+        auditId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+        rows:
+          type: array
+          items:
+            $ref: '#/components/schemas/HolidayImportRowPreviewDto'
+      required:
+        - dryRun
+        - valid
+        - totalRows
+        - validRows
+        - invalidRows
+        - createdCount
+        - updatedCount
+        - rows
     LeaveTypeResponseDto:
       type: object
       properties:
@@ -12561,6 +13644,36 @@ components:
         - startDate
         - endDate
         - totalDays
+    BulkDecideLeaveRequestsDto:
+      type: object
+      properties:
+        ids:
+          minItems: 1
+          maxItems: 200
+          uniqueItems: true
+          description: Leave request UUIDs to approve or reject (1 to 200 case-insensitive unique UUIDs).
+          example:
+            - 44444444-4444-4444-8444-444444444441
+          type: array
+          items:
+            type: string
+        decision:
+          type: string
+          enum:
+            - APPROVE
+            - REJECT
+          example: APPROVE
+        reason:
+          type: string
+          maxLength: 1000
+          example: Approved per team coverage schedule
+        comment:
+          type: string
+          maxLength: 1000
+          description: Optional alias for reason.
+      required:
+        - ids
+        - decision
     LeaveDecisionDto:
       type: object
       properties:

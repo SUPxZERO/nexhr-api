@@ -13,12 +13,18 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
       leaveRequest: {
         findFirst: vi.fn(),
         findMany: vi.fn(),
+        create: vi.fn(),
         update: vi.fn(),
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       },
       employee: {
         findFirst: vi.fn(),
         findMany: vi.fn().mockResolvedValue([]),
+      },
+      shiftSchedule: {
+        findFirst: vi.fn(),
+        findMany: vi.fn().mockResolvedValue([]),
+        create: vi.fn(),
       },
       leaveType: {
         findUnique: vi.fn(),
@@ -29,6 +35,7 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
       },
       savedDailySchedule: {
         findUnique: vi.fn().mockResolvedValue(null),
+        findMany: vi.fn().mockResolvedValue([]),
         upsert: vi.fn(),
       },
       dailyAttendanceSummary: {
@@ -55,8 +62,10 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
         create: vi.fn(),
       },
       holidayCalendar: {
+        findFirst: vi.fn().mockResolvedValue(null),
         findMany: vi.fn().mockResolvedValue([]),
         create: vi.fn(),
+        update: vi.fn(),
       },
       wormAuditLog: {
         create: vi.fn().mockResolvedValue({ auditId: 'worm-1' }),
@@ -775,5 +784,268 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
         daysToDeduct: '0',
       }),
     ).rejects.toThrow();
+  });
+
+  it('ATT-01: enforces branch/group scope on listDailySchedules and intersects bilingual q without widening scope', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    tx.employee.findMany
+      .mockResolvedValueOnce([{ employeeId: 'emp-br-a-1' }, { employeeId: 'emp-br-a-2' }])
+      .mockResolvedValueOnce([{ employeeId: 'emp-br-a-2' }, { employeeId: 'emp-br-b-9' }]);
+    tx.savedDailySchedule.findMany.mockResolvedValue([]);
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    await repo.listDailySchedules({
+      tenantId: 't-1',
+      branchId: 'br-a',
+      q: 'Sok',
+      limit: 10_001,
+    });
+
+    expect(tx.savedDailySchedule.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          tenantId: 't-1',
+          employeeId: { in: ['emp-br-a-2'] },
+        }),
+        take: 10_001,
+      }),
+    );
+
+    // When scoped employees are empty, returns [] immediately without querying schedules
+    tx.savedDailySchedule.findMany.mockClear();
+    tx.employee.findMany.mockResolvedValueOnce([]);
+    const emptyRes = await repo.listDailySchedules({
+      tenantId: 't-1',
+      branchId: 'br-empty',
+    });
+    expect(emptyRes).toEqual([]);
+    expect(tx.savedDailySchedule.findMany).not.toHaveBeenCalled();
+  });
+
+  it('ATT-02: enforces branch scoping on listShiftTemplates (strict vs includeTenantDefaults) and explicit tenantId on findShiftTemplateById', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    tx.shiftSchedule.findMany.mockResolvedValue([]);
+    tx.shiftSchedule.findFirst.mockResolvedValue({
+      shiftId: 'sh-1',
+      tenantId: 't-1',
+      branchId: 'br-a',
+      shiftName: 'Morning',
+      startTime: '08:00',
+      endTime: '17:00',
+      endDayOffset: 0,
+      durationMinutes: 480,
+      crossesMidnight: false,
+      breakMinutes: 60,
+      breakPaid: false,
+      graceMinutes: 15,
+      roundingMinutes: 5,
+      priority: 100,
+      weeklyPatternJson: {},
+    });
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    await repo.listShiftTemplates('t-1', 'br-a');
+    expect(tx.shiftSchedule.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { tenantId: 't-1', branchId: 'br-a' },
+      }),
+    );
+
+    await repo.listShiftTemplates('t-1', 'br-a', {
+      includeTenantDefaults: true,
+      forExport: true,
+    });
+    expect(tx.shiftSchedule.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          tenantId: 't-1',
+          OR: [{ branchId: 'br-a' }, { branchId: null }],
+        },
+        take: 10_001,
+      }),
+    );
+
+    const found = await repo.findShiftTemplateById('t-1', 'sh-1');
+    expect(found?.shiftId).toBe('sh-1');
+    expect(tx.shiftSchedule.findFirst).toHaveBeenCalledWith({
+      where: { tenantId: 't-1', shiftId: 'sh-1' },
+    });
+  });
+
+  it('W1-DB-04 & GiST 23P01: never writes employeeId into approvalWorkflowInstance.requesterId, maps 23P01 to LEAVE_OVERLAP_CONFLICT, and scopes leaveType lookup with tenantId', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    tx.leaveRequest.create.mockResolvedValueOnce({
+      leaveId: 'lv-no-user',
+      tenantId: 't-1',
+      employeeId: 'emp-unlinked',
+      leaveTypeId: 'lt-1',
+      leaveType: 'AL',
+      startDate: '2026-06-01T00:00:00.000Z',
+      endDate: '2026-06-02T00:00:00.000Z',
+      totalDays: '2',
+      sickMonthTier: null,
+      status: 'PENDING',
+      reason: null,
+      createdAt: '2026-05-01T00:00:00.000Z',
+    });
+    tx.employee.findFirst.mockResolvedValueOnce({ userId: null });
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    await repo.createLeaveRequest({
+      tenantId: 't-1',
+      employeeId: 'emp-unlinked',
+      leaveTypeId: 'lt-1',
+      leaveType: 'AL',
+      startDate: new Date('2026-06-01T00:00:00.000Z'),
+      endDate: new Date('2026-06-02T00:00:00.000Z'),
+      totalDays: '2',
+    });
+    // W1-DB-04: Must NOT write employeeId as requesterId!
+    expect(tx.approvalWorkflowInstance.create).not.toHaveBeenCalled();
+
+    // Concurrent PostgreSQL 23P01 exclusion violation maps cleanly to LEAVE_OVERLAP_CONFLICT
+    tx.leaveRequest.create.mockRejectedValueOnce({
+      code: '23P01',
+      message: 'exclusion constraint violation',
+    });
+    await expect(
+      repo.createLeaveRequest({
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        actorUserId: 'user-1',
+        leaveType: 'AL',
+        startDate: new Date('2026-06-01T00:00:00.000Z'),
+        endDate: new Date('2026-06-02T00:00:00.000Z'),
+        totalDays: '2',
+      }),
+    ).rejects.toThrow('LEAVE_OVERLAP_CONFLICT:GIST_EXCLUSION_23P01');
+  });
+
+  it('enforces case-insensitive UUID Four-Eyes SoD and commits WORM audit log on SoD violation for approve/reject/approved-cancel', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    const userUuidLower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const userUuidUpper = userUuidLower.toUpperCase();
+
+    tx.leaveRequest.findFirst.mockResolvedValue({
+      leaveId: 'lv-sod',
+      tenantId: 't-1',
+      employeeId: 'emp-1',
+      status: 'PENDING',
+      startDate: '2026-06-01T00:00:00.000Z',
+      endDate: '2026-06-02T00:00:00.000Z',
+      totalDays: '2',
+    });
+    tx.employee.findFirst.mockResolvedValue({ userId: userUuidLower });
+    tx.approvalWorkflowInstance.findFirst.mockResolvedValue({
+      workflowId: 'wf-sod',
+      requesterId: userUuidLower,
+      currentStage: 1,
+    });
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+
+    await expect(
+      repo.approveLeaveRequestAtomic({
+        tenantId: 't-1',
+        leaveId: 'lv-sod',
+        approverUserId: userUuidUpper,
+      }),
+    ).rejects.toThrow('FOUR_EYES_VIOLATION');
+
+    expect(tx.leaveRequest.updateMany).not.toHaveBeenCalled();
+    expect(tx.wormAuditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          tenantId: 't-1',
+          actorUserId: userUuidUpper,
+          action: 'LEAVE_FOUR_EYES_SOD_VIOLATION',
+          entityType: 'LeaveRequest',
+          entityId: 'lv-sod',
+        }),
+      }),
+    );
+
+    await expect(
+      repo.rejectLeaveRequestAtomic({
+        tenantId: 't-1',
+        leaveId: 'lv-sod',
+        approverUserId: userUuidUpper,
+      }),
+    ).rejects.toThrow('FOUR_EYES_VIOLATION');
+    expect(tx.wormAuditLog.create).toHaveBeenCalledTimes(2);
+
+    // Rejects FSM transition from already-CANCELLED leave
+    tx.leaveRequest.findFirst.mockResolvedValueOnce({
+      leaveId: 'lv-cancelled',
+      tenantId: 't-1',
+      employeeId: 'emp-1',
+      status: 'CANCELLED',
+      startDate: '2026-06-01T00:00:00.000Z',
+      endDate: '2026-06-02T00:00:00.000Z',
+      totalDays: '2',
+    });
+    await expect(
+      repo.approveLeaveRequestAtomic({
+        tenantId: 't-1',
+        leaveId: 'lv-cancelled',
+        approverUserId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      }),
+    ).rejects.toThrow('LEAVE_INVALID_STATUS:CANCELLED');
+  });
+
+  it('importHolidaysAtomic upserts idempotently by (tenantId, officialKhDate) and writes WORM audit log', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    tx.holidayCalendar.findFirst
+      .mockResolvedValueOnce({ holidayId: 'hol-existing-1' })
+      .mockResolvedValueOnce(null);
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    const res = await repo.importHolidaysAtomic({
+      tenantId: 't-1',
+      actorUserId: 'admin-1',
+      items: [
+        {
+          tenantId: 't-1',
+          officialKhDate: new Date('2026-04-14T00:00:00.000Z'),
+          observedDate: new Date('2026-04-14T00:00:00.000Z'),
+          holidayNameKh: 'ចូលឆ្នាំ',
+          holidayNameEn: 'Khmer New Year Day 1',
+          calendarMode: 'FOLLOW',
+          clashRules: { clashCase: 'WEEKDAY_NORMAL' },
+          year: 2026,
+        },
+        {
+          tenantId: 't-1',
+          officialKhDate: new Date('2026-04-15T00:00:00.000Z'),
+          observedDate: new Date('2026-04-15T00:00:00.000Z'),
+          holidayNameKh: 'ចូលឆ្នាំថ្ងៃ២',
+          holidayNameEn: 'Khmer New Year Day 2',
+          calendarMode: 'FOLLOW',
+          clashRules: { clashCase: 'WEEKDAY_NORMAL' },
+          year: 2026,
+        },
+      ],
+    });
+
+    expect(res).toEqual({
+      createdCount: 1,
+      updatedCount: 1,
+      auditId: 'worm-1',
+    });
+    expect(tx.holidayCalendar.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { tenantId: 't-1', holidayId: 'hol-existing-1' },
+      }),
+    );
+    expect(tx.holidayCalendar.create).toHaveBeenCalledTimes(1);
+    expect(tx.wormAuditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          tenantId: 't-1',
+          actorUserId: 'admin-1',
+          action: 'HOLIDAY_CALENDAR_CSV_IMPORTED',
+        }),
+      }),
+    );
   });
 });

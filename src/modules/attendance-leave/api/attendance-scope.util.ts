@@ -7,45 +7,111 @@ import type {
 import { SortDirection } from '../../../common/dto/list-query.dto';
 import type { UserEmployeeScopeRecord } from '../data-access/interfaces/attendance.repository.interface';
 import type { AttendanceLeaveService } from '../services/attendance-leave.service';
+import { isValidStrictIsoDate } from './dto/attendance-leave.dto';
 
 const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const POSITIVE_INTEGER_REGEX = /^\d+$/;
 
 /**
- * Parses an ISO date or date-only string into a UTC Date bound.
+ * Strictly parses an ISO-8601 calendar date or timestamp into a UTC Date bound.
+ * Rejects malformed strings and impossible calendar dates (e.g. `2026-02-31`) with 400.
  * For date-only strings used as upper bounds (`isEnd = true`), extends to 23:59:59.999Z.
  */
 export function parseDateBound(
   raw: string | undefined,
   isEnd = false,
+  fieldName = 'date',
 ): Date | undefined {
-  if (!raw || typeof raw !== 'string') return undefined;
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new BadRequestException(
+      `${fieldName} must be a valid ISO-8601 calendar date/time.`,
+    );
+  }
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
+  if (!isValidStrictIsoDate(trimmed)) {
+    throw new BadRequestException(
+      `${fieldName} must be a valid ISO-8601 calendar date/time.`,
+    );
+  }
   const iso =
     isEnd && DATE_ONLY_REGEX.test(trimmed)
       ? `${trimmed}T23:59:59.999Z`
       : trimmed;
   const parsed = new Date(iso);
-  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+  if (Number.isNaN(parsed.getTime())) {
+    throw new BadRequestException(
+      `${fieldName} must be a valid ISO-8601 calendar date/time.`,
+    );
+  }
+  return parsed;
+}
+
+export function assertDateRangeOrder(
+  fromDate: Date | undefined,
+  toDate: Date | undefined,
+  fromField = 'dateFrom',
+  toField = 'dateTo',
+): void {
+  if (fromDate && toDate && toDate.getTime() < fromDate.getTime()) {
+    throw new BadRequestException(
+      `${toField} must be on or after ${fromField}.`,
+    );
+  }
+}
+
+export function parseBoundedQueryString(
+  raw: unknown,
+  fieldName: string,
+  maxLength = 128,
+): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new BadRequestException(`${fieldName} must be a string.`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > maxLength) {
+    throw new BadRequestException(
+      `${fieldName} cannot exceed ${maxLength} characters.`,
+    );
+  }
+  return trimmed;
 }
 
 export function parseOptionalSortDir(
   raw: string | undefined,
 ): SortDirection | undefined {
-  if (!raw || typeof raw !== 'string') return undefined;
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new BadRequestException('sortDir must be "asc" or "desc".');
+  }
   const lower = raw.trim().toLowerCase();
+  if (!lower) return undefined;
   if (lower === SortDirection.ASC) return SortDirection.ASC;
   if (lower === SortDirection.DESC) return SortDirection.DESC;
-  return undefined;
+  throw new BadRequestException('sortDir must be "asc" or "desc".');
 }
 
 export function parseOptionalLimit(
   raw: string | undefined,
+  maxLimit?: number,
 ): number | undefined {
-  if (!raw || typeof raw !== 'string') return undefined;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) return undefined;
-  return Math.trunc(n);
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new BadRequestException('limit must be a positive integer.');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!POSITIVE_INTEGER_REGEX.test(trimmed)) {
+    throw new BadRequestException('limit must be a positive integer.');
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new BadRequestException('limit must be a positive integer.');
+  }
+  return maxLimit !== undefined ? Math.min(n, maxLimit) : n;
 }
 
 export interface AttendanceRbacContextLike {
@@ -88,13 +154,6 @@ const GROUP_SCOPED_ROLES = new Set([
   'SUPERVISOR',
   'GROUP_LEAD',
 ]);
-
-const SCOPE_RANK: Record<RequiredScopeTier, number> = {
-  SELF: 1,
-  GROUP: 2,
-  BRANCH: 3,
-  TENANT: 4,
-};
 
 function stripUndefinedDeep(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -286,6 +345,15 @@ export async function enforceEmployeeReadScope(
         requestedEmployeeId,
       );
       if (target) {
+        if (
+          target.branchId &&
+          scope.branchId &&
+          target.branchId !== scope.branchId
+        ) {
+          throw new ForbiddenException(
+            'GROUP scope violation: cannot access employee in another branch.',
+          );
+        }
         const inSameGroup =
           (Boolean(scope.departmentId) &&
             target.departmentId === scope.departmentId) ||
@@ -391,6 +459,15 @@ export async function enforceEmployeeWriteScope(
           'GROUP scope violation: target employee is outside your group.',
         );
       }
+      if (
+        target.branchId &&
+        scope.branchId &&
+        target.branchId !== scope.branchId
+      ) {
+        throw new ForbiddenException(
+          'GROUP scope violation: target employee belongs to another branch.',
+        );
+      }
       const inSameGroup =
         (Boolean(scope.departmentId) &&
           target.departmentId === scope.departmentId) ||
@@ -434,6 +511,42 @@ export async function enforceBranchScope(
       'BRANCH scope violation: cannot act on another branch.',
     );
   }
+}
+
+/**
+ * Enforces TENANT / BRANCH / GROUP / SELF branch read scope even when `requestedBranchId`
+ * is omitted (ATT-02). Non-tenant actors are always pinned to their own branch.
+ */
+export async function enforceBranchReadScope(
+  service: AttendanceLeaveService,
+  tenantId: string,
+  user: AuthenticatedUser | undefined,
+  requestedBranchId?: string,
+  req?: AttendanceRequestLike,
+): Promise<{ branchId?: string; effectiveScope: RequiredScopeTier }> {
+  requireActor(user);
+  const effectiveScope = resolveEffectiveScope(user, req);
+  if (effectiveScope === 'TENANT') {
+    return {
+      branchId: requestedBranchId,
+      effectiveScope,
+    };
+  }
+  const scope = await resolveActorEmployeeScope(service, tenantId, user, req);
+  if (!scope?.branchId) {
+    throw new ForbiddenException(
+      'BRANCH scope violation: user is not assigned to a branch.',
+    );
+  }
+  if (requestedBranchId && requestedBranchId !== scope.branchId) {
+    throw new ForbiddenException(
+      'BRANCH scope violation: cannot act on another branch.',
+    );
+  }
+  return {
+    branchId: scope.branchId,
+    effectiveScope,
+  };
 }
 
 /**
@@ -522,10 +635,8 @@ export async function authorizeLeaveCancelScope(
   req?: AttendanceRequestLike,
 ): Promise<{ allowApprovedCancel: boolean }> {
   const actorUserId = requireActor(user);
-  const guardScope = resolveEffectiveScope(user, req);
-  const roleScope = inferRoleScopeTier(user);
-  const managementScope: RequiredScopeTier =
-    SCOPE_RANK[roleScope] > SCOPE_RANK[guardScope] ? roleScope : guardScope;
+  // ATT-03: Respect Dynamic RBAC guardScope strictly without hardcoded role-key escalation.
+  const managementScope: RequiredScopeTier = resolveEffectiveScope(user, req);
 
   const target = await service.findLeaveRequestScopeTarget(tenantId, leaveId);
   if (!target) {

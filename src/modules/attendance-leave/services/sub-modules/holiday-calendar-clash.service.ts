@@ -71,6 +71,11 @@ export class HolidayCalendarClashService {
     const restDaySet = new Set(
       rawRestDays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6),
     );
+    if (restDaySet.size >= 7) {
+      throw new BadRequestException(
+        'weekendRestDayIndexes cannot mark all 7 days of the week as rest days.',
+      );
+    }
     if (restDaySet.size === 0) {
       restDaySet.add(0);
     }

@@ -100,21 +100,27 @@ export interface SavedDailyScheduleRecord {
 export interface DailyScheduleListQuery {
   tenantId: string;
   employeeId?: string;
+  branchId?: string;
+  departmentId?: string;
+  managerEmployeeId?: string;
   fromDate?: Date;
   toDate?: Date;
   q?: string;
   sortBy?: string;
   sortDir?: SortDirection;
   limit?: number;
+  forExport?: boolean;
 }
 
 export interface ShiftTemplateListQuery {
   tenantId: string;
   branchId?: string;
+  includeTenantDefaults?: boolean;
   q?: string;
   sortBy?: string;
   sortDir?: SortDirection;
   limit?: number;
+  forExport?: boolean;
 }
 
 export interface HolidayCalendarListQuery {
@@ -124,6 +130,7 @@ export interface HolidayCalendarListQuery {
   sortBy?: string;
   sortDir?: SortDirection;
   limit?: number;
+  forExport?: boolean;
 }
 
 export interface LeaveTypeListQuery {
@@ -448,6 +455,7 @@ export interface LeaveBalanceListQuery {
   sortBy?: string;
   sortDir?: SortDirection;
   limit?: number;
+  forExport?: boolean;
 }
 
 export interface LeaveRequestRecord {
@@ -587,6 +595,37 @@ export interface CreateHolidayCalendarInput {
   year: number;
 }
 
+export interface ImportHolidaysAtomicInput {
+  tenantId: string;
+  actorUserId: string;
+  items: CreateHolidayCalendarInput[];
+}
+
+export interface ImportHolidaysAtomicResult {
+  createdCount: number;
+  updatedCount: number;
+  auditId: string | null;
+}
+
+export interface LeaveSodViolationAuditInput {
+  tenantId: string;
+  leaveId: string;
+  actorUserId: string;
+  workflowId?: string | null;
+  attemptedAction: 'APPROVE' | 'REJECT' | 'CANCEL_APPROVED';
+}
+
+export interface LeaveBulkDecisionAuditInput {
+  tenantId: string;
+  actorUserId: string;
+  decision: 'APPROVE' | 'REJECT';
+  total: number;
+  succeeded: number;
+  failed: number;
+  leaveIds: string[];
+  reason?: string | null;
+}
+
 /**
  * Layer 3 -> Layer 4 Repository Contract for Attendance & Leave.
  * Implementations live exclusively in `data-access/prisma/`.
@@ -621,6 +660,11 @@ export interface IAttendanceRepository {
     branchId?: string,
     options?: Omit<ShiftTemplateListQuery, 'tenantId' | 'branchId'>,
   ): Promise<ShiftScheduleTemplateRecord[]>;
+
+  findShiftTemplateById?(
+    tenantId: string,
+    shiftId: string,
+  ): Promise<ShiftScheduleTemplateRecord | null>;
 
   createShiftTemplate(
     input: CreateShiftScheduleTemplateInput,
@@ -755,4 +799,16 @@ export interface IAttendanceRepository {
   createHolidayCalendar(
     input: CreateHolidayCalendarInput,
   ): Promise<HolidayCalendarRecord>;
+
+  importHolidaysAtomic?(
+    input: ImportHolidaysAtomicInput,
+  ): Promise<ImportHolidaysAtomicResult>;
+
+  recordLeaveSodViolationAudit?(
+    input: LeaveSodViolationAuditInput,
+  ): Promise<string | null>;
+
+  recordLeaveBulkDecisionAudit?(
+    input: LeaveBulkDecisionAuditInput,
+  ): Promise<string | null>;
 }

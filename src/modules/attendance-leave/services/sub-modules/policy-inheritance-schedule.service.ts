@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, Logger } from '@nestjs/common';
 import {
   ATTENDANCE_REPOSITORY,
   type IAttendanceRepository,
@@ -11,10 +11,14 @@ import {
 } from '../../data-access/interfaces/attendance.repository.interface';
 import {
   ATTENDANCE_INGEST_DEFAULTS,
+  ATTENDANCE_MODES,
   STATUTORY_NIGHT_WORK_WINDOW,
   STATUTORY_OT_MULTIPLIERS,
   type AttendanceModeKey,
 } from '../constants/statutory-attendance.constants';
+
+const ALLOWED_ATTENDANCE_MODES: ReadonlySet<string> = new Set(ATTENDANCE_MODES);
+const TIME_HH_MM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 const LAYER_PRECEDENCE: Record<PolicyLayerScopeKey, number> = {
   COMPANY: 1,
@@ -164,7 +168,10 @@ export class PolicyInheritanceScheduleService {
     if (snapshot && snapshot.rulePayload) {
       appliedSnapshotId = snapshot.snapshotId;
       const payload = sanitizeOverrideObject(snapshot.rulePayload);
-      if (typeof payload.attendanceMode === 'string') {
+      if (
+        typeof payload.attendanceMode === 'string' &&
+        ALLOWED_ATTENDANCE_MODES.has(payload.attendanceMode)
+      ) {
         merged.attendanceMode = payload.attendanceMode;
       }
       if (
@@ -197,19 +204,25 @@ export class PolicyInheritanceScheduleService {
           : null;
 
         let deviated = false;
-        if (typeof payload.nightWindowStart === 'string') {
-          merged.nightWindowStart = payload.nightWindowStart;
+        if (
+          typeof payload.nightWindowStart === 'string' &&
+          TIME_HH_MM_REGEX.test(payload.nightWindowStart.trim())
+        ) {
+          const normalizedStart = payload.nightWindowStart.trim();
+          merged.nightWindowStart = normalizedStart;
           statutoryOverrideApplied = true;
-          if (
-            payload.nightWindowStart !== STATUTORY_NIGHT_WORK_WINDOW.START_TIME
-          ) {
+          if (normalizedStart !== STATUTORY_NIGHT_WORK_WINDOW.START_TIME) {
             deviated = true;
           }
         }
-        if (typeof payload.nightWindowEnd === 'string') {
-          merged.nightWindowEnd = payload.nightWindowEnd;
+        if (
+          typeof payload.nightWindowEnd === 'string' &&
+          TIME_HH_MM_REGEX.test(payload.nightWindowEnd.trim())
+        ) {
+          const normalizedEnd = payload.nightWindowEnd.trim();
+          merged.nightWindowEnd = normalizedEnd;
           statutoryOverrideApplied = true;
-          if (payload.nightWindowEnd !== STATUTORY_NIGHT_WORK_WINDOW.END_TIME) {
+          if (normalizedEnd !== STATUTORY_NIGHT_WORK_WINDOW.END_TIME) {
             deviated = true;
           }
         }
@@ -268,8 +281,40 @@ export class PolicyInheritanceScheduleService {
           delete safeOverride[statutoryKey];
         }
       } else {
+        if ('nightWindowStart' in safeOverride) {
+          const rawStart = safeOverride.nightWindowStart;
+          if (
+            typeof rawStart !== 'string' ||
+            !TIME_HH_MM_REGEX.test(rawStart.trim())
+          ) {
+            delete safeOverride.nightWindowStart;
+          } else {
+            safeOverride.nightWindowStart = rawStart.trim();
+          }
+        }
+        if ('nightWindowEnd' in safeOverride) {
+          const rawEnd = safeOverride.nightWindowEnd;
+          if (
+            typeof rawEnd !== 'string' ||
+            !TIME_HH_MM_REGEX.test(rawEnd.trim())
+          ) {
+            delete safeOverride.nightWindowEnd;
+          } else {
+            safeOverride.nightWindowEnd = rawEnd.trim();
+          }
+        }
         statutoryOverrideApplied = true;
         overrideReason = (safeOverride.overrideReason as string).trim();
+      }
+
+      if ('attendanceMode' in safeOverride) {
+        const rawMode = safeOverride.attendanceMode;
+        if (
+          typeof rawMode !== 'string' ||
+          !ALLOWED_ATTENDANCE_MODES.has(rawMode)
+        ) {
+          delete safeOverride.attendanceMode;
+        }
       }
 
       // Drop invalid numeric values so overrides can never produce NaN/negative settings
@@ -320,6 +365,17 @@ export class PolicyInheritanceScheduleService {
   async materializeDailySchedule(
     input: SavedDailyScheduleInput,
   ): Promise<SavedDailyScheduleRecord> {
+    if (
+      !(input.workDate instanceof Date) ||
+      !Number.isFinite(input.workDate.getTime())
+    ) {
+      throw new BadRequestException('workDate must be a valid calendar date.');
+    }
+    if (!ALLOWED_ATTENDANCE_MODES.has(input.attendanceMode)) {
+      throw new BadRequestException(
+        `Unsupported attendanceMode: ${String(input.attendanceMode)}.`,
+      );
+    }
     return this.attendanceRepo.upsertSavedDailySchedule(input);
   }
 }

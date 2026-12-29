@@ -15,19 +15,23 @@ import { SchedulesController } from '../schedules.controller';
 import * as AllAttendanceDtos from './attendance-leave.dto';
 import {
   AttendanceExceptionResponseDto,
+  BulkDecideLeaveRequestsDto,
   CreateHolidayDto,
   CreateLeaveRequestDto,
   CreateShiftTemplateDto,
   DailyAttendanceSummaryResponseDto,
+  ImportHolidaysCsvDto,
   OfflinePunchSyncBatchDto,
   PUNCH_SOURCES,
   ProblemDetailsDto,
   ResolveAttendanceExceptionDto,
   SplitOtPreviewDto,
+  bulkDecideLeaveRequestsSchema,
   createHolidaySchema,
   createLeaveRequestSchema,
   createShiftTemplateSchema,
   hasPrototypePollutionKey,
+  importHolidaysCsvSchema,
   isValidStrictIsoDate,
   offlinePunchSyncBatchSchema,
   splitOtPreviewSchema,
@@ -45,7 +49,7 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
     expect(PUNCH_SOURCES).toContain('PWA');
   });
 
-  it('declares @RequirePermission on every route across all 3 controllers (24 routes)', () => {
+  it('declares @RequirePermission on every route across all 3 controllers (38 routes)', () => {
     const controllers = [
       AttendanceController,
       SchedulesController,
@@ -71,7 +75,7 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
       }
     }
 
-    expect(routeCount).toBe(24);
+    expect(routeCount).toBe(38);
 
     const qrPerm = Reflect.getMetadata(
       REQUIRE_PERMISSION_KEY,
@@ -271,6 +275,11 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
   });
 
   it('enforces BRANCH and GROUP scope in LeaveController on list, approve, reject, and cancel', async () => {
+    const LV_BRANCH_B = '44444444-4444-4444-8444-444444444401';
+    const LV_OTHER_DEPT = '44444444-4444-4444-8444-444444444402';
+    const LV_SELF_PENDING = '44444444-4444-4444-8444-444444444403';
+    const LV_SELF_APPROVED = '44444444-4444-4444-8444-444444444404';
+
     const mockService = {
       resolveUserEmployeeScope: vi.fn().mockResolvedValue({
         employeeId: 'mgr-emp-1',
@@ -278,7 +287,7 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
         departmentId: 'dept-1',
       }),
       findLeaveRequestScopeTarget: vi.fn().mockResolvedValue({
-        leaveId: 'lv-branch-b',
+        leaveId: LV_BRANCH_B,
         status: 'PENDING',
         employeeId: 'emp-branch-b',
         userId: 'user-b',
@@ -306,7 +315,7 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
       approveLeaveRequest: vi.fn(),
       rejectLeaveRequest: vi.fn(),
       cancelLeaveRequest: vi.fn().mockResolvedValue({
-        leave: { leaveId: 'lv-self', status: 'CANCELLED' },
+        leave: { leaveId: LV_SELF_PENDING, status: 'CANCELLED' },
         refundedRemainingDays: null,
         auditAction: 'LEAVE_REQUEST_CANCELLED',
       }),
@@ -346,7 +355,7 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
       leaveCtrl.approveLeaveRequest(
         'tenant-1',
         branchManagerUser,
-        'lv-branch-b',
+        LV_BRANCH_B,
         { comment: 'ok' },
       ),
     ).rejects.toThrow(ForbiddenException);
@@ -355,7 +364,7 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
       leaveCtrl.rejectLeaveRequest(
         'tenant-1',
         branchManagerUser,
-        'lv-branch-b',
+        LV_BRANCH_B,
         { comment: 'no' },
       ),
     ).rejects.toThrow(ForbiddenException);
@@ -370,7 +379,7 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
       sessionId: 'sess-lead-1',
     };
     (mockService.findLeaveRequestScopeTarget as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-      leaveId: 'lv-other-dept',
+      leaveId: LV_OTHER_DEPT,
       status: 'PENDING',
       employeeId: 'emp-other-dept',
       userId: 'user-c',
@@ -384,7 +393,7 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
       leaveCtrl.approveLeaveRequest(
         'tenant-1',
         groupLeadUser,
-        'lv-other-dept',
+        LV_OTHER_DEPT,
         {},
         { rbacContext: { effectiveScope: 'GROUP' } },
       ),
@@ -405,7 +414,7 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
       departmentId: 'dept-1',
     });
     (mockService.findLeaveRequestScopeTarget as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-      leaveId: 'lv-self-pending',
+      leaveId: LV_SELF_PENDING,
       status: 'PENDING',
       employeeId: 'emp-1',
       userId: 'emp-user-1',
@@ -418,13 +427,13 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
     const cancelRes = await leaveCtrl.cancelLeaveRequest(
       'tenant-1',
       selfUser,
-      'lv-self-pending',
+      LV_SELF_PENDING,
       { reason: 'Changed plans' },
     );
     expect(cancelRes.auditAction).toBe('LEAVE_REQUEST_CANCELLED');
 
     (mockService.findLeaveRequestScopeTarget as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-      leaveId: 'lv-self-approved',
+      leaveId: LV_SELF_APPROVED,
       status: 'APPROVED',
       employeeId: 'emp-1',
       userId: 'emp-user-1',
@@ -434,7 +443,7 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
       requesterId: 'emp-user-1',
     });
     await expect(
-      leaveCtrl.cancelLeaveRequest('tenant-1', selfUser, 'lv-self-approved', {
+      leaveCtrl.cancelLeaveRequest('tenant-1', selfUser, LV_SELF_APPROVED, {
         reason: 'Try self-refund',
       }),
     ).rejects.toThrow(ForbiddenException);
@@ -557,5 +566,51 @@ describe('attendance-leave API DTO, OpenAPI 3.1 schema, class-validator & RBAC s
     expect(() => ctrl.estimateLeaveEntitlement('NaN')).toThrow(
       BadRequestException,
     );
+  });
+
+  it('validates ImportHolidaysCsvDto and BulkDecideLeaveRequestsDto bounds and case-insensitive UUID uniqueness', () => {
+    const validImport = plainToInstance(ImportHolidaysCsvDto, {
+      csvText:
+        'officialKhDate,holidayNameKh,holidayNameEn\n2026-04-14,ចូលឆ្នាំ,Khmer New Year',
+      dryRun: true,
+    });
+    expect(validateSync(validImport)).toHaveLength(0);
+    expect(importHolidaysCsvSchema.safeParse(validImport).success).toBe(true);
+
+    const emptyImport = plainToInstance(ImportHolidaysCsvDto, { csvText: '' });
+    expect(validateSync(emptyImport).length).toBeGreaterThan(0);
+    expect(importHolidaysCsvSchema.safeParse(emptyImport).success).toBe(false);
+
+    const uuidA = '44444444-4444-4444-8444-444444444441';
+    const dupCaseBulk = plainToInstance(BulkDecideLeaveRequestsDto, {
+      ids: [uuidA.toLowerCase(), uuidA.toUpperCase()],
+      decision: 'APPROVE',
+    });
+    expect(validateSync(dupCaseBulk).length).toBeGreaterThan(0);
+    expect(bulkDecideLeaveRequestsSchema.safeParse(dupCaseBulk).success).toBe(
+      false,
+    );
+
+    const tooManyBulk = plainToInstance(BulkDecideLeaveRequestsDto, {
+      ids: Array.from(
+        { length: 201 },
+        (_, i) =>
+          `44444444-4444-4444-8444-${String(i + 1).padStart(12, '0')}`,
+      ),
+      decision: 'REJECT',
+    });
+    expect(validateSync(tooManyBulk).length).toBeGreaterThan(0);
+    expect(bulkDecideLeaveRequestsSchema.safeParse(tooManyBulk).success).toBe(
+      false,
+    );
+
+    const allSevenRestDays = plainToInstance(CreateHolidayDto, {
+      officialKhDate: '2026-04-14',
+      holidayNameKh: 'តេស្ត',
+      holidayNameEn: 'Test',
+      weekendRestDayIndexes: [0, 1, 2, 3, 4, 5, 6],
+    });
+    expect(validateSync(allSevenRestDays).length).toBeGreaterThan(0);
+    expect(createHolidaySchema.safeParse(allSevenRestDays).success).toBe(false);
   });
 });

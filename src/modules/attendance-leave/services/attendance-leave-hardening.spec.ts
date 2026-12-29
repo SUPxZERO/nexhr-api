@@ -810,3 +810,206 @@ describe('KnowledgeRuleSnapshot statutory override gating (Art. 144 & leave defa
     expect(ovrPolicy.statutoryOverrideApplied).toBe(true);
   });
 });
+
+describe('Wave 4 Leave & Holiday Hardening (Art. 166, GiST 23P01, CSV export/import, bulk-decide)', () => {
+  it('enforces Art. 166 annual leave seniority accrual (18 + 1 per 3 years) and rejects negative/overflow tenure', () => {
+    const { service } = buildService();
+    expect(service.estimateAnnualLeaveEntitlement(0).annualEntitlementDays).toBe(18);
+    expect(service.estimateAnnualLeaveEntitlement(2.9).annualEntitlementDays).toBe(18);
+    expect(service.estimateAnnualLeaveEntitlement(3).annualEntitlementDays).toBe(19);
+    expect(service.estimateAnnualLeaveEntitlement(6).annualEntitlementDays).toBe(20);
+    expect(service.estimateAnnualLeaveEntitlement(9).annualEntitlementDays).toBe(21);
+    expect(() => service.estimateAnnualLeaveEntitlement(-1)).toThrow(
+      BadRequestException,
+    );
+    expect(() => service.estimateAnnualLeaveEntitlement(101)).toThrow(
+      BadRequestException,
+    );
+  });
+
+  it('rejects 7-day all-rest-day holiday clash configuration and maps PostgreSQL 23P01 GiST errors to 409 Conflict', async () => {
+    const { service } = buildService({
+      createLeaveRequest: vi.fn().mockRejectedValue({
+        code: '23P01',
+        message: 'conflicting key value violates exclusion constraint "excl_leave_no_overlap"',
+      }),
+    });
+
+    await expect(
+      service.createHoliday({
+        tenantId: 't1',
+        officialKhDate: new Date('2026-04-14T00:00:00.000Z'),
+        holidayNameKh: 'តេស្ត',
+        holidayNameEn: 'Test',
+        weekendRestDayIndexes: [0, 1, 2, 3, 4, 5, 6],
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.createLeaveRequest({
+        tenantId: 't1',
+        employeeId: 'e1',
+        leaveType: 'AL',
+        startDate: new Date('2026-05-01T00:00:00.000Z'),
+        endDate: new Date('2026-05-02T00:00:00.000Z'),
+        totalDays: '2',
+      }),
+    ).rejects.toThrow(ConflictException);
+  });
+
+  it('rejects unknown leaveTypeId when tenant catalog is populated', async () => {
+    const { service } = buildService({
+      listLeaveTypes: vi.fn().mockResolvedValue([
+        {
+          leaveTypeId: '55555555-5555-4555-8555-555555555551',
+          tenantId: 't1',
+          code: 'AL',
+          nameEn: 'Annual Leave',
+          nameKh: 'ច្បាប់ប្រចាំឆ្នាំ',
+          isPaid: true,
+          annualQuotaDays: '18',
+          requiresDoc: false,
+          isStatutory: true,
+        },
+      ]),
+    });
+
+    await expect(
+      service.createLeaveRequest({
+        tenantId: 't1',
+        employeeId: 'e1',
+        leaveTypeId: '55555555-5555-4555-8555-999999999999',
+        leaveType: 'AL',
+        startDate: new Date('2026-05-01T00:00:00.000Z'),
+        endDate: new Date('2026-05-01T00:00:00.000Z'),
+        totalDays: '1',
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('supports dry-run preview, strict calendar date rejection (2026-02-31), duplicate-date detection, and atomic idempotent holiday CSV import', async () => {
+    const importHolidaysAtomic = vi.fn().mockResolvedValue({
+      createdCount: 1,
+      updatedCount: 1,
+      auditId: 'worm-hol-1',
+    });
+    const { service } = buildService({
+      findHolidayCalendar: vi.fn().mockResolvedValue([
+        {
+          holidayId: 'h-existing',
+          tenantId: 't1',
+          officialKhDate: new Date('2026-04-14T00:00:00.000Z'),
+          observedDate: new Date('2026-04-14T00:00:00.000Z'),
+          holidayNameKh: 'ចូលឆ្នាំ',
+          holidayNameEn: 'KNY Day 1',
+          calendarMode: 'FOLLOW',
+          clashRules: {},
+          year: 2026,
+        },
+      ]),
+      importHolidaysAtomic,
+    });
+
+    // Invalid calendar date 2026-02-31 + duplicate date flagged in dryRun, and commit fails closed with 400
+    const badCsv = [
+      'officialKhDate,holidayNameKh,holidayNameEn,calendarMode',
+      '2026-02-31,ខុស,Invalid Feb Date,FOLLOW',
+      '2026-04-14,ចូលឆ្នាំ,KNY Day 1,FOLLOW',
+      '2026-04-14,ស្ទួន,Duplicate KNY,FOLLOW',
+    ].join('\n');
+
+    const badDryRun = await service.importHolidaysCsv('t1', 'admin-1', {
+      csvText: badCsv,
+      dryRun: true,
+    });
+    expect(badDryRun.valid).toBe(false);
+    expect(badDryRun.invalidRows).toBe(2);
+    expect(badDryRun.validRows).toBe(1);
+    expect(importHolidaysAtomic).not.toHaveBeenCalled();
+
+    await expect(
+      service.importHolidaysCsv('t1', 'admin-1', {
+        csvText: badCsv,
+        dryRun: false,
+      }),
+    ).rejects.toThrow(BadRequestException);
+    expect(importHolidaysAtomic).not.toHaveBeenCalled();
+
+    // Valid CSV (1 update + 1 Sunday rollover create) commits atomically
+    const goodCsv = [
+      'officialKhDate,holidayNameKh,holidayNameEn,calendarMode',
+      '2026-04-14,ពិធីបុណ្យចូលឆ្នាំ,Khmer New Year Day 1,FOLLOW',
+      '2026-03-08,ទិវានារីអន្តរជាតិ,International Womens Day,FOLLOW',
+    ].join('\n');
+
+    const preview = await service.importHolidaysCsv('t1', 'admin-1', {
+      csvText: goodCsv,
+      dryRun: true,
+    });
+    expect(preview.valid).toBe(true);
+    expect(preview.rows[0].action).toBe('UPDATE');
+    expect(preview.rows[1].action).toBe('CREATE');
+    expect(preview.rows[1].observedDate).toBe('2026-03-09');
+    expect(preview.rows[1].clashCase).toBe('SUNDAY_FULL_REST');
+
+    const committed = await service.importHolidaysCsv('t1', 'admin-1', {
+      csvText: goodCsv,
+      dryRun: false,
+    });
+    expect(committed.dryRun).toBe(false);
+    expect(committed.createdCount).toBe(1);
+    expect(committed.updatedCount).toBe(1);
+    expect(committed.auditId).toBe('worm-hol-1');
+    expect(importHolidaysAtomic).toHaveBeenCalledTimes(1);
+  });
+
+  it('paginates exportLeaveRequestsCsv across cursors and neutralizes CWE-1236 cells', async () => {
+    const listLeaveRequests = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [
+          {
+            leaveId: 'lv-1',
+            tenantId: 't1',
+            employeeId: 'e1',
+            leaveTypeId: 'lt-1',
+            leaveType: 'AL',
+            startDate: new Date('2026-05-01T00:00:00.000Z'),
+            endDate: new Date('2026-05-01T00:00:00.000Z'),
+            totalDays: '1.00',
+            sickMonthTier: null,
+            status: 'PENDING',
+            reason: '+CMD|"/C calc"',
+            createdAt: new Date('2026-04-20T00:00:00.000Z'),
+          },
+        ],
+        pageInfo: { nextCursor: 'cur-2', hasNextPage: true, limit: 200 },
+      })
+      .mockResolvedValueOnce({
+        items: [
+          {
+            leaveId: 'lv-2',
+            tenantId: 't1',
+            employeeId: 'e2',
+            leaveTypeId: 'lt-1',
+            leaveType: 'SL',
+            startDate: new Date('2026-05-03T00:00:00.000Z'),
+            endDate: new Date('2026-05-03T00:00:00.000Z'),
+            totalDays: '1.00',
+            sickMonthTier: 1,
+            status: 'APPROVED',
+            reason: '@SUM(A1:A2)',
+            createdAt: new Date('2026-04-21T00:00:00.000Z'),
+          },
+        ],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 200 },
+      });
+
+    const { service } = buildService({ listLeaveRequests });
+    const csv = await service.exportLeaveRequestsCsv({ tenantId: 't1' });
+    expect(csv.startsWith('\uFEFF')).toBe(true);
+    expect(listLeaveRequests).toHaveBeenCalledTimes(2);
+    expect(csv).toContain("'+CMD|");
+    expect(csv).toContain("'@SUM(A1:A2)");
+  });
+});

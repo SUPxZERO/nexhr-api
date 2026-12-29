@@ -49,6 +49,8 @@ export class MultiPunchFsmIngestService {
     options: EvaluateTransitionOptions = {},
   ): PunchTransitionResult {
     if (
+      !(currentPunchedAt instanceof Date) ||
+      !(serverReceivedAt instanceof Date) ||
       !Number.isFinite(currentPunchedAt.getTime()) ||
       !Number.isFinite(serverReceivedAt.getTime())
     ) {
@@ -56,7 +58,11 @@ export class MultiPunchFsmIngestService {
         'currentPunchedAt and serverReceivedAt must be valid timestamps.',
       );
     }
-    if (previousPunchedAt && !Number.isFinite(previousPunchedAt.getTime())) {
+    if (
+      previousPunchedAt !== null &&
+      (!(previousPunchedAt instanceof Date) ||
+        !Number.isFinite(previousPunchedAt.getTime()))
+    ) {
       throw new BadRequestException('previousPunchedAt must be a valid timestamp.');
     }
 
@@ -106,8 +112,12 @@ export class MultiPunchFsmIngestService {
           (serverReceivedAt.getTime() - currentPunchedAt.getTime()) / 1000,
         ),
       );
+      const rawReportedSkew = options.reportedClockSkewSeconds ?? 0;
+      const reportedSkewSeconds = Math.abs(rawReportedSkew);
       clockSkewFlagged =
-        skewSeconds > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS;
+        skewSeconds > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS ||
+        !Number.isFinite(reportedSkewSeconds) ||
+        reportedSkewSeconds > ATTENDANCE_INGEST_DEFAULTS.MAX_CLOCK_SKEW_SECONDS;
     }
 
     const hoursSincePrev = previousPunchedAt
@@ -160,8 +170,11 @@ export class MultiPunchFsmIngestService {
     if (!Number.isFinite(minutesFromMidnight)) {
       throw new BadRequestException('minutesFromMidnight must be finite.');
     }
-    if (!Number.isFinite(increment) || increment <= 1) {
-      return minutesFromMidnight;
+    if (!Number.isFinite(increment) || increment <= 0) {
+      throw new BadRequestException('increment must be a positive finite number.');
+    }
+    if (increment <= 1) {
+      return Math.round(minutesFromMidnight);
     }
     return Math.round(minutesFromMidnight / increment) * increment;
   }
@@ -173,6 +186,12 @@ export class MultiPunchFsmIngestService {
   async ingestPunch(input: AppendPunchInput): Promise<AppendPunchResult> {
     if (!input.idempotencyKey?.trim()) {
       throw new BadRequestException('idempotencyKey is required.');
+    }
+    if (
+      !(input.punchedAt instanceof Date) ||
+      !Number.isFinite(input.punchedAt.getTime())
+    ) {
+      throw new BadRequestException('punchedAt must be a valid timestamp.');
     }
     return this.attendanceRepo.appendPunchWithIdempotency(input);
   }

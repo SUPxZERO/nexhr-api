@@ -1,8 +1,14 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
+  ForbiddenException,
   Get,
+  Header,
+  HttpCode,
+  HttpStatus,
+  NotFoundException,
   Param,
   Patch,
   Post,
@@ -11,6 +17,7 @@ import {
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
+  ApiBody,
   ApiConflictResponse,
   ApiCreatedResponse,
   ApiForbiddenResponse,
@@ -18,6 +25,7 @@ import {
   ApiOkResponse,
   ApiOperation,
   ApiParam,
+  ApiProduces,
   ApiQuery,
   ApiTags,
 } from '@nestjs/swagger';
@@ -28,22 +36,49 @@ import {
   type AuthenticatedUser,
 } from '../../../common/decorators';
 import {
+  BulkActionResponseDto,
+  BulkItemStatus,
+  buildBulkActionResponse,
+  type BulkItemResultDto,
+} from '../../../common/dto/bulk-action.dto';
+import {
+  type ListEnvelope,
   parseListQuery,
   SortDirection,
 } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { DEFAULT_MAX_EXPORT_ROWS } from '../../../common/utils/csv-export.util';
+import {
+  StrictUuidPipe,
+  assertUuid,
+  parseOptionalUuid,
+} from '../../../common/utils/uuid.util';
+import type { ExceptionResolutionAction } from '../data-access/interfaces/attendance.repository.interface';
 import { AttendanceLeaveService } from '../services/attendance-leave.service';
 import {
+  assertDateRangeOrder,
   enforceBranchScope,
   enforceEmployeeReadScope,
   enforceEmployeeWriteScope,
   enforceExceptionResolutionScope,
   parseAttendanceDto,
+  parseBoundedQueryString,
   parseDateBound,
   requireActor,
   requireTenant,
   type AttendanceRequestLike,
 } from './attendance-scope.util';
+import {
+  BulkExceptionResolutionStatus,
+  BulkResolveAttendanceExceptionsDto,
+  EXCEPTIONS_EXPORT_CONTENT_DISPOSITION,
+  PUNCHES_EXPORT_CONTENT_DISPOSITION,
+  SUMMARIES_EXPORT_CONTENT_DISPOSITION,
+  buildExceptionsExportCsv,
+  buildPunchesExportCsv,
+  buildSummariesExportCsv,
+  bulkResolveAttendanceExceptionsSchema,
+} from './dto/attendance-export-bulk.dto';
 import {
   AttendanceExceptionListEnvelopeDto,
   AttendanceModeResponseDto,
@@ -53,18 +88,111 @@ import {
   IngestPunchResponseDto,
   OfflinePunchSyncBatchDto,
   OfflinePunchSyncBatchResponseDto,
+  PUNCH_SOURCES,
   QrTokenResponseDto,
   ResolveAttendanceExceptionDto,
   ResolveAttendanceExceptionResponseDto,
   SplitOtPreviewDto,
   SplitOtPreviewResponseDto,
-  PUNCH_SOURCES,
   type RestPunchSourceKey,
   ingestPunchSchema,
   offlinePunchSyncBatchSchema,
   resolveAttendanceExceptionSchema,
   splitOtPreviewSchema,
 } from './dto/attendance-leave.dto';
+
+const EXPORT_PAGE_SIZE = 200;
+const MAX_EXPORT_PAGES = Math.ceil((DEFAULT_MAX_EXPORT_ROWS + 1) / EXPORT_PAGE_SIZE) + 2;
+
+function parseOptionalPunchSource(
+  raw: unknown,
+): RestPunchSourceKey | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new BadRequestException(
+      `Invalid source filter. Allowed: ${PUNCH_SOURCES.join(', ')}.`,
+    );
+  }
+  const trimmed = raw.trim().toUpperCase();
+  if (!trimmed) return undefined;
+  if (!(PUNCH_SOURCES as readonly string[]).includes(trimmed)) {
+    throw new BadRequestException(
+      `Invalid source filter "${trimmed}". Allowed: ${PUNCH_SOURCES.join(', ')}.`,
+    );
+  }
+  return trimmed as RestPunchSourceKey;
+}
+
+async function collectPaginatedExportRows<T>(
+  fetchPage: (cursor: string | undefined, limit: number) => Promise<ListEnvelope<T>>,
+): Promise<T[]> {
+  const rows: T[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+
+  for (let page = 0; page < MAX_EXPORT_PAGES; page += 1) {
+    const remainingBudget = DEFAULT_MAX_EXPORT_ROWS + 1 - rows.length;
+    if (remainingBudget <= 0) {
+      break;
+    }
+    const pageLimit = Math.min(EXPORT_PAGE_SIZE, remainingBudget);
+    const envelope = await fetchPage(cursor, pageLimit);
+    if (Array.isArray(envelope?.items) && envelope.items.length > 0) {
+      rows.push(...envelope.items);
+    }
+    if (rows.length > DEFAULT_MAX_EXPORT_ROWS) {
+      break;
+    }
+    const nextCursor = envelope?.pageInfo?.nextCursor ?? null;
+    if (!envelope?.pageInfo?.hasNextPage || !nextCursor) {
+      break;
+    }
+    if (seenCursors.has(nextCursor)) {
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  return rows;
+}
+
+function classifyBulkExceptionError(err: unknown): {
+  errorCode: string;
+  message: string;
+} {
+  if (err instanceof ForbiddenException) {
+    const msg = err.message || 'Access denied.';
+    return {
+      errorCode: msg.includes('Four-Eyes')
+        ? 'FOUR_EYES_VIOLATION'
+        : 'FORBIDDEN',
+      message: msg,
+    };
+  }
+  if (err instanceof NotFoundException) {
+    return {
+      errorCode: 'NOT_FOUND',
+      message: err.message || 'Attendance exception not found.',
+    };
+  }
+  if (err instanceof ConflictException) {
+    return {
+      errorCode: 'CONFLICT',
+      message: err.message || 'Only OPEN attendance exceptions can be resolved.',
+    };
+  }
+  if (err instanceof BadRequestException) {
+    return {
+      errorCode: 'BAD_REQUEST',
+      message: err.message || 'Invalid attendance exception request.',
+    };
+  }
+  return {
+    errorCode: 'INTERNAL_ERROR',
+    message: 'Failed to resolve attendance exception.',
+  };
+}
 
 /**
  * Layer 2 REST Controller for Attendance operations.
@@ -96,8 +224,8 @@ export class AttendanceController {
     summary:
       'List attendance punches for the active tenant (SELF/GROUP/BRANCH/TENANT scoped) with ListEnvelope pagination, bilingual search, sorting, and optional facets',
   })
-  @ApiQuery({ name: 'employeeId', required: false, type: String })
-  @ApiQuery({ name: 'branchId', required: false, type: String })
+  @ApiQuery({ name: 'employeeId', required: false, type: String, format: 'uuid' })
+  @ApiQuery({ name: 'branchId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'source', required: false, enum: PUNCH_SOURCES })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'dateFrom', required: false, type: String })
@@ -113,6 +241,7 @@ export class AttendanceController {
     description: 'Paginated list envelope of attendance punches',
     type: AttendancePunchListEnvelopeDto,
   })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   async listPunches(
     @CurrentTenant() tenantId: string | null,
@@ -122,27 +251,13 @@ export class AttendanceController {
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const listQuery = parseListQuery(rawQuery);
-    const employeeId =
-      typeof rawQuery.employeeId === 'string' && rawQuery.employeeId.trim()
-        ? rawQuery.employeeId.trim()
-        : undefined;
-    const branchId =
-      typeof rawQuery.branchId === 'string' && rawQuery.branchId.trim()
-        ? rawQuery.branchId.trim()
-        : undefined;
-    const rawSource =
-      typeof rawQuery.source === 'string' && rawQuery.source.trim()
-        ? rawQuery.source.trim().toUpperCase()
-        : undefined;
-    if (
-      rawSource &&
-      !(PUNCH_SOURCES as readonly string[]).includes(rawSource)
-    ) {
-      throw new BadRequestException(
-        `Invalid source filter "${rawSource}". Allowed: ${PUNCH_SOURCES.join(', ')}.`,
-      );
-    }
-    const source = rawSource as RestPunchSourceKey | undefined;
+    const employeeId = parseOptionalUuid(rawQuery.employeeId, 'employeeId');
+    const branchId = parseOptionalUuid(rawQuery.branchId, 'branchId');
+    const source = parseOptionalPunchSource(rawQuery.source);
+    const dateFrom = parseDateBound(listQuery.dateFrom, false, 'dateFrom');
+    const dateTo = parseDateBound(listQuery.dateTo, true, 'dateTo');
+    assertDateRangeOrder(dateFrom, dateTo, 'dateFrom', 'dateTo');
+
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
       resolvedTenantId,
@@ -159,14 +274,87 @@ export class AttendanceController {
       managerEmployeeId: scoped.managerEmployeeId,
       source,
       q: listQuery.q,
-      dateFrom: parseDateBound(listQuery.dateFrom, false),
-      dateTo: parseDateBound(listQuery.dateTo, true),
+      dateFrom,
+      dateTo,
       sortBy: listQuery.sortBy,
       sortDir: listQuery.sortDir,
       cursor: listQuery.cursor,
       limit: listQuery.limit,
       includeFacets: listQuery.includeFacets,
     });
+  }
+
+  @Get('punches/export')
+  @RequirePermission('attendance:punches:read', 'SELF')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', PUNCHES_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export RBAC-scoped and server-filtered attendance punches as a UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiProduces('text/csv')
+  @ApiQuery({ name: 'employeeId', required: false, type: String, format: 'uuid' })
+  @ApiQuery({ name: 'branchId', required: false, type: String, format: 'uuid' })
+  @ApiQuery({ name: 'source', required: false, enum: PUNCH_SOURCES })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'dateFrom', required: false, type: String })
+  @ApiQuery({ name: 'dateTo', required: false, type: String })
+  @ApiQuery({ name: 'fromDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'toDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV export of filtered attendance punches',
+    schema: { type: 'string' },
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  async exportPunches(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Query() rawQuery: Record<string, unknown> = {},
+    @Req() req?: AttendanceRequestLike,
+  ): Promise<string> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const listQuery = parseListQuery(rawQuery);
+    const employeeId = parseOptionalUuid(rawQuery.employeeId, 'employeeId');
+    const branchId = parseOptionalUuid(rawQuery.branchId, 'branchId');
+    const source = parseOptionalPunchSource(rawQuery.source);
+    const dateFrom = parseDateBound(listQuery.dateFrom, false, 'dateFrom');
+    const dateTo = parseDateBound(listQuery.dateTo, true, 'dateTo');
+    assertDateRangeOrder(dateFrom, dateTo, 'dateFrom', 'dateTo');
+
+    const scoped = await enforceEmployeeReadScope(
+      this.attendanceService,
+      resolvedTenantId,
+      user,
+      employeeId,
+      branchId,
+      req,
+    );
+
+    const rows = await collectPaginatedExportRows((cursor, limit) =>
+      this.attendanceService.listPunches({
+        tenantId: resolvedTenantId,
+        employeeId: scoped.employeeId,
+        branchId: scoped.branchId,
+        departmentId: scoped.departmentId,
+        managerEmployeeId: scoped.managerEmployeeId,
+        source,
+        q: listQuery.q,
+        dateFrom,
+        dateTo,
+        sortBy: listQuery.sortBy,
+        sortDir: listQuery.sortDir,
+        cursor,
+        limit,
+        includeFacets: false,
+      }),
+    );
+
+    return buildPunchesExportCsv(resolvedTenantId, rows);
   }
 
   @Post('punches')
@@ -242,7 +430,12 @@ export class AttendanceController {
     const resolvedTenantId = requireTenant(tenantId);
     const dto = parseAttendanceDto(offlinePunchSyncBatchSchema, rawDto);
     const items = dto.punches ?? [];
+    const checkedScopes = new Set<string>();
     for (const item of items) {
+      const scopeKey = `${item.employeeId.toLowerCase()}:${item.branchId.toLowerCase()}`;
+      if (checkedScopes.has(scopeKey)) {
+        continue;
+      }
       await enforceEmployeeWriteScope(
         this.attendanceService,
         resolvedTenantId,
@@ -251,6 +444,7 @@ export class AttendanceController {
         item.branchId,
         req,
       );
+      checkedScopes.add(scopeKey);
     }
     return this.attendanceService.syncOfflinePunches(
       resolvedTenantId,
@@ -278,7 +472,7 @@ export class AttendanceController {
   @ApiOperation({
     summary: 'Generate 15-second rotating TOTP QR check-in token for a branch',
   })
-  @ApiQuery({ name: 'branchId', required: true, type: String })
+  @ApiQuery({ name: 'branchId', required: true, type: String, format: 'uuid' })
   @ApiOkResponse({
     description: '15s rotating TOTP QR token',
     type: QrTokenResponseDto,
@@ -293,26 +487,17 @@ export class AttendanceController {
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const trimmedBranchId = typeof branchId === 'string' ? branchId.trim() : '';
-    if (
-      !trimmedBranchId ||
-      trimmedBranchId.length > 128 ||
-      trimmedBranchId.includes(':') ||
-      trimmedBranchId.includes('\0')
-    ) {
-      throw new BadRequestException(
-        'branchId query parameter is required and must be a valid identifier.',
-      );
-    }
+    const validatedBranchId = assertUuid(trimmedBranchId, 'branchId');
     await enforceBranchScope(
       this.attendanceService,
       resolvedTenantId,
       user,
-      trimmedBranchId,
+      validatedBranchId,
       req,
     );
     return this.attendanceService.generateBranchQrToken(
       resolvedTenantId,
-      trimmedBranchId,
+      validatedBranchId,
     );
   }
 
@@ -352,8 +537,8 @@ export class AttendanceController {
     summary:
       'List canonical daily attendance summaries enriched with employee names (ListEnvelope pagination, bilingual search, sorting, optional facets)',
   })
-  @ApiQuery({ name: 'employeeId', required: false, type: String })
-  @ApiQuery({ name: 'branchId', required: false, type: String })
+  @ApiQuery({ name: 'employeeId', required: false, type: String, format: 'uuid' })
+  @ApiQuery({ name: 'branchId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'status', required: false, type: String })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'dateFrom', required: false, type: String })
@@ -369,6 +554,7 @@ export class AttendanceController {
     description: 'Paginated list envelope of daily attendance summaries',
     type: DailyAttendanceSummaryListEnvelopeDto,
   })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   async listSummaries(
     @CurrentTenant() tenantId: string | null,
@@ -378,18 +564,13 @@ export class AttendanceController {
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const listQuery = parseListQuery(rawQuery);
-    const employeeId =
-      typeof rawQuery.employeeId === 'string' && rawQuery.employeeId.trim()
-        ? rawQuery.employeeId.trim()
-        : undefined;
-    const branchId =
-      typeof rawQuery.branchId === 'string' && rawQuery.branchId.trim()
-        ? rawQuery.branchId.trim()
-        : undefined;
-    const status =
-      typeof rawQuery.status === 'string' && rawQuery.status.trim()
-        ? rawQuery.status.trim()
-        : undefined;
+    const employeeId = parseOptionalUuid(rawQuery.employeeId, 'employeeId');
+    const branchId = parseOptionalUuid(rawQuery.branchId, 'branchId');
+    const status = parseBoundedQueryString(rawQuery.status, 'status', 64);
+    const dateFrom = parseDateBound(listQuery.dateFrom, false, 'dateFrom');
+    const dateTo = parseDateBound(listQuery.dateTo, true, 'dateTo');
+    assertDateRangeOrder(dateFrom, dateTo, 'dateFrom', 'dateTo');
+
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
       resolvedTenantId,
@@ -405,8 +586,8 @@ export class AttendanceController {
       departmentId: scoped.departmentId,
       managerEmployeeId: scoped.managerEmployeeId,
       q: listQuery.q,
-      dateFrom: parseDateBound(listQuery.dateFrom, false),
-      dateTo: parseDateBound(listQuery.dateTo, true),
+      dateFrom,
+      dateTo,
       status,
       sortBy: listQuery.sortBy,
       sortDir: listQuery.sortDir,
@@ -416,14 +597,87 @@ export class AttendanceController {
     });
   }
 
+  @Get('summaries/export')
+  @RequirePermission('attendance:summaries:read', 'SELF')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', SUMMARIES_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export RBAC-scoped and server-filtered daily attendance summaries as a UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiProduces('text/csv')
+  @ApiQuery({ name: 'employeeId', required: false, type: String, format: 'uuid' })
+  @ApiQuery({ name: 'branchId', required: false, type: String, format: 'uuid' })
+  @ApiQuery({ name: 'status', required: false, type: String })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'dateFrom', required: false, type: String })
+  @ApiQuery({ name: 'dateTo', required: false, type: String })
+  @ApiQuery({ name: 'fromDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'toDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV export of filtered daily attendance summaries',
+    schema: { type: 'string' },
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  async exportSummaries(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Query() rawQuery: Record<string, unknown> = {},
+    @Req() req?: AttendanceRequestLike,
+  ): Promise<string> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const listQuery = parseListQuery(rawQuery);
+    const employeeId = parseOptionalUuid(rawQuery.employeeId, 'employeeId');
+    const branchId = parseOptionalUuid(rawQuery.branchId, 'branchId');
+    const status = parseBoundedQueryString(rawQuery.status, 'status', 64);
+    const dateFrom = parseDateBound(listQuery.dateFrom, false, 'dateFrom');
+    const dateTo = parseDateBound(listQuery.dateTo, true, 'dateTo');
+    assertDateRangeOrder(dateFrom, dateTo, 'dateFrom', 'dateTo');
+
+    const scoped = await enforceEmployeeReadScope(
+      this.attendanceService,
+      resolvedTenantId,
+      user,
+      employeeId,
+      branchId,
+      req,
+    );
+
+    const rows = await collectPaginatedExportRows((cursor, limit) =>
+      this.attendanceService.listSummaries({
+        tenantId: resolvedTenantId,
+        employeeId: scoped.employeeId,
+        branchId: scoped.branchId,
+        departmentId: scoped.departmentId,
+        managerEmployeeId: scoped.managerEmployeeId,
+        q: listQuery.q,
+        dateFrom,
+        dateTo,
+        status,
+        sortBy: listQuery.sortBy,
+        sortDir: listQuery.sortDir,
+        cursor,
+        limit,
+        includeFacets: false,
+      }),
+    );
+
+    return buildSummariesExportCsv(resolvedTenantId, rows);
+  }
+
   @Get('exceptions')
   @RequirePermission('attendance:exceptions:read', 'BRANCH')
   @ApiOperation({
     summary:
       'List unified attendance exception queue enriched with employee names (ListEnvelope pagination, bilingual search, sorting, optional facets)',
   })
-  @ApiQuery({ name: 'employeeId', required: false, type: String })
-  @ApiQuery({ name: 'branchId', required: false, type: String })
+  @ApiQuery({ name: 'employeeId', required: false, type: String, format: 'uuid' })
+  @ApiQuery({ name: 'branchId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'status', required: false, type: String })
   @ApiQuery({ name: 'exceptionType', required: false, type: String })
   @ApiQuery({ name: 'q', required: false, type: String })
@@ -440,6 +694,7 @@ export class AttendanceController {
     description: 'Paginated list envelope of attendance exceptions',
     type: AttendanceExceptionListEnvelopeDto,
   })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
   @ApiForbiddenResponse({ type: ProblemDetailsDto })
   async listExceptions(
     @CurrentTenant() tenantId: string | null,
@@ -449,22 +704,18 @@ export class AttendanceController {
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const listQuery = parseListQuery(rawQuery);
-    const employeeId =
-      typeof rawQuery.employeeId === 'string' && rawQuery.employeeId.trim()
-        ? rawQuery.employeeId.trim()
-        : undefined;
-    const branchId =
-      typeof rawQuery.branchId === 'string' && rawQuery.branchId.trim()
-        ? rawQuery.branchId.trim()
-        : undefined;
-    const status =
-      typeof rawQuery.status === 'string' && rawQuery.status.trim()
-        ? rawQuery.status.trim()
-        : undefined;
-    const exceptionType =
-      typeof rawQuery.exceptionType === 'string' && rawQuery.exceptionType.trim()
-        ? rawQuery.exceptionType.trim()
-        : undefined;
+    const employeeId = parseOptionalUuid(rawQuery.employeeId, 'employeeId');
+    const branchId = parseOptionalUuid(rawQuery.branchId, 'branchId');
+    const status = parseBoundedQueryString(rawQuery.status, 'status', 64);
+    const exceptionType = parseBoundedQueryString(
+      rawQuery.exceptionType,
+      'exceptionType',
+      64,
+    );
+    const dateFrom = parseDateBound(listQuery.dateFrom, false, 'dateFrom');
+    const dateTo = parseDateBound(listQuery.dateTo, true, 'dateTo');
+    assertDateRangeOrder(dateFrom, dateTo, 'dateFrom', 'dateTo');
+
     const scoped = await enforceEmployeeReadScope(
       this.attendanceService,
       resolvedTenantId,
@@ -480,8 +731,8 @@ export class AttendanceController {
       departmentId: scoped.departmentId,
       managerEmployeeId: scoped.managerEmployeeId,
       q: listQuery.q,
-      dateFrom: parseDateBound(listQuery.dateFrom, false),
-      dateTo: parseDateBound(listQuery.dateTo, true),
+      dateFrom,
+      dateTo,
       status,
       exceptionType,
       sortBy: listQuery.sortBy,
@@ -490,6 +741,161 @@ export class AttendanceController {
       limit: listQuery.limit,
       includeFacets: listQuery.includeFacets,
     });
+  }
+
+  @Get('exceptions/export')
+  @RequirePermission('attendance:exceptions:read', 'BRANCH')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', EXCEPTIONS_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export RBAC-scoped and server-filtered attendance exceptions as a UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiProduces('text/csv')
+  @ApiQuery({ name: 'employeeId', required: false, type: String, format: 'uuid' })
+  @ApiQuery({ name: 'branchId', required: false, type: String, format: 'uuid' })
+  @ApiQuery({ name: 'status', required: false, type: String })
+  @ApiQuery({ name: 'exceptionType', required: false, type: String })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'dateFrom', required: false, type: String })
+  @ApiQuery({ name: 'dateTo', required: false, type: String })
+  @ApiQuery({ name: 'fromDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'toDate', required: false, type: String, deprecated: true })
+  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV export of filtered attendance exceptions',
+    schema: { type: 'string' },
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  async exportExceptions(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Query() rawQuery: Record<string, unknown> = {},
+    @Req() req?: AttendanceRequestLike,
+  ): Promise<string> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const listQuery = parseListQuery(rawQuery);
+    const employeeId = parseOptionalUuid(rawQuery.employeeId, 'employeeId');
+    const branchId = parseOptionalUuid(rawQuery.branchId, 'branchId');
+    const status = parseBoundedQueryString(rawQuery.status, 'status', 64);
+    const exceptionType = parseBoundedQueryString(
+      rawQuery.exceptionType,
+      'exceptionType',
+      64,
+    );
+    const dateFrom = parseDateBound(listQuery.dateFrom, false, 'dateFrom');
+    const dateTo = parseDateBound(listQuery.dateTo, true, 'dateTo');
+    assertDateRangeOrder(dateFrom, dateTo, 'dateFrom', 'dateTo');
+
+    const scoped = await enforceEmployeeReadScope(
+      this.attendanceService,
+      resolvedTenantId,
+      user,
+      employeeId,
+      branchId,
+      req,
+    );
+
+    const rows = await collectPaginatedExportRows((cursor, limit) =>
+      this.attendanceService.listExceptions({
+        tenantId: resolvedTenantId,
+        employeeId: scoped.employeeId,
+        branchId: scoped.branchId,
+        departmentId: scoped.departmentId,
+        managerEmployeeId: scoped.managerEmployeeId,
+        q: listQuery.q,
+        dateFrom,
+        dateTo,
+        status,
+        exceptionType,
+        sortBy: listQuery.sortBy,
+        sortDir: listQuery.sortDir,
+        cursor,
+        limit,
+        includeFacets: false,
+      }),
+    );
+
+    return buildExceptionsExportCsv(resolvedTenantId, rows);
+  }
+
+  @Post('exceptions/bulk-resolve')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('attendance:exceptions:write', 'BRANCH')
+  @ApiOperation({
+    summary:
+      'Bulk approve or reject up to 200 quarantined attendance exceptions with per-item RBAC scope checks and partial-failure isolation',
+  })
+  @ApiBody({ type: BulkResolveAttendanceExceptionsDto })
+  @ApiOkResponse({
+    description: 'Per-item bulk exception resolution results',
+    type: BulkActionResponseDto,
+  })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiForbiddenResponse({ type: ProblemDetailsDto })
+  async bulkResolveExceptions(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Body() rawDto: BulkResolveAttendanceExceptionsDto,
+    @Req() req?: AttendanceRequestLike,
+  ): Promise<BulkActionResponseDto> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const actorUserId = requireActor(user);
+    const dto = parseAttendanceDto(
+      bulkResolveAttendanceExceptionsSchema,
+      rawDto,
+    );
+
+    const action: ExceptionResolutionAction =
+      dto.resolutionStatus === BulkExceptionResolutionStatus.APPROVED
+        ? 'APPROVE'
+        : 'REJECT';
+    const resolutionNote =
+      dto.note && dto.note.length > 0
+        ? dto.note
+        : `Bulk ${dto.resolutionStatus.toLowerCase()} via attendance exception queue.`;
+
+    const results: BulkItemResultDto[] = [];
+    for (const exceptionId of dto.ids) {
+      try {
+        await enforceExceptionResolutionScope(
+          this.attendanceService,
+          resolvedTenantId,
+          user,
+          exceptionId,
+          req,
+        );
+        await this.attendanceService.resolveAttendanceException({
+          tenantId: resolvedTenantId,
+          exceptionId,
+          actorUserId,
+          action,
+          resolutionNote,
+        });
+        results.push({
+          id: exceptionId,
+          status: BulkItemStatus.SUCCEEDED,
+          ok: true,
+          errorCode: null,
+          message: null,
+        });
+      } catch (err) {
+        const mapped = classifyBulkExceptionError(err);
+        results.push({
+          id: exceptionId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: mapped.errorCode,
+          message: mapped.message,
+        });
+      }
+    }
+
+    return buildBulkActionResponse(results);
   }
 
   @Patch('exceptions/:exceptionId/resolve')
@@ -515,25 +921,27 @@ export class AttendanceController {
   async resolveException(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('exceptionId') exceptionId: string,
+    @Param('exceptionId', new StrictUuidPipe('exceptionId'))
+    exceptionId: string,
     @Body() rawDto: ResolveAttendanceExceptionDto,
     @Req() req?: AttendanceRequestLike,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const actorUserId = requireActor(user);
+    const validatedExceptionId = assertUuid(exceptionId, 'exceptionId');
     const dto = parseAttendanceDto(resolveAttendanceExceptionSchema, rawDto);
 
     await enforceExceptionResolutionScope(
       this.attendanceService,
       resolvedTenantId,
       user,
-      exceptionId,
+      validatedExceptionId,
       req,
     );
 
     return this.attendanceService.resolveAttendanceException({
       tenantId: resolvedTenantId,
-      exceptionId,
+      exceptionId: validatedExceptionId,
       actorUserId,
       action: dto.action,
       resolutionNote: dto.resolutionNote,

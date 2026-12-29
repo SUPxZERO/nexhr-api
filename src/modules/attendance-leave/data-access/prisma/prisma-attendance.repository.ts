@@ -39,14 +39,18 @@ import type {
   HolidayCalendarListQuery,
   HolidayCalendarRecord,
   IAttendanceRepository,
+  ImportHolidaysAtomicInput,
+  ImportHolidaysAtomicResult,
   KnowledgeRuleSnapshotRecord,
   LeaveBalanceDeductionResult,
   LeaveBalanceListQuery,
   LeaveBalanceRecord,
+  LeaveBulkDecisionAuditInput,
   LeaveOverlapQuery,
   LeaveRequestListQuery,
   LeaveRequestRecord,
   LeaveRequestScopeTargetRecord,
+  LeaveSodViolationAuditInput,
   LeaveTypeListQuery,
   LeaveTypeRecord,
   OverlappingLeaveRecord,
@@ -94,6 +98,7 @@ interface TxLike {
     findFirst(args: unknown): Promise<Record<string, unknown> | null>;
   };
   shiftSchedule: {
+    findFirst?(args: unknown): Promise<Record<string, unknown> | null>;
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
     create(args: unknown): Promise<Record<string, unknown>>;
   };
@@ -155,8 +160,10 @@ interface TxLike {
     create(args: unknown): Promise<Record<string, unknown>>;
   };
   holidayCalendar?: {
+    findFirst?(args: unknown): Promise<Record<string, unknown> | null>;
     findMany(args: unknown): Promise<Array<Record<string, unknown>>>;
     create(args: unknown): Promise<Record<string, unknown>>;
+    update?(args: unknown): Promise<Record<string, unknown>>;
   };
   $queryRaw<T = unknown>(
     query: TemplateStringsArray,
@@ -195,8 +202,46 @@ const QUARANTINE_EXCEPTION_TYPES = new Set([
 ]);
 
 const MAX_CURSOR_LENGTH = 512;
+const MAX_EXPORT_QUERY_LIMIT = 10_001;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function uuidsEqualCaseInsensitive(a: unknown, b: unknown): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const left = a.trim().toLowerCase();
+  const right = b.trim().toLowerCase();
+  return left.length > 0 && left === right;
+}
+
+function isPostgresGistExclusionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return typeof err === 'string' && err.includes('23P01');
+  }
+  const e = err as {
+    code?: unknown;
+    message?: unknown;
+    meta?: { code?: unknown; message?: unknown; driverAdapterError?: { cause?: { originalCode?: unknown } } };
+    cause?: { code?: unknown; originalCode?: unknown; message?: unknown };
+  };
+  if (
+    e.code === '23P01' ||
+    e.meta?.code === '23P01' ||
+    e.meta?.driverAdapterError?.cause?.originalCode === '23P01' ||
+    e.cause?.code === '23P01' ||
+    e.cause?.originalCode === '23P01'
+  ) {
+    return true;
+  }
+  const combinedMsg = [e.message, e.meta?.message, e.cause?.message]
+    .filter((v): v is string => typeof v === 'string')
+    .join(' ');
+  return (
+    combinedMsg.includes('23P01') ||
+    /excl(?:_|\w)*leave|exclusion constraint|conflicting key value violates exclusion/i.test(
+      combinedMsg,
+    )
+  );
+}
 
 function normalizeLeaveCode(raw: string): string {
   const upper = raw.trim().toUpperCase();
@@ -497,8 +542,23 @@ export class PrismaAttendanceRepository
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
       const where: Record<string, unknown> = { tenantId: query.tenantId };
+      let scopedIds: string[] | null = null;
       if (query.employeeId) {
         where.employeeId = query.employeeId;
+      } else if (
+        query.branchId ||
+        query.departmentId ||
+        query.managerEmployeeId
+      ) {
+        scopedIds = await this.resolveScopedEmployeeIds(tx, query);
+        if (scopedIds !== null) {
+          if (scopedIds.length === 0) {
+            return [];
+          }
+          where.employeeId = { in: scopedIds };
+        } else {
+          where.employee = this.buildEmployeeScopeRelationFilter(query);
+        }
       }
       const q = normalizeBilingualQuery(query.q);
       if (q && !query.employeeId) {
@@ -507,10 +567,14 @@ export class PrismaAttendanceRepository
           query.tenantId,
           q,
         );
-        if (matchedIds.length === 0) {
+        const effectiveIds =
+          scopedIds !== null
+            ? matchedIds.filter((id) => scopedIds!.includes(id))
+            : matchedIds;
+        if (effectiveIds.length === 0) {
           return [];
         }
-        where.employeeId = { in: matchedIds };
+        where.employeeId = { in: effectiveIds };
       }
       if (query.fromDate || query.toDate) {
         where.workDate = {
@@ -534,7 +598,11 @@ export class PrismaAttendanceRepository
       const rows = await tx.savedDailySchedule.findMany({
         where,
         orderBy: [{ [sortField]: sortDir }],
-        take: this.computeSafeLimit(query.limit, 100, 500),
+        take: this.computeSafeLimit(
+          query.limit,
+          query.forExport ? MAX_EXPORT_QUERY_LIMIT : 100,
+          MAX_EXPORT_QUERY_LIMIT,
+        ),
       });
       return rows.map((row) => this.mapDailyScheduleRow(row));
     }, query.tenantId);
@@ -548,7 +616,13 @@ export class PrismaAttendanceRepository
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as TxLike;
       const where: Record<string, unknown> = { tenantId };
-      if (branchId) where.branchId = branchId;
+      if (branchId) {
+        if (options?.includeTenantDefaults) {
+          where.OR = [{ branchId }, { branchId: null }];
+        } else {
+          where.branchId = branchId;
+        }
+      }
       const q = normalizeBilingualQuery(options?.q);
       if (q) {
         where.shiftName = { contains: q, mode: 'insensitive' };
@@ -570,11 +644,38 @@ export class PrismaAttendanceRepository
       const rows = await tx.shiftSchedule.findMany({
         where,
         orderBy: [{ [sortField]: sortDir }, { shiftName: 'asc' }],
-        ...(options?.limit !== undefined
-          ? { take: this.computeSafeLimit(options.limit, 100, 500) }
+        ...(options?.limit !== undefined || options?.forExport
+          ? {
+              take: this.computeSafeLimit(
+                options?.limit,
+                options?.forExport ? MAX_EXPORT_QUERY_LIMIT : 100,
+                MAX_EXPORT_QUERY_LIMIT,
+              ),
+            }
           : {}),
       });
       return rows.map((row) => this.mapShiftTemplateRow(row));
+    }, tenantId);
+  }
+
+  async findShiftTemplateById(
+    tenantId: string,
+    shiftId: string,
+  ): Promise<ShiftScheduleTemplateRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      const row =
+        typeof tx.shiftSchedule.findFirst === 'function'
+          ? await tx.shiftSchedule.findFirst({
+              where: { tenantId, shiftId },
+            })
+          : (
+              await tx.shiftSchedule.findMany({
+                where: { tenantId, shiftId },
+                take: 1,
+              })
+            )[0] ?? null;
+      return row ? this.mapShiftTemplateRow(row) : null;
     }, tenantId);
   }
 
@@ -1246,7 +1347,7 @@ export class PrismaAttendanceRepository
           })
         : null;
 
-      if (emp?.userId && String(emp.userId) === input.actorUserId) {
+      if (uuidsEqualCaseInsensitive(emp?.userId, input.actorUserId)) {
         throw new Error(
           'FOUR_EYES_VIOLATION:Employees cannot resolve their own attendance exceptions.',
         );
@@ -1998,6 +2099,7 @@ export class PrismaAttendanceRepository
         where.OR = [
           {
             employee: {
+              tenantId: query.tenantId,
               OR: [
                 { fullNameEn: { contains: q, mode: 'insensitive' } },
                 { fullNameKh: { contains: q, mode: 'insensitive' } },
@@ -2007,6 +2109,7 @@ export class PrismaAttendanceRepository
           },
           {
             leaveType: {
+              tenantId: query.tenantId,
               OR: [
                 { code: { contains: q, mode: 'insensitive' } },
                 { nameEn: { contains: q, mode: 'insensitive' } },
@@ -2043,8 +2146,14 @@ export class PrismaAttendanceRepository
           },
         },
         orderBy: [{ [sortField]: sortDir }],
-        ...(query.limit !== undefined
-          ? { take: this.computeSafeLimit(query.limit, 100, 500) }
+        ...(query.limit !== undefined || query.forExport
+          ? {
+              take: this.computeSafeLimit(
+                query.limit,
+                query.forExport ? MAX_EXPORT_QUERY_LIMIT : 100,
+                MAX_EXPORT_QUERY_LIMIT,
+              ),
+            }
           : {}),
       });
 
@@ -2248,20 +2357,28 @@ export class PrismaAttendanceRepository
         }
       }
 
-      const created = await tx.leaveRequest.create({
-        data: {
-          tenantId: input.tenantId,
-          employeeId: input.employeeId,
-          leaveTypeId: resolvedLeaveTypeId,
-          leaveType: input.leaveType,
-          startDate: input.startDate,
-          endDate: input.endDate,
-          totalDays: input.totalDays,
-          sickMonthTier: input.sickMonthTier ?? null,
-          status: 'PENDING',
-          reason: input.reason ?? null,
-        },
-      });
+      let created: Record<string, unknown>;
+      try {
+        created = await tx.leaveRequest.create({
+          data: {
+            tenantId: input.tenantId,
+            employeeId: input.employeeId,
+            leaveTypeId: resolvedLeaveTypeId,
+            leaveType: input.leaveType,
+            startDate: input.startDate,
+            endDate: input.endDate,
+            totalDays: input.totalDays,
+            sickMonthTier: input.sickMonthTier ?? null,
+            status: 'PENDING',
+            reason: input.reason ?? null,
+          },
+        });
+      } catch (err) {
+        if (isPostgresGistExclusionError(err)) {
+          throw new Error('LEAVE_OVERLAP_CONFLICT:GIST_EXCLUSION_23P01');
+        }
+        throw err;
+      }
 
       if (tx.approvalWorkflowInstance) {
         const leaveId = String(created.leaveId);
@@ -2269,36 +2386,46 @@ export class PrismaAttendanceRepository
           where: { tenantId: input.tenantId, employeeId: input.employeeId },
           select: { userId: true },
         });
-        const requesterId =
-          input.actorUserId ??
-          (emp?.userId ? String(emp.userId) : input.employeeId);
-        const payloadHash = createHash('sha256')
-          .update(
-            JSON.stringify({
-              leaveId,
-              employeeId: input.employeeId,
-              leaveType: input.leaveType,
-              startDate: input.startDate.toISOString(),
-              endDate: input.endDate.toISOString(),
-              totalDays: input.totalDays,
-              sickMonthTier: input.sickMonthTier ?? null,
-            }),
-          )
-          .digest('hex');
+        // W1-DB-04: Never write employeeId into approval_workflow_instances.requester_id;
+        // only persist a verified UserAccount.userId.
+        const resolvedRequesterUserId =
+          (typeof input.actorUserId === 'string' &&
+          input.actorUserId.trim().length > 0
+            ? input.actorUserId.trim()
+            : null) ??
+          (emp?.userId && String(emp.userId).trim().length > 0
+            ? String(emp.userId).trim()
+            : null);
 
-        await tx.approvalWorkflowInstance.create({
-          data: {
-            tenantId: input.tenantId,
-            requesterId,
-            targetEntityType: 'LeaveRequest',
-            targetEntityId: leaveId,
-            targetVersion: 1,
-            payloadHash,
-            currentStage: 1,
-            totalStages: 1,
-            decision: 'PENDING',
-          },
-        });
+        if (resolvedRequesterUserId) {
+          const payloadHash = createHash('sha256')
+            .update(
+              JSON.stringify({
+                leaveId,
+                employeeId: input.employeeId,
+                leaveType: input.leaveType,
+                startDate: input.startDate.toISOString(),
+                endDate: input.endDate.toISOString(),
+                totalDays: input.totalDays,
+                sickMonthTier: input.sickMonthTier ?? null,
+              }),
+            )
+            .digest('hex');
+
+          await tx.approvalWorkflowInstance.create({
+            data: {
+              tenantId: input.tenantId,
+              requesterId: resolvedRequesterUserId,
+              targetEntityType: 'LeaveRequest',
+              targetEntityId: leaveId,
+              targetVersion: 1,
+              payloadHash,
+              currentStage: 1,
+              totalStages: 1,
+              decision: 'PENDING',
+            },
+          });
+        }
       }
 
       return this.mapLeaveRequestRow(created);
@@ -2408,454 +2535,75 @@ export class PrismaAttendanceRepository
   async approveLeaveRequestAtomic(
     input: ApproveLeaveRequestInput,
   ): Promise<ApproveLeaveRequestResult> {
-    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as TxLike;
-      const existing = await tx.leaveRequest.findFirst({
-        where: { tenantId: input.tenantId, leaveId: input.leaveId },
-      });
-      if (!existing) {
-        throw new Error(`LEAVE_NOT_FOUND:${input.leaveId}`);
-      }
-      if (String(existing.status) !== 'PENDING') {
-        throw new Error(`LEAVE_INVALID_STATUS:${String(existing.status)}`);
-      }
-
-      const employeeId = String(existing.employeeId);
-      const emp = await tx.employee.findFirst({
-        where: { tenantId: input.tenantId, employeeId },
-        select: { userId: true },
-      });
-
-      const workflow =
-        typeof tx.approvalWorkflowInstance?.findFirst === 'function'
-          ? await tx.approvalWorkflowInstance.findFirst({
-              where: {
-                tenantId: input.tenantId,
-                targetEntityType: 'LeaveRequest',
-                targetEntityId: input.leaveId,
-              },
-              orderBy: [{ createdAt: 'desc' }],
-            })
-          : null;
-
-      if (
-        (emp?.userId && String(emp.userId) === input.approverUserId) ||
-        (workflow?.requesterId &&
-          String(workflow.requesterId) === input.approverUserId)
-      ) {
-        throw new Error(
-          'FOUR_EYES_VIOLATION:Requester cannot approve their own leave request.',
-        );
-      }
-
-      const startDate = new Date(existing.startDate as string | Date);
-      const endDate = new Date(existing.endDate as string | Date);
-      const overlaps = await tx.$queryRaw<Array<Record<string, unknown>>>`
-        SELECT leave_id
-        FROM leave_requests
-        WHERE tenant_id = ${input.tenantId}::uuid
-          AND employee_id = ${employeeId}::uuid
-          AND status IN ('PENDING', 'APPROVED')
-          AND leave_range && tstzrange(${startDate}::timestamptz, ${endDate}::timestamptz, '[]')
-          AND leave_id <> ${input.leaveId}::uuid
-        LIMIT 1
-      `;
-      if (overlaps.length > 0) {
-        throw new Error(
-          `LEAVE_OVERLAP_CONFLICT:${String(overlaps[0].leave_id)}`,
-        );
-      }
-
-      const rawTotalDays = String(existing.totalDays ?? '0');
-      const deductibleDaysStr = await this.resolveTxHolidayAdjustedDays(
-        tx,
-        input.tenantId,
-        startDate,
-        endDate,
-        rawTotalDays,
-      );
-
-      let leaveTypeId = (existing.leaveTypeId as string | null) ?? null;
-      if (!leaveTypeId && typeof tx.leaveType?.findFirst === 'function') {
-        const normalizedCode = normalizeLeaveCode(
-          String(existing.leaveType ?? ''),
-        );
-        const foundLt = await tx.leaveType.findFirst({
-          where: {
-            tenantId: input.tenantId,
-            code: {
-              in: [
-                normalizedCode,
-                String(existing.leaveType ?? '')
-                  .trim()
-                  .toUpperCase(),
-              ],
-            },
-          },
-          select: { leaveTypeId: true },
+    let sodViolationWorkflowId: string | null | undefined;
+    const txResult = await this.tenantPrisma.runInTenantTransaction(
+      async (rawTx): Promise<ApproveLeaveRequestResult | null> => {
+        const tx = rawTx as TxLike;
+        const existing = await tx.leaveRequest.findFirst({
+          where: { tenantId: input.tenantId, leaveId: input.leaveId },
         });
-        if (foundLt?.leaveTypeId) {
-          leaveTypeId = String(foundLt.leaveTypeId);
+        if (!existing) {
+          throw new Error(`LEAVE_NOT_FOUND:${input.leaveId}`);
         }
-      }
-
-      // Atomic claim: WHERE tenant_id = $1 AND leave_id = $2 AND status = 'PENDING'
-      const nextStoredTotalDays =
-        Number(deductibleDaysStr) > 0 ? deductibleDaysStr : rawTotalDays;
-      if (typeof tx.leaveRequest.updateMany === 'function') {
-        const claimed = await tx.leaveRequest.updateMany({
-          where: {
-            tenantId: input.tenantId,
-            leaveId: input.leaveId,
-            status: 'PENDING',
-          },
-          data: {
-            status: 'APPROVED',
-            ...(leaveTypeId ? { leaveTypeId } : {}),
-            totalDays: nextStoredTotalDays,
-          },
-        });
-        if (claimed.count === 0) {
-          throw new Error('LEAVE_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
+        if (String(existing.status) !== 'PENDING') {
+          throw new Error(`LEAVE_INVALID_STATUS:${String(existing.status)}`);
         }
-      }
 
-      let deductedRemainingDays: string | null = null;
-      if (leaveTypeId && Number(deductibleDaysStr) > 0) {
-        const leaveType =
-          typeof tx.leaveType?.findFirst === 'function'
-            ? ((await tx.leaveType.findFirst({
-                where: { tenantId: input.tenantId, leaveTypeId },
-                select: { isPaid: true },
-              })) ??
-              (await tx.leaveType.findUnique({
-                where: { leaveTypeId },
-                select: { isPaid: true },
-              })))
-            : await tx.leaveType.findUnique({
-                where: { leaveTypeId },
-                select: { isPaid: true },
-              });
-        if (leaveType?.isPaid !== false) {
-          const year = startDate.getUTCFullYear();
-          const balanceRows = await tx.$queryRaw<
-            Array<Record<string, unknown>>
-          >`
-            UPDATE leave_balances
-            SET
-              used_days = used_days + ${deductibleDaysStr}::numeric,
-              updated_at = NOW()
-            WHERE tenant_id = ${input.tenantId}::uuid
-              AND employee_id = ${employeeId}::uuid
-              AND leave_type_id = ${leaveTypeId}::uuid
-              AND year = ${year}::int
-              AND (opening_days + accrued_days + carried_days - used_days) >= ${deductibleDaysStr}::numeric
-            RETURNING (opening_days + accrued_days + carried_days - used_days) AS remaining_days
-          `;
-          if (balanceRows.length === 0) {
-            throw new Error(
-              `INSUFFICIENT_LEAVE_BALANCE:${employeeId}:${leaveTypeId}:${year}`,
-            );
-          }
-          deductedRemainingDays = String(balanceRows[0].remaining_days);
+        const employeeId = String(existing.employeeId);
+        const emp = await tx.employee.findFirst({
+          where: { tenantId: input.tenantId, employeeId },
+          select: { userId: true },
+        });
+
+        const workflow =
+          typeof tx.approvalWorkflowInstance?.findFirst === 'function'
+            ? await tx.approvalWorkflowInstance.findFirst({
+                where: {
+                  tenantId: input.tenantId,
+                  targetEntityType: 'LeaveRequest',
+                  targetEntityId: input.leaveId,
+                },
+                orderBy: [{ createdAt: 'desc' }],
+              })
+            : null;
+
+        if (
+          uuidsEqualCaseInsensitive(emp?.userId, input.approverUserId) ||
+          uuidsEqualCaseInsensitive(workflow?.requesterId, input.approverUserId)
+        ) {
+          sodViolationWorkflowId = workflow?.workflowId
+            ? String(workflow.workflowId)
+            : null;
+          return null;
         }
-      }
 
-      const updated =
-        typeof tx.leaveRequest.updateMany === 'function'
-          ? ((await tx.leaveRequest.findFirst({
-              where: { tenantId: input.tenantId, leaveId: input.leaveId },
-            })) ?? {
-              ...existing,
-              status: 'APPROVED',
-              leaveTypeId,
-              totalDays: nextStoredTotalDays,
-            })
-          : await tx.leaveRequest.update({
-              where: { tenantId: input.tenantId, leaveId: input.leaveId },
-              data: {
-                status: 'APPROVED',
-                ...(leaveTypeId ? { leaveTypeId } : {}),
-                totalDays: nextStoredTotalDays,
-              },
-            });
-
-      const decidedAt = new Date();
-      if (tx.approvalWorkflowInstance) {
-        await tx.approvalWorkflowInstance.updateMany({
-          where: {
-            tenantId: input.tenantId,
-            targetEntityType: 'LeaveRequest',
-            targetEntityId: input.leaveId,
-            decision: 'PENDING',
-          },
-          data: {
-            decision: 'APPROVED',
-            approverId: input.approverUserId,
-            decidedAt,
-            comment: input.comment ?? null,
-          },
-        });
-      }
-
-      const auditAction = 'LEAVE_REQUEST_APPROVED';
-      const wormRow = await tx.wormAuditLog.create({
-        data: {
-          tenantId: input.tenantId,
-          actorUserId: input.approverUserId,
-          actorKind: 'HUMAN',
-          workflowId: workflow?.workflowId ? String(workflow.workflowId) : null,
-          action: auditAction,
-          entityType: 'LeaveRequest',
-          entityId: input.leaveId,
-          isStatutoryOverride: false,
-          summaryEn: `Approved leave request ${input.leaveId} (${deductibleDaysStr}d).`,
-          summaryKh: `បានអនុម័តសំណើសុំច្បាប់ ${input.leaveId}។`,
-          beforeAfterJson: {
-            before: { status: 'PENDING', totalDays: rawTotalDays },
-            after: {
-              status: 'APPROVED',
-              deductedDays: deductibleDaysStr,
-              remainingDays: deductedRemainingDays,
-              comment: input.comment ?? null,
-            },
-          },
-        },
-      });
-
-      if (tx.approvalActionLog && workflow?.workflowId) {
-        await tx.approvalActionLog.create({
-          data: {
-            tenantId: input.tenantId,
-            workflowId: String(workflow.workflowId),
-            stageOrder: Number(workflow.currentStage ?? 1),
-            actorUserId: input.approverUserId,
-            decision: 'APPROVED',
-            channel: 'WEB',
-            comment: input.comment ?? null,
-            wormAuditId: wormRow?.auditId ? String(wormRow.auditId) : null,
-            decidedAt,
-          },
-        });
-      }
-
-      return {
-        leave: this.mapLeaveRequestRow(updated),
-        deductedRemainingDays,
-        auditAction,
-      };
-    }, input.tenantId);
-  }
-
-  async rejectLeaveRequestAtomic(
-    input: RejectLeaveRequestInput,
-  ): Promise<LeaveRequestRecord> {
-    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as TxLike;
-      const existing = await tx.leaveRequest.findFirst({
-        where: { tenantId: input.tenantId, leaveId: input.leaveId },
-      });
-      if (!existing) {
-        throw new Error(`LEAVE_NOT_FOUND:${input.leaveId}`);
-      }
-      if (String(existing.status) !== 'PENDING') {
-        throw new Error(`LEAVE_INVALID_STATUS:${String(existing.status)}`);
-      }
-
-      const employeeId = String(existing.employeeId);
-      const emp = await tx.employee.findFirst({
-        where: { tenantId: input.tenantId, employeeId },
-        select: { userId: true },
-      });
-
-      const workflow =
-        typeof tx.approvalWorkflowInstance?.findFirst === 'function'
-          ? await tx.approvalWorkflowInstance.findFirst({
-              where: {
-                tenantId: input.tenantId,
-                targetEntityType: 'LeaveRequest',
-                targetEntityId: input.leaveId,
-              },
-              orderBy: [{ createdAt: 'desc' }],
-            })
-          : null;
-
-      // S5-04: Enforce Four-Eyes SoD on rejection too (prevents raw Postgres 23514 500 on chk_approval_four_eyes)
-      if (
-        (emp?.userId && String(emp.userId) === input.approverUserId) ||
-        (workflow?.requesterId &&
-          String(workflow.requesterId) === input.approverUserId)
-      ) {
-        throw new Error(
-          'FOUR_EYES_VIOLATION:Requester cannot reject their own leave request (use cancel instead).',
-        );
-      }
-
-      if (typeof tx.leaveRequest.updateMany === 'function') {
-        const claimed = await tx.leaveRequest.updateMany({
-          where: {
-            tenantId: input.tenantId,
-            leaveId: input.leaveId,
-            status: 'PENDING',
-          },
-          data: { status: 'REJECTED' },
-        });
-        if (claimed.count === 0) {
-          throw new Error('LEAVE_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
-        }
-      }
-
-      const updated =
-        typeof tx.leaveRequest.updateMany === 'function'
-          ? ((await tx.leaveRequest.findFirst({
-              where: { tenantId: input.tenantId, leaveId: input.leaveId },
-            })) ?? { ...existing, status: 'REJECTED' })
-          : await tx.leaveRequest.update({
-              where: { tenantId: input.tenantId, leaveId: input.leaveId },
-              data: { status: 'REJECTED' },
-            });
-
-      const decidedAt = new Date();
-      if (tx.approvalWorkflowInstance) {
-        await tx.approvalWorkflowInstance.updateMany({
-          where: {
-            tenantId: input.tenantId,
-            targetEntityType: 'LeaveRequest',
-            targetEntityId: input.leaveId,
-            decision: 'PENDING',
-          },
-          data: {
-            decision: 'REJECTED',
-            approverId: input.approverUserId,
-            decidedAt,
-            comment: input.comment ?? null,
-          },
-        });
-      }
-
-      const wormRow = await tx.wormAuditLog.create({
-        data: {
-          tenantId: input.tenantId,
-          actorUserId: input.approverUserId,
-          actorKind: 'HUMAN',
-          workflowId: workflow?.workflowId ? String(workflow.workflowId) : null,
-          action: 'LEAVE_REQUEST_REJECTED',
-          entityType: 'LeaveRequest',
-          entityId: input.leaveId,
-          isStatutoryOverride: false,
-          summaryEn: `Rejected leave request ${input.leaveId}.`,
-          summaryKh: `បានបដិសេធសំណើសុំច្បាប់ ${input.leaveId}។`,
-          beforeAfterJson: {
-            before: { status: 'PENDING' },
-            after: { status: 'REJECTED', comment: input.comment ?? null },
-          },
-        },
-      });
-
-      if (tx.approvalActionLog && workflow?.workflowId) {
-        await tx.approvalActionLog.create({
-          data: {
-            tenantId: input.tenantId,
-            workflowId: String(workflow.workflowId),
-            stageOrder: Number(workflow.currentStage ?? 1),
-            actorUserId: input.approverUserId,
-            decision: 'REJECTED',
-            channel: 'WEB',
-            comment: input.comment ?? null,
-            wormAuditId: wormRow?.auditId ? String(wormRow.auditId) : null,
-            decidedAt,
-          },
-        });
-      }
-
-      return this.mapLeaveRequestRow(updated);
-    }, input.tenantId);
-  }
-
-  /**
-   * Cancels a leave request:
-   * - PENDING / DRAFT: self-cancel by requester/employee OR scoped HR/Manager cancel
-   * - APPROVED: requires HR/Manager (`allowApprovedCancel === true`) + Four-Eyes SoD + atomic balance refund
-   */
-  async cancelLeaveRequestAtomic(
-    input: CancelLeaveRequestInput,
-  ): Promise<CancelLeaveRequestResult> {
-    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as TxLike;
-      const existing = await tx.leaveRequest.findFirst({
-        where: { tenantId: input.tenantId, leaveId: input.leaveId },
-      });
-      if (!existing) {
-        throw new Error(`LEAVE_NOT_FOUND:${input.leaveId}`);
-      }
-
-      const currentStatus = String(existing.status);
-      if (
-        currentStatus !== 'PENDING' &&
-        currentStatus !== 'DRAFT' &&
-        currentStatus !== 'APPROVED'
-      ) {
-        throw new Error(`LEAVE_INVALID_STATUS:${currentStatus}`);
-      }
-
-      const employeeId = String(existing.employeeId);
-      const emp = await tx.employee.findFirst({
-        where: { tenantId: input.tenantId, employeeId },
-        select: { userId: true },
-      });
-
-      const workflow =
-        typeof tx.approvalWorkflowInstance?.findFirst === 'function'
-          ? await tx.approvalWorkflowInstance.findFirst({
-              where: {
-                tenantId: input.tenantId,
-                targetEntityType: 'LeaveRequest',
-                targetEntityId: input.leaveId,
-              },
-              orderBy: [{ createdAt: 'desc' }],
-            })
-          : null;
-
-      const isSelf =
-        (emp?.userId && String(emp.userId) === input.actorUserId) ||
-        (workflow?.requesterId &&
-          String(workflow.requesterId) === input.actorUserId);
-
-      if (currentStatus === 'APPROVED') {
-        if (isSelf) {
+        const startDate = new Date(existing.startDate as string | Date);
+        const endDate = new Date(existing.endDate as string | Date);
+        const overlaps = await tx.$queryRaw<Array<Record<string, unknown>>>`
+          SELECT leave_id
+          FROM leave_requests
+          WHERE tenant_id = ${input.tenantId}::uuid
+            AND employee_id = ${employeeId}::uuid
+            AND status IN ('PENDING', 'APPROVED')
+            AND leave_range && tstzrange(${startDate}::timestamptz, ${endDate}::timestamptz, '[]')
+            AND leave_id <> ${input.leaveId}::uuid
+          LIMIT 1
+        `;
+        if (overlaps.length > 0) {
           throw new Error(
-            'FOUR_EYES_VIOLATION:Employees cannot self-cancel an already APPROVED leave request.',
+            `LEAVE_OVERLAP_CONFLICT:${String(overlaps[0].leave_id)}`,
           );
         }
-        if (!input.allowApprovedCancel) {
-          throw new Error(
-            'LEAVE_FORBIDDEN_CANCEL:Only HR or Manager can cancel an APPROVED leave request.',
-          );
-        }
-      } else if (!isSelf && !input.allowApprovedCancel) {
-        throw new Error(
-          'LEAVE_FORBIDDEN_CANCEL:Cannot cancel another employee leave request without manager/HR scope.',
+
+        const rawTotalDays = String(existing.totalDays ?? '0');
+        const deductibleDaysStr = await this.resolveTxHolidayAdjustedDays(
+          tx,
+          input.tenantId,
+          startDate,
+          endDate,
+          rawTotalDays,
         );
-      }
 
-      if (typeof tx.leaveRequest.updateMany === 'function') {
-        const claimed = await tx.leaveRequest.updateMany({
-          where: {
-            tenantId: input.tenantId,
-            leaveId: input.leaveId,
-            status: currentStatus,
-          },
-          data: { status: 'CANCELLED' },
-        });
-        if (claimed.count === 0) {
-          throw new Error('LEAVE_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
-        }
-      }
-
-      let refundedRemainingDays: string | null = null;
-      const totalDays = String(existing.totalDays ?? '0');
-
-      if (currentStatus === 'APPROVED' && Number(totalDays) > 0) {
         let leaveTypeId = (existing.leaveTypeId as string | null) ?? null;
         if (!leaveTypeId && typeof tx.leaveType?.findFirst === 'function') {
           const normalizedCode = normalizeLeaveCode(
@@ -2880,118 +2628,675 @@ export class PrismaAttendanceRepository
           }
         }
 
-        if (leaveTypeId) {
-          const leaveType = await tx.leaveType.findUnique({
-            where: { leaveTypeId },
-            select: { isPaid: true },
-          });
+        // Atomic claim: WHERE tenant_id = $1 AND leave_id = $2 AND status = 'PENDING'
+        const nextStoredTotalDays =
+          Number(deductibleDaysStr) > 0 ? deductibleDaysStr : rawTotalDays;
+        if (typeof tx.leaveRequest.updateMany === 'function') {
+          let claimed: { count: number };
+          try {
+            claimed = await tx.leaveRequest.updateMany({
+              where: {
+                tenantId: input.tenantId,
+                leaveId: input.leaveId,
+                status: 'PENDING',
+              },
+              data: {
+                status: 'APPROVED',
+                ...(leaveTypeId ? { leaveTypeId } : {}),
+                totalDays: nextStoredTotalDays,
+              },
+            });
+          } catch (err) {
+            if (isPostgresGistExclusionError(err)) {
+              throw new Error('LEAVE_OVERLAP_CONFLICT:GIST_EXCLUSION_23P01');
+            }
+            throw err;
+          }
+          if (claimed.count === 0) {
+            throw new Error('LEAVE_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
+          }
+        }
+
+        let deductedRemainingDays: string | null = null;
+        if (leaveTypeId && Number(deductibleDaysStr) > 0) {
+          const leaveType =
+            typeof tx.leaveType?.findFirst === 'function'
+              ? ((await tx.leaveType.findFirst({
+                  where: { tenantId: input.tenantId, leaveTypeId },
+                  select: { isPaid: true },
+                })) ??
+                (await tx.leaveType.findUnique({
+                  where: {
+                    tenantId_leaveTypeId: {
+                      tenantId: input.tenantId,
+                      leaveTypeId,
+                    },
+                  },
+                  select: { isPaid: true },
+                })))
+              : await tx.leaveType.findUnique({
+                  where: {
+                    tenantId_leaveTypeId: {
+                      tenantId: input.tenantId,
+                      leaveTypeId,
+                    },
+                  },
+                  select: { isPaid: true },
+                });
           if (leaveType?.isPaid !== false) {
-            const startDate = new Date(existing.startDate as string | Date);
             const year = startDate.getUTCFullYear();
-            const refundRows = await tx.$queryRaw<
+            const balanceRows = await tx.$queryRaw<
               Array<Record<string, unknown>>
             >`
               UPDATE leave_balances
               SET
-                used_days = GREATEST(0, used_days - ${totalDays}::numeric),
+                used_days = used_days + ${deductibleDaysStr}::numeric,
                 updated_at = NOW()
               WHERE tenant_id = ${input.tenantId}::uuid
                 AND employee_id = ${employeeId}::uuid
                 AND leave_type_id = ${leaveTypeId}::uuid
                 AND year = ${year}::int
+                AND (opening_days + accrued_days + carried_days - used_days) >= ${deductibleDaysStr}::numeric
               RETURNING (opening_days + accrued_days + carried_days - used_days) AS remaining_days
             `;
-            if (refundRows.length > 0) {
-              refundedRemainingDays = String(refundRows[0].remaining_days);
+            if (balanceRows.length === 0) {
+              throw new Error(
+                `INSUFFICIENT_LEAVE_BALANCE:${employeeId}:${leaveTypeId}:${year}`,
+              );
+            }
+            deductedRemainingDays = String(balanceRows[0].remaining_days);
+          }
+        }
+
+        let updated: Record<string, unknown>;
+        if (typeof tx.leaveRequest.updateMany === 'function') {
+          updated =
+            (await tx.leaveRequest.findFirst({
+              where: { tenantId: input.tenantId, leaveId: input.leaveId },
+            })) ?? {
+              ...existing,
+              status: 'APPROVED',
+              leaveTypeId,
+              totalDays: nextStoredTotalDays,
+            };
+        } else {
+          try {
+            updated = await tx.leaveRequest.update({
+              where: { tenantId: input.tenantId, leaveId: input.leaveId },
+              data: {
+                status: 'APPROVED',
+                ...(leaveTypeId ? { leaveTypeId } : {}),
+                totalDays: nextStoredTotalDays,
+              },
+            });
+          } catch (err) {
+            if (isPostgresGistExclusionError(err)) {
+              throw new Error('LEAVE_OVERLAP_CONFLICT:GIST_EXCLUSION_23P01');
+            }
+            throw err;
+          }
+        }
+
+        const decidedAt = new Date();
+        if (tx.approvalWorkflowInstance) {
+          await tx.approvalWorkflowInstance.updateMany({
+            where: {
+              tenantId: input.tenantId,
+              targetEntityType: 'LeaveRequest',
+              targetEntityId: input.leaveId,
+              decision: 'PENDING',
+            },
+            data: {
+              decision: 'APPROVED',
+              approverId: input.approverUserId,
+              decidedAt,
+              comment: input.comment ?? null,
+            },
+          });
+        }
+
+        const auditAction = 'LEAVE_REQUEST_APPROVED';
+        const wormRow = await tx.wormAuditLog.create({
+          data: {
+            tenantId: input.tenantId,
+            actorUserId: input.approverUserId,
+            actorKind: 'HUMAN',
+            workflowId: workflow?.workflowId
+              ? String(workflow.workflowId)
+              : null,
+            action: auditAction,
+            entityType: 'LeaveRequest',
+            entityId: input.leaveId,
+            isStatutoryOverride: false,
+            summaryEn: `Approved leave request ${input.leaveId} (${deductibleDaysStr}d).`,
+            summaryKh: `បានអនុម័តសំណើសុំច្បាប់ ${input.leaveId}។`,
+            beforeAfterJson: {
+              before: { status: 'PENDING', totalDays: rawTotalDays },
+              after: {
+                status: 'APPROVED',
+                deductedDays: deductibleDaysStr,
+                remainingDays: deductedRemainingDays,
+                comment: input.comment ?? null,
+              },
+            },
+          },
+        });
+
+        if (tx.approvalActionLog && workflow?.workflowId) {
+          await tx.approvalActionLog.create({
+            data: {
+              tenantId: input.tenantId,
+              workflowId: String(workflow.workflowId),
+              stageOrder: Number(workflow.currentStage ?? 1),
+              actorUserId: input.approverUserId,
+              decision: 'APPROVED',
+              channel: 'WEB',
+              comment: input.comment ?? null,
+              wormAuditId: wormRow?.auditId ? String(wormRow.auditId) : null,
+              decidedAt,
+            },
+          });
+        }
+
+        return {
+          leave: this.mapLeaveRequestRow(updated),
+          deductedRemainingDays,
+          auditAction,
+        };
+      },
+      input.tenantId,
+    );
+
+    if (txResult === null || sodViolationWorkflowId !== undefined) {
+      await this.recordLeaveSodViolationAudit({
+        tenantId: input.tenantId,
+        leaveId: input.leaveId,
+        actorUserId: input.approverUserId,
+        workflowId: sodViolationWorkflowId ?? null,
+        attemptedAction: 'APPROVE',
+      });
+      throw new Error(
+        'FOUR_EYES_VIOLATION:Requester cannot approve their own leave request.',
+      );
+    }
+
+    return txResult;
+  }
+
+  async rejectLeaveRequestAtomic(
+    input: RejectLeaveRequestInput,
+  ): Promise<LeaveRequestRecord> {
+    let sodViolationWorkflowId: string | null | undefined;
+    const txResult = await this.tenantPrisma.runInTenantTransaction(
+      async (rawTx): Promise<LeaveRequestRecord | null> => {
+        const tx = rawTx as TxLike;
+        const existing = await tx.leaveRequest.findFirst({
+          where: { tenantId: input.tenantId, leaveId: input.leaveId },
+        });
+        if (!existing) {
+          throw new Error(`LEAVE_NOT_FOUND:${input.leaveId}`);
+        }
+        if (String(existing.status) !== 'PENDING') {
+          throw new Error(`LEAVE_INVALID_STATUS:${String(existing.status)}`);
+        }
+
+        const employeeId = String(existing.employeeId);
+        const emp = await tx.employee.findFirst({
+          where: { tenantId: input.tenantId, employeeId },
+          select: { userId: true },
+        });
+
+        const workflow =
+          typeof tx.approvalWorkflowInstance?.findFirst === 'function'
+            ? await tx.approvalWorkflowInstance.findFirst({
+                where: {
+                  tenantId: input.tenantId,
+                  targetEntityType: 'LeaveRequest',
+                  targetEntityId: input.leaveId,
+                },
+                orderBy: [{ createdAt: 'desc' }],
+              })
+            : null;
+
+        // S5-04: Enforce Four-Eyes SoD on rejection too (case-insensitive UUID + WORM audit)
+        if (
+          uuidsEqualCaseInsensitive(emp?.userId, input.approverUserId) ||
+          uuidsEqualCaseInsensitive(workflow?.requesterId, input.approverUserId)
+        ) {
+          sodViolationWorkflowId = workflow?.workflowId
+            ? String(workflow.workflowId)
+            : null;
+          return null;
+        }
+
+        if (typeof tx.leaveRequest.updateMany === 'function') {
+          const claimed = await tx.leaveRequest.updateMany({
+            where: {
+              tenantId: input.tenantId,
+              leaveId: input.leaveId,
+              status: 'PENDING',
+            },
+            data: { status: 'REJECTED' },
+          });
+          if (claimed.count === 0) {
+            throw new Error('LEAVE_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
+          }
+        }
+
+        const updated =
+          typeof tx.leaveRequest.updateMany === 'function'
+            ? ((await tx.leaveRequest.findFirst({
+                where: { tenantId: input.tenantId, leaveId: input.leaveId },
+              })) ?? { ...existing, status: 'REJECTED' })
+            : await tx.leaveRequest.update({
+                where: { tenantId: input.tenantId, leaveId: input.leaveId },
+                data: { status: 'REJECTED' },
+              });
+
+        const decidedAt = new Date();
+        if (tx.approvalWorkflowInstance) {
+          await tx.approvalWorkflowInstance.updateMany({
+            where: {
+              tenantId: input.tenantId,
+              targetEntityType: 'LeaveRequest',
+              targetEntityId: input.leaveId,
+              decision: 'PENDING',
+            },
+            data: {
+              decision: 'REJECTED',
+              approverId: input.approverUserId,
+              decidedAt,
+              comment: input.comment ?? null,
+            },
+          });
+        }
+
+        const wormRow = await tx.wormAuditLog.create({
+          data: {
+            tenantId: input.tenantId,
+            actorUserId: input.approverUserId,
+            actorKind: 'HUMAN',
+            workflowId: workflow?.workflowId
+              ? String(workflow.workflowId)
+              : null,
+            action: 'LEAVE_REQUEST_REJECTED',
+            entityType: 'LeaveRequest',
+            entityId: input.leaveId,
+            isStatutoryOverride: false,
+            summaryEn: `Rejected leave request ${input.leaveId}.`,
+            summaryKh: `បានបដិសេធសំណើសុំច្បាប់ ${input.leaveId}។`,
+            beforeAfterJson: {
+              before: { status: 'PENDING' },
+              after: { status: 'REJECTED', comment: input.comment ?? null },
+            },
+          },
+        });
+
+        if (tx.approvalActionLog && workflow?.workflowId) {
+          await tx.approvalActionLog.create({
+            data: {
+              tenantId: input.tenantId,
+              workflowId: String(workflow.workflowId),
+              stageOrder: Number(workflow.currentStage ?? 1),
+              actorUserId: input.approverUserId,
+              decision: 'REJECTED',
+              channel: 'WEB',
+              comment: input.comment ?? null,
+              wormAuditId: wormRow?.auditId ? String(wormRow.auditId) : null,
+              decidedAt,
+            },
+          });
+        }
+
+        return this.mapLeaveRequestRow(updated);
+      },
+      input.tenantId,
+    );
+
+    if (txResult === null || sodViolationWorkflowId !== undefined) {
+      await this.recordLeaveSodViolationAudit({
+        tenantId: input.tenantId,
+        leaveId: input.leaveId,
+        actorUserId: input.approverUserId,
+        workflowId: sodViolationWorkflowId ?? null,
+        attemptedAction: 'REJECT',
+      });
+      throw new Error(
+        'FOUR_EYES_VIOLATION:Requester cannot reject their own leave request (use cancel instead).',
+      );
+    }
+
+    return txResult;
+  }
+
+  /**
+   * Cancels a leave request:
+   * - PENDING / DRAFT: self-cancel by requester/employee OR scoped HR/Manager cancel
+   * - APPROVED: requires HR/Manager (`allowApprovedCancel === true`) + Four-Eyes SoD + atomic balance refund
+   */
+  async cancelLeaveRequestAtomic(
+    input: CancelLeaveRequestInput,
+  ): Promise<CancelLeaveRequestResult> {
+    let sodViolationWorkflowId: string | null | undefined;
+    const txResult = await this.tenantPrisma.runInTenantTransaction(
+      async (rawTx): Promise<CancelLeaveRequestResult | null> => {
+        const tx = rawTx as TxLike;
+        const existing = await tx.leaveRequest.findFirst({
+          where: { tenantId: input.tenantId, leaveId: input.leaveId },
+        });
+        if (!existing) {
+          throw new Error(`LEAVE_NOT_FOUND:${input.leaveId}`);
+        }
+
+        const currentStatus = String(existing.status);
+        if (
+          currentStatus !== 'PENDING' &&
+          currentStatus !== 'DRAFT' &&
+          currentStatus !== 'APPROVED'
+        ) {
+          throw new Error(`LEAVE_INVALID_STATUS:${currentStatus}`);
+        }
+
+        const employeeId = String(existing.employeeId);
+        const emp = await tx.employee.findFirst({
+          where: { tenantId: input.tenantId, employeeId },
+          select: { userId: true },
+        });
+
+        const workflow =
+          typeof tx.approvalWorkflowInstance?.findFirst === 'function'
+            ? await tx.approvalWorkflowInstance.findFirst({
+                where: {
+                  tenantId: input.tenantId,
+                  targetEntityType: 'LeaveRequest',
+                  targetEntityId: input.leaveId,
+                },
+                orderBy: [{ createdAt: 'desc' }],
+              })
+            : null;
+
+        const isSelf =
+          uuidsEqualCaseInsensitive(emp?.userId, input.actorUserId) ||
+          uuidsEqualCaseInsensitive(workflow?.requesterId, input.actorUserId);
+
+        if (currentStatus === 'APPROVED') {
+          if (isSelf) {
+            sodViolationWorkflowId = workflow?.workflowId
+              ? String(workflow.workflowId)
+              : null;
+            return null;
+          }
+          if (!input.allowApprovedCancel) {
+            throw new Error(
+              'LEAVE_FORBIDDEN_CANCEL:Only HR or Manager can cancel an APPROVED leave request.',
+            );
+          }
+        } else if (!isSelf && !input.allowApprovedCancel) {
+          throw new Error(
+            'LEAVE_FORBIDDEN_CANCEL:Cannot cancel another employee leave request without manager/HR scope.',
+          );
+        }
+
+        if (typeof tx.leaveRequest.updateMany === 'function') {
+          const claimed = await tx.leaveRequest.updateMany({
+            where: {
+              tenantId: input.tenantId,
+              leaveId: input.leaveId,
+              status: currentStatus,
+            },
+            data: { status: 'CANCELLED' },
+          });
+          if (claimed.count === 0) {
+            throw new Error('LEAVE_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
+          }
+        }
+
+        let refundedRemainingDays: string | null = null;
+        const totalDays = String(existing.totalDays ?? '0');
+
+        if (currentStatus === 'APPROVED' && Number(totalDays) > 0) {
+          let leaveTypeId = (existing.leaveTypeId as string | null) ?? null;
+          if (!leaveTypeId && typeof tx.leaveType?.findFirst === 'function') {
+            const normalizedCode = normalizeLeaveCode(
+              String(existing.leaveType ?? ''),
+            );
+            const foundLt = await tx.leaveType.findFirst({
+              where: {
+                tenantId: input.tenantId,
+                code: {
+                  in: [
+                    normalizedCode,
+                    String(existing.leaveType ?? '')
+                      .trim()
+                      .toUpperCase(),
+                  ],
+                },
+              },
+              select: { leaveTypeId: true },
+            });
+            if (foundLt?.leaveTypeId) {
+              leaveTypeId = String(foundLt.leaveTypeId);
+            }
+          }
+
+          if (leaveTypeId) {
+            const leaveType =
+              typeof tx.leaveType?.findFirst === 'function'
+                ? ((await tx.leaveType.findFirst({
+                    where: { tenantId: input.tenantId, leaveTypeId },
+                    select: { isPaid: true },
+                  })) ??
+                  (await tx.leaveType.findUnique({
+                    where: {
+                      tenantId_leaveTypeId: {
+                        tenantId: input.tenantId,
+                        leaveTypeId,
+                      },
+                    },
+                    select: { isPaid: true },
+                  })))
+                : await tx.leaveType.findUnique({
+                    where: {
+                      tenantId_leaveTypeId: {
+                        tenantId: input.tenantId,
+                        leaveTypeId,
+                      },
+                    },
+                    select: { isPaid: true },
+                  });
+            if (leaveType?.isPaid !== false) {
+              const startDate = new Date(existing.startDate as string | Date);
+              const year = startDate.getUTCFullYear();
+              const refundRows = await tx.$queryRaw<
+                Array<Record<string, unknown>>
+              >`
+                UPDATE leave_balances
+                SET
+                  used_days = GREATEST(0, used_days - ${totalDays}::numeric),
+                  updated_at = NOW()
+                WHERE tenant_id = ${input.tenantId}::uuid
+                  AND employee_id = ${employeeId}::uuid
+                  AND leave_type_id = ${leaveTypeId}::uuid
+                  AND year = ${year}::int
+                RETURNING (opening_days + accrued_days + carried_days - used_days) AS remaining_days
+              `;
+              if (refundRows.length > 0) {
+                refundedRemainingDays = String(refundRows[0].remaining_days);
+              }
             }
           }
         }
-      }
 
-      const updated =
-        typeof tx.leaveRequest.updateMany === 'function'
-          ? ((await tx.leaveRequest.findFirst({
-              where: { tenantId: input.tenantId, leaveId: input.leaveId },
-            })) ?? { ...existing, status: 'CANCELLED' })
-          : await tx.leaveRequest.update({
-              where: { tenantId: input.tenantId, leaveId: input.leaveId },
-              data: { status: 'CANCELLED' },
-            });
+        const updated =
+          typeof tx.leaveRequest.updateMany === 'function'
+            ? ((await tx.leaveRequest.findFirst({
+                where: { tenantId: input.tenantId, leaveId: input.leaveId },
+              })) ?? { ...existing, status: 'CANCELLED' })
+            : await tx.leaveRequest.update({
+                where: { tenantId: input.tenantId, leaveId: input.leaveId },
+                data: { status: 'CANCELLED' },
+              });
 
-      const decidedAt = new Date();
-      if (tx.approvalWorkflowInstance) {
-        const isRequesterSameAsActor =
-          workflow?.requesterId &&
-          String(workflow.requesterId) === input.actorUserId;
-        await tx.approvalWorkflowInstance.updateMany({
-          where: {
-            tenantId: input.tenantId,
-            targetEntityType: 'LeaveRequest',
-            targetEntityId: input.leaveId,
-          },
+        const decidedAt = new Date();
+        if (tx.approvalWorkflowInstance) {
+          const isRequesterSameAsActor = uuidsEqualCaseInsensitive(
+            workflow?.requesterId,
+            input.actorUserId,
+          );
+          await tx.approvalWorkflowInstance.updateMany({
+            where: {
+              tenantId: input.tenantId,
+              targetEntityType: 'LeaveRequest',
+              targetEntityId: input.leaveId,
+            },
+            data: {
+              decision: 'CANCELLED',
+              // Respect chk_approval_four_eyes (approver_id IS NULL OR requester_id <> approver_id)
+              ...(isRequesterSameAsActor
+                ? {}
+                : { approverId: input.actorUserId }),
+              decidedAt,
+              comment: input.reason ?? null,
+            },
+          });
+        }
+
+        const auditAction =
+          currentStatus === 'APPROVED'
+            ? 'LEAVE_REQUEST_CANCELLED_REFUNDED'
+            : 'LEAVE_REQUEST_CANCELLED';
+
+        const wormRow = await tx.wormAuditLog.create({
           data: {
-            decision: 'CANCELLED',
-            // Respect chk_approval_four_eyes (approver_id IS NULL OR requester_id <> approver_id)
-            ...(isRequesterSameAsActor ? {} : { approverId: input.actorUserId }),
-            decidedAt,
-            comment: input.reason ?? null,
+            tenantId: input.tenantId,
+            actorUserId: input.actorUserId,
+            actorKind: 'HUMAN',
+            workflowId: workflow?.workflowId
+              ? String(workflow.workflowId)
+              : null,
+            action: auditAction,
+            entityType: 'LeaveRequest',
+            entityId: input.leaveId,
+            isStatutoryOverride: false,
+            summaryEn:
+              currentStatus === 'APPROVED'
+                ? `Cancelled APPROVED leave request ${input.leaveId} and refunded ${totalDays}d.`
+                : `Cancelled ${currentStatus} leave request ${input.leaveId}.`,
+            summaryKh: `បានបោះបង់សំណើសុំច្បាប់ ${input.leaveId}។`,
+            beforeAfterJson: {
+              before: { status: currentStatus },
+              after: {
+                status: 'CANCELLED',
+                refundedDays: currentStatus === 'APPROVED' ? totalDays : '0',
+                remainingDays: refundedRemainingDays,
+                reason: input.reason ?? null,
+              },
+            },
           },
         });
+
+        if (tx.approvalActionLog && workflow?.workflowId) {
+          await tx.approvalActionLog.create({
+            data: {
+              tenantId: input.tenantId,
+              workflowId: String(workflow.workflowId),
+              stageOrder: Number(workflow.currentStage ?? 1),
+              actorUserId: input.actorUserId,
+              decision: 'CANCELLED',
+              channel: 'WEB',
+              comment: input.reason ?? null,
+              wormAuditId: wormRow?.auditId ? String(wormRow.auditId) : null,
+              decidedAt,
+            },
+          });
+        }
+
+        return {
+          leave: this.mapLeaveRequestRow(updated),
+          refundedRemainingDays,
+          auditAction,
+        };
+      },
+      input.tenantId,
+    );
+
+    if (txResult === null || sodViolationWorkflowId !== undefined) {
+      await this.recordLeaveSodViolationAudit({
+        tenantId: input.tenantId,
+        leaveId: input.leaveId,
+        actorUserId: input.actorUserId,
+        workflowId: sodViolationWorkflowId ?? null,
+        attemptedAction: 'CANCEL_APPROVED',
+      });
+      throw new Error(
+        'FOUR_EYES_VIOLATION:Employees cannot self-cancel an already APPROVED leave request.',
+      );
+    }
+
+    return txResult;
+  }
+
+  async recordLeaveSodViolationAudit(
+    input: LeaveSodViolationAuditInput,
+  ): Promise<string | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      if (!tx.wormAuditLog || typeof tx.wormAuditLog.create !== 'function') {
+        return null;
       }
-
-      const auditAction =
-        currentStatus === 'APPROVED'
-          ? 'LEAVE_REQUEST_CANCELLED_REFUNDED'
-          : 'LEAVE_REQUEST_CANCELLED';
-
-      const wormRow = await tx.wormAuditLog.create({
+      const row = await tx.wormAuditLog.create({
         data: {
           tenantId: input.tenantId,
           actorUserId: input.actorUserId,
           actorKind: 'HUMAN',
-          workflowId: workflow?.workflowId ? String(workflow.workflowId) : null,
-          action: auditAction,
+          workflowId: input.workflowId ?? null,
+          action: 'LEAVE_FOUR_EYES_SOD_VIOLATION',
           entityType: 'LeaveRequest',
           entityId: input.leaveId,
           isStatutoryOverride: false,
-          summaryEn:
-            currentStatus === 'APPROVED'
-              ? `Cancelled APPROVED leave request ${input.leaveId} and refunded ${totalDays}d.`
-              : `Cancelled ${currentStatus} leave request ${input.leaveId}.`,
-          summaryKh: `បានបោះបង់សំណើសុំច្បាប់ ${input.leaveId}។`,
+          summaryEn: `Blocked Four-Eyes SoD violation on leave request ${input.leaveId} (${input.attemptedAction}).`,
+          summaryKh: `បានរារាំងការបំពានគោលការណ៍ Four-Eyes SoD លើសំណើសុំច្បាប់ ${input.leaveId}។`,
           beforeAfterJson: {
-            before: { status: currentStatus },
-            after: {
-              status: 'CANCELLED',
-              refundedDays: currentStatus === 'APPROVED' ? totalDays : '0',
-              remainingDays: refundedRemainingDays,
-              reason: input.reason ?? null,
-            },
+            attemptedAction: input.attemptedAction,
+            decision: 'BLOCKED_FOUR_EYES_SOD',
+            actorUserId: input.actorUserId,
           },
         },
       });
+      return row?.auditId ? String(row.auditId) : null;
+    }, input.tenantId);
+  }
 
-      if (tx.approvalActionLog && workflow?.workflowId) {
-        await tx.approvalActionLog.create({
-          data: {
-            tenantId: input.tenantId,
-            workflowId: String(workflow.workflowId),
-            stageOrder: Number(workflow.currentStage ?? 1),
-            actorUserId: input.actorUserId,
-            decision: 'CANCELLED',
-            channel: 'WEB',
-            comment: input.reason ?? null,
-            wormAuditId: wormRow?.auditId ? String(wormRow.auditId) : null,
-            decidedAt,
-          },
-        });
+  async recordLeaveBulkDecisionAudit(
+    input: LeaveBulkDecisionAuditInput,
+  ): Promise<string | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      if (!tx.wormAuditLog || typeof tx.wormAuditLog.create !== 'function') {
+        return null;
       }
-
-      return {
-        leave: this.mapLeaveRequestRow(updated),
-        refundedRemainingDays,
-        auditAction,
-      };
+      const row = await tx.wormAuditLog.create({
+        data: {
+          tenantId: input.tenantId,
+          actorUserId: input.actorUserId,
+          actorKind: 'HUMAN',
+          action: 'LEAVE_REQUESTS_BULK_DECIDED',
+          entityType: 'LeaveRequest',
+          entityId: null,
+          isStatutoryOverride: false,
+          summaryEn: `Bulk ${input.decision} executed on ${input.total} leave request(s): ${input.succeeded} succeeded, ${input.failed} failed.`,
+          summaryKh: `បានសម្រេចជាក្រុម (${input.decision}) លើសំណើសុំច្បាប់ ${input.total} ករណី (ជោគជ័យ ${input.succeeded}, បរាជ័យ ${input.failed})។`,
+          beforeAfterJson: {
+            decision: input.decision,
+            total: input.total,
+            succeeded: input.succeeded,
+            failed: input.failed,
+            leaveIds: input.leaveIds,
+            reason: input.reason ?? null,
+          },
+        },
+      });
+      return row?.auditId ? String(row.auditId) : null;
     }, input.tenantId);
   }
 
@@ -3031,8 +3336,14 @@ export class PrismaAttendanceRepository
       const rows = await tx.holidayCalendar.findMany({
         where,
         orderBy: [{ [sortField]: sortDir }],
-        ...(options?.limit !== undefined
-          ? { take: this.computeSafeLimit(options.limit, 100, 500) }
+        ...(options?.limit !== undefined || options?.forExport
+          ? {
+              take: this.computeSafeLimit(
+                options?.limit,
+                options?.forExport ? MAX_EXPORT_QUERY_LIMIT : 100,
+                MAX_EXPORT_QUERY_LIMIT,
+              ),
+            }
           : {}),
       });
 
@@ -3048,8 +3359,8 @@ export class PrismaAttendanceRepository
       const row = await tx.holidayCalendar!.create({
         data: {
           tenantId: input.tenantId,
-          officialKhDate: input.officialKhDate,
-          observedDate: input.observedDate,
+          officialKhDate: toUtcDayDate(input.officialKhDate),
+          observedDate: toUtcDayDate(input.observedDate),
           holidayNameKh: input.holidayNameKh,
           holidayNameEn: input.holidayNameEn,
           calendarMode: input.calendarMode ?? 'FOLLOW',
@@ -3058,6 +3369,112 @@ export class PrismaAttendanceRepository
         },
       });
       return this.mapHolidayRow(row);
+    }, input.tenantId);
+  }
+
+  /**
+   * Atomically imports tenant public holidays idempotently keyed by (tenantId, officialKhDate),
+   * updating existing entries or creating new ones and writing an immutable WORM audit entry.
+   */
+  async importHolidaysAtomic(
+    input: ImportHolidaysAtomicInput,
+  ): Promise<ImportHolidaysAtomicResult> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      if (!tx.holidayCalendar) {
+        throw new Error('HOLIDAY_CALENDAR_UNAVAILABLE');
+      }
+
+      let createdCount = 0;
+      let updatedCount = 0;
+      const touchedYears = new Set<number>();
+
+      for (const item of input.items) {
+        const officialKhDate = toUtcDayDate(item.officialKhDate);
+        const observedDate = toUtcDayDate(item.observedDate);
+        touchedYears.add(item.year);
+
+        const existing =
+          typeof tx.holidayCalendar.findFirst === 'function'
+            ? await tx.holidayCalendar.findFirst({
+                where: {
+                  tenantId: input.tenantId,
+                  officialKhDate,
+                },
+              })
+            : (
+                await tx.holidayCalendar.findMany({
+                  where: {
+                    tenantId: input.tenantId,
+                    officialKhDate,
+                  },
+                  take: 1,
+                })
+              )[0] ?? null;
+
+        if (existing && typeof tx.holidayCalendar.update === 'function') {
+          await tx.holidayCalendar.update({
+            where: {
+              tenantId: input.tenantId,
+              holidayId: String(existing.holidayId),
+            },
+            data: {
+              observedDate,
+              holidayNameKh: item.holidayNameKh,
+              holidayNameEn: item.holidayNameEn,
+              calendarMode: item.calendarMode ?? 'FOLLOW',
+              clashRules: item.clashRules,
+              year: item.year,
+            },
+          });
+          updatedCount += 1;
+        } else {
+          await tx.holidayCalendar.create({
+            data: {
+              tenantId: input.tenantId,
+              officialKhDate,
+              observedDate,
+              holidayNameKh: item.holidayNameKh,
+              holidayNameEn: item.holidayNameEn,
+              calendarMode: item.calendarMode ?? 'FOLLOW',
+              clashRules: item.clashRules,
+              year: item.year,
+            },
+          });
+          createdCount += 1;
+        }
+      }
+
+      const yearsSorted = Array.from(touchedYears).sort((a, b) => a - b);
+      let auditId: string | null = null;
+      if (tx.wormAuditLog && typeof tx.wormAuditLog.create === 'function') {
+        const wormRow = await tx.wormAuditLog.create({
+          data: {
+            tenantId: input.tenantId,
+            actorUserId: input.actorUserId,
+            actorKind: 'HUMAN',
+            action: 'HOLIDAY_CALENDAR_CSV_IMPORTED',
+            entityType: 'HolidayCalendar',
+            entityId: null,
+            isStatutoryOverride: false,
+            summaryEn: `Imported ${input.items.length} holiday calendar entry(ies) (${createdCount} created, ${updatedCount} updated) for year(s) ${yearsSorted.join(', ')}.`,
+            summaryKh: `បាននាំចូលថ្ងៃឈប់សម្រាកបុណ្យជាតិ ${input.items.length} កំណត់ត្រា (បង្កើតថ្មី ${createdCount}, កែប្រែ ${updatedCount})។`,
+            beforeAfterJson: {
+              totalRows: input.items.length,
+              createdCount,
+              updatedCount,
+              years: yearsSorted,
+            },
+          },
+        });
+        auditId = wormRow?.auditId ? String(wormRow.auditId) : null;
+      }
+
+      return {
+        createdCount,
+        updatedCount,
+        auditId,
+      };
     }, input.tenantId);
   }
 
@@ -3176,11 +3593,15 @@ export class PrismaAttendanceRepository
   }
 
   private buildEmployeeScopeRelationFilter(query: {
+    tenantId?: string;
     branchId?: string;
     departmentId?: string;
     managerEmployeeId?: string;
   }): Record<string, unknown> {
     const filter: Record<string, unknown> = {};
+    if (query.tenantId) {
+      filter.tenantId = query.tenantId;
+    }
     if (query.branchId) {
       filter.branchId = query.branchId;
     }
@@ -3188,11 +3609,15 @@ export class PrismaAttendanceRepository
       filter.OR = [
         { departmentId: query.departmentId },
         { managerId: query.managerEmployeeId },
+        { employeeId: query.managerEmployeeId },
       ];
     } else if (query.departmentId) {
       filter.departmentId = query.departmentId;
     } else if (query.managerEmployeeId) {
-      filter.managerId = query.managerEmployeeId;
+      filter.OR = [
+        { managerId: query.managerEmployeeId },
+        { employeeId: query.managerEmployeeId },
+      ];
     }
     return filter;
   }

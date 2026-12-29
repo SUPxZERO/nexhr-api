@@ -166,7 +166,74 @@ describe('W4 AntiSpoofingGeofenceService: coords, velocity, accuracy, QR isolati
     });
     expect(res.signals).toContain('IMPOSSIBLE_TRAVEL');
     expect(res.requiresHumanReview).toBe(true);
+    expect(res.geofenceValid).toBe(false);
     expect(res.riskScore).toBeGreaterThanOrEqual(50);
+
+    // Out-of-order offline punch 5h earlier at Phnom Penh (~46 km/h) must NOT false-positive IMPOSSIBLE_TRAVEL
+    const validOffline = antiSpoofing.assessCheckIn({
+      latitude: 11.5564,
+      longitude: 104.9282,
+      branchCenterLat: 11.5564,
+      branchCenterLng: 104.9282,
+      previousLatitude: 13.3633,
+      previousLongitude: 103.8564,
+      previousPunchedAt: new Date('2026-12-28T06:00:00.000Z'),
+      punchedAt: new Date('2026-12-28T01:00:00.000Z'),
+      hasSelfie: true,
+    });
+    expect(validOffline.signals).not.toContain('IMPOSSIBLE_TRAVEL');
+    expect(validOffline.geofenceValid).toBe(true);
+  });
+
+  it('caps excessive radiusMeters at 10km, forces geofenceValid=false on mockLocationDetected, and hardens pre-epoch/colon QR nonces', () => {
+    const antiSpoofing = new AntiSpoofingGeofenceService();
+
+    // Passing huge radiusMeters (e.g. 500km) cannot bypass geofence for a 232km-away punch
+    const hugeRadius = antiSpoofing.assessCheckIn({
+      latitude: 13.3633,
+      longitude: 103.8564,
+      branchCenterLat: 11.5564,
+      branchCenterLng: 104.9282,
+      radiusMeters: 500_000,
+      hasSelfie: true,
+    });
+    expect(hugeRadius.geofenceValid).toBe(false);
+    expect(hugeRadius.signals).toContain('OUTSIDE_GEOFENCE');
+
+    // Mock location invalidates geofence even when coordinates match branch center
+    const mocked = antiSpoofing.assessCheckIn({
+      latitude: 11.5564,
+      longitude: 104.9282,
+      branchCenterLat: 11.5564,
+      branchCenterLng: 104.9282,
+      mockLocationDetected: true,
+      hasSelfie: true,
+    });
+    expect(mocked.geofenceValid).toBe(false);
+    expect(mocked.requiresHumanReview).toBe(true);
+    expect(mocked.signals).toContain('MOCK_LOCATION_FLAG');
+
+    // Pre-epoch negative timestamps rejected cleanly
+    expect(() =>
+      antiSpoofing.generateQrToken('t1', 'b1', new Date(-1000)),
+    ).toThrow();
+    expect(
+      antiSpoofing.matchQrTokenCounter('t1', 'b1', '123456', new Date(-1000)),
+    ).toBeNull();
+
+    // Local step nonce cache isolates colon-containing IDs and rejects invalid TTL/counter
+    expect(
+      antiSpoofing.consumeLocalStepNonce('tenant:a', 'branch-1', 'emp-1', 100),
+    ).toBe(true);
+    expect(
+      antiSpoofing.consumeLocalStepNonce('tenant', 'a:branch-1', 'emp-1', 100),
+    ).toBe(true);
+    expect(
+      antiSpoofing.consumeLocalStepNonce('tenant:a', 'branch-1', 'emp-1', -1),
+    ).toBe(false);
+    expect(
+      antiSpoofing.consumeLocalStepNonce('tenant:a', 'branch-1', 'emp-1', 101, 0),
+    ).toBe(false);
   });
 
   it('flags negative or NaN GPS accuracyMeters and NaN clockSkewSeconds', () => {
@@ -294,6 +361,35 @@ describe('W4 AttendanceModeRegistry: immutability & safe bounds', () => {
     });
     expect(result.presenceCreditDays).toBe(0);
     expect(result.notes).toContain('BELOW_FLEX_TARGET');
+
+    // Reject invalid Date workDate or punch timestamps
+    expect(() =>
+      modeRegistry.evaluate({
+        mode: 'FIXED_SHIFT',
+        workDate: new Date('invalid'),
+        punches: [],
+      }),
+    ).toThrow(BadRequestException);
+
+    expect(() =>
+      modeRegistry.evaluate({
+        mode: 'FIXED_SHIFT',
+        workDate: new Date('2026-12-28T00:00:00.000Z'),
+        punches: [{ punchedAt: new Date('invalid') }],
+      }),
+    ).toThrow(BadRequestException);
+
+    // Circular midnight distance in AUTO_MATCH_SHIFT_POOL (23:55 matches 00:00 over 12:00)
+    const matched = modeRegistry.evaluate({
+      mode: 'AUTO_MATCH_SHIFT_POOL',
+      workDate: new Date('2026-12-28T00:00:00.000Z'),
+      punches: [{ punchedAt: new Date('2026-12-28T23:55:00.000Z') }],
+      shiftPool: [
+        { shiftId: 'noon', startMinutes: 12 * 60, endMinutes: 20 * 60 },
+        { shiftId: 'midnight', startMinutes: 0, endMinutes: 8 * 60 },
+      ],
+    });
+    expect(matched.matchedShiftId).toBe('midnight');
   });
 });
 
@@ -338,5 +434,20 @@ describe('W4 MultiPunchFsmIngestService: strict transitions & clock-skew guards'
     );
     expect(autoReg.requiresCheckoutAutoReg).toBe(true);
     expect(autoReg.nextState).toBe('CHECKED_OUT');
+
+    // Live punch also flags reportedClockSkewSeconds > 300s
+    const liveReportedSkew = fsmIngest.evaluateTransition(null, null, t0, t0, {
+      isOfflineSync: false,
+      reportedClockSkewSeconds: 450,
+    });
+    expect(liveReportedSkew.clockSkewFlagged).toBe(true);
+
+    // Non-positive rounding increment rejected
+    expect(() => fsmIngest.roundTimestampMinutes(480, 0)).toThrow(
+      BadRequestException,
+    );
+    expect(() => fsmIngest.roundTimestampMinutes(480, -5)).toThrow(
+      BadRequestException,
+    );
   });
 });

@@ -60,12 +60,12 @@ export class CrossMidnightSplitOtService {
       ATTENDANCE_INGEST_DEFAULTS.TIMEZONE_OFFSET_MINUTES;
 
     if (
-      !Number.isFinite(tzOffsetMin) ||
+      !Number.isInteger(tzOffsetMin) ||
       tzOffsetMin < MIN_TZ_OFFSET_MINUTES ||
       tzOffsetMin > MAX_TZ_OFFSET_MINUTES
     ) {
       throw new BadRequestException(
-        `timezoneOffsetMinutes must be a finite number between ${MIN_TZ_OFFSET_MINUTES} and ${MAX_TZ_OFFSET_MINUTES}.`,
+        `timezoneOffsetMinutes must be an integer between ${MIN_TZ_OFFSET_MINUTES} and ${MAX_TZ_OFFSET_MINUTES}.`,
       );
     }
 
@@ -92,30 +92,34 @@ export class CrossMidnightSplitOtService {
       );
     }
 
-    const rawDurationMinutes = Math.round((endMs - startMs) / 60000);
-    if (rawDurationMinutes > MAX_SPLIT_OT_SHIFT_MINUTES) {
+    const durationMs = endMs - startMs;
+    const rawDurationMinutes = Math.round(durationMs / 60000);
+    if (
+      durationMs > MAX_SPLIT_OT_SHIFT_MINUTES * 60000 ||
+      rawDurationMinutes > MAX_SPLIT_OT_SHIFT_MINUTES
+    ) {
       throw new BadRequestException(
         `Shift duration (${rawDurationMinutes}m) exceeds maximum allowed ${MAX_SPLIT_OT_SHIFT_MINUTES} minutes (48h).`,
       );
     }
     if (
-      !Number.isFinite(input.scheduledMinutes) ||
+      !Number.isInteger(input.scheduledMinutes) ||
       input.scheduledMinutes < 0 ||
       input.scheduledMinutes > MAX_SPLIT_OT_SHIFT_MINUTES
     ) {
       throw new BadRequestException(
-        `scheduledMinutes must be between 0 and ${MAX_SPLIT_OT_SHIFT_MINUTES}.`,
+        `scheduledMinutes must be an integer between 0 and ${MAX_SPLIT_OT_SHIFT_MINUTES}.`,
       );
     }
 
     const weeklyOtAlreadyWorked = input.weeklyOtMinutesAlreadyWorked ?? 0;
     if (
-      !Number.isFinite(weeklyOtAlreadyWorked) ||
+      !Number.isInteger(weeklyOtAlreadyWorked) ||
       weeklyOtAlreadyWorked < 0 ||
       weeklyOtAlreadyWorked > MAX_WEEKLY_OT_ALREADY_WORKED_MINUTES
     ) {
       throw new BadRequestException(
-        `weeklyOtMinutesAlreadyWorked must be between 0 and ${MAX_WEEKLY_OT_ALREADY_WORKED_MINUTES}.`,
+        `weeklyOtMinutesAlreadyWorked must be an integer between 0 and ${MAX_WEEKLY_OT_ALREADY_WORKED_MINUTES}.`,
       );
     }
 

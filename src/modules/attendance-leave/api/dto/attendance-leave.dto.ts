@@ -2,6 +2,8 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  ArrayMinSize,
+  ArrayUnique,
   IsArray,
   IsBoolean,
   IsIn,
@@ -17,6 +19,7 @@ import {
   Max,
   MaxLength,
   Min,
+  MinLength,
   Validate,
   ValidateNested,
   type ValidationArguments,
@@ -24,11 +27,13 @@ import {
   type ValidatorConstraintInterface,
 } from 'class-validator';
 import { z } from 'zod';
+import { MAX_BULK_ITEMS } from '../../../../common/dto/bulk-action.dto';
 import { createListEnvelopeDto } from '../../../../common/dto/list-query.dto';
 import {
   ProblemDetailsDto,
   ProblemDetailsErrorDto,
 } from '../../../../common/dto/problem-details.dto';
+import { UUID_REGEX } from '../../../../common/utils/uuid.util';
 import type {
   ExceptionResolutionAction,
   FsmStateKey,
@@ -60,6 +65,20 @@ export type RestPunchSourceKey = (typeof PUNCH_SOURCES)[number];
 export const PUNCH_DIRECTIONS = ['IN', 'OUT', 'AUTO'] as const;
 
 export const EXCEPTION_RESOLUTION_ACTIONS = ['APPROVE', 'REJECT'] as const;
+
+export const LEAVE_BULK_DECISIONS = ['APPROVE', 'REJECT'] as const;
+export type LeaveBulkDecisionKey = (typeof LEAVE_BULK_DECISIONS)[number];
+
+export const HOLIDAY_IMPORT_ROW_ACTIONS = [
+  'CREATE',
+  'UPDATE',
+  'INVALID',
+] as const;
+export type HolidayImportRowAction =
+  (typeof HOLIDAY_IMPORT_ROW_ACTIONS)[number];
+
+export const MAX_HOLIDAY_IMPORT_CSV_BYTES = 500_000;
+export const MAX_HOLIDAY_IMPORT_ROWS = 500;
 
 const ATTENDANCE_MODE_LIST = [
   'FIXED_SHIFT',
@@ -461,8 +480,48 @@ export const createHolidaySchema = z
     isCustomTenantOverride: z.boolean().optional(),
     weekendRestDayIndexes: z
       .array(z.number().int().min(0).max(6))
-      .max(7)
+      .max(6)
+      .refine((days) => new Set(days).size === days.length, {
+        message: 'weekendRestDayIndexes must not contain duplicate weekday indexes.',
+      })
       .optional(),
+  })
+  .strict();
+
+export const importHolidaysCsvSchema = z
+  .object({
+    csvText: z
+      .string()
+      .min(1, 'csvText is required.')
+      .max(
+        MAX_HOLIDAY_IMPORT_CSV_BYTES,
+        `CSV payload cannot exceed ${MAX_HOLIDAY_IMPORT_CSV_BYTES} characters.`,
+      )
+      .refine(
+        (val) => Buffer.byteLength(val, 'utf8') <= MAX_HOLIDAY_IMPORT_CSV_BYTES,
+        `CSV payload cannot exceed ${MAX_HOLIDAY_IMPORT_CSV_BYTES} UTF-8 bytes.`,
+      ),
+    dryRun: z.boolean().optional(),
+  })
+  .strict();
+
+export const bulkDecideLeaveRequestsSchema = z
+  .object({
+    ids: z
+      .array(z.string().regex(UUID_REGEX, 'Each id must be a valid UUID.'))
+      .min(1, 'At least one leave request id is required.')
+      .max(
+        MAX_BULK_ITEMS,
+        `At most ${MAX_BULK_ITEMS} leave requests are allowed per bulk request.`,
+      )
+      .refine(
+        (items) =>
+          new Set(items.map((id) => id.toLowerCase())).size === items.length,
+        { message: 'ids must not contain duplicate UUIDs.' },
+      ),
+    decision: z.enum(LEAVE_BULK_DECISIONS),
+    reason: z.string().max(1000).optional(),
+    comment: z.string().max(1000).optional(),
   })
   .strict();
 
@@ -978,14 +1037,83 @@ export class CreateHolidayDto {
   @IsBoolean()
   isCustomTenantOverride?: boolean;
 
-  @ApiPropertyOptional({ type: [Number], example: [0] })
+  @ApiPropertyOptional({ type: [Number], example: [0], maxItems: 6 })
   @IsOptional()
   @IsArray()
-  @ArrayMaxSize(7)
+  @ArrayMaxSize(6)
+  @ArrayUnique()
   @IsInt({ each: true })
   @Min(0, { each: true })
   @Max(6, { each: true })
   weekendRestDayIndexes?: number[];
+}
+
+export class ImportHolidaysCsvDto {
+  @ApiProperty({
+    type: String,
+    minLength: 1,
+    maxLength: MAX_HOLIDAY_IMPORT_CSV_BYTES,
+    description:
+      'UTF-8 CSV text with required headers: officialKhDate,holidayNameKh,holidayNameEn (optional: calendarMode,isAnnualLeaveOverlap,isConsecutiveHoliday,hasRestDaySwap,isCustomTenantOverride)',
+    example:
+      'officialKhDate,holidayNameKh,holidayNameEn,calendarMode,isAnnualLeaveOverlap,isConsecutiveHoliday,hasRestDaySwap,isCustomTenantOverride\n2026-04-14,ពិធីបុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ,Khmer New Year Day 1,FOLLOW,false,false,false,false',
+  })
+  @IsString()
+  @MinLength(1)
+  @MaxLength(MAX_HOLIDAY_IMPORT_CSV_BYTES)
+  csvText!: string;
+
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  @IsOptional()
+  @IsBoolean()
+  dryRun?: boolean;
+}
+
+export class BulkDecideLeaveRequestsDto {
+  @ApiProperty({
+    type: [String],
+    minItems: 1,
+    maxItems: MAX_BULK_ITEMS,
+    uniqueItems: true,
+    description: `Leave request UUIDs to approve or reject (1 to ${MAX_BULK_ITEMS} case-insensitive unique UUIDs).`,
+    example: ['44444444-4444-4444-8444-444444444441'],
+  })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_BULK_ITEMS)
+  @ArrayUnique((id: unknown) =>
+    typeof id === 'string' ? id.toLowerCase() : id,
+  )
+  @IsUUID('all', { each: true })
+  ids!: string[];
+
+  @ApiProperty({
+    type: String,
+    enum: LEAVE_BULK_DECISIONS,
+    example: 'APPROVE',
+  })
+  @IsIn(LEAVE_BULK_DECISIONS)
+  decision!: LeaveBulkDecisionKey;
+
+  @ApiPropertyOptional({
+    type: String,
+    maxLength: 1000,
+    example: 'Approved per team coverage schedule',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  reason?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    maxLength: 1000,
+    description: 'Optional alias for reason.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  comment?: string;
 }
 
 export class CreateLeaveRequestDto {
@@ -1514,6 +1642,84 @@ export class HolidayCalendarResponseDto {
 export class CreateHolidayResponseDto extends HolidayCalendarResponseDto {
   @ApiProperty({ type: HolidayClashResolutionDto })
   clashResolution!: HolidayClashResolutionDto;
+}
+
+export class HolidayImportRowPreviewDto {
+  @ApiProperty({ type: Number, example: 1 })
+  rowNumber!: number;
+
+  @ApiProperty({ type: Number, example: 2 })
+  lineNumber!: number;
+
+  @ApiProperty({ type: String, example: '2026-04-14' })
+  officialKhDate!: string;
+
+  @ApiPropertyOptional({ type: String, nullable: true, example: '2026-04-14' })
+  observedDate!: string | null;
+
+  @ApiPropertyOptional({ type: Number, nullable: true, example: 2026 })
+  year!: number | null;
+
+  @ApiProperty({
+    type: String,
+    example: 'ពិធីបុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ',
+  })
+  holidayNameKh!: string;
+
+  @ApiProperty({ type: String, example: 'Khmer New Year Day 1' })
+  holidayNameEn!: string;
+
+  @ApiProperty({ type: String, example: 'FOLLOW' })
+  calendarMode!: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: HOLIDAY_CLASH_CASES,
+    nullable: true,
+  })
+  clashCase!: HolidayClashCase | null;
+
+  @ApiProperty({
+    type: String,
+    enum: HOLIDAY_IMPORT_ROW_ACTIONS,
+    example: 'CREATE',
+  })
+  action!: HolidayImportRowAction;
+
+  @ApiProperty({ type: Boolean, example: true })
+  valid!: boolean;
+
+  @ApiProperty({ type: [String], example: [] })
+  errors!: string[];
+}
+
+export class ImportHolidaysCsvResponseDto {
+  @ApiProperty({ type: Boolean, example: false })
+  dryRun!: boolean;
+
+  @ApiProperty({ type: Boolean, example: true })
+  valid!: boolean;
+
+  @ApiProperty({ type: Number, example: 12 })
+  totalRows!: number;
+
+  @ApiProperty({ type: Number, example: 12 })
+  validRows!: number;
+
+  @ApiProperty({ type: Number, example: 0 })
+  invalidRows!: number;
+
+  @ApiProperty({ type: Number, example: 10 })
+  createdCount!: number;
+
+  @ApiProperty({ type: Number, example: 2 })
+  updatedCount!: number;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  auditId!: string | null;
+
+  @ApiProperty({ type: [HolidayImportRowPreviewDto] })
+  rows!: HolidayImportRowPreviewDto[];
 }
 
 export class LeaveTypeResponseDto {

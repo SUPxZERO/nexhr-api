@@ -51,6 +51,7 @@ export interface QrTotpTokenResult {
 const MIN_QR_TOTP_SECRET_BYTES = 32;
 const MAX_LOCAL_NONCE_CACHE_SIZE = 10_000;
 export const MAX_GPS_ACCURACY_METERS = 100;
+export const MAX_GEOFENCE_RADIUS_METERS = 10_000;
 export const MAX_IMPOSSIBLE_TRAVEL_SPEED_KMH = 500;
 export const MIN_IMPOSSIBLE_TRAVEL_DISTANCE_METERS = 2_000;
 
@@ -184,7 +185,7 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
       typeof input.radiusMeters === 'number' &&
       Number.isFinite(input.radiusMeters) &&
       input.radiusMeters >= 0
-        ? input.radiusMeters
+        ? Math.min(input.radiusMeters, MAX_GEOFENCE_RADIUS_METERS)
         : ATTENDANCE_INGEST_DEFAULTS.DEFAULT_GEOFENCE_RADIUS_METERS;
     const distanceMeters =
       typeof input.precomputedDistanceMeters === 'number' &&
@@ -201,7 +202,7 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
     const effectiveBeaconMatch =
       Boolean(input.beaconMatched) &&
       (Boolean(input.ibeaconEnabled) || this.ibeaconEnabledInR1);
-    const geofenceValid =
+    let geofenceValid =
       input.precomputedGeofenceValid !== undefined
         ? input.precomputedGeofenceValid || effectiveBeaconMatch
         : distanceMeters <= radius || effectiveBeaconMatch;
@@ -215,6 +216,7 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
     }
     if (input.mockLocationDetected) {
       riskScore += 50;
+      geofenceValid = false;
       signals.push('MOCK_LOCATION_FLAG');
     }
     if (input.accuracyMeters !== null && input.accuracyMeters !== undefined) {
@@ -255,9 +257,10 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
         input.longitude,
       );
       if (travelMeters > MIN_IMPOSSIBLE_TRAVEL_DISTANCE_METERS) {
-        const deltaSeconds =
-          (input.punchedAt.getTime() - input.previousPunchedAt.getTime()) /
-          1000;
+        const absDeltaSeconds =
+          Math.abs(
+            input.punchedAt.getTime() - input.previousPunchedAt.getTime(),
+          ) / 1000;
         const maxSpeedKmh =
           typeof input.maxTravelSpeedKmh === 'number' &&
           Number.isFinite(input.maxTravelSpeedKmh) &&
@@ -265,11 +268,12 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
             ? input.maxTravelSpeedKmh
             : MAX_IMPOSSIBLE_TRAVEL_SPEED_KMH;
         const speedKmh =
-          deltaSeconds > 0
-            ? travelMeters / 1000 / (deltaSeconds / 3600)
+          absDeltaSeconds > 0
+            ? travelMeters / 1000 / (absDeltaSeconds / 3600)
             : Number.POSITIVE_INFINITY;
         if (speedKmh > maxSpeedKmh) {
           riskScore += 50;
+          geofenceValid = false;
           signals.push('IMPOSSIBLE_TRAVEL');
         }
       }
@@ -336,8 +340,8 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
     if (!tenantId?.trim() || !branchId?.trim()) {
       throw new Error('tenantId and branchId are required to issue QR tokens.');
     }
-    if (!Number.isFinite(now.getTime())) {
-      throw new Error('Valid timestamp is required to issue QR tokens.');
+    if (!Number.isFinite(now.getTime()) || now.getTime() < 0) {
+      throw new Error('Valid non-negative timestamp is required to issue QR tokens.');
     }
     const stepSeconds = this.qrRotationSeconds;
     const nowSec = Math.floor(now.getTime() / 1000);
@@ -371,10 +375,12 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
     if (!tenantId?.trim() || !branchId?.trim() || !/^\d{6}$/.test(token)) {
       return null;
     }
-    if (!Number.isFinite(serverReceivedAt.getTime())) {
+    if (!Number.isFinite(serverReceivedAt.getTime()) || serverReceivedAt.getTime() < 0) {
       return null;
     }
-    const safeWindowSteps = Math.max(0, Math.min(2, Math.trunc(windowSteps)));
+    const safeWindowSteps = Number.isFinite(windowSteps)
+      ? Math.max(0, Math.min(2, Math.trunc(windowSteps)))
+      : 1;
     const nowSec = Math.floor(serverReceivedAt.getTime() / 1000);
     const currentCounter = Math.floor(nowSec / this.qrRotationSeconds);
     const providedBuf = Buffer.from(token, 'utf8');
@@ -437,6 +443,15 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
     ttlSeconds = 60,
     nowMs: number = Date.now(),
   ): boolean {
+    if (
+      !Number.isInteger(stepCounter) ||
+      stepCounter < 0 ||
+      !Number.isFinite(ttlSeconds) ||
+      ttlSeconds <= 0 ||
+      !Number.isFinite(nowMs)
+    ) {
+      return false;
+    }
     if (this.localQrNonces.size >= MAX_LOCAL_NONCE_CACHE_SIZE) {
       for (const [k, exp] of this.localQrNonces) {
         if (exp <= nowMs) {
@@ -450,7 +465,7 @@ export class AntiSpoofingGeofenceService implements OnModuleInit {
         }
       }
     }
-    const key = `qr:nonce:${tenantId}:${branchId}:${employeeId}:${stepCounter}`;
+    const key = JSON.stringify([tenantId, branchId, employeeId, stepCounter]);
     const existingExpiry = this.localQrNonces.get(key);
     if (existingExpiry !== undefined && existingExpiry > nowMs) {
       return false;

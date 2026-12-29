@@ -166,6 +166,48 @@ describe('Wave 4: CrossMidnightSplitOtService', () => {
       BadRequestException,
     );
   });
+
+  it('strictly enforces Art. 144 22:00-05:00 (05:00-06:00 is daytime), rejects fractional minutes, and rejects >48h by milliseconds', () => {
+    // 2026-12-24 05:00+07:00 = 2026-12-23T22:00:00Z -> 06:00+07:00 = 2026-12-23T23:00:00Z
+    const morningHour = service.calculateSplitAndNightOt({
+      shiftStartAt: new Date('2026-12-23T22:00:00.000Z'),
+      shiftEndAt: new Date('2026-12-23T23:00:00.000Z'),
+      scheduledMinutes: 0,
+      timezoneOffsetMinutes: 420,
+    });
+    expect(morningHour.nightMinutes2205).toBe(0);
+    expect(morningHour.daytimeMinutes).toBe(60);
+    expect(morningHour.dayOvertimeMinutes).toBe(60);
+    expect(morningHour.nightOvertimeMinutes).toBe(0);
+    expect(morningHour.applicableOtMultiplier).toBe(1.5);
+
+    // Reject fractional scheduledMinutes & fractional timezoneOffsetMinutes
+    expect(() =>
+      service.calculateSplitAndNightOt({
+        shiftStartAt: new Date('2026-12-23T14:00:00.000Z'),
+        shiftEndAt: new Date('2026-12-23T23:00:00.000Z'),
+        scheduledMinutes: 480.5,
+      }),
+    ).toThrow(BadRequestException);
+
+    expect(() =>
+      service.calculateSplitAndNightOt({
+        shiftStartAt: new Date('2026-12-23T14:00:00.000Z'),
+        shiftEndAt: new Date('2026-12-23T23:00:00.000Z'),
+        scheduledMinutes: 480,
+        timezoneOffsetMinutes: 420.5,
+      }),
+    ).toThrow(BadRequestException);
+
+    // Reject 48h + 10s (sub-minute overflow beyond exact 48h cap)
+    expect(() =>
+      service.calculateSplitAndNightOt({
+        shiftStartAt: new Date('2026-12-23T00:00:00.000Z'),
+        shiftEndAt: new Date('2026-12-25T00:00:10.000Z'),
+        scheduledMinutes: 480,
+      }),
+    ).toThrow(BadRequestException);
+  });
 });
 
 describe('Wave 4: PolicyInheritanceScheduleService governance', () => {
@@ -272,5 +314,71 @@ describe('Wave 4: PolicyInheritanceScheduleService governance', () => {
     expect(policy.nightOtMultiplier).toBe(2.2);
     expect(policy.statutoryOverrideApplied).toBe(true);
     expect(policy.overrideReason).toBe('CBA approval #2026-09');
+  });
+
+  it('ignores malformed attendanceMode and invalid HH:MM nightWindow strings even when isStatutoryOverride is true, and validates materializeDailySchedule inputs', async () => {
+    const policy = service.mergePolicyLayers(
+      [
+        {
+          overrideId: 'ov-bad',
+          tenantId: 't1',
+          layerScope: 'BRANCH',
+          branchId: 'b1',
+          departmentId: null,
+          employeeId: null,
+          overrideRulesJson: {
+            isStatutoryOverride: true,
+            overrideReason: 'Bad time test',
+            attendanceMode: 'BOGUS_MODE',
+            nightWindowStart: '25:99',
+            nightWindowEnd: 'not-a-time',
+          },
+          effectivePolicy: null,
+          validFrom: new Date('2026-01-01T00:00:00.000Z'),
+          validTo: null,
+          status: 'PUBLISHED',
+        },
+      ],
+      {
+        snapshotId: 'snap-bad',
+        tenantId: 't1',
+        moduleKey: 'ATTENDANCE_LEAVE',
+        versionTag: 'v3',
+        rulePayload: {
+          attendanceMode: 'INJECTED_MODE',
+          nightWindowEnd: '99:00',
+        },
+        validFrom: new Date('2026-01-01T00:00:00.000Z'),
+        validTo: null,
+        isStatutoryOverride: true,
+        status: 'PUBLISHED',
+      },
+    );
+
+    expect(policy.attendanceMode).toBe('FIXED_SHIFT');
+    expect(policy.nightWindowStart).toBe('22:00');
+    expect(policy.nightWindowEnd).toBe('05:00');
+
+    await expect(
+      service.materializeDailySchedule({
+        tenantId: 't1',
+        employeeId: 'e1',
+        workDate: new Date('invalid'),
+        attendanceMode: 'FIXED_SHIFT',
+        resolvedShiftSnap: {},
+        isNight2205: false,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.materializeDailySchedule({
+        tenantId: 't1',
+        employeeId: 'e1',
+        workDate: new Date('2026-12-28T00:00:00.000Z'),
+        attendanceMode: 'INVALID_MODE' as never,
+        resolvedShiftSnap: {},
+        isNight2205: false,
+      }),
+    ).rejects.toThrow(BadRequestException);
   });
 });

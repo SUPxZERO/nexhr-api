@@ -8,7 +8,20 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import Decimal from 'decimal.js';
+import {
+  buildBulkActionResponse,
+  BulkItemStatus,
+  MAX_BULK_ITEMS,
+  type BulkActionResponseDto,
+  type BulkItemResultDto,
+} from '../../../common/dto/bulk-action.dto';
 import type { ListEnvelope } from '../../../common/dto/list-query.dto';
+import {
+  buildUtf8BomCsv,
+  DEFAULT_MAX_EXPORT_ROWS,
+  parseCsvText,
+} from '../../../common/utils/csv-export.util';
 import type { FrozenRuleContext } from '../../../core/rule-engine/rule-engine.interfaces';
 import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
 import {
@@ -95,6 +108,152 @@ import {
 } from './sub-modules/statutory-leave-gist.service';
 
 export const MAX_OFFLINE_SYNC_BATCH_SIZE = 200;
+const MAX_HOLIDAY_IMPORT_BYTES = 500_000;
+const MAX_HOLIDAY_IMPORT_ROWS = 500;
+const STRICT_YMD_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+const VALID_HOLIDAY_CALENDAR_MODES = new Set(['FOLLOW', 'MIX', 'OWN']);
+
+export const LEAVE_REQUESTS_EXPORT_CSV_HEADERS = [
+  'leaveId',
+  'employeeId',
+  'leaveTypeId',
+  'leaveType',
+  'startDate',
+  'endDate',
+  'totalDays',
+  'sickMonthTier',
+  'status',
+  'reason',
+  'createdAt',
+] as const;
+
+export const LEAVE_BALANCES_EXPORT_CSV_HEADERS = [
+  'balanceId',
+  'employeeId',
+  'employeeCode',
+  'employeeNameEn',
+  'employeeNameKh',
+  'leaveTypeId',
+  'leaveTypeCode',
+  'leaveTypeNameEn',
+  'leaveTypeNameKh',
+  'year',
+  'openingDays',
+  'accruedDays',
+  'carriedDays',
+  'usedDays',
+  'remainingDays',
+] as const;
+
+export const HOLIDAYS_EXPORT_CSV_HEADERS = [
+  'holidayId',
+  'year',
+  'officialKhDate',
+  'observedDate',
+  'holidayNameKh',
+  'holidayNameEn',
+  'calendarMode',
+  'clashCase',
+  'compensationAction',
+] as const;
+
+export const HOLIDAY_IMPORT_TEMPLATE_CSV_HEADERS = [
+  'officialKhDate',
+  'holidayNameKh',
+  'holidayNameEn',
+  'calendarMode',
+  'isAnnualLeaveOverlap',
+  'isConsecutiveHoliday',
+  'hasRestDaySwap',
+  'isCustomTenantOverride',
+] as const;
+
+function parseStrictYmdCalendarDate(raw: string): {
+  ymd: string;
+  year: number;
+  date: Date;
+} | null {
+  const trimmed = raw.trim();
+  const match = STRICT_YMD_REGEX.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (
+    !Number.isInteger(year) ||
+    year < 1970 ||
+    year > 2100 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return null;
+  }
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { ymd: trimmed, year, date };
+}
+
+function parseOptionalCsvBoolean(
+  raw: string | undefined,
+  fieldName: string,
+  errors: string[],
+): boolean {
+  if (raw === undefined || raw.trim() === '') return false;
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'true' || lower === '1' || lower === 'yes') return true;
+  if (lower === 'false' || lower === '0' || lower === 'no') return false;
+  errors.push(`${fieldName} must be a boolean (true/false).`);
+  return false;
+}
+
+export interface ImportHolidaysCsvCommand {
+  csvText: string;
+  dryRun?: boolean;
+}
+
+export interface HolidayImportRowPreview {
+  rowNumber: number;
+  lineNumber: number;
+  officialKhDate: string;
+  observedDate: string | null;
+  year: number | null;
+  holidayNameKh: string;
+  holidayNameEn: string;
+  calendarMode: string;
+  clashCase: HolidayClashResolution['clashCase'] | null;
+  action: 'CREATE' | 'UPDATE' | 'INVALID';
+  valid: boolean;
+  errors: string[];
+}
+
+export interface ImportHolidaysCsvResult {
+  dryRun: boolean;
+  valid: boolean;
+  totalRows: number;
+  validRows: number;
+  invalidRows: number;
+  createdCount: number;
+  updatedCount: number;
+  auditId: string | null;
+  rows: HolidayImportRowPreview[];
+}
+
+export interface BulkDecideLeaveRequestsCommand {
+  tenantId: string;
+  actorUserId: string;
+  ids: string[];
+  decision: 'APPROVE' | 'REJECT';
+  reason?: string;
+  authorizeItemScope?: (leaveId: string) => Promise<void>;
+}
 
 const LEAVE_CODE_ALIASES: Readonly<Record<string, string>> = {
   ANNUAL: 'AL',
@@ -124,9 +283,9 @@ function toUtcDateString(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
-function formatLeaveDays(days: number): string {
-  const rounded = Math.round(days * 100) / 100;
-  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
+function formatLeaveDays(days: Decimal.Value): string {
+  const rounded = new Decimal(days).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  return rounded.isInteger() ? rounded.toFixed(0) : rounded.toFixed(2);
 }
 
 export interface IngestPunchCommand extends AppendPunchInput {
@@ -247,6 +406,17 @@ export class AttendanceLeaveService {
     options?: Omit<ShiftTemplateListQuery, 'tenantId' | 'branchId'>,
   ): Promise<ShiftScheduleTemplateRecord[]> {
     return this.attendanceRepo.listShiftTemplates(tenantId, branchId, options);
+  }
+
+  async findShiftTemplateById(
+    tenantId: string,
+    shiftId: string,
+  ): Promise<ShiftScheduleTemplateRecord | null> {
+    if (typeof this.attendanceRepo.findShiftTemplateById === 'function') {
+      return this.attendanceRepo.findShiftTemplateById(tenantId, shiftId);
+    }
+    const all = await this.attendanceRepo.listShiftTemplates(tenantId);
+    return all.find((t) => t.shiftId === shiftId) ?? null;
   }
 
   createShiftTemplate(
@@ -1095,9 +1265,307 @@ export class AttendanceLeaveService {
     return this.holidayClash.getTenantHolidayCalendar(tenantId, year, options);
   }
 
+  async exportHolidaysCsv(
+    tenantId: string,
+    year: number,
+    options?: Omit<HolidayCalendarListQuery, 'tenantId' | 'year'>,
+  ): Promise<string> {
+    const holidays = await this.holidayClash.getTenantHolidayCalendar(
+      tenantId,
+      year,
+      {
+        ...options,
+        limit: DEFAULT_MAX_EXPORT_ROWS + 1,
+        forExport: true,
+      },
+    );
+    const rows = holidays.map((h) => {
+      const rules = (h.clashRules ?? {}) as Record<string, unknown>;
+      return [
+        h.holidayId,
+        h.year,
+        toUtcDateString(new Date(h.officialKhDate)),
+        toUtcDateString(new Date(h.observedDate)),
+        h.holidayNameKh,
+        h.holidayNameEn,
+        h.calendarMode,
+        typeof rules.clashCase === 'string' ? rules.clashCase : '',
+        typeof rules.compensationAction === 'string'
+          ? rules.compensationAction
+          : '',
+      ];
+    });
+    return buildUtf8BomCsv(HOLIDAYS_EXPORT_CSV_HEADERS, rows, {
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
+  getHolidayImportTemplateCsv(): string {
+    return buildUtf8BomCsv(HOLIDAY_IMPORT_TEMPLATE_CSV_HEADERS, [
+      [
+        '2026-04-14',
+        'ពិធីបុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ',
+        'Khmer New Year Day 1',
+        'FOLLOW',
+        'false',
+        'false',
+        'false',
+        'false',
+      ],
+    ]);
+  }
+
+  async importHolidaysCsv(
+    tenantId: string,
+    actorUserId: string,
+    command: ImportHolidaysCsvCommand,
+  ): Promise<ImportHolidaysCsvResult> {
+    const dryRun = Boolean(command.dryRun);
+    const parsed = parseCsvText(command.csvText, {
+      maxBytes: MAX_HOLIDAY_IMPORT_BYTES,
+      maxRows: MAX_HOLIDAY_IMPORT_ROWS,
+      requiredHeaders: ['officialKhDate', 'holidayNameKh', 'holidayNameEn'],
+    });
+
+    if (!dryRun && parsed.rows.length === 0) {
+      throw new BadRequestException(
+        'CSV payload contains no holiday rows to import.',
+      );
+    }
+
+    const seenDates = new Set<string>();
+    const referencedYears = new Set<number>();
+    const prelimRows = parsed.rows.map((row) => {
+      const errors: string[] = [];
+      const rawDate = (row.values.officialKhDate ?? '').trim();
+      const holidayNameKh = (row.values.holidayNameKh ?? '').trim();
+      const holidayNameEn = (row.values.holidayNameEn ?? '').trim();
+      const rawMode = (row.values.calendarMode ?? '').trim().toUpperCase();
+      const calendarMode = rawMode || 'FOLLOW';
+
+      const parsedDate = parseStrictYmdCalendarDate(rawDate);
+      if (!parsedDate) {
+        errors.push(
+          `officialKhDate "${rawDate}" must be a valid YYYY-MM-DD calendar date between 1970 and 2100.`,
+        );
+      } else {
+        if (seenDates.has(parsedDate.ymd)) {
+          errors.push(
+            `Duplicate officialKhDate "${parsedDate.ymd}" in CSV batch.`,
+          );
+        } else {
+          seenDates.add(parsedDate.ymd);
+        }
+        referencedYears.add(parsedDate.year);
+      }
+
+      if (!holidayNameKh || holidayNameKh.length > 200) {
+        errors.push('holidayNameKh is required (1-200 characters).');
+      }
+      if (!holidayNameEn || holidayNameEn.length > 200) {
+        errors.push('holidayNameEn is required (1-200 characters).');
+      }
+      if (!VALID_HOLIDAY_CALENDAR_MODES.has(calendarMode)) {
+        errors.push(
+          `calendarMode "${calendarMode}" must be one of FOLLOW, MIX, OWN.`,
+        );
+      }
+
+      const isAnnualLeaveOverlap = parseOptionalCsvBoolean(
+        row.values.isAnnualLeaveOverlap,
+        'isAnnualLeaveOverlap',
+        errors,
+      );
+      const isConsecutiveHoliday = parseOptionalCsvBoolean(
+        row.values.isConsecutiveHoliday,
+        'isConsecutiveHoliday',
+        errors,
+      );
+      const hasRestDaySwap = parseOptionalCsvBoolean(
+        row.values.hasRestDaySwap,
+        'hasRestDaySwap',
+        errors,
+      );
+      const isCustomTenantOverride = parseOptionalCsvBoolean(
+        row.values.isCustomTenantOverride,
+        'isCustomTenantOverride',
+        errors,
+      );
+
+      let clashResolution: HolidayClashResolution | null = null;
+      if (parsedDate && errors.length === 0) {
+        clashResolution = this.holidayClash.resolveClash(parsedDate.date, {
+          isAnnualLeaveOverlap,
+          isConsecutiveHoliday,
+          hasRestDaySwap,
+          isCustomTenantOverride,
+        });
+      }
+
+      return {
+        rowNumber: row.rowNumber,
+        lineNumber: row.lineNumber,
+        rawDate,
+        parsedDate,
+        holidayNameKh,
+        holidayNameEn,
+        calendarMode,
+        clashResolution,
+        errors,
+      };
+    });
+
+    const existingOfficialDates = new Set<string>();
+    if (typeof this.attendanceRepo.findHolidayCalendar === 'function') {
+      for (const yr of referencedYears) {
+        const existing =
+          (await this.attendanceRepo.findHolidayCalendar(tenantId, yr, {
+            limit: DEFAULT_MAX_EXPORT_ROWS + 1,
+            forExport: true,
+          })) ?? [];
+        for (const h of existing) {
+          existingOfficialDates.add(toUtcDateString(new Date(h.officialKhDate)));
+        }
+      }
+    }
+
+    const previews: HolidayImportRowPreview[] = [];
+    const itemsToCommit: CreateHolidayCalendarInput[] = [];
+
+    for (const row of prelimRows) {
+      const isValid = row.errors.length === 0 && row.parsedDate !== null && row.clashResolution !== null;
+      const action: HolidayImportRowPreview['action'] = !isValid
+        ? 'INVALID'
+        : existingOfficialDates.has(row.parsedDate!.ymd)
+          ? 'UPDATE'
+          : 'CREATE';
+
+      previews.push({
+        rowNumber: row.rowNumber,
+        lineNumber: row.lineNumber,
+        officialKhDate: row.parsedDate ? row.parsedDate.ymd : row.rawDate,
+        observedDate: row.clashResolution
+          ? toUtcDateString(row.clashResolution.observedDate)
+          : null,
+        year: row.parsedDate ? row.parsedDate.year : null,
+        holidayNameKh: row.holidayNameKh,
+        holidayNameEn: row.holidayNameEn,
+        calendarMode: row.calendarMode,
+        clashCase: row.clashResolution?.clashCase ?? null,
+        action,
+        valid: isValid,
+        errors: row.errors,
+      });
+
+      if (isValid && row.parsedDate && row.clashResolution) {
+        itemsToCommit.push({
+          tenantId,
+          officialKhDate: row.parsedDate.date,
+          observedDate: row.clashResolution.observedDate,
+          holidayNameKh: row.holidayNameKh,
+          holidayNameEn: row.holidayNameEn,
+          calendarMode: row.calendarMode,
+          clashRules: {
+            clashCase: row.clashResolution.clashCase,
+            compensationAction: row.clashResolution.compensationAction,
+            weekendRestDayIndexes: [0],
+          },
+          year: row.parsedDate.year,
+        });
+      }
+    }
+
+    const validRows = previews.filter((p) => p.valid).length;
+    const invalidRows = previews.length - validRows;
+
+    if (dryRun) {
+      return {
+        dryRun: true,
+        valid: invalidRows === 0,
+        totalRows: previews.length,
+        validRows,
+        invalidRows,
+        createdCount: 0,
+        updatedCount: 0,
+        auditId: null,
+        rows: previews,
+      };
+    }
+
+    if (invalidRows > 0) {
+      throw new BadRequestException({
+        message: `Holiday CSV validation failed on ${invalidRows} of ${previews.length} row(s).`,
+        errors: previews
+          .filter((p) => !p.valid)
+          .flatMap((p) =>
+            p.errors.map((msg) => ({
+              field: `row[${p.rowNumber}]`,
+              code: 'CSV_ROW_INVALID',
+              message: `Line ${p.lineNumber}: ${msg}`,
+            })),
+          ),
+        rows: previews,
+      });
+    }
+
+    if (typeof this.attendanceRepo.importHolidaysAtomic === 'function') {
+      const committed = await this.attendanceRepo.importHolidaysAtomic({
+        tenantId,
+        actorUserId,
+        items: itemsToCommit,
+      });
+      return {
+        dryRun: false,
+        valid: true,
+        totalRows: previews.length,
+        validRows,
+        invalidRows: 0,
+        createdCount: committed.createdCount,
+        updatedCount: committed.updatedCount,
+        auditId: committed.auditId,
+        rows: previews,
+      };
+    }
+
+    for (const item of itemsToCommit) {
+      await this.attendanceRepo.createHolidayCalendar(item);
+    }
+    return {
+      dryRun: false,
+      valid: true,
+      totalRows: previews.length,
+      validRows,
+      invalidRows: 0,
+      createdCount: itemsToCommit.length,
+      updatedCount: 0,
+      auditId: null,
+      rows: previews,
+    };
+  }
+
   async createHoliday(
     command: CreateHolidayCommand,
   ): Promise<CreateHolidayResult> {
+    if (
+      !(command.officialKhDate instanceof Date) ||
+      Number.isNaN(command.officialKhDate.getTime())
+    ) {
+      throw new BadRequestException(
+        'officialKhDate must be a valid ISO-8601 calendar date.',
+      );
+    }
+    const resolvedYear =
+      command.year ?? command.officialKhDate.getUTCFullYear();
+    if (
+      !Number.isInteger(resolvedYear) ||
+      resolvedYear < 1970 ||
+      resolvedYear > 2100
+    ) {
+      throw new BadRequestException(
+        'year must be an integer between 1970 and 2100.',
+      );
+    }
+
     const clashResolution = this.holidayClash.resolveClash(
       command.officialKhDate,
       {
@@ -1121,7 +1589,7 @@ export class AttendanceLeaveService {
         compensationAction: clashResolution.compensationAction,
         weekendRestDayIndexes: command.weekendRestDayIndexes ?? [0],
       },
-      year: command.year ?? command.officialKhDate.getUTCFullYear(),
+      year: resolvedYear,
     };
 
     const created = await this.attendanceRepo.createHolidayCalendar(payload);
@@ -1144,24 +1612,209 @@ export class AttendanceLeaveService {
     return this.attendanceRepo.listLeaveBalances(query);
   }
 
+  async exportLeaveBalancesCsv(
+    query: LeaveBalanceListQuery,
+  ): Promise<string> {
+    const balances = await this.attendanceRepo.listLeaveBalances({
+      ...query,
+      limit: DEFAULT_MAX_EXPORT_ROWS + 1,
+      forExport: true,
+    });
+    const rows = balances.map((b) => [
+      b.balanceId,
+      b.employeeId,
+      b.employeeCode ?? '',
+      b.employeeNameEn ?? '',
+      b.employeeNameKh ?? '',
+      b.leaveTypeId,
+      b.leaveTypeCode ?? '',
+      b.leaveTypeNameEn ?? '',
+      b.leaveTypeNameKh ?? '',
+      b.year,
+      b.openingDays,
+      b.accruedDays,
+      b.carriedDays,
+      b.usedDays,
+      b.remainingDays,
+    ]);
+    return buildUtf8BomCsv(LEAVE_BALANCES_EXPORT_CSV_HEADERS, rows, {
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
   listLeaveRequests(
     query: LeaveRequestListQuery,
   ): Promise<ListEnvelope<LeaveRequestRecord>> {
     return this.attendanceRepo.listLeaveRequests(query);
   }
 
+  async exportLeaveRequestsCsv(
+    query: LeaveRequestListQuery,
+  ): Promise<string> {
+    const collected: LeaveRequestRecord[] = [];
+    let cursor: string | undefined = undefined;
+    const seenCursors = new Set<string>();
+    const pageLimit = 200;
+
+    while (collected.length <= DEFAULT_MAX_EXPORT_ROWS) {
+      const page = await this.attendanceRepo.listLeaveRequests({
+        ...query,
+        cursor,
+        limit: pageLimit,
+        includeFacets: false,
+      });
+      collected.push(...page.items);
+      if (
+        !page.pageInfo.hasNextPage ||
+        !page.pageInfo.nextCursor ||
+        seenCursors.has(page.pageInfo.nextCursor)
+      ) {
+        break;
+      }
+      seenCursors.add(page.pageInfo.nextCursor);
+      cursor = page.pageInfo.nextCursor;
+    }
+
+    const rows = collected.map((r) => [
+      r.leaveId,
+      r.employeeId,
+      r.leaveTypeId ?? '',
+      r.leaveType,
+      toUtcDateString(new Date(r.startDate)),
+      toUtcDateString(new Date(r.endDate)),
+      r.totalDays,
+      r.sickMonthTier ?? '',
+      r.status,
+      r.reason ?? '',
+      new Date(r.createdAt).toISOString(),
+    ]);
+
+    return buildUtf8BomCsv(LEAVE_REQUESTS_EXPORT_CSV_HEADERS, rows, {
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
+  async bulkDecideLeaveRequests(
+    command: BulkDecideLeaveRequestsCommand,
+  ): Promise<BulkActionResponseDto> {
+    if (!Array.isArray(command.ids) || command.ids.length === 0) {
+      throw new BadRequestException(
+        'At least one leave request id is required.',
+      );
+    }
+    if (command.ids.length > MAX_BULK_ITEMS) {
+      throw new BadRequestException(
+        `Bulk leave decision cannot exceed ${MAX_BULK_ITEMS} items.`,
+      );
+    }
+    const lowerSet = new Set(command.ids.map((id) => id.toLowerCase()));
+    if (lowerSet.size !== command.ids.length) {
+      throw new BadRequestException(
+        'ids must not contain duplicate UUIDs (case-insensitive).',
+      );
+    }
+
+    const results: BulkItemResultDto[] = [];
+    for (const leaveId of command.ids) {
+      try {
+        if (command.authorizeItemScope) {
+          await command.authorizeItemScope(leaveId);
+        }
+        if (command.decision === 'APPROVE') {
+          await this.approveLeaveRequest(
+            command.tenantId,
+            leaveId,
+            command.actorUserId,
+            command.reason,
+          );
+        } else {
+          await this.rejectLeaveRequest(
+            command.tenantId,
+            leaveId,
+            command.actorUserId,
+            command.reason,
+          );
+        }
+        results.push({
+          id: leaveId,
+          status: BulkItemStatus.SUCCEEDED,
+          ok: true,
+          errorCode: null,
+          message: null,
+        });
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Bulk leave decision failed.';
+        let errorCode = 'INTERNAL_ERROR';
+        if (err instanceof NotFoundException) {
+          errorCode = 'NOT_FOUND';
+        } else if (err instanceof ForbiddenException) {
+          errorCode = /four-eyes/i.test(message)
+            ? 'FOUR_EYES_SOD_VIOLATION'
+            : 'FORBIDDEN_SCOPE';
+        } else if (err instanceof ConflictException) {
+          errorCode = /overlap/i.test(message)
+            ? 'OVERLAP_CONFLICT'
+            : 'INVALID_STATUS';
+        } else if (err instanceof BadRequestException) {
+          errorCode = /balance/i.test(message)
+            ? 'INSUFFICIENT_BALANCE'
+            : 'BAD_REQUEST';
+        }
+        results.push({
+          id: leaveId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode,
+          message,
+        });
+      }
+    }
+
+    const response = buildBulkActionResponse(results);
+
+    if (
+      typeof this.attendanceRepo.recordLeaveBulkDecisionAudit === 'function'
+    ) {
+      await this.attendanceRepo.recordLeaveBulkDecisionAudit({
+        tenantId: command.tenantId,
+        actorUserId: command.actorUserId,
+        decision: command.decision,
+        total: response.total,
+        succeeded: response.succeeded,
+        failed: response.failed,
+        leaveIds: command.ids,
+        reason: command.reason ?? null,
+      });
+    }
+
+    return response;
+  }
+
   /**
-   * Computes deductible leave days after excluding observed tenant public holidays (S5-18).
+   * Computes deductible leave days after excluding observed tenant public holidays (S5-18)
+   * using exact Decimal.js arithmetic.
    */
   private async computeHolidayAdjustedLeaveDays(
     tenantId: string,
     startDate: Date,
     endDate: Date,
     rawTotalDays: string,
-  ): Promise<{ deductibleDays: number; deductibleDaysStr: string }> {
-    const requestedDays = Number(rawTotalDays);
-    if (!Number.isFinite(requestedDays) || requestedDays <= 0) {
-      throw new BadRequestException('totalDays must be a positive number > 0.');
+  ): Promise<{ deductibleDays: Decimal; deductibleDaysStr: string }> {
+    let requestedDays: Decimal;
+    try {
+      requestedDays = new Decimal(rawTotalDays.trim());
+    } catch {
+      throw new BadRequestException('totalDays must be a valid decimal > 0.');
+    }
+    if (
+      !requestedDays.isFinite() ||
+      requestedDays.lte(0) ||
+      requestedDays.gt(366)
+    ) {
+      throw new BadRequestException(
+        'totalDays must be a positive number > 0 and <= 366.',
+      );
     }
 
     const startDayMs = Date.UTC(
@@ -1174,11 +1827,13 @@ export class AttendanceLeaveService {
       endDate.getUTCMonth(),
       endDate.getUTCDate(),
     );
-    const calendarSpanDays = Math.floor((endDayMs - startDayMs) / 86400000) + 1;
+    const calendarSpanDays = new Decimal(
+      Math.floor((endDayMs - startDayMs) / 86400000) + 1,
+    );
 
-    if (requestedDays > calendarSpanDays) {
+    if (requestedDays.gt(calendarSpanDays)) {
       throw new BadRequestException(
-        `totalDays (${requestedDays}) cannot exceed the requested date span (${calendarSpanDays} day(s)).`,
+        `totalDays (${requestedDays.toString()}) cannot exceed the requested date span (${calendarSpanDays.toString()} day(s)).`,
       );
     }
 
@@ -1234,28 +1889,28 @@ export class AttendanceLeaveService {
       };
     }
 
-    const nonHolidayCalendarDays = calendarSpanDays - holidayCount;
-    if (nonHolidayCalendarDays <= 0) {
+    const nonHolidayCalendarDays = calendarSpanDays.minus(holidayCount);
+    if (nonHolidayCalendarDays.lte(0)) {
       throw new BadRequestException(
         'Requested leave range falls entirely on observed public holidays (0 deductible days).',
       );
     }
 
     let adjustedDays = requestedDays;
-    if (requestedDays === calendarSpanDays) {
+    if (requestedDays.eq(calendarSpanDays)) {
       adjustedDays = nonHolidayCalendarDays;
     } else if (
       nonSundayHolidayCount > 0 &&
-      requestedDays === nonSundaySpanDays
+      requestedDays.eq(nonSundaySpanDays)
     ) {
-      adjustedDays = nonSundaySpanDays - nonSundayHolidayCount;
-    } else if (monFriHolidayCount > 0 && requestedDays === monFriSpanDays) {
-      adjustedDays = monFriSpanDays - monFriHolidayCount;
-    } else if (requestedDays > nonHolidayCalendarDays) {
+      adjustedDays = new Decimal(nonSundaySpanDays - nonSundayHolidayCount);
+    } else if (monFriHolidayCount > 0 && requestedDays.eq(monFriSpanDays)) {
+      adjustedDays = new Decimal(monFriSpanDays - monFriHolidayCount);
+    } else if (requestedDays.gt(nonHolidayCalendarDays)) {
       adjustedDays = nonHolidayCalendarDays;
     }
 
-    if (adjustedDays <= 0) {
+    if (adjustedDays.lte(0)) {
       throw new BadRequestException(
         'Requested leave range falls entirely on observed public holidays (0 deductible days).',
       );
@@ -1263,10 +1918,9 @@ export class AttendanceLeaveService {
 
     return {
       deductibleDays: adjustedDays,
-      deductibleDaysStr:
-        adjustedDays === requestedDays
-          ? rawTotalDays.trim()
-          : formatLeaveDays(adjustedDays),
+      deductibleDaysStr: adjustedDays.eq(requestedDays)
+        ? rawTotalDays.trim()
+        : formatLeaveDays(adjustedDays),
     };
   }
 
@@ -1312,12 +1966,24 @@ export class AttendanceLeaveService {
     if (typeof this.attendanceRepo.listLeaveTypes === 'function') {
       const catalog =
         (await this.attendanceRepo.listLeaveTypes(input.tenantId)) ?? [];
-      matchedLeaveType = catalog.find(
-        (lt) =>
-          (input.leaveTypeId && lt.leaveTypeId === input.leaveTypeId) ||
-          lt.code.trim().toUpperCase() === normalizedCode ||
-          lt.code.trim().toUpperCase() === input.leaveType.trim().toUpperCase(),
-      );
+      if (input.leaveTypeId && catalog.length > 0) {
+        matchedLeaveType = catalog.find(
+          (lt) =>
+            lt.leaveTypeId.toLowerCase() === input.leaveTypeId!.toLowerCase(),
+        );
+        if (!matchedLeaveType) {
+          throw new BadRequestException(
+            `Unknown leaveTypeId "${input.leaveTypeId}" for active tenant.`,
+          );
+        }
+      } else {
+        matchedLeaveType = catalog.find(
+          (lt) =>
+            lt.code.trim().toUpperCase() === normalizedCode ||
+            lt.code.trim().toUpperCase() ===
+              input.leaveType.trim().toUpperCase(),
+        );
+      }
       if (matchedLeaveType && !resolvedLeaveTypeId) {
         resolvedLeaveTypeId = matchedLeaveType.leaveTypeId;
       }
@@ -1326,10 +1992,10 @@ export class AttendanceLeaveService {
     // Verify available LeaveBalance on submission for capped paid leave types (S5-04 / LVH-03)
     const year = input.startDate.getUTCFullYear();
     if (matchedLeaveType && matchedLeaveType.isPaid) {
-      const annualQuota = Number(matchedLeaveType.annualQuotaDays ?? 0);
-      if (annualQuota > 0 && deductibleDays > annualQuota) {
+      const annualQuota = new Decimal(matchedLeaveType.annualQuotaDays ?? '0');
+      if (annualQuota.gt(0) && deductibleDays.gt(annualQuota)) {
         throw new BadRequestException(
-          `Requested leave (${deductibleDays}d) exceeds annual quota (${annualQuota}d) for ${matchedLeaveType.code}.`,
+          `Requested leave (${deductibleDays.toString()}d) exceeds annual quota (${annualQuota.toString()}d) for ${matchedLeaveType.code}.`,
         );
       }
 
@@ -1345,10 +2011,10 @@ export class AttendanceLeaveService {
             year,
           })) ?? [];
         if (balances.length > 0) {
-          const remaining = Number(balances[0].remainingDays ?? 0);
-          if (remaining < deductibleDays) {
+          const remaining = new Decimal(balances[0].remainingDays ?? '0');
+          if (remaining.lt(deductibleDays)) {
             throw new BadRequestException(
-              `Insufficient leave balance: ${balances[0].remainingDays} day(s) remaining, ${deductibleDays} requested.`,
+              `Insufficient leave balance: ${balances[0].remainingDays} day(s) remaining, ${deductibleDays.toString()} requested.`,
             );
           }
         }
@@ -1365,10 +2031,10 @@ export class AttendanceLeaveService {
           year,
         })) ?? [];
       if (balances.length > 0) {
-        const remaining = Number(balances[0].remainingDays ?? 0);
-        if (remaining < deductibleDays) {
+        const remaining = new Decimal(balances[0].remainingDays ?? '0');
+        if (remaining.lt(deductibleDays)) {
           throw new BadRequestException(
-            `Insufficient leave balance: ${balances[0].remainingDays} day(s) remaining, ${deductibleDays} requested.`,
+            `Insufficient leave balance: ${balances[0].remainingDays} day(s) remaining, ${deductibleDays.toString()} requested.`,
           );
         }
       }
@@ -1385,16 +2051,20 @@ export class AttendanceLeaveService {
               year,
             )
           : 0;
-      const cumulative = ytdSickDays + deductibleDays;
+      const cumulative = new Decimal(ytdSickDays).plus(deductibleDays).toNumber();
       resolvedSickMonthTier = this.leaveGist.getSickLeaveTier(cumulative);
     }
 
-    return this.attendanceRepo.createLeaveRequest({
-      ...input,
-      leaveTypeId: resolvedLeaveTypeId,
-      totalDays: deductibleDaysStr,
-      sickMonthTier: resolvedSickMonthTier,
-    });
+    try {
+      return await this.attendanceRepo.createLeaveRequest({
+        ...input,
+        leaveTypeId: resolvedLeaveTypeId,
+        totalDays: deductibleDaysStr,
+        sickMonthTier: resolvedSickMonthTier,
+      });
+    } catch (err) {
+      this.rethrowLeaveDomainError(err);
+    }
   }
 
   async approveLeaveRequest(
@@ -1484,6 +2154,22 @@ export class AttendanceLeaveService {
 
   private rethrowLeaveDomainError(err: unknown): never {
     const message = err instanceof Error ? err.message : String(err);
+    const pgCode =
+      err && typeof err === 'object'
+        ? ((err as { code?: unknown; meta?: { code?: unknown }; cause?: { code?: unknown } })
+            .code ??
+          (err as { meta?: { code?: unknown } }).meta?.code ??
+          (err as { cause?: { code?: unknown } }).cause?.code)
+        : undefined;
+    if (
+      pgCode === '23P01' ||
+      message.includes('23P01') ||
+      message.startsWith('LEAVE_OVERLAP_CONFLICT:')
+    ) {
+      throw new ConflictException(
+        'Leave request overlaps with an existing PENDING or APPROVED leave.',
+      );
+    }
     if (message.startsWith('LEAVE_NOT_FOUND:')) {
       throw new NotFoundException('Leave request not found.');
     }
@@ -1495,11 +2181,6 @@ export class AttendanceLeaveService {
     if (message.startsWith('LEAVE_FORBIDDEN_CANCEL:')) {
       throw new ForbiddenException(
         'Insufficient permission or scope to cancel this leave request.',
-      );
-    }
-    if (message.startsWith('LEAVE_OVERLAP_CONFLICT:')) {
-      throw new ConflictException(
-        'Leave request overlaps with an existing PENDING or APPROVED leave.',
       );
     }
     if (message.startsWith('LEAVE_INVALID_STATUS:')) {
