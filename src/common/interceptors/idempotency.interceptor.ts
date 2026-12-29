@@ -19,6 +19,7 @@ import {
   TENANT_ID_CLS_KEY,
   TenantPrismaService,
 } from '../../core/prisma/tenant-prisma.service';
+import { assertNoPrototypePollution } from '../utils/prototype-pollution.util';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
@@ -129,7 +130,17 @@ export class IdempotencyInterceptor implements NestInterceptor {
     >();
     const response = http.getResponse<Response>();
 
-    if (!request || !MUTATING_METHODS.has(request.method.toUpperCase())) {
+    if (!request) {
+      return next.handle();
+    }
+
+    // Reject prototype-pollution keys (__proto__, constructor, prototype) on raw
+    // parsed request inputs BEFORE ValidationPipe / class-transformer can strip them.
+    assertNoPrototypePollution(request.body, 'body');
+    assertNoPrototypePollution(request.query, 'query');
+    assertNoPrototypePollution(request.params, 'params');
+
+    if (!MUTATING_METHODS.has(request.method.toUpperCase())) {
       return next.handle();
     }
 

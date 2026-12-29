@@ -47,13 +47,25 @@ export class JwtAuthGuard implements CanActivate {
     }
 
     const claims = await this.leanAuthRtr.verifyToken(token);
-    if (!claims || claims.typ !== 'access' || !claims.sub) {
+    const subjectId =
+      typeof claims?.sub === 'string' ? claims.sub.trim() : '';
+    const sessionId =
+      typeof claims?.sid === 'string' ? claims.sid.trim() : '';
+    if (
+      !claims ||
+      claims.typ !== 'access' ||
+      !subjectId ||
+      !sessionId ||
+      typeof claims.tv !== 'number' ||
+      !Number.isInteger(claims.tv) ||
+      claims.tv < 1
+    ) {
       throw new UnauthorizedException('Invalid or expired access token.');
     }
 
     const [account, sessionActive] = await Promise.all([
-      this.authIamService.validateAccessTokenAccount(claims.sub, claims.tv),
-      this.authIamService.isSessionActive(claims.sid),
+      this.authIamService.validateAccessTokenAccount(subjectId, claims.tv),
+      this.authIamService.isSessionActive(sessionId),
     ]);
     if (!account) {
       throw new UnauthorizedException('Account is inactive or token revoked.');
@@ -62,19 +74,22 @@ export class JwtAuthGuard implements CanActivate {
       throw new UnauthorizedException('Session has been revoked or expired.');
     }
 
-    const tenantId = claims.tid ?? null;
+    const tenantId =
+      typeof claims.tid === 'string' && claims.tid.trim().length > 0
+        ? claims.tid.trim()
+        : null;
     const roleKeys = await this.authIamService.getUserRoleKeys(
       tenantId,
-      claims.sub,
+      subjectId,
     );
 
     const user: AuthenticatedUser = {
-      userId: claims.sub,
+      userId: subjectId,
       email: claims.email ?? account.email,
       tenantId,
       roleKeys,
       tokenVersion: claims.tv,
-      sessionId: claims.sid,
+      sessionId,
     };
 
     request.user = user;
@@ -83,23 +98,23 @@ export class JwtAuthGuard implements CanActivate {
     if (tenantId) {
       this.cls.set('tenantId', tenantId);
     }
-    this.cls.set('userId', claims.sub);
+    this.cls.set('userId', subjectId);
 
     return true;
   }
 
   private extractToken(req: GuardRequestLike): string | null {
-    const cookieToken = req.cookies?.[ACCESS_COOKIE_NAME]?.trim();
+    const rawCookie = req.cookies?.[ACCESS_COOKIE_NAME];
+    const cookieToken = typeof rawCookie === 'string' ? rawCookie.trim() : '';
     if (cookieToken) {
       return cookieToken;
     }
 
     const authHeader = this.getHeader(req, 'authorization');
     if (typeof authHeader === 'string') {
-      const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+      const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
       if (match?.[1]) {
-        const bearer = match[1].trim();
-        return bearer || null;
+        return match[1];
       }
     }
 

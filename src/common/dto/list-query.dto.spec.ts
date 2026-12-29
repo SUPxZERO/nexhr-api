@@ -1,5 +1,9 @@
+import 'reflect-metadata';
+import { BadRequestException } from '@nestjs/common';
+import { plainToInstance } from 'class-transformer';
 import { describe, expect, it } from 'vitest';
 import {
+  ListQueryDto,
   SortDirection,
   decodeCursor,
   encodeCursor,
@@ -16,25 +20,57 @@ describe('list-query.dto', () => {
       });
     });
 
-    it('returns null for missing, malformed, non-object, or oversized cursors', () => {
+    it('returns null for missing, malformed, non-object, prototype-polluted, or oversized cursors', () => {
       expect(decodeCursor(undefined)).toBeNull();
       expect(decodeCursor('')).toBeNull();
       expect(decodeCursor('not!base64url')).toBeNull();
       expect(decodeCursor(Buffer.from('[1,2,3]').toString('base64url'))).toBeNull();
       expect(decodeCursor(Buffer.from('null').toString('base64url'))).toBeNull();
       expect(decodeCursor(Buffer.from('not-json').toString('base64url'))).toBeNull();
+      expect(
+        decodeCursor(
+          Buffer.from('{"__proto__":{"isAdmin":true}}').toString('base64url'),
+        ),
+      ).toBeNull();
+      expect(
+        decodeCursor(
+          Buffer.from('{"constructor":{"prototype":{"x":1}}}').toString('base64url'),
+        ),
+      ).toBeNull();
       expect(decodeCursor('a'.repeat(2049))).toBeNull();
     });
   });
 
+  describe('ListQueryDto class-transformer hardening', () => {
+    it('parses includeFacets="false" as false even when enableImplicitConversion is true', () => {
+      const dtoFalse = plainToInstance(
+        ListQueryDto,
+        { includeFacets: 'false', limit: '50' },
+        { enableImplicitConversion: true },
+      );
+      expect(dtoFalse.includeFacets).toBe(false);
+      expect(dtoFalse.limit).toBe(50);
+
+      const dtoTrue = plainToInstance(
+        ListQueryDto,
+        { includeFacets: 'true' },
+        { enableImplicitConversion: true },
+      );
+      expect(dtoTrue.includeFacets).toBe(true);
+    });
+  });
+
   describe('parseListQuery', () => {
-    it('enforces strict limit bounds 1..200 and defaults to 25', () => {
+    it('enforces strict limit bounds 1..200 with BadRequestException and defaults to 25', () => {
       expect(parseListQuery({}).limit).toBe(25);
       expect(parseListQuery({ limit: '1' }).limit).toBe(1);
       expect(parseListQuery({ limit: '200' }).limit).toBe(200);
-      expect(() => parseListQuery({ limit: '0' })).toThrow();
-      expect(() => parseListQuery({ limit: '201' })).toThrow();
-      expect(() => parseListQuery({ limit: '-5' })).toThrow();
+      expect(() => parseListQuery({ limit: '0' })).toThrow(BadRequestException);
+      expect(() => parseListQuery({ limit: '201' })).toThrow(BadRequestException);
+      expect(() => parseListQuery({ limit: '-5' })).toThrow(BadRequestException);
+      expect(() => parseListQuery({ q: 'a'.repeat(501) })).toThrow(
+        BadRequestException,
+      );
     });
 
     it('normalizes legacy aliases and bilingual search queries', () => {

@@ -201,4 +201,55 @@ describe('RulePipelineRunner', () => {
       ),
     ).rejects.toThrow(/non-empty snapshotId/);
   });
+
+  it('deep-freezes FrozenRuleContext during execution and validates date/array stage invariants', async () => {
+    const runner = new RulePipelineRunner<number[], number[], number, number[], string>();
+
+    // Mid-pipeline mutation of rulesPayload must throw TypeError under strict mode
+    await expect(
+      runner.execute([1], sampleContext, {
+        factNormalizer: {
+          normalize: (input, ctx) => {
+            (ctx.rulesPayload as Record<string, unknown>).multiplier = 999;
+            return input;
+          },
+        },
+        ruleEvaluator: { evaluate: (f) => f },
+        filterStrategy: { filter: (i) => i },
+        rankStrategy: { rank: (i) => i },
+        explainBuilder: { build: () => 'ok' },
+      }),
+    ).rejects.toThrow(TypeError);
+    expect(sampleContext.rulesPayload.multiplier).toBe(2);
+
+    // Invalid validTo < validFrom fails closed
+    await expect(
+      runner.execute(
+        [1],
+        {
+          ...sampleContext,
+          validFrom: new Date('2026-06-01T00:00:00.000Z'),
+          validTo: new Date('2026-01-01T00:00:00.000Z'),
+        },
+        {
+          factNormalizer: { normalize: (i) => i },
+          ruleEvaluator: { evaluate: (f) => f },
+          filterStrategy: { filter: (i) => i },
+          rankStrategy: { rank: (i) => i },
+          explainBuilder: { build: () => 'ok' },
+        },
+      ),
+    ).rejects.toThrow(/validTo/);
+
+    // Non-array return from Stage 2 fails closed with clear message
+    await expect(
+      runner.execute([1], sampleContext, {
+        factNormalizer: { normalize: (i) => i },
+        ruleEvaluator: { evaluate: () => null as unknown as number[] },
+        filterStrategy: { filter: (i) => i },
+        rankStrategy: { rank: (i) => i },
+        explainBuilder: { build: () => 'ok' },
+      }),
+    ).rejects.toThrow(/must return an array/);
+  });
 });

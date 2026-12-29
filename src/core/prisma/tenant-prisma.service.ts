@@ -162,7 +162,7 @@ export class TenantPrismaService
       );
     }
 
-    if (process.env.NODE_ENV === 'test') {
+    if (process.env.NODE_ENV === 'test' && !process.env.RAILWAY_ENVIRONMENT?.trim()) {
       return;
     }
 
@@ -174,13 +174,20 @@ export class TenantPrismaService
   }
 
   /**
-   * Startup guard preventing accidental execution with a PostgreSQL superuser
-   * or BYPASSRLS role, which would silently bypass tenant FORCE RLS policies.
+   * Startup guard preventing accidental execution with a PostgreSQL superuser,
+   * BYPASSRLS, DDL creator, or migrator role, which would bypass tenant FORCE RLS policies
+   * or violate least-privilege DML isolation.
    */
   async assertLeastPrivilegeRole(): Promise<void> {
     const rows = await this.$queryRaw<
-      Array<{ rolsuper: boolean; rolbypassrls: boolean }>
-    >`SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`;
+      Array<{
+        rolname: string;
+        rolsuper: boolean;
+        rolbypassrls: boolean;
+        rolcreaterole?: boolean;
+        rolcreatedb?: boolean;
+      }>
+    >`SELECT rolname, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb FROM pg_roles WHERE rolname = current_user`;
 
     const role = rows[0];
     if (!role) {
@@ -189,9 +196,24 @@ export class TenantPrismaService
       );
     }
 
-    if (role.rolsuper === true || role.rolbypassrls === true) {
+    if (
+      role.rolsuper !== false ||
+      role.rolbypassrls !== false ||
+      role.rolcreaterole === true ||
+      role.rolcreatedb === true ||
+      role.rolname === 'nexhr_migrator'
+    ) {
       throw new Error(
-        `FATAL RLS GUARD: Refusing to boot with privileged DB role (rolsuper=${String(role.rolsuper)}, rolbypassrls=${String(role.rolbypassrls)}). Connect DATABASE_URL as least-privilege role "nexhr_app" (NOSUPERUSER NOBYPASSRLS).`,
+        `FATAL RLS GUARD: Refusing to boot with privileged DB role "${role.rolname}" (rolsuper=${String(role.rolsuper)}, rolbypassrls=${String(role.rolbypassrls)}, rolcreaterole=${String(role.rolcreaterole)}, rolcreatedb=${String(role.rolcreatedb)}). Connect DATABASE_URL as least-privilege role "nexhr_app" (NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS).`,
+      );
+    }
+
+    if (
+      process.env.NODE_ENV === 'production' &&
+      role.rolname !== 'nexhr_app'
+    ) {
+      throw new Error(
+        `FATAL RLS GUARD: In NODE_ENV=production, DATABASE_URL must connect as least-privilege role "nexhr_app" (connected as "${role.rolname}").`,
       );
     }
   }

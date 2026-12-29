@@ -1,5 +1,5 @@
 import { Global, Logger, Module, OnModuleDestroy } from '@nestjs/common';
-import { Queue } from 'bullmq';
+import { Queue, type JobsOptions } from 'bullmq';
 import {
   ATTENDANCE_INGEST_QUEUE,
   CORE_QUEUE_NAMES,
@@ -11,6 +11,9 @@ import {
   PAYROLL_PDF_GENERATE_QUEUE,
   PAYSLIP_QUEUE_DISPATCHER,
   REPORT_EXPORTS_QUEUE,
+  assertValidIdempotencyKey,
+  assertValidQueueTenantId,
+  buildTenantScopedJobId,
   getQueueDefaultJobOptions,
   parseCoreRedisConnection,
   type CoreQueueName,
@@ -50,26 +53,133 @@ function createManagedQueue(
   return queue;
 }
 
+// eslint-disable-next-line no-control-regex
+const CRON_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function assertValidCronPattern(pattern: string): string {
+  const trimmed = pattern.trim();
+  if (!trimmed || CRON_CONTROL_CHAR_RE.test(trimmed)) {
+    throw new Error('Invalid MAINTENANCE_WORM_CRON pattern.');
+  }
+  const fields = trimmed.split(/\s+/);
+  if (fields.length < 5 || fields.length > 6) {
+    throw new Error(
+      `Invalid MAINTENANCE_WORM_CRON pattern "${trimmed}": expected 5 or 6 cron fields.`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Enqueues a tenant-scoped, idempotent BullMQ job enforcing both a validated
+ * `tenantId` in payload and a deterministic `idempotencyKey`-derived `jobId`.
+ */
+export async function enqueueTenantJob<
+  TData extends { tenantId: string } & Record<string, unknown>,
+>(
+  queue: Pick<Queue, 'add'>,
+  queueName: CoreQueueName,
+  jobName: string,
+  data: TData,
+  idempotencyKey: string,
+  extraOpts?: Omit<JobsOptions, 'jobId'>,
+): Promise<void> {
+  const safeTenantId = assertValidQueueTenantId(data?.tenantId);
+  const safeKey = assertValidIdempotencyKey(idempotencyKey);
+  const safeJobName = jobName.trim();
+  if (!safeJobName) {
+    throw new Error('BullMQ job name must be non-empty.');
+  }
+
+  const defaultOpts = getQueueDefaultJobOptions(queueName);
+  const jobId = buildTenantScopedJobId(queueName, safeTenantId, safeKey);
+  await queue.add(
+    safeJobName,
+    { ...data, tenantId: safeTenantId },
+    {
+      ...defaultOpts,
+      ...extraOpts,
+      jobId,
+    },
+  );
+}
+
 /**
  * Registers a repeatable `maintenance-worm` job on the queue.
  */
 export async function scheduleMaintenanceWormRepeatable(
-  queue: Queue,
+  queue: Pick<Queue, 'add'>,
   tenantId: string,
   pattern = process.env.MAINTENANCE_WORM_CRON?.trim() || '0 * * * *',
 ): Promise<void> {
+  const safeTenantId = assertValidQueueTenantId(tenantId);
+  const safePattern = assertValidCronPattern(pattern);
   const defaultOpts = getQueueDefaultJobOptions(
     CORE_QUEUE_NAMES.MAINTENANCE_WORM,
   );
   await queue.add(
     'maintenance-worm-check',
-    { tenantId },
+    { tenantId: safeTenantId },
     {
       ...defaultOpts,
-      repeat: { pattern },
-      jobId: `maintenance-worm:${tenantId}`,
+      repeat: { pattern: safePattern },
+      jobId: `maintenance-worm:${safeTenantId}`,
     },
   );
+}
+
+export function createPayslipQueueDispatcher(
+  queue: Pick<Queue, 'addBulk'>,
+): PayslipQueueDispatcherPort {
+  const payslipOpts = getQueueDefaultJobOptions(
+    CORE_QUEUE_NAMES.PAYROLL_PDF_GENERATE,
+  );
+  return {
+    async addBulk(jobs) {
+      if (jobs.length === 0) return;
+      const dedupedByJobId = new Map<
+        string,
+        {
+          name: string;
+          data: (typeof jobs)[number];
+          opts: JobsOptions;
+        }
+      >();
+
+      for (const data of jobs) {
+        const safeTenantId = assertValidQueueTenantId(data?.tenantId);
+        const safeCycleId = assertValidIdempotencyKey(data?.cycleId);
+        const safeEmployeeId = assertValidIdempotencyKey(data?.employeeId);
+        if (
+          typeof data.payslipSeq !== 'number' ||
+          !Number.isSafeInteger(data.payslipSeq) ||
+          data.payslipSeq < 0
+        ) {
+          throw new Error(
+            `Invalid payslipSeq "${String(data.payslipSeq)}": must be a non-negative integer.`,
+          );
+        }
+        const jobId = `payslip:${safeTenantId}:${safeCycleId}:${data.payslipSeq}`;
+        if (!dedupedByJobId.has(jobId)) {
+          dedupedByJobId.set(jobId, {
+            name: 'render-payslip',
+            data: {
+              ...data,
+              tenantId: safeTenantId,
+              cycleId: safeCycleId,
+              employeeId: safeEmployeeId,
+            },
+            opts: {
+              ...payslipOpts,
+              jobId,
+            },
+          });
+        }
+      }
+
+      await queue.addBulk([...dedupedByJobId.values()]);
+    },
+  };
 }
 
 const managedQueues: Queue[] = [];
@@ -125,26 +235,8 @@ const managedQueues: Queue[] = [];
     {
       provide: PAYSLIP_QUEUE_DISPATCHER,
       inject: [PAYROLL_PDF_GENERATE_QUEUE],
-      useFactory: (queue: Queue): PayslipQueueDispatcherPort => {
-        const payslipOpts = getQueueDefaultJobOptions(
-          CORE_QUEUE_NAMES.PAYROLL_PDF_GENERATE,
-        );
-        return {
-          async addBulk(jobs) {
-            if (jobs.length === 0) return;
-            await queue.addBulk(
-              jobs.map((data) => ({
-                name: 'render-payslip',
-                data,
-                opts: {
-                  ...payslipOpts,
-                  jobId: `payslip:${data.tenantId}:${data.cycleId}:${data.payslipSeq}`,
-                },
-              })),
-            );
-          },
-        };
-      },
+      useFactory: (queue: Queue): PayslipQueueDispatcherPort =>
+        createPayslipQueueDispatcher(queue),
     },
   ],
   exports: [

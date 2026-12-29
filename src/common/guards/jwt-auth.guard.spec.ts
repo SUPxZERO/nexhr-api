@@ -120,4 +120,39 @@ describe('JwtAuthGuard', () => {
     expect(request.tenantId).toBe('tenant-1');
     expect(clsSet).toHaveBeenCalledWith('tenantId', 'tenant-1');
   });
+
+  it('rejects blank sid, non-integer tokenVersion, and multi-token Bearer headers', async () => {
+    const verifyToken = vi
+      .fn()
+      .mockResolvedValueOnce({ typ: 'access', sub: 'user-1', sid: '   ', tv: 1 })
+      .mockResolvedValueOnce({ typ: 'access', sub: 'user-1', sid: 's1', tv: 0 });
+    const guard = new JwtAuthGuard(
+      new Reflector(),
+      { verifyToken } as unknown as LeanNestAuthRtrService,
+      {} as unknown as AuthIamService,
+      { set: vi.fn() } as unknown as ClsService,
+    );
+
+    await expect(
+      guard.canActivate(
+        makeContext({ headers: { authorization: 'Bearer tok.one' } }).context,
+      ),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    await expect(
+      guard.canActivate(
+        makeContext({ headers: { authorization: 'Bearer tok.two' } }).context,
+      ),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    // Multi-segment Bearer header rejected before verifyToken
+    await expect(
+      guard.canActivate(
+        makeContext({
+          headers: { authorization: 'Bearer tok1 tok2' },
+        }).context,
+      ),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+    expect(verifyToken).toHaveBeenCalledTimes(2);
+  });
 });

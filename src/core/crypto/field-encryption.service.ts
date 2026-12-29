@@ -13,6 +13,16 @@ const IV_LENGTH_BYTES = 12;
 const AUTH_TAG_LENGTH_BYTES = 16;
 const ENVELOPE_V1_PREFIX = 'v1:';
 const ENVELOPE_V2_PREFIX = 'v2:';
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+export interface DecryptFieldOptions {
+  /** Reject legacy `v1:` envelopes (require AAD-bound `v2:` envelope). */
+  readonly requireV2?: boolean;
+  /** Allow returning non-envelope plaintext unchanged (default `true` for legacy migration). */
+  readonly allowLegacyPlaintext?: boolean;
+}
 
 /**
  * Formats canonical AES-256-GCM Additional Authenticated Data (`tenantId:table:column`)
@@ -31,7 +41,18 @@ export function buildFieldAad(
       'buildFieldAad requires non-empty tenantId, table, and column.',
     );
   }
+  for (const part of [t, tbl, col]) {
+    if (part.includes(':') || CONTROL_CHAR_RE.test(part)) {
+      throw new Error(
+        'buildFieldAad components must not contain ":" or control characters.',
+      );
+    }
+  }
   return `${t}:${tbl}:${col}`;
+}
+
+function isCanonicalBase64(segment: string): boolean {
+  return segment.length % 4 === 0 && STRICT_BASE64_RE.test(segment);
 }
 
 const HEX_KEY_RE = /^[0-9a-fA-F]{64}$/;
@@ -131,9 +152,24 @@ export class FieldEncryptionService {
   }
 
   /**
+   * Returns true only when `value` is a `v2:` AAD-bound envelope.
+   */
+  isV2Encrypted(value: string): boolean {
+    return value.startsWith(ENVELOPE_V2_PREFIX) && this.isEncrypted(value);
+  }
+
+  private hasEnvelopePrefix(value: string): boolean {
+    return (
+      value.startsWith(ENVELOPE_V1_PREFIX) ||
+      value.startsWith(ENVELOPE_V2_PREFIX)
+    );
+  }
+
+  /**
    * Encrypts PII with AES-256-GCM.
    * - When `aad` (e.g. `tenantId:table:column`) is supplied, binds GCM AAD and emits `v2:<iv>:<tag>:<ct>`.
-   * - When `aad` is omitted, emits legacy-compatible `v1:<iv>:<tag>:<ct>`.
+   * - When `aad` is explicitly provided as empty/whitespace, fails closed instead of silently downgrading to `v1:`.
+   * - When `aad` is `undefined`, emits legacy-compatible `v1:<iv>:<tag>:<ct>`.
    */
   encrypt(plaintext: string, aad?: string): string {
     return this.encryptWithKey(plaintext, this.piiKey, aad);
@@ -141,31 +177,81 @@ export class FieldEncryptionService {
 
   /**
    * Decrypts `v2:` (AAD-bound) and `v1:` (legacy/seeded) AES-256-GCM envelopes.
-   * - If `value` is not in `v1:` or `v2:` envelope format, returns `value` unchanged for legacy plaintext migration.
-   * - `v1:` ciphertexts decrypt cleanly even when `aad` is supplied, preserving 100% compatibility with seeded rows.
+   * - Malformed `v1:` or `v2:` prefixed values ALWAYS fail closed (never silently returned as plaintext).
+   * - If `value` has no envelope prefix and `allowLegacyPlaintext !== false`, returns `value` unchanged for legacy plaintext migration.
    * - `v2:` ciphertexts strictly require the exact matching `aad` (`tenantId:table:column`).
    */
-  decrypt(value: string, aad?: string): string {
-    if (!this.isEncrypted(value)) return value;
-    return this.decryptWithKey(value, this.piiKey, aad);
+  decrypt(
+    value: string,
+    aad?: string,
+    options?: DecryptFieldOptions,
+  ): string {
+    if (!this.hasEnvelopePrefix(value)) {
+      if (options?.allowLegacyPlaintext === false) {
+        throw new Error(
+          'Plaintext downgrade rejected: encrypted field envelope is required.',
+        );
+      }
+      return value;
+    }
+    return this.decryptWithKey(value, this.piiKey, aad, options);
+  }
+
+  /**
+   * Strictly decrypts an AAD-bound `v2:` PII envelope, rejecting both
+   * `v1:` downgrade and plaintext fallback.
+   */
+  decryptStrict(value: string, aad: string): string {
+    return this.decrypt(value, aad, {
+      requireV2: true,
+      allowLegacyPlaintext: false,
+    });
   }
 
   encryptTelegramToken(plaintext: string, aad?: string): string {
     return this.encryptWithKey(plaintext, this.telegramKey, aad);
   }
 
-  decryptTelegramToken(value: string, aad?: string): string {
-    if (!this.isEncrypted(value)) return value;
-    return this.decryptWithKey(value, this.telegramKey, aad);
+  decryptTelegramToken(
+    value: string,
+    aad?: string,
+    options?: DecryptFieldOptions,
+  ): string {
+    if (!this.hasEnvelopePrefix(value)) {
+      if (options?.allowLegacyPlaintext === false) {
+        throw new Error(
+          'Plaintext downgrade rejected: encrypted telegram token envelope is required.',
+        );
+      }
+      return value;
+    }
+    return this.decryptWithKey(value, this.telegramKey, aad, options);
+  }
+
+  /**
+   * Strictly decrypts an AAD-bound `v2:` Telegram bot token envelope,
+   * rejecting both `v1:` downgrade and plaintext fallback.
+   */
+  decryptTelegramTokenStrict(value: string, aad: string): string {
+    return this.decryptTelegramToken(value, aad, {
+      requireV2: true,
+      allowLegacyPlaintext: false,
+    });
   }
 
   private encryptWithKey(plaintext: string, key: Buffer, aad?: string): string {
+    if (aad !== undefined && aad.trim().length === 0) {
+      throw new Error(
+        'AAD must be a non-empty string when provided; refusing to silently downgrade to unauthenticated v1 envelope.',
+      );
+    }
+
     const iv = randomBytes(IV_LENGTH_BYTES);
     const cipher = createCipheriv(ALGORITHM, key, iv, {
       authTagLength: AUTH_TAG_LENGTH_BYTES,
     });
 
-    const normalizedAad = aad && aad.length > 0 ? aad : undefined;
+    const normalizedAad = aad !== undefined ? aad.trim() : undefined;
     if (normalizedAad) {
       cipher.setAAD(Buffer.from(normalizedAad, 'utf8'));
     }
@@ -179,11 +265,32 @@ export class FieldEncryptionService {
     return `${prefix}${iv.toString('base64')}:${authTag.toString('base64')}:${ciphertext.toString('base64')}`;
   }
 
-  private decryptWithKey(envelope: string, key: Buffer, aad?: string): string {
+  private decryptWithKey(
+    envelope: string,
+    key: Buffer,
+    aad?: string,
+    options?: DecryptFieldOptions,
+  ): string {
     const parts = envelope.split(':');
     const version = parts[0];
     if (parts.length !== 4 || (version !== 'v1' && version !== 'v2')) {
       throw new Error('Invalid encrypted field envelope format.');
+    }
+
+    if (
+      !parts[1] ||
+      !parts[2] ||
+      !isCanonicalBase64(parts[1]) ||
+      !isCanonicalBase64(parts[2]) ||
+      !isCanonicalBase64(parts[3])
+    ) {
+      throw new Error('Invalid encrypted field envelope base64 encoding.');
+    }
+
+    if (version === 'v1' && options?.requireV2) {
+      throw new Error(
+        'Ciphertext downgrade rejected: v2 AAD-bound envelope is required.',
+      );
     }
 
     const iv = Buffer.from(parts[1], 'base64');
@@ -204,12 +311,13 @@ export class FieldEncryptionService {
     });
 
     if (version === 'v2') {
-      if (!aad || aad.trim().length === 0) {
+      const normalizedAad = aad?.trim();
+      if (!normalizedAad) {
         throw new Error(
           'AAD is required to decrypt v2 encrypted field envelope.',
         );
       }
-      decipher.setAAD(Buffer.from(aad, 'utf8'));
+      decipher.setAAD(Buffer.from(normalizedAad, 'utf8'));
     }
 
     decipher.setAuthTag(authTag);

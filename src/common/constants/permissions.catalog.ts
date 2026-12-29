@@ -31,6 +31,7 @@ export const PERMISSIONS = {
   CORE_HR_EMPLOYEES_READ: 'core-hr:employees:read',
   CORE_HR_EMPLOYEES_WRITE: 'core-hr:employees:write',
   CORE_HR_EMPLOYEES_OFFBOARD: 'core-hr:employees:offboard',
+  CORE_HR_SALARY_READ: 'core-hr:salary:read',
   CORE_HR_CONTRACTS_READ: 'core-hr:contracts:read',
   CORE_HR_CONTRACTS_WRITE: 'core-hr:contracts:write',
   CORE_HR_BRANCHES_READ: 'core-hr:branches:read',
@@ -65,6 +66,7 @@ export const PERMISSIONS = {
   // Leave
   LEAVE_ALL: 'leave:*',
   LEAVE_BALANCES_READ: 'leave:balances:read',
+  LEAVE_BALANCES_WRITE: 'leave:balances:write',
   LEAVE_ENTITLEMENT_READ: 'leave:entitlement:read',
   LEAVE_REQUESTS_READ: 'leave:requests:read',
   LEAVE_REQUESTS_WRITE: 'leave:requests:write',
@@ -138,6 +140,15 @@ export const PERMISSIONS = {
 export type PermissionTarget = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
 
 /**
+ * Canonical non-wildcard permission targets that grant Sensitive compensation/salary
+ * read access when explicitly granted and evaluated by DynamicRbacEngineService.
+ */
+export const SENSITIVE_SALARY_PERMISSION_TARGETS = [
+  PERMISSIONS.CORE_HR_CONTRACTS_READ,
+  PERMISSIONS.CORE_HR_SALARY_READ,
+] as const;
+
+/**
  * Default role-grant matrix mirroring `prisma/seed-jl-v1.ts` `ROLE_DEFS`.
  * Note: Step 4 of DynamicRbacEngineService (`DENIED_SENSITIVE_WILDCARD`) forbids
  * wildcards (`*`) from satisfying `Sensitive` endpoints, so `OWNER` and `HR_ADMIN`
@@ -151,6 +162,7 @@ export const ROLE_DEFAULT_GRANTS: Readonly<
     { effect: 'ALLOW', permissionTarget: 'core-hr:employees:read', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'core-hr:employees:write', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'core-hr:employees:offboard', scopeTier: 'TENANT' },
+    { effect: 'ALLOW', permissionTarget: 'core-hr:salary:read', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'core-hr:contracts:read', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'core-hr:contracts:write', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'payroll:cycles:calculate', scopeTier: 'TENANT' },
@@ -180,6 +192,7 @@ export const ROLE_DEFAULT_GRANTS: Readonly<
     { effect: 'ALLOW', permissionTarget: 'core-hr:employees:read', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'core-hr:employees:write', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'core-hr:employees:offboard', scopeTier: 'TENANT' },
+    { effect: 'ALLOW', permissionTarget: 'core-hr:salary:read', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'core-hr:contracts:read', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'core-hr:contracts:write', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'core-hr:branches:read', scopeTier: 'TENANT' },

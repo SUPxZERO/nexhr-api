@@ -9,7 +9,7 @@ function makeContext(params: {
   path?: string;
   isPublic?: boolean;
   cookies?: Record<string, string | undefined>;
-  headers?: Record<string, string | undefined>;
+  headers?: Record<string, string | string[] | undefined>;
 }): ExecutionContext {
   const handler = () => {};
   const cls = class TestController {};
@@ -211,5 +211,39 @@ describe('CsrfGuard parsed origin and non-test /auth/refresh enforcement', () =>
         }),
       ),
     ).toBe(true);
+  });
+
+  it('fails closed on duplicate array Origin headers and wildcard-only CORS_ORIGIN in production', () => {
+    process.env.NODE_ENV = 'development';
+    process.env.CORS_ORIGIN = 'https://app.nexhr.io';
+    const guard = new CsrfGuard(new Reflector(), new LeanNestAuthRtrService());
+
+    expect(() =>
+      guard.canActivate(
+        makeContext({
+          method: 'POST',
+          cookies: { nexhr_access: 'jwt', nexhr_csrf: 'tok-1' },
+          headers: {
+            origin: ['https://app.nexhr.io', 'https://evil.example'],
+            'x-csrf-token': 'tok-1',
+          },
+        }),
+      ),
+    ).toThrow(ForbiddenException);
+
+    process.env.NODE_ENV = 'production';
+    process.env.CORS_ORIGIN = '*';
+    expect(() =>
+      guard.canActivate(
+        makeContext({
+          method: 'POST',
+          cookies: { nexhr_access: 'jwt', nexhr_csrf: 'tok-1' },
+          headers: {
+            origin: 'https://app.nexhr.io',
+            'x-csrf-token': 'tok-1',
+          },
+        }),
+      ),
+    ).toThrow(ForbiddenException);
   });
 });

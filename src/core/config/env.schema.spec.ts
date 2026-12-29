@@ -1,6 +1,9 @@
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  baseEnvSchema,
   getActiveServiceProfile,
   parseTrustProxyHops,
   setActiveServiceProfile,
@@ -168,6 +171,96 @@ describe('env.schema', () => {
       expect(() =>
         validateEnv({ NODE_ENV: 'test', R2_MAX_OBJECT_BYTES: '10mb' }, 'api'),
       ).toThrow(/R2_MAX_OBJECT_BYTES/);
+    });
+
+    it('validates JWT TTLs, JWT_ALGORITHM, LOG_LEVEL, operational day/hour bounds, and font/seed path traversal', () => {
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', JWT_ACCESS_TTL_SECONDS: '59' }, 'api'),
+      ).toThrow(/JWT_ACCESS_TTL_SECONDS/);
+      expect(() =>
+        validateEnv(
+          { NODE_ENV: 'test', JWT_ACCESS_TTL_SECONDS: '86401' },
+          'api',
+        ),
+      ).toThrow(/JWT_ACCESS_TTL_SECONDS/);
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', SESSION_RTR_TTL_DAYS: '0' }, 'api'),
+      ).toThrow(/SESSION_RTR_TTL_DAYS/);
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', SESSION_RTR_TTL_DAYS: '366' }, 'api'),
+      ).toThrow(/SESSION_RTR_TTL_DAYS/);
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', JWT_ALGORITHM: 'HS256' }, 'api'),
+      ).toThrow(/JWT_ALGORITHM/);
+      expect(() =>
+        validateEnv({ NODE_ENV: 'test', LOG_LEVEL: 'noisy' }, 'api'),
+      ).toThrow(/LOG_LEVEL/);
+      expect(() =>
+        validateEnv(
+          { NODE_ENV: 'test', BACKDATE_EXTRA_STAGE_DAYS: '0' },
+          'api',
+        ),
+      ).toThrow(/BACKDATE_EXTRA_STAGE_DAYS/);
+      expect(() =>
+        validateEnv(
+          { NODE_ENV: 'test', DEVICE_SNAPSHOT_RETENTION_DAYS: '9999' },
+          'api',
+        ),
+      ).toThrow(/DEVICE_SNAPSHOT_RETENTION_DAYS/);
+      expect(() =>
+        validateEnv(
+          { NODE_ENV: 'test', DEVICE_DELETE_ESCALATION_HOURS: '0' },
+          'api',
+        ),
+      ).toThrow(/DEVICE_DELETE_ESCALATION_HOURS/);
+      expect(() =>
+        validateEnv(
+          { NODE_ENV: 'test', TYPST_FONT_PATHS: '/usr/share/fonts:../secrets' },
+          'api',
+        ),
+      ).toThrow(/TYPST_FONT_PATHS/);
+      expect(() =>
+        validateEnv(
+          { NODE_ENV: 'test', TYPST_FONT_PATH: '/usr/share/fonts\n--bad' },
+          'api',
+        ),
+      ).toThrow(/TYPST_FONT_PATH/);
+      expect(() =>
+        validateEnv(
+          { NODE_ENV: 'test', JL_SEED_V1_DIR: '../../outside' },
+          'api',
+        ),
+      ).toThrow(/JL_SEED_V1_DIR/);
+      expect(() =>
+        validateEnv(
+          {
+            NODE_ENV: 'staging',
+            RAILWAY_ENVIRONMENT: 'staging',
+            SKIP_RLS_ROLE_CHECK: 'true',
+          },
+          'api',
+        ),
+      ).toThrow(/SKIP_RLS_ROLE_CHECK/);
+    });
+
+    it('maintains 100% env variable parity between baseEnvSchema and .env.example', () => {
+      const examplePath = resolve(__dirname, '../../../.env.example');
+      const exampleContent = readFileSync(examplePath, 'utf8');
+      const exampleKeys = new Set<string>();
+      for (const match of exampleContent.matchAll(/^(?:#\s*)?([A-Z][A-Z0-9_]+)=/gm)) {
+        exampleKeys.add(match[1]);
+      }
+
+      const schemaKeys = new Set(Object.keys(baseEnvSchema.shape));
+      const inSchemaNotExample = [...schemaKeys]
+        .filter((k) => !exampleKeys.has(k))
+        .sort();
+      const inExampleNotSchema = [...exampleKeys]
+        .filter((k) => !schemaKeys.has(k))
+        .sort();
+
+      expect(inSchemaNotExample).toEqual([]);
+      expect(inExampleNotSchema).toEqual([]);
     });
   });
 
@@ -375,6 +468,104 @@ describe('env.schema', () => {
           'api',
         ),
       ).toThrow(/SKIP_RLS_ROLE_CHECK/);
+    });
+
+    it('enforces APPROVAL_TOKEN_SECRET and optional signing/seed/migrator secrets fail-fast in production', () => {
+      const [, , syntheticApproval] = [...SYNTHETIC_DEV_SECRET_HEXES];
+
+      // Missing both APPROVAL_HMAC_SECRET and APPROVAL_TOKEN_SECRET -> fails
+      expect(() =>
+        validateEnv(
+          makeValidProdApiEnv({
+            APPROVAL_HMAC_SECRET: '',
+            APPROVAL_TOKEN_SECRET: '',
+          }),
+          'api',
+        ),
+      ).toThrow(/APPROVAL_HMAC_SECRET/);
+
+      // Strong APPROVAL_TOKEN_SECRET as legacy fallback -> passes
+      expect(() =>
+        validateEnv(
+          makeValidProdApiEnv({
+            APPROVAL_HMAC_SECRET: '',
+            APPROVAL_TOKEN_SECRET: randomHex32(),
+          }),
+          'api',
+        ),
+      ).not.toThrow();
+
+      // Weak / synthetic / placeholder APPROVAL_TOKEN_SECRET -> fails even when APPROVAL_HMAC_SECRET is set
+      expect(() =>
+        validateEnv(
+          makeValidProdApiEnv({ APPROVAL_TOKEN_SECRET: 'too-short-secret' }),
+          'api',
+        ),
+      ).toThrow(/APPROVAL_TOKEN_SECRET/);
+      expect(() =>
+        validateEnv(
+          makeValidProdApiEnv({ APPROVAL_TOKEN_SECRET: syntheticApproval }),
+          'api',
+        ),
+      ).toThrow(/APPROVAL_TOKEN_SECRET/);
+      expect(() =>
+        validateEnv(
+          makeValidProdApiEnv({
+            APPROVAL_HMAC_SECRET: '',
+            APPROVAL_TOKEN_SECRET: 'CHANGE_ME_APPROVAL_TOKEN_SECRET_123456',
+          }),
+          'api',
+        ),
+      ).toThrow(/APPROVAL_TOKEN_SECRET/);
+
+      // Optional prod signing keys & seed/DB passwords must reject weak/dev values when provided
+      expect(() =>
+        validateEnv(
+          makeValidProdApiEnv({
+            WORM_ANCHOR_SIGNING_KEY: 'nexhr-dev-worm-anchor-secret',
+          }),
+          'api',
+        ),
+      ).toThrow(/WORM_ANCHOR_SIGNING_KEY/);
+      expect(() =>
+        validateEnv(
+          makeValidProdApiEnv({
+            WEBHOOK_SIGNING_SECRET: 'nexhr-dev-webhook-secret',
+          }),
+          'api',
+        ),
+      ).toThrow(/WEBHOOK_SIGNING_SECRET/);
+      expect(() =>
+        validateEnv(
+          makeValidProdApiEnv({ SEED_DEFAULT_PASSWORD: 'NexhrDev!2027' }),
+          'api',
+        ),
+      ).toThrow(/SEED_DEFAULT_PASSWORD/);
+      expect(() =>
+        validateEnv(
+          makeValidProdApiEnv({
+            POSTGRES_MIGRATOR_PASSWORD: 'nexhr_dev_password',
+          }),
+          'api',
+        ),
+      ).toThrow(/POSTGRES_MIGRATOR_PASSWORD/);
+      expect(() =>
+        validateEnv(
+          makeValidProdApiEnv({
+            DIRECT_URL:
+              'postgresql://postgres:nexhr_dev_password@db.internal:5432/nexhr',
+          }),
+          'api',
+        ),
+      ).toThrow(/DIRECT_URL/);
+      expect(() =>
+        validateEnv(
+          makeValidProdApiEnv({
+            R2_PUBLIC_MAPS_URL: 'http://maps.nexhr.io/cambodia.pmtiles',
+          }),
+          'api',
+        ),
+      ).toThrow(/R2_PUBLIC_MAPS_URL/);
     });
   });
 

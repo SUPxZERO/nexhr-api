@@ -1,8 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { existsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import * as path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import {
   TypstPayslipService,
   normalizePayslipRenderInput,
+  resolveTypstFontPaths,
   type PayslipRenderInput,
+  type TypstExecFileFn,
 } from './typst-payslip.service';
 
 const samplePayslip: PayslipRenderInput = {
@@ -122,5 +127,132 @@ describe('TypstPayslipService', () => {
     expect(normalized.dayOtHours).toBe(0);
     expect(normalized.bonusUsd).toBe(0);
     expect(normalized.nbcFxRate).toBe(1);
+  });
+
+  it('parses and validates TYPST_FONT_PATHS / TYPST_FONT_PATH across delimiter and comma separators', () => {
+    const dirA = path.join('usr', 'share', 'fonts');
+    const dirB = path.join('opt', 'khmer-fonts');
+    const dirC = path.join('app', 'fonts');
+
+    const paths = resolveTypstFontPaths({
+      TYPST_FONT_PATHS: `${dirA}${path.delimiter}${dirB},${dirA}`,
+      TYPST_FONT_PATH: dirC,
+    });
+    expect(paths).toEqual([
+      path.normalize(dirA),
+      path.normalize(dirB),
+      path.normalize(dirC),
+    ]);
+
+    // POSIX colon-delimited absolute lists also work cross-platform
+    expect(
+      resolveTypstFontPaths({
+        TYPST_FONT_PATHS: '/usr/share/fonts:/app/fonts',
+      }),
+    ).toEqual([
+      path.normalize('/usr/share/fonts'),
+      path.normalize('/app/fonts'),
+    ]);
+
+    // Rejects path traversal, control chars, and CLI flag injection
+    expect(() =>
+      resolveTypstFontPaths({ TYPST_FONT_PATHS: '/usr/share/fonts,../etc' }),
+    ).toThrow(/path traversal/i);
+    expect(() =>
+      resolveTypstFontPaths({ TYPST_FONT_PATH: '/usr/share/%2e%2e/etc' }),
+    ).toThrow(/path traversal/i);
+    expect(() =>
+      resolveTypstFontPaths({ TYPST_FONT_PATH: '/usr/share/fonts\x00bad' }),
+    ).toThrow(/control character/i);
+    expect(() =>
+      resolveTypstFontPaths({ TYPST_FONT_PATH: '--ignore-system-fonts' }),
+    ).toThrow(/flag injection/i);
+  });
+
+  it('wires --font-path flags, shell: false, sanitized env, timeout, and temp dir cleanup into typst compile', async () => {
+    const prevSecret = process.env.PII_ENCRYPTION_KEY;
+    const prevDbUrl = process.env.DATABASE_URL;
+    process.env.PII_ENCRYPTION_KEY = 'super-secret-pii-key-should-not-leak';
+    process.env.DATABASE_URL = 'postgresql://nexhr_app:secret@localhost:5432/db';
+
+    let capturedWorkDir = '';
+    const execFileSpy = vi.fn<TypstExecFileFn>(async (_bin, args, opts) => {
+      if (args[0] === '--version') {
+        expect(opts.shell).toBe(false);
+        expect(opts.timeout).toBe(5000);
+        expect(opts.env?.PII_ENCRYPTION_KEY).toBeUndefined();
+        expect(opts.env?.DATABASE_URL).toBeUndefined();
+        return { stdout: 'typst 0.13.1', stderr: '' };
+      }
+
+      expect(opts.shell).toBe(false);
+      expect(opts.timeout).toBe(15000);
+      expect(opts.killSignal).toBe('SIGKILL');
+      expect(opts.env?.PII_ENCRYPTION_KEY).toBeUndefined();
+      expect(opts.env?.DATABASE_URL).toBeUndefined();
+
+      const rootIdx = args.indexOf('--root');
+      capturedWorkDir = args[rootIdx + 1];
+      const outputPdf = args[args.length - 1];
+      await writeFile(outputPdf, Buffer.from('%PDF-1.4\nMOCK-TYPST\n%%EOF'));
+      return { stdout: '', stderr: '' };
+    });
+
+    try {
+      const service = new TypstPayslipService({
+        typstBin: 'typst',
+        fontPaths: ['/usr/share/fonts', '/app/fonts'],
+        execFileFn: execFileSpy,
+      });
+
+      const rendered = await service.renderPayslip(samplePayslip);
+      expect(rendered.renderer).toBe('typst');
+      expect(rendered.buffer.toString('utf8')).toContain('MOCK-TYPST');
+
+      const compileCall = execFileSpy.mock.calls.find(
+        (call) => call[1][0] === 'compile',
+      );
+      expect(compileCall).toBeDefined();
+      const compileArgs = compileCall![1];
+      const fontFlagPairs: string[] = [];
+      for (let i = 0; i < compileArgs.length; i += 1) {
+        if (compileArgs[i] === '--font-path') {
+          fontFlagPairs.push(compileArgs[i + 1]);
+        }
+      }
+      expect(fontFlagPairs).toEqual([
+        path.normalize('/usr/share/fonts'),
+        path.normalize('/app/fonts'),
+      ]);
+
+      // Temp workDir MUST be cleaned up in finally
+      expect(capturedWorkDir).not.toBe('');
+      expect(existsSync(capturedWorkDir)).toBe(false);
+
+      // Temp workDir MUST ALSO be cleaned up when typst compile fails
+      let failedWorkDir = '';
+      const failingExec = vi.fn<TypstExecFileFn>(async (_bin, args) => {
+        if (args[0] === '--version') {
+          return { stdout: 'typst 0.13.1', stderr: '' };
+        }
+        failedWorkDir = args[args.indexOf('--root') + 1];
+        throw new Error('typst compile crashed');
+      });
+      const failingService = new TypstPayslipService({
+        typstBin: 'typst',
+        fontPaths: ['/usr/share/fonts'],
+        execFileFn: failingExec,
+      });
+      await expect(failingService.renderPayslip(samplePayslip)).rejects.toThrow(
+        /typst compile crashed/,
+      );
+      expect(failedWorkDir).not.toBe('');
+      expect(existsSync(failedWorkDir)).toBe(false);
+    } finally {
+      if (prevSecret === undefined) delete process.env.PII_ENCRYPTION_KEY;
+      else process.env.PII_ENCRYPTION_KEY = prevSecret;
+      if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevDbUrl;
+    }
   });
 });

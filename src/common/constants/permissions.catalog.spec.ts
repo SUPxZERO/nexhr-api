@@ -3,6 +3,7 @@ import {
   ALL_PERMISSION_TARGETS,
   PERMISSIONS,
   ROLE_DEFAULT_GRANTS,
+  SENSITIVE_SALARY_PERMISSION_TARGETS,
 } from './permissions.catalog';
 
 describe('Canonical RBAC permissions catalog', () => {
@@ -10,6 +11,7 @@ describe('Canonical RBAC permissions catalog', () => {
     'core-hr:employees:read',
     'core-hr:employees:write',
     'core-hr:employees:offboard',
+    'core-hr:salary:read',
     'core-hr:contracts:read',
     'core-hr:contracts:write',
     'core-hr:branches:read',
@@ -27,6 +29,8 @@ describe('Canonical RBAC permissions catalog', () => {
     'leave:requests:read',
     'leave:requests:write',
     'leave:requests:approve',
+    'leave:balances:read',
+    'leave:balances:write',
     'leave:types:read',
     'leave:types:write',
     'payroll:cycles:read',
@@ -142,6 +146,20 @@ describe('Canonical RBAC permissions catalog', () => {
         expect(seen.has(pairKey), `${roleKey} duplicate grant: ${pairKey}`).toBe(false);
         seen.add(pairKey);
       }
+    }
+
+    const ownerExplicitAllows = new Set(
+      ROLE_DEFAULT_GRANTS.OWNER.filter(
+        (g) => g.effect === 'ALLOW' && !g.permissionTarget.includes('*'),
+      ).map((g) => g.permissionTarget),
+    );
+    for (const salaryTarget of SENSITIVE_SALARY_PERMISSION_TARGETS) {
+      expect(catalogSet.has(salaryTarget)).toBe(true);
+      expect(salaryTarget.includes('*')).toBe(false);
+      expect(
+        ownerExplicitAllows.has(salaryTarget),
+        `OWNER missing explicit Sensitive grant for PRM-13 protection: ${salaryTarget}`,
+      ).toBe(true);
     }
   });
 });

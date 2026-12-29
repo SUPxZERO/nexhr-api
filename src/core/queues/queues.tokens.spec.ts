@@ -1,4 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  createPayslipQueueDispatcher,
+  enqueueTenantJob,
+  scheduleMaintenanceWormRepeatable,
+} from './queues.module';
 import {
   ATTENDANCE_INGEST_QUEUE,
   CORE_QUEUE_NAMES,
@@ -12,6 +17,9 @@ import {
   PAYSLIP_QUEUE_DISPATCHER,
   QUEUE_DEFAULT_JOB_OPTIONS,
   REPORT_EXPORTS_QUEUE,
+  assertValidIdempotencyKey,
+  assertValidQueueTenantId,
+  buildTenantScopedJobId,
   getQueueDefaultJobOptions,
   parseCoreRedisConnection,
 } from './queues.tokens';
@@ -69,8 +77,109 @@ describe('BullMQ canonical queue tokens and Master Spec §2.4 retry matrix', () 
     expect(() => parseCoreRedisConnection('redis://localhost:6379/abc')).toThrow(
       /Invalid Redis database index/,
     );
+    expect(() => parseCoreRedisConnection('redis://localhost:6379/2abc')).toThrow(
+      /Invalid Redis database index/,
+    );
+    expect(() => parseCoreRedisConnection('redis://localhost:6379/16')).toThrow(
+      /Invalid Redis database index/,
+    );
     expect(() => parseCoreRedisConnection('redis://localhost:99999')).toThrow(
       /Invalid URL|Invalid Redis port/,
     );
+  });
+
+  it('enforces tenantId and idempotencyKey across queue helpers, repeatable WORM scheduling, and payslip bulk dispatch', async () => {
+    expect(assertValidQueueTenantId('tenant-jl')).toBe('tenant-jl');
+    expect(assertValidIdempotencyKey('req-12345')).toBe('req-12345');
+    expect(
+      buildTenantScopedJobId('report-exports', 'tenant-jl', 'exp-001'),
+    ).toBe('report-exports:tenant-jl:exp-001');
+
+    // Reject missing, blank, colon-injected, or whitespace tenantId / idempotencyKey
+    expect(() => assertValidQueueTenantId('')).toThrow(/Invalid BullMQ tenantId/);
+    expect(() => assertValidQueueTenantId('t1:spoof')).toThrow(
+      /Invalid BullMQ tenantId/,
+    );
+    expect(() => assertValidIdempotencyKey('   ')).toThrow(
+      /Invalid BullMQ idempotencyKey/,
+    );
+    expect(() => assertValidIdempotencyKey('a:b')).toThrow(
+      /Invalid BullMQ idempotencyKey/,
+    );
+
+    const mockQueue = { add: vi.fn().mockResolvedValue(undefined) };
+    await enqueueTenantJob(
+      mockQueue,
+      CORE_QUEUE_NAMES.REPORT_EXPORTS,
+      'export-csv',
+      { tenantId: 'tenant-jl', reportId: 'r1' },
+      'idem-001',
+    );
+    expect(mockQueue.add).toHaveBeenCalledWith(
+      'export-csv',
+      { tenantId: 'tenant-jl', reportId: 'r1' },
+      expect.objectContaining({
+        jobId: 'report-exports:tenant-jl:idem-001',
+        attempts: 3,
+      }),
+    );
+
+    await expect(
+      enqueueTenantJob(
+        mockQueue,
+        CORE_QUEUE_NAMES.REPORT_EXPORTS,
+        'export-csv',
+        { tenantId: '', reportId: 'r1' },
+        'idem-001',
+      ),
+    ).rejects.toThrow(/Invalid BullMQ tenantId/);
+    await expect(
+      enqueueTenantJob(
+        mockQueue,
+        CORE_QUEUE_NAMES.REPORT_EXPORTS,
+        'export-csv',
+        { tenantId: 'tenant-jl', reportId: 'r1' },
+        '',
+      ),
+    ).rejects.toThrow(/Invalid BullMQ idempotencyKey/);
+
+    // scheduleMaintenanceWormRepeatable validates tenantId and cron pattern
+    await scheduleMaintenanceWormRepeatable(mockQueue, 'tenant-jl', '0 * * * *');
+    expect(mockQueue.add).toHaveBeenLastCalledWith(
+      'maintenance-worm-check',
+      { tenantId: 'tenant-jl' },
+      expect.objectContaining({
+        jobId: 'maintenance-worm:tenant-jl',
+        repeat: { pattern: '0 * * * *' },
+      }),
+    );
+    await expect(
+      scheduleMaintenanceWormRepeatable(mockQueue, '', '0 * * * *'),
+    ).rejects.toThrow(/Invalid BullMQ tenantId/);
+    await expect(
+      scheduleMaintenanceWormRepeatable(mockQueue, 'tenant-jl', 'bad-cron'),
+    ).rejects.toThrow(/Invalid MAINTENANCE_WORM_CRON/);
+
+    // createPayslipQueueDispatcher validates fields and deduplicates identical jobIds
+    const addBulk = vi.fn().mockResolvedValue(undefined);
+    const dispatcher = createPayslipQueueDispatcher({ addBulk });
+    await dispatcher.addBulk([
+      { tenantId: 't1', cycleId: 'c1', employeeId: 'e1', payslipSeq: 1 },
+      { tenantId: 't1', cycleId: 'c1', employeeId: 'e1', payslipSeq: 1 },
+    ]);
+    expect(addBulk).toHaveBeenCalledTimes(1);
+    expect(addBulk.mock.calls[0][0]).toHaveLength(1);
+    expect(addBulk.mock.calls[0][0][0].opts.jobId).toBe('payslip:t1:c1:1');
+
+    await expect(
+      dispatcher.addBulk([
+        { tenantId: '', cycleId: 'c1', employeeId: 'e1', payslipSeq: 1 },
+      ]),
+    ).rejects.toThrow(/Invalid BullMQ tenantId/);
+    await expect(
+      dispatcher.addBulk([
+        { tenantId: 't1', cycleId: 'c1', employeeId: 'e1', payslipSeq: -1 },
+      ]),
+    ).rejects.toThrow(/Invalid payslipSeq/);
   });
 });

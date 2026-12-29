@@ -39,12 +39,37 @@ interface ParsedByteRange {
 }
 
 const MAX_OBJECT_KEY_BYTES = 1024;
+const MIN_R2_MAX_OBJECT_BYTES = 1024;
+const MAX_R2_MAX_OBJECT_BYTES = 104_857_600; // 100 MiB
 const DEFAULT_MAX_OBJECT_BYTES = 25 * 1024 * 1024; // 25 MiB
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const MIME_TYPE_RE =
   /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:\s*;\s*[a-z0-9._-]+=(?:[a-z0-9._-]+|"[^"\r\n]*"))*$/i;
+const FORBIDDEN_ACTIVE_MIME_TYPES: ReadonlySet<string> = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+  'application/javascript',
+  'text/javascript',
+  'application/x-javascript',
+]);
+const RANGE_HEADER_RE = /^bytes=(\d+-\d*|-\d+)$/i;
+
+function decodeUpToTwice(segment: string): string {
+  let current = segment;
+  for (let i = 0; i < 2; i += 1) {
+    try {
+      const next = decodeURIComponent(current);
+      if (next === current) break;
+      current = next;
+    } catch {
+      break;
+    }
+  }
+  return current;
+}
 
 function sanitizeObjectKey(rawKey: string): string {
   if (typeof rawKey !== 'string') {
@@ -67,6 +92,7 @@ function sanitizeObjectKey(rawKey: string): string {
   const segments = normalized.split('/');
   for (const segment of segments) {
     const lowerSegment = segment.toLowerCase();
+    const decoded = decodeUpToTwice(segment);
     if (
       !segment ||
       segment === '.' ||
@@ -74,16 +100,28 @@ function sanitizeObjectKey(rawKey: string): string {
       lowerSegment === '%2e' ||
       lowerSegment === '%2e%2e' ||
       lowerSegment === '.%2e' ||
-      lowerSegment === '%2e.'
+      lowerSegment === '%2e.' ||
+      lowerSegment.includes('%00') ||
+      lowerSegment.includes('%2f') ||
+      lowerSegment.includes('%5c') ||
+      decoded === '.' ||
+      decoded === '..' ||
+      decoded.includes('/') ||
+      decoded.includes('\\') ||
+      CONTROL_CHAR_RE.test(decoded)
     ) {
       throw new Error(`Invalid object key segment: "${segment}".`);
     }
-    if (/^[a-zA-Z]:$/.test(segment)) {
+    if (/^[a-zA-Z]:$/.test(segment) || /^[a-zA-Z]:/.test(decoded)) {
       throw new Error('Invalid object key: drive prefix is not allowed.');
     }
   }
 
   return segments.join('/');
+}
+
+function extractBaseMimeType(contentType: string): string {
+  return contentType.split(';')[0].trim().toLowerCase();
 }
 
 function validateContentType(contentType: string): string {
@@ -94,7 +132,186 @@ function validateContentType(contentType: string): string {
   if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || !MIME_TYPE_RE.test(trimmed)) {
     throw new Error(`Invalid content type: "${trimmed}".`);
   }
+  const baseMime = extractBaseMimeType(trimmed);
+  if (FORBIDDEN_ACTIVE_MIME_TYPES.has(baseMime)) {
+    throw new Error(
+      `Forbidden active content type "${baseMime}" rejected for object storage.`,
+    );
+  }
   return trimmed;
+}
+
+function startsWithBytes(buffer: Buffer, signature: readonly number[]): boolean {
+  if (buffer.byteLength < signature.length) {
+    return false;
+  }
+  for (let i = 0; i < signature.length; i += 1) {
+    if (buffer[i] !== signature[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isZipMagic(buffer: Buffer): boolean {
+  return (
+    startsWithBytes(buffer, [0x50, 0x4b, 0x03, 0x04]) ||
+    startsWithBytes(buffer, [0x50, 0x4b, 0x05, 0x06]) ||
+    startsWithBytes(buffer, [0x50, 0x4b, 0x07, 0x08])
+  );
+}
+
+function isExecutableBinaryMagic(buffer: Buffer): boolean {
+  return (
+    startsWithBytes(buffer, [0x4d, 0x5a]) || // PE/MZ
+    startsWithBytes(buffer, [0x7f, 0x45, 0x4c, 0x46]) || // ELF
+    startsWithBytes(buffer, [0xfe, 0xed, 0xfa, 0xce]) || // Mach-O
+    startsWithBytes(buffer, [0xfe, 0xed, 0xfa, 0xcf]) ||
+    startsWithBytes(buffer, [0xcf, 0xfa, 0xed, 0xfe]) ||
+    startsWithBytes(buffer, [0xca, 0xfe, 0xba, 0xbe])
+  );
+}
+
+/**
+ * Verifies binary magic bytes match the declared `contentType` to prevent
+ * MIME spoofing and polyglot/active-content smuggling into R2 storage.
+ */
+export function assertMagicBytesMatchContentType(
+  buffer: Buffer,
+  contentType: string,
+): void {
+  const baseMime = extractBaseMimeType(contentType);
+
+  switch (baseMime) {
+    case 'application/pdf': {
+      // %PDF-
+      if (!startsWithBytes(buffer, [0x25, 0x50, 0x44, 0x46, 0x2d])) {
+        throw new Error(
+          'Magic bytes mismatch: payload does not start with valid PDF signature (%PDF-).',
+        );
+      }
+      return;
+    }
+    case 'image/png': {
+      if (
+        !startsWithBytes(
+          buffer,
+          [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+        )
+      ) {
+        throw new Error(
+          'Magic bytes mismatch: payload does not match PNG signature.',
+        );
+      }
+      return;
+    }
+    case 'image/jpeg':
+    case 'image/jpg': {
+      if (!startsWithBytes(buffer, [0xff, 0xd8, 0xff])) {
+        throw new Error(
+          'Magic bytes mismatch: payload does not match JPEG signature.',
+        );
+      }
+      return;
+    }
+    case 'image/gif': {
+      const isGif87 = startsWithBytes(buffer, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]);
+      const isGif89 = startsWithBytes(buffer, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]);
+      if (!isGif87 && !isGif89) {
+        throw new Error(
+          'Magic bytes mismatch: payload does not match GIF signature.',
+        );
+      }
+      return;
+    }
+    case 'image/webp': {
+      const isRiff = startsWithBytes(buffer, [0x52, 0x49, 0x46, 0x46]);
+      const isWebp =
+        buffer.byteLength >= 12 &&
+        buffer[8] === 0x57 &&
+        buffer[9] === 0x45 &&
+        buffer[10] === 0x42 &&
+        buffer[11] === 0x50;
+      if (!isRiff || !isWebp) {
+        throw new Error(
+          'Magic bytes mismatch: payload does not match WEBP signature.',
+        );
+      }
+      return;
+    }
+    case 'application/zip':
+    case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
+    case 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': {
+      if (!isZipMagic(buffer)) {
+        throw new Error(
+          `Magic bytes mismatch: payload for "${baseMime}" does not match ZIP/OOXML signature.`,
+        );
+      }
+      return;
+    }
+    case 'application/msword': {
+      if (
+        !startsWithBytes(
+          buffer,
+          [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1],
+        )
+      ) {
+        throw new Error(
+          'Magic bytes mismatch: payload does not match OLE2 MS Word signature.',
+        );
+      }
+      return;
+    }
+    case 'application/json': {
+      if (buffer.includes(0x00)) {
+        throw new Error(
+          'Magic bytes mismatch: JSON payload must not contain null bytes.',
+        );
+      }
+      try {
+        JSON.parse(buffer.toString('utf8'));
+      } catch {
+        throw new Error(
+          'Magic bytes mismatch: payload is not valid UTF-8 JSON.',
+        );
+      }
+      return;
+    }
+    case 'text/csv':
+    case 'text/plain': {
+      if (buffer.includes(0x00) || isExecutableBinaryMagic(buffer)) {
+        throw new Error(
+          `Magic bytes mismatch: binary/executable payload rejected for "${baseMime}".`,
+        );
+      }
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+function parseEnvMaxObjectBytes(raw: string | undefined): number {
+  if (!raw || raw.trim() === '') {
+    return DEFAULT_MAX_OBJECT_BYTES;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid R2_MAX_OBJECT_BYTES="${trimmed}": must be an integer between ${MIN_R2_MAX_OBJECT_BYTES} and ${MAX_R2_MAX_OBJECT_BYTES}.`,
+    );
+  }
+  const parsed = Number(trimmed);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < MIN_R2_MAX_OBJECT_BYTES ||
+    parsed > MAX_R2_MAX_OBJECT_BYTES
+  ) {
+    throw new Error(
+      `Invalid R2_MAX_OBJECT_BYTES="${trimmed}": must be an integer between ${MIN_R2_MAX_OBJECT_BYTES} and ${MAX_R2_MAX_OBJECT_BYTES}.`,
+    );
+  }
+  return parsed;
 }
 
 /**
@@ -220,12 +437,9 @@ export class R2StorageService implements OnModuleDestroy {
       );
     }
 
-    const envMaxBytes = Number.parseInt(process.env.R2_MAX_OBJECT_BYTES ?? '', 10);
     this.maxObjectBytes =
       options?.maxObjectBytes ??
-      (Number.isFinite(envMaxBytes) && envMaxBytes > 0
-        ? envMaxBytes
-        : DEFAULT_MAX_OBJECT_BYTES);
+      parseEnvMaxObjectBytes(process.env.R2_MAX_OBJECT_BYTES);
     this.requestTimeoutMs =
       options?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
@@ -285,11 +499,9 @@ export class R2StorageService implements OnModuleDestroy {
 
   private resolveLocalPath(safeKey: string): string {
     const target = path.resolve(this.localRootDir, safeKey);
-    const rootWithSep = this.localRootDir.endsWith(path.sep)
-      ? this.localRootDir
-      : `${this.localRootDir}${path.sep}`;
+    const rel = path.relative(this.localRootDir, target);
 
-    if (!target.startsWith(rootWithSep)) {
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
       throw new Error(`Object key escapes local storage root: "${safeKey}".`);
     }
     return target;
@@ -311,6 +523,7 @@ export class R2StorageService implements OnModuleDestroy {
         `Object payload exceeds maximum allowed size (${this.maxObjectBytes} bytes).`,
       );
     }
+    assertMagicBytesMatchContentType(buffer, safeContentType);
 
     if (this.useLocalFallback || !this.client) {
       const targetPath = this.resolveLocalPath(safeKey);
@@ -371,11 +584,15 @@ export class R2StorageService implements OnModuleDestroy {
     tenantId?: string,
   ): Promise<GetObjectRangeResult> {
     const safeKey = this.resolveSafeKey(key, tenantId);
+    const trimmedRange = typeof range === 'string' ? range.trim() : '';
+    if (!RANGE_HEADER_RE.test(trimmedRange)) {
+      throw new Error(`Invalid Range header: "${range}".`);
+    }
 
     if (this.useLocalFallback || !this.client) {
       const targetPath = this.resolveLocalPath(safeKey);
       const full = await fs.readFile(targetPath);
-      const { start, end } = parseByteRange(range, full.byteLength);
+      const { start, end } = parseByteRange(trimmedRange, full.byteLength);
       if (end < start) {
         return {
           data: Buffer.alloc(0),
@@ -395,7 +612,7 @@ export class R2StorageService implements OnModuleDestroy {
       new GetObjectCommand({
         Bucket: this.bucket,
         Key: safeKey,
-        Range: range,
+        Range: trimmedRange,
       }),
       { abortSignal: AbortSignal.timeout(this.requestTimeoutMs) },
     );

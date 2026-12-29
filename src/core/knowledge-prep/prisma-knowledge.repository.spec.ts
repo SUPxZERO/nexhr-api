@@ -506,5 +506,63 @@ describe('Unified IKnowledgeRepository & PrismaKnowledgeRepository', () => {
       'a'.repeat(64),
     );
     expect(tx.wormAuditLog.create).toHaveBeenCalledTimes(1);
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
+  });
+
+  it('hardens canonical hashing against cycles/prototype keys/BigInt and fails closed when recordWormAudit lacks UUID actor', async () => {
+    const knowledgePrep = new KnowledgePrepService();
+
+    // Deterministic BigInt & shared non-cyclic object hashing
+    const shared = { rate: 1.5 };
+    const hashA = knowledgePrep.computeFrozenHash({
+      b: shared,
+      a: BigInt('9007199254740993'),
+      c: shared,
+    });
+    const hashB = knowledgePrep.computeFrozenHash({
+      a: BigInt('9007199254740993'),
+      c: { rate: 1.5 },
+      b: { rate: 1.5 },
+    });
+    expect(hashA).toBe(hashB);
+
+    // Rejects circular references instead of overflowing call stack
+    const cyclic: Record<string, unknown> = { a: 1 };
+    cyclic.self = cyclic;
+    expect(() => knowledgePrep.computeFrozenHash(cyclic)).toThrow(
+      /Circular reference/,
+    );
+
+    // Rejects prototype-pollution keys
+    const polluted = JSON.parse('{"__proto__":{"isAdmin":true}}') as Record<
+      string,
+      unknown
+    >;
+    expect(() => knowledgePrep.computeFrozenHash(polluted)).toThrow(
+      /Forbidden key/,
+    );
+
+    // Fails closed if recordWormAudit=true but neither frozenBy nor createdBy is a valid UUID
+    const tx = createMockTx();
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async (fn: (client: unknown) => Promise<unknown>) => fn(tx),
+      ),
+    } as unknown as TenantPrismaService;
+    const repo = new PrismaKnowledgeRepository(tenantPrisma);
+
+    await expect(
+      repo.freeze(
+        {
+          tenantId: TENANT_ID,
+          moduleKey: 'PAYROLL',
+          payload: { rate: 1.5 },
+          validFrom: new Date('2026-03-01T00:00:00.000Z'),
+          createdBy: 'SYSTEM',
+          recordWormAudit: true,
+        },
+        'a'.repeat(64),
+      ),
+    ).rejects.toThrow(BadRequestException);
   });
 });

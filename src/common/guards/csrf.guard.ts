@@ -120,7 +120,9 @@ export class CsrfGuard implements CanActivate {
 
     this.assertOriginAllowed(request, process.env.NODE_ENV === 'production');
 
-    const csrfCookie = request.cookies?.[CSRF_COOKIE_NAME]?.trim();
+    const rawCsrfCookie = request.cookies?.[CSRF_COOKIE_NAME];
+    const csrfCookie =
+      typeof rawCsrfCookie === 'string' ? rawCsrfCookie.trim() : '';
     const csrfHeader = this.getHeader(request, 'x-csrf-token')?.trim();
 
     if (
@@ -161,8 +163,17 @@ export class CsrfGuard implements CanActivate {
       );
     }
 
-    const origin = this.getHeader(request, 'origin');
-    const referer = this.getHeader(request, 'referer');
+    const originHeader = this.getRawHeader(request, 'origin');
+    const refererHeader = this.getRawHeader(request, 'referer');
+
+    // Fail closed if duplicate Origin or Referer headers were smuggled as arrays.
+    if (Array.isArray(originHeader) || Array.isArray(refererHeader)) {
+      throw new ForbiddenException('CSRF origin check failed.');
+    }
+
+    const origin = typeof originHeader === 'string' ? originHeader : undefined;
+    const referer =
+      typeof refererHeader === 'string' ? refererHeader : undefined;
 
     if (!origin && !referer) {
       if (requireOriginHeader && process.env.NODE_ENV !== 'test') {
@@ -183,22 +194,29 @@ export class CsrfGuard implements CanActivate {
     }
   }
 
-  private getHeader(req: CsrfRequestLike, name: string): string | undefined {
+  private getRawHeader(
+    req: CsrfRequestLike,
+    name: string,
+  ): string | string[] | undefined {
     const headers = req.headers;
     if (!headers) {
       return undefined;
     }
     const lower = name.toLowerCase();
-    const direct = headers[lower];
-    if (typeof direct === 'string') {
-      return direct;
+    if (Object.prototype.hasOwnProperty.call(headers, lower)) {
+      return headers[lower];
     }
     for (const [key, val] of Object.entries(headers)) {
       if (key.toLowerCase() === lower) {
-        return typeof val === 'string' ? val : undefined;
+        return val;
       }
     }
     return undefined;
+  }
+
+  private getHeader(req: CsrfRequestLike, name: string): string | undefined {
+    const raw = this.getRawHeader(req, name);
+    return typeof raw === 'string' ? raw : undefined;
   }
 
   private getAllowedOrigins(): string[] {
@@ -210,7 +228,7 @@ export class CsrfGuard implements CanActivate {
       '';
     return raw
       .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+      .map((s) => parseHttpOrigin(s))
+      .filter((origin): origin is string => origin !== null);
   }
 }

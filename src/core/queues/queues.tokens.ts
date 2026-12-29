@@ -119,6 +119,78 @@ export interface PayslipQueueDispatcherPort {
   ): Promise<void>;
 }
 
+// eslint-disable-next-line no-control-regex
+const QUEUE_CONTROL_OR_WHITESPACE_RE = /[\x00-\x20\x7f]/;
+const MAX_QUEUE_ID_SEGMENT_LEN = 128;
+const MAX_IDEMPOTENCY_KEY_LEN = 200;
+
+/**
+ * Validates that a BullMQ job carries a canonical, non-empty `tenantId`
+ * free of whitespace, control characters, or Redis/BullMQ `:` delimiters.
+ */
+export function assertValidQueueTenantId(tenantId: unknown): string {
+  if (typeof tenantId !== 'string') {
+    throw new Error('BullMQ job requires a non-empty string tenantId.');
+  }
+  const trimmed = tenantId.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MAX_QUEUE_ID_SEGMENT_LEN ||
+    trimmed.includes(':') ||
+    QUEUE_CONTROL_OR_WHITESPACE_RE.test(trimmed)
+  ) {
+    throw new Error(
+      `Invalid BullMQ tenantId "${trimmed}": must be 1..${MAX_QUEUE_ID_SEGMENT_LEN} chars with no ":", whitespace, or control chars.`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Validates that a BullMQ job carries a deterministic, non-empty `idempotencyKey`
+ * free of whitespace, control characters, or `:` delimiters.
+ */
+export function assertValidIdempotencyKey(idempotencyKey: unknown): string {
+  if (typeof idempotencyKey !== 'string') {
+    throw new Error('BullMQ job requires a non-empty string idempotencyKey.');
+  }
+  const trimmed = idempotencyKey.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MAX_IDEMPOTENCY_KEY_LEN ||
+    trimmed.includes(':') ||
+    QUEUE_CONTROL_OR_WHITESPACE_RE.test(trimmed)
+  ) {
+    throw new Error(
+      `Invalid BullMQ idempotencyKey "${trimmed}": must be 1..${MAX_IDEMPOTENCY_KEY_LEN} chars with no ":", whitespace, or control chars.`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Constructs a collision-free, tenant-isolated, idempotent BullMQ `jobId`
+ * (`<scope>:<tenantId>:<idempotencyKey>`).
+ */
+export function buildTenantScopedJobId(
+  scope: string,
+  tenantId: string,
+  idempotencyKey: string,
+): string {
+  const safeScope = scope.trim();
+  if (
+    !safeScope ||
+    safeScope.length > 64 ||
+    safeScope.includes(':') ||
+    QUEUE_CONTROL_OR_WHITESPACE_RE.test(safeScope)
+  ) {
+    throw new Error(`Invalid BullMQ job scope "${scope}".`);
+  }
+  const safeTenantId = assertValidQueueTenantId(tenantId);
+  const safeKey = assertValidIdempotencyKey(idempotencyKey);
+  return `${safeScope}:${safeTenantId}:${safeKey}`;
+}
+
 /**
  * Parses REDIS_URL into explicit BullMQ v5 ConnectionOptions.
  */
@@ -133,9 +205,15 @@ export function parseCoreRedisConnection(
   }
   const isTls = parsed.protocol === 'rediss:';
   const dbPath = parsed.pathname.replace(/^\//, '').trim();
-  const db = dbPath.length > 0 ? Number.parseInt(dbPath, 10) : undefined;
-  if (db !== undefined && (!Number.isFinite(db) || db < 0)) {
-    throw new Error(`Invalid Redis database index in REDIS_URL: "${dbPath}"`);
+  let db: number | undefined;
+  if (dbPath.length > 0) {
+    if (!/^\d+$/.test(dbPath)) {
+      throw new Error(`Invalid Redis database index in REDIS_URL: "${dbPath}"`);
+    }
+    db = Number(dbPath);
+    if (!Number.isSafeInteger(db) || db < 0 || db > 15) {
+      throw new Error(`Invalid Redis database index in REDIS_URL: "${dbPath}"`);
+    }
   }
   const port = parsed.port ? Number.parseInt(parsed.port, 10) : 6379;
 

@@ -94,22 +94,57 @@ export function resolveRuleModuleKey(raw: string): RuleModuleKey {
   return RuleModuleKey.CUSTOM_FIELDS;
 }
 
-function canonicalize(value: unknown): unknown {
+const MAX_CANONICAL_DEPTH = 64;
+const FORBIDDEN_CANONICAL_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+function canonicalize(
+  value: unknown,
+  depth = 0,
+  ancestors = new WeakSet<object>(),
+): unknown {
+  if (typeof value === 'bigint') {
+    return value.toString();
+  }
   if (value === null || typeof value !== 'object') {
     return value;
+  }
+  if (depth > MAX_CANONICAL_DEPTH) {
+    throw new Error(
+      `Canonical payload exceeds maximum nesting depth (${MAX_CANONICAL_DEPTH}).`,
+    );
   }
   if (value instanceof Date) {
     return value.toISOString();
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalize(item));
+  if (ancestors.has(value)) {
+    throw new Error('Circular reference detected in canonical payload.');
   }
-  const record = value as Record<string, unknown>;
-  const sorted: Record<string, unknown> = {};
-  for (const key of Object.keys(record).sort()) {
-    sorted[key] = canonicalize(record[key]);
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => canonicalize(item, depth + 1, ancestors));
+    }
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = Object.create(null) as Record<
+      string,
+      unknown
+    >;
+    for (const key of Object.keys(record).sort()) {
+      if (FORBIDDEN_CANONICAL_KEYS.has(key)) {
+        throw new Error(
+          `Forbidden key "${key}" rejected in canonical payload.`,
+        );
+      }
+      sorted[key] = canonicalize(record[key], depth + 1, ancestors);
+    }
+    return sorted;
+  } finally {
+    ancestors.delete(value);
   }
-  return sorted;
 }
 
 function computeCanonicalSha256(value: unknown): string {
@@ -387,6 +422,11 @@ export class PrismaKnowledgeRepository implements IKnowledgeRepository {
     }
     const freezerRaw = input.frozenBy ?? input.createdBy;
     const freezerUserId = UUID_RE.test(freezerRaw) ? freezerRaw : null;
+    if (input.recordWormAudit && !freezerUserId) {
+      throw new BadRequestException(
+        'Valid actor UUID (frozenBy or createdBy) is required when recordWormAudit is enabled.',
+      );
+    }
 
     return this.tenantPrisma.runInTenantTransaction(async (txRaw) => {
       const tx = txRaw as Prisma.TransactionClient;
@@ -516,6 +556,9 @@ export class PrismaKnowledgeRepository implements IKnowledgeRepository {
           );
         }
 
+        // Serialize concurrent freeze promotions for the same (tenantId, moduleKey)
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${input.tenantId} || ':' || ${source.moduleKey} || ':snapshot_freeze', 0))`;
+
         const priorPublished = await tx.knowledgeRuleSnapshot.findMany({
           where: {
             tenantId: input.tenantId,
@@ -643,6 +686,9 @@ export class PrismaKnowledgeRepository implements IKnowledgeRepository {
       const createdByUserId = UUID_RE.test(input.createdBy)
         ? input.createdBy
         : null;
+
+      // Serialize concurrent version allocations & superseding for (tenantId, moduleKey)
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${input.tenantId} || ':' || ${moduleKey} || ':snapshot_freeze', 0))`;
 
       const priorPublished = await tx.knowledgeRuleSnapshot.findMany({
         where: {

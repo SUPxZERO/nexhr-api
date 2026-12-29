@@ -28,6 +28,11 @@ const PLACEHOLDER_PATTERNS: readonly RegExp[] = [
 ];
 
 const DEV_DATABASE_PASSWORD_PATTERN = /nexhr_dev_password/i;
+const DEV_FALLBACK_SECRETS: ReadonlySet<string> = new Set([
+  'nexhrdev!2027',
+  'nexhr-dev-worm-anchor-secret',
+  'nexhr-dev-webhook-secret',
+]);
 const LOCALHOST_HOST_PATTERN = /^(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)$/i;
 const KEY_LENGTH_BYTES = 32;
 const MAX_TRUST_PROXY_HOPS = 10;
@@ -35,6 +40,37 @@ const MAX_JWT_META_LENGTH = 128;
 const MIN_R2_MAX_OBJECT_BYTES = 1024;
 const MAX_R2_MAX_OBJECT_BYTES = 104_857_600; // 100 MiB
 const SAFE_JWT_KEY_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
+const ALLOWED_LOG_LEVELS: ReadonlySet<string> = new Set([
+  'fatal',
+  'error',
+  'warn',
+  'log',
+  'info',
+  'debug',
+  'verbose',
+  'silent',
+]);
+
+function hasPathTraversalSegment(raw: string): boolean {
+  const parts = raw.split(/[;,:]/);
+  for (const part of parts) {
+    const segments = part.trim().split(/[\\/]/);
+    for (const seg of segments) {
+      const lower = seg.toLowerCase();
+      if (
+        seg === '..' ||
+        lower === '%2e%2e' ||
+        lower === '.%2e' ||
+        lower === '%2e.'
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 function hasControlOrWhitespace(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -66,10 +102,13 @@ function hasPlaceholderToken(value: string): boolean {
 
 function isLowEntropySecret(value: string): boolean {
   const normalized = value.trim().toLowerCase();
-  if (SYNTHETIC_DEV_SECRET_HEXES.has(normalized)) {
+  if (
+    SYNTHETIC_DEV_SECRET_HEXES.has(normalized) ||
+    DEV_FALLBACK_SECRETS.has(normalized)
+  ) {
     return true;
   }
-  // Reject repeated single-character secrets (e.g. "aaaa...").
+  // Reject repeated single-character or 2-character secrets (e.g. "aaaa...").
   if (normalized.length > 0 && new Set(normalized).size <= 2) {
     return true;
   }
@@ -193,10 +232,13 @@ export const baseEnvSchema = z
     RAILWAY_PUBLIC_DOMAIN: optionalString,
     SKIP_RLS_ROLE_CHECK: optionalString,
 
-    // Database & Redis
+    // Database, Seed & Redis
     DATABASE_URL: optionalString,
     DIRECT_URL: optionalString,
     POSTGRES_APP_PASSWORD: optionalString,
+    POSTGRES_MIGRATOR_PASSWORD: optionalString,
+    JL_SEED_V1_DIR: optionalString,
+    SEED_DEFAULT_PASSWORD: optionalString,
     REDIS_URL: optionalString,
 
     // Cloudflare R2
@@ -229,6 +271,7 @@ export const baseEnvSchema = z
     PII_ENCRYPTION_KEY: optionalString,
     TELEGRAM_BOT_SECRET_KEY: optionalString,
     APPROVAL_HMAC_SECRET: optionalString,
+    APPROVAL_TOKEN_SECRET: optionalString,
     QR_TOTP_SECRET: optionalString,
     WORM_ANCHOR_SIGNING_KEY: optionalString,
     WEBHOOK_SIGNING_SECRET: optionalString,
@@ -308,6 +351,79 @@ export function createEnvSchema(profile: ServiceProfile = 'api') {
       MAX_R2_MAX_OBJECT_BYTES,
       ctx,
     );
+    parseIntInRange(
+      env.BACKDATE_EXTRA_STAGE_DAYS,
+      'BACKDATE_EXTRA_STAGE_DAYS',
+      1,
+      365,
+      ctx,
+    );
+    parseIntInRange(
+      env.DEVICE_SNAPSHOT_RETENTION_DAYS,
+      'DEVICE_SNAPSHOT_RETENTION_DAYS',
+      1,
+      3650,
+      ctx,
+    );
+    parseIntInRange(
+      env.DEVICE_DELETE_ESCALATION_HOURS,
+      'DEVICE_DELETE_ESCALATION_HOURS',
+      1,
+      720,
+      ctx,
+    );
+
+    if (!isBlank(env.LOG_LEVEL)) {
+      const normalizedLevel = env.LOG_LEVEL!.trim().toLowerCase();
+      if (!ALLOWED_LOG_LEVELS.has(normalizedLevel)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['LOG_LEVEL'],
+          message: `LOG_LEVEL must be one of ${[...ALLOWED_LOG_LEVELS].join(', ')} (got "${env.LOG_LEVEL!.trim()}").`,
+        });
+      }
+    }
+
+    if (!isBlank(env.JWT_ALGORITHM) && env.JWT_ALGORITHM!.trim() !== 'RS256') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['JWT_ALGORITHM'],
+        message: `JWT_ALGORITHM must be "RS256" (got "${env.JWT_ALGORITHM!.trim()}").`,
+      });
+    }
+
+    for (const pathField of [
+      'TYPST_FONT_PATH',
+      'TYPST_FONT_PATHS',
+      'JL_SEED_V1_DIR',
+    ] as const) {
+      const rawPath = env[pathField];
+      if (!isBlank(rawPath)) {
+        if (
+          CONTROL_CHAR_PATTERN.test(rawPath!) ||
+          hasPathTraversalSegment(rawPath!)
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [pathField],
+            message: `${pathField} must not contain control characters or path traversal segments ("..").`,
+          });
+        }
+      }
+    }
+
+    // Disallow disabling RLS role checks in production or any Railway environment
+    if (
+      env.SKIP_RLS_ROLE_CHECK === 'true' &&
+      (env.NODE_ENV === 'production' || !isBlank(env.RAILWAY_ENVIRONMENT))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['SKIP_RLS_ROLE_CHECK'],
+        message:
+          'SKIP_RLS_ROLE_CHECK must never be "true" in production or Railway environments.',
+      });
+    }
 
     if (env.JWT_AUDIENCE !== undefined && env.JWT_AUDIENCE !== '') {
       const audience = env.JWT_AUDIENCE.trim();
@@ -471,6 +587,104 @@ export function createEnvSchema(profile: ServiceProfile = 'api') {
       }
     }
 
+    const validateOptionalStrongSecret = (
+      field:
+        | 'WORM_ANCHOR_SIGNING_KEY'
+        | 'WEBHOOK_SIGNING_SECRET'
+        | 'APPROVAL_TOKEN_SECRET',
+      minLength = 32,
+    ): void => {
+      if (isBlank(env[field])) {
+        return;
+      }
+      const trimmed = env[field]!.trim();
+      if (hasPlaceholderToken(trimmed)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [field],
+          message: `${field} contains a placeholder value in production.`,
+        });
+        return;
+      }
+      if (trimmed.length < minLength) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [field],
+          message: `${field} must be at least ${minLength} characters in production.`,
+        });
+        return;
+      }
+      if (isLowEntropySecret(trimmed)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [field],
+          message: `${field} must not match a synthetic dev key or low-entropy pattern in production.`,
+        });
+      }
+    };
+
+    const validateOptionalStrongPassword = (
+      field:
+        | 'POSTGRES_APP_PASSWORD'
+        | 'POSTGRES_MIGRATOR_PASSWORD'
+        | 'SEED_DEFAULT_PASSWORD',
+    ): void => {
+      if (isBlank(env[field])) {
+        return;
+      }
+      const trimmed = env[field]!.trim();
+      if (
+        hasPlaceholderToken(trimmed) ||
+        DEV_DATABASE_PASSWORD_PATTERN.test(trimmed) ||
+        isLowEntropySecret(trimmed) ||
+        trimmed.length < 12
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [field],
+          message: `${field} must be a strong non-dev password (>= 12 characters, no placeholders) when set in production.`,
+        });
+      }
+    };
+
+    if (!isBlank(env.DIRECT_URL)) {
+      const directUrl = env.DIRECT_URL!.trim();
+      const protocol = parseUrlProtocol(directUrl);
+      if (
+        hasPlaceholderToken(directUrl) ||
+        (protocol !== 'postgres:' && protocol !== 'postgresql:') ||
+        DEV_DATABASE_PASSWORD_PATTERN.test(directUrl)
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['DIRECT_URL'],
+          message:
+            'DIRECT_URL must be a valid postgres:// or postgresql:// URL without dev/placeholder credentials in production.',
+        });
+      }
+    }
+
+    validateOptionalStrongPassword('POSTGRES_APP_PASSWORD');
+    validateOptionalStrongPassword('POSTGRES_MIGRATOR_PASSWORD');
+    validateOptionalStrongPassword('SEED_DEFAULT_PASSWORD');
+    validateOptionalStrongSecret('WORM_ANCHOR_SIGNING_KEY');
+    validateOptionalStrongSecret('WEBHOOK_SIGNING_SECRET');
+
+    if (!isBlank(env.R2_PUBLIC_MAPS_URL)) {
+      const mapsUrl = env.R2_PUBLIC_MAPS_URL!.trim();
+      if (
+        hasPlaceholderToken(mapsUrl) ||
+        parseUrlProtocol(mapsUrl) !== 'https:'
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['R2_PUBLIC_MAPS_URL'],
+          message:
+            'R2_PUBLIC_MAPS_URL must be a valid https:// URL without placeholders in production.',
+        });
+      }
+    }
+
     // --- API-specific production requirements ---
     if (profile === 'api') {
       const privRaw = requireNonEmptyNonPlaceholder(
@@ -500,7 +714,7 @@ export function createEnvSchema(profile: ServiceProfile = 'api') {
       }
 
       const requireMin32Secret = (
-        field: 'APPROVAL_HMAC_SECRET' | 'QR_TOTP_SECRET',
+        field: 'APPROVAL_HMAC_SECRET' | 'APPROVAL_TOKEN_SECRET' | 'QR_TOTP_SECRET',
       ) => {
         const val = requireNonEmptyNonPlaceholder(field, env[field]);
         if (!val) return;
@@ -519,7 +733,23 @@ export function createEnvSchema(profile: ServiceProfile = 'api') {
         }
       };
 
-      requireMin32Secret('APPROVAL_HMAC_SECRET');
+      const hasApprovalHmac = !isBlank(env.APPROVAL_HMAC_SECRET);
+      const hasApprovalToken = !isBlank(env.APPROVAL_TOKEN_SECRET);
+      if (!hasApprovalHmac && !hasApprovalToken) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['APPROVAL_HMAC_SECRET'],
+          message:
+            'APPROVAL_HMAC_SECRET (or legacy alias APPROVAL_TOKEN_SECRET) is required in production.',
+        });
+      } else {
+        if (hasApprovalHmac) {
+          requireMin32Secret('APPROVAL_HMAC_SECRET');
+        }
+        if (hasApprovalToken) {
+          requireMin32Secret('APPROVAL_TOKEN_SECRET');
+        }
+      }
       requireMin32Secret('QR_TOTP_SECRET');
 
       const corsOrigin = requireNonEmptyNonPlaceholder(
@@ -593,15 +823,6 @@ export function createEnvSchema(profile: ServiceProfile = 'api') {
         'DEVICE_GATEWAY_PORT',
         env.DEVICE_GATEWAY_PORT ?? env.PORT,
       );
-    }
-
-    // Disallow disabling RLS role checks in production
-    if (env.SKIP_RLS_ROLE_CHECK === 'true') {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['SKIP_RLS_ROLE_CHECK'],
-        message: 'SKIP_RLS_ROLE_CHECK must never be "true" in production.',
-      });
     }
   });
 }

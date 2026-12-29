@@ -133,4 +133,65 @@ describe('TenantPrismaService startup RLS & cookie domain guards', () => {
       await service.onModuleDestroy();
     }
   });
+
+  it('assertLeastPrivilegeRole enforces nexhr_app NOSUPERUSER NOBYPASSRLS in production and rejects privileged/migrator roles', async () => {
+    const service = new TenantPrismaService({} as ClsService);
+    const queryRawSpy = vi.spyOn(service, '$queryRaw');
+
+    try {
+      process.env.NODE_ENV = 'production';
+
+      // Valid least-privilege nexhr_app role -> passes
+      queryRawSpy.mockResolvedValueOnce([
+        {
+          rolname: 'nexhr_app',
+          rolsuper: false,
+          rolbypassrls: false,
+          rolcreaterole: false,
+          rolcreatedb: false,
+        },
+      ]);
+      await expect(service.assertLeastPrivilegeRole()).resolves.toBeUndefined();
+
+      // Superuser -> fails closed
+      queryRawSpy.mockResolvedValueOnce([
+        { rolname: 'postgres', rolsuper: true, rolbypassrls: false },
+      ]);
+      await expect(service.assertLeastPrivilegeRole()).rejects.toThrow(
+        /FATAL RLS GUARD/,
+      );
+
+      // BYPASSRLS -> fails closed
+      queryRawSpy.mockResolvedValueOnce([
+        { rolname: 'nexhr_app', rolsuper: false, rolbypassrls: true },
+      ]);
+      await expect(service.assertLeastPrivilegeRole()).rejects.toThrow(
+        /FATAL RLS GUARD/,
+      );
+
+      // DDL migrator role -> fails closed
+      queryRawSpy.mockResolvedValueOnce([
+        { rolname: 'nexhr_migrator', rolsuper: false, rolbypassrls: false },
+      ]);
+      await expect(service.assertLeastPrivilegeRole()).rejects.toThrow(
+        /FATAL RLS GUARD/,
+      );
+
+      // Non-nexhr_app role in production -> fails closed
+      queryRawSpy.mockResolvedValueOnce([
+        { rolname: 'custom_user', rolsuper: false, rolbypassrls: false },
+      ]);
+      await expect(service.assertLeastPrivilegeRole()).rejects.toThrow(
+        /must connect as least-privilege role "nexhr_app"/,
+      );
+
+      // Empty pg_roles query -> fails closed
+      queryRawSpy.mockResolvedValueOnce([]);
+      await expect(service.assertLeastPrivilegeRole()).rejects.toThrow(
+        /Could not verify PostgreSQL current_user/,
+      );
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
 });

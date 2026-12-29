@@ -1,4 +1,4 @@
-import type { Type } from '@nestjs/common';
+import { BadRequestException, type Type } from '@nestjs/common';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type as TransformType } from 'class-transformer';
 import {
@@ -8,10 +8,12 @@ import {
   IsOptional,
   IsString,
   Max,
+  MaxLength,
   Min,
 } from 'class-validator';
 import { z } from 'zod';
 import { normalizeBilingualQuery } from '../utils/bilingual-search.util';
+import { findPrototypePollutionKey } from '../utils/prototype-pollution.util';
 
 export enum SortDirection {
   ASC = 'asc',
@@ -43,6 +45,7 @@ export class ListQueryDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(500)
   q?: string;
 
   @ApiPropertyOptional({
@@ -52,6 +55,7 @@ export class ListQueryDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   dateFrom?: string;
 
   @ApiPropertyOptional({
@@ -61,6 +65,7 @@ export class ListQueryDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   dateTo?: string;
 
   @ApiPropertyOptional({
@@ -70,6 +75,7 @@ export class ListQueryDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(100)
   sortBy?: string;
 
   @ApiPropertyOptional({
@@ -87,6 +93,7 @@ export class ListQueryDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(2048)
   cursor?: string;
 
   @ApiPropertyOptional({
@@ -109,7 +116,13 @@ export class ListQueryDto {
     description: 'When true, returns grouped facet counts alongside items.',
   })
   @IsOptional()
-  @Transform(({ value }) => parseOptionalBoolean(value) ?? false)
+  @Transform(({ obj, value }) => {
+    const raw =
+      obj && typeof obj === 'object' && 'includeFacets' in obj
+        ? (obj as Record<string, unknown>).includeFacets
+        : value;
+    return parseOptionalBoolean(raw) ?? false;
+  })
   @IsBoolean()
   includeFacets: boolean = false;
 }
@@ -196,13 +209,13 @@ export interface ParsedListQuery {
 }
 
 const rawListQuerySchema = z.object({
-  q: z.string().optional(),
-  search: z.string().optional(),
-  dateFrom: z.string().optional(),
-  fromDate: z.string().optional(),
-  dateTo: z.string().optional(),
-  toDate: z.string().optional(),
-  sortBy: z.string().optional(),
+  q: z.string().max(500).optional(),
+  search: z.string().max(500).optional(),
+  dateFrom: z.string().max(64).optional(),
+  fromDate: z.string().max(64).optional(),
+  dateTo: z.string().max(64).optional(),
+  toDate: z.string().max(64).optional(),
+  sortBy: z.string().max(100).optional(),
   sortDir: z
     .string()
     .optional()
@@ -213,7 +226,7 @@ const rawListQuerySchema = z.object({
         ? SortDirection.ASC
         : SortDirection.DESC;
     }),
-  cursor: z.string().optional(),
+  cursor: z.string().max(2048).optional(),
   limit: z.preprocess((v) => {
     if (v === undefined || v === null || v === '') return 25;
     const n = typeof v === 'number' ? v : Number(v);
@@ -257,7 +270,20 @@ export function parseListQuery(
     cursor: typeof rawQuery.cursor === 'string' ? rawQuery.cursor : undefined,
   };
 
-  const parsed = rawListQuerySchema.parse(normalizedInput);
+  const parsedResult = rawListQuerySchema.safeParse(normalizedInput);
+  if (!parsedResult.success) {
+    throw new BadRequestException({
+      type: 'https://docs.nexhr.io/problems/validation-error',
+      title: 'Bad Request',
+      detail: 'Invalid list query parameters.',
+      errors: parsedResult.error.issues.map((issue) => ({
+        field: issue.path.join('.') || undefined,
+        code: issue.code,
+        message: issue.message,
+      })),
+    });
+  }
+  const parsed = parsedResult.data;
 
   const q = normalizeBilingualQuery(parsed.q);
   const dateFrom = parsed.dateFrom?.trim() || undefined;
@@ -317,6 +343,9 @@ export function decodeCursor<T = Record<string, string | number>>(
       typeof parsed !== 'object' ||
       Array.isArray(parsed)
     ) {
+      return null;
+    }
+    if (findPrototypePollutionKey(parsed) !== null) {
       return null;
     }
     return parsed as T;

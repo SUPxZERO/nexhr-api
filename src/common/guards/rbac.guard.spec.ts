@@ -14,7 +14,11 @@ import type { DynamicRbacEngineService } from '../../modules/auth-iam/services/s
 function makeContext(params: {
   isPublic?: boolean;
   allowAuthenticated?: boolean;
-  permission?: { target: string; scope?: 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT' };
+  permission?: {
+    target: string;
+    scope?: 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT';
+    sensitivity?: 'Basic' | 'Personal' | 'Sensitive';
+  };
   user?: AuthenticatedUser;
 }) {
   const handler = () => {};
@@ -147,6 +151,222 @@ describe('RbacGuard default-deny enforcement', () => {
 
     await expect(guard.canActivate(context)).rejects.toBeInstanceOf(
       ForbiddenException,
+    );
+  });
+
+  it('denies @RequirePermission() when tenantId is whitespace-only', async () => {
+    const guard = new RbacGuard(
+      new Reflector(),
+      { evaluatePermission: vi.fn() } as unknown as DynamicRbacEngineService,
+      { getActorEmployeeContext: vi.fn() } as unknown as AuthIamService,
+    );
+
+    const { context } = makeContext({
+      permission: { target: 'core-hr:employees:read', scope: 'TENANT' },
+      user: { ...baseUser, tenantId: '   ' },
+    });
+
+    await expect(guard.canActivate(context)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+  });
+
+  it('populates hasSensitiveSalaryGrant strictly from Dynamic RBAC grants (custom role allowed, revoked HR_ADMIN denied, wildcard-only denied)', async () => {
+    const actorService = {
+      getActorEmployeeContext: vi.fn().mockResolvedValue({
+        employeeId: 'emp-1',
+        branchId: 'br-1',
+        departmentId: 'dep-1',
+      }),
+    } as unknown as AuthIamService;
+
+    // 1. Custom non-hardcoded role with explicit core-hr:contracts:read -> hasSensitiveSalaryGrant = true
+    const evalCustom = vi
+      .fn()
+      .mockResolvedValueOnce({ allowed: true, effectiveScope: 'BRANCH', decisionCode: 'ALLOWED' })
+      .mockResolvedValueOnce({ allowed: true, effectiveScope: 'BRANCH', decisionCode: 'ALLOWED' });
+    const guardCustom = new RbacGuard(
+      new Reflector(),
+      {
+        evaluatePermission: evalCustom,
+        getEffectivePermissions: vi.fn().mockResolvedValue({
+          roleKeys: ['COMPENSATION_ANALYST'],
+          permissions: ['core-hr:employees:read', 'core-hr:contracts:read'],
+        }),
+      } as unknown as DynamicRbacEngineService,
+      actorService,
+    );
+    const ctxCustom = makeContext({
+      permission: {
+        target: 'core-hr:employees:read',
+        scope: 'SELF',
+        sensitivity: 'Personal',
+      },
+      user: { ...baseUser, roleKeys: ['COMPENSATION_ANALYST'] },
+    });
+    await expect(guardCustom.canActivate(ctxCustom.context)).resolves.toBe(true);
+    expect(ctxCustom.request.rbacContext).toEqual({
+      effectiveScope: 'BRANCH',
+      actorUserId: 'user-1',
+      actorEmployeeId: 'emp-1',
+      actorBranchId: 'br-1',
+      actorDepartmentId: 'dep-1',
+      hasSensitiveSalaryGrant: true,
+      hasPiiUnmask: false,
+      grantedClassifications: ['Basic', 'Personal', 'Sensitive'],
+    });
+    expect(evalCustom).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        permissionTarget: 'core-hr:contracts:read',
+        requestedScope: 'BRANCH',
+        fieldSensitivity: 'Sensitive',
+      }),
+    );
+
+    // 2. Named HR_ADMIN whose core-hr:contracts:read was revoked -> hasSensitiveSalaryGrant = false (NO role-name fallback!)
+    const evalRevoked = vi.fn().mockResolvedValueOnce({
+      allowed: true,
+      effectiveScope: 'TENANT',
+      decisionCode: 'ALLOWED',
+    });
+    const guardRevoked = new RbacGuard(
+      new Reflector(),
+      {
+        evaluatePermission: evalRevoked,
+        getEffectivePermissions: vi.fn().mockResolvedValue({
+          roleKeys: ['HR_ADMIN'],
+          permissions: ['core-hr:*', 'core-hr:employees:read'],
+        }),
+      } as unknown as DynamicRbacEngineService,
+      actorService,
+    );
+    const ctxRevoked = makeContext({
+      permission: {
+        target: 'core-hr:employees:read',
+        scope: 'SELF',
+        sensitivity: 'Personal',
+      },
+      user: { ...baseUser, roleKeys: ['HR_ADMIN'] },
+    });
+    await expect(guardRevoked.canActivate(ctxRevoked.context)).resolves.toBe(true);
+    expect(ctxRevoked.request.rbacContext).toEqual(
+      expect.objectContaining({
+        hasSensitiveSalaryGrant: false,
+        hasPiiUnmask: false,
+        grantedClassifications: ['Basic', 'Personal'],
+      }),
+    );
+    // Zero extra evaluatePermission calls -> zero false-positive WORM denial audit logs!
+    expect(evalRevoked).toHaveBeenCalledTimes(1);
+
+    // 3. OWNER with ONLY *:* wildcard -> ADM-15 forbids wildcard Sensitive salary grant
+    const evalWildcard = vi.fn().mockResolvedValueOnce({
+      allowed: true,
+      effectiveScope: 'TENANT',
+      decisionCode: 'ALLOWED',
+    });
+    const guardWildcard = new RbacGuard(
+      new Reflector(),
+      {
+        evaluatePermission: evalWildcard,
+        getEffectivePermissions: vi.fn().mockResolvedValue({
+          roleKeys: ['OWNER'],
+          permissions: ['*:*'],
+        }),
+      } as unknown as DynamicRbacEngineService,
+      actorService,
+    );
+    const ctxWildcard = makeContext({
+      permission: {
+        target: 'core-hr:employees:read',
+        scope: 'SELF',
+        sensitivity: 'Personal',
+      },
+      user: { ...baseUser, roleKeys: ['OWNER'] },
+    });
+    await expect(guardWildcard.canActivate(ctxWildcard.context)).resolves.toBe(true);
+    expect(ctxWildcard.request.rbacContext).toEqual(
+      expect.objectContaining({
+        hasSensitiveSalaryGrant: false,
+        hasPiiUnmask: false,
+        grantedClassifications: ['Basic', 'Personal'],
+      }),
+    );
+  });
+
+  it('keeps recruitment:pii:unmask domain-isolated from core-hr Sensitive salary and respects ABAC condition failures', async () => {
+    const actorService = {
+      getActorEmployeeContext: vi.fn().mockResolvedValue({
+        employeeId: 'emp-1',
+        branchId: 'br-1',
+        departmentId: 'dep-1',
+      }),
+    } as unknown as AuthIamService;
+
+    // Recruiter with recruitment:pii:unmask calling GET /employees -> hasPiiUnmask=true, hasSensitiveSalaryGrant=false, NOT Sensitive on core-hr!
+    const evalRecruiter = vi
+      .fn()
+      .mockResolvedValueOnce({ allowed: true, effectiveScope: 'TENANT', decisionCode: 'ALLOWED' })
+      .mockResolvedValueOnce({ allowed: true, effectiveScope: 'TENANT', decisionCode: 'ALLOWED' });
+    const guardRecruiter = new RbacGuard(
+      new Reflector(),
+      {
+        evaluatePermission: evalRecruiter,
+        getEffectivePermissions: vi.fn().mockResolvedValue({
+          roleKeys: ['RECRUITER'],
+          permissions: ['core-hr:employees:read', 'recruitment:pii:unmask'],
+        }),
+      } as unknown as DynamicRbacEngineService,
+      actorService,
+    );
+    const ctxRecruiter = makeContext({
+      permission: {
+        target: 'core-hr:employees:read',
+        scope: 'SELF',
+        sensitivity: 'Personal',
+      },
+      user: { ...baseUser, roleKeys: ['RECRUITER'] },
+    });
+    await expect(guardRecruiter.canActivate(ctxRecruiter.context)).resolves.toBe(true);
+    expect(ctxRecruiter.request.rbacContext).toEqual(
+      expect.objectContaining({
+        hasSensitiveSalaryGrant: false,
+        hasPiiUnmask: true,
+        grantedClassifications: ['Basic', 'Personal'],
+      }),
+    );
+
+    // Custom role with core-hr:salary:read whose ABAC condition fails -> hasSensitiveSalaryGrant=false
+    const evalAbacFail = vi
+      .fn()
+      .mockResolvedValueOnce({ allowed: true, effectiveScope: 'TENANT', decisionCode: 'ALLOWED' })
+      .mockResolvedValueOnce({ allowed: false, effectiveScope: null, decisionCode: 'DENIED_CONDITION_FAILED' });
+    const guardAbacFail = new RbacGuard(
+      new Reflector(),
+      {
+        evaluatePermission: evalAbacFail,
+        getEffectivePermissions: vi.fn().mockResolvedValue({
+          roleKeys: ['CONDITIONAL_PAYROLL'],
+          permissions: ['core-hr:employees:read', 'core-hr:salary:read'],
+        }),
+      } as unknown as DynamicRbacEngineService,
+      actorService,
+    );
+    const ctxAbacFail = makeContext({
+      permission: {
+        target: 'core-hr:employees:read',
+        scope: 'SELF',
+        sensitivity: 'Personal',
+      },
+      user: { ...baseUser, roleKeys: ['CONDITIONAL_PAYROLL'] },
+    });
+    await expect(guardAbacFail.canActivate(ctxAbacFail.context)).resolves.toBe(true);
+    expect(ctxAbacFail.request.rbacContext).toEqual(
+      expect.objectContaining({
+        hasSensitiveSalaryGrant: false,
+        grantedClassifications: ['Basic', 'Personal'],
+      }),
     );
   });
 });

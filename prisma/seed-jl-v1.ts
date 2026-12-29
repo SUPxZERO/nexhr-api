@@ -569,7 +569,12 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
   const telegramKey = parseKey('TELEGRAM_BOT_SECRET_KEY', process.env.TELEGRAM_BOT_SECRET_KEY);
 
   // DEV-ONLY password — override with SEED_DEFAULT_PASSWORD in local/CI environments.
-  const devPassword = process.env.SEED_DEFAULT_PASSWORD || 'NexhrDev!2027';
+  // Fail closed in production so a weak dev password can never be seeded silently.
+  const configuredSeedPassword = process.env.SEED_DEFAULT_PASSWORD?.trim();
+  if (!configuredSeedPassword && process.env.NODE_ENV === 'production') {
+    throw new Error('SEED_DEFAULT_PASSWORD must be explicitly configured when NODE_ENV=production.');
+  }
+  const devPassword = configuredSeedPassword || 'NexhrDev!2027';
   const passwordHash = await argon2.hash(devPassword, { type: argon2.argon2id });
 
   const datasetDir =

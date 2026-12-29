@@ -163,4 +163,66 @@ describe('FieldEncryptionService', () => {
         }),
     ).toThrow(/32 bytes/);
   });
+
+  it('prevents silent downgrade: rejects malformed v1/v2 envelopes, prefix downgrade tampering, empty AAD, and strict v2 violations', () => {
+    const aad = buildFieldAad('tenant-jl', 'employees', 'national_id_enc');
+
+    // Malformed v1: or v2: prefixed strings MUST fail closed (never silently returned as plaintext)
+    expect(() => service.decrypt('v2:corrupted', aad)).toThrow(
+      /Invalid encrypted field envelope format/,
+    );
+    expect(() => service.decrypt('v1:only-two-parts', aad)).toThrow(
+      /Invalid encrypted field envelope format/,
+    );
+    expect(() => service.decrypt('v2:!!bad!!:AAAA:BBBB', aad)).toThrow(
+      /base64/,
+    );
+    expect(() => service.decryptTelegramToken('v2:corrupted', aad)).toThrow(
+      /Invalid encrypted field envelope format/,
+    );
+
+    // Explicitly passing empty/whitespace AAD on encrypt MUST fail closed (no silent v1 downgrade)
+    expect(() => service.encrypt('secret', '')).toThrow(/silently downgrade/);
+    expect(() => service.encrypt('secret', '   ')).toThrow(/silently downgrade/);
+    expect(() => service.encryptTelegramToken('bot-token', '')).toThrow(
+      /silently downgrade/,
+    );
+
+    // Mutating v2: envelope prefix to v1: MUST fail GCM authentication tag verification
+    const v2Cipher = service.encrypt('KH-NID-123456', aad);
+    expect(service.isV2Encrypted(v2Cipher)).toBe(true);
+    const downgradedPrefix = `v1:${v2Cipher.slice(3)}`;
+    expect(() => service.decrypt(downgradedPrefix, aad)).toThrow();
+    expect(() => service.decrypt(downgradedPrefix)).toThrow();
+
+    // decryptStrict & decryptTelegramTokenStrict enforce v2 + AAD (rejecting v1 and plaintext)
+    expect(service.decryptStrict(v2Cipher, aad)).toBe('KH-NID-123456');
+    const v1Cipher = service.encrypt('KH-NID-123456');
+    expect(service.isV2Encrypted(v1Cipher)).toBe(false);
+    expect(() => service.decryptStrict(v1Cipher, aad)).toThrow(
+      /Ciphertext downgrade rejected/,
+    );
+    expect(() => service.decryptStrict('plain-nid', aad)).toThrow(
+      /Plaintext downgrade rejected/,
+    );
+
+    const tgAad = buildFieldAad('tenant-jl', 'telegram_bot_configs', 'bot_token_enc');
+    const v2Tg = service.encryptTelegramToken('123:XYZ', tgAad);
+    const v1Tg = service.encryptTelegramToken('123:XYZ');
+    expect(service.decryptTelegramTokenStrict(v2Tg, tgAad)).toBe('123:XYZ');
+    expect(() => service.decryptTelegramTokenStrict(v1Tg, tgAad)).toThrow(
+      /Ciphertext downgrade rejected/,
+    );
+    expect(() => service.decryptTelegramTokenStrict('plain', tgAad)).toThrow(
+      /Plaintext downgrade rejected/,
+    );
+
+    // buildFieldAad rejects ":" delimiter collision and control chars
+    expect(() => buildFieldAad('tenant:evil', 'employees', 'col')).toThrow(
+      /must not contain ":"/,
+    );
+    expect(() => buildFieldAad('tenant-1', 'emp\nloyees', 'col')).toThrow(
+      /control characters/,
+    );
+  });
 });

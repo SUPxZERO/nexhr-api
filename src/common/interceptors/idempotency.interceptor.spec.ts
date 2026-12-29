@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ExecutionContext,
   ServiceUnavailableException,
@@ -18,6 +19,8 @@ function createHttpContext(reqOverrides: {
   originalUrl?: string;
   headers?: Record<string, string | undefined>;
   body?: unknown;
+  query?: unknown;
+  params?: unknown;
   user?: { tenantId?: string; userId?: string };
 }): {
   context: ExecutionContext;
@@ -38,6 +41,8 @@ function createHttpContext(reqOverrides: {
     originalUrl: reqOverrides.originalUrl ?? '/api/v1/leave/requests',
     url: reqOverrides.originalUrl ?? '/api/v1/leave/requests',
     body: reqOverrides.body ?? { days: 1 },
+    query: reqOverrides.query,
+    params: reqOverrides.params,
     user: reqOverrides.user,
     header: (name: string) => headers[name.toLowerCase()],
   };
@@ -327,5 +332,36 @@ describe('IdempotencyInterceptor hardening', () => {
     expect(result).toEqual({ error: 'downstream failure' });
     expect(updateMany).not.toHaveBeenCalled();
     expect(deleteMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects raw JSON prototype-pollution keys in body or query BEFORE ValidationPipe / controller runs', () => {
+    const interceptor = new IdempotencyInterceptor(
+      { runInTenantTransaction: vi.fn() } as unknown as TenantPrismaService,
+      { get: () => 'tenant-1' } as unknown as ClsService,
+    );
+    const handlerSpy = vi.fn(() => of({ ok: true }));
+
+    // Poisoned POST body without Idempotency-Key (even on /auth/login)
+    const poisonedBodyCtx = createHttpContext({
+      method: 'POST',
+      originalUrl: '/api/v1/auth/login',
+      body: JSON.parse('{"email":"a@b.c","__proto__":{"isAdmin":true}}'),
+    });
+    expect(() =>
+      interceptor.intercept(poisonedBodyCtx.context, { handle: handlerSpy }),
+    ).toThrow(BadRequestException);
+
+    // Poisoned GET query object
+    const poisonedQueryCtx = createHttpContext({
+      method: 'GET',
+      originalUrl: '/api/v1/employees',
+      body: undefined,
+      query: JSON.parse('{"filter":{"constructor":{"prototype":{"x":1}}}}'),
+    });
+    expect(() =>
+      interceptor.intercept(poisonedQueryCtx.context, { handle: handlerSpy }),
+    ).toThrow(BadRequestException);
+
+    expect(handlerSpy).not.toHaveBeenCalled();
   });
 });
