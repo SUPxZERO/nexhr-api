@@ -1,15 +1,19 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
+  Injectable,
   Param,
   Post,
   Query,
   Req,
   StreamableFile,
   UnauthorizedException,
+  type PipeTransform,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -27,12 +31,19 @@ import {
   CurrentUser,
   RequirePermission,
   type AuthenticatedUser,
+  type RequiredScopeTier,
 } from '../../../common/decorators';
 import type { RbacContext } from '../../../common/guards/rbac.guard';
-import { PayrollComplianceService } from '../services/payroll-compliance.service';
+import { buildContentDispositionHeader } from '../../../common/utils/csv-export.util';
+import { StrictUuidPipe } from '../../../common/utils/uuid.util';
+import {
+  PayrollComplianceService,
+  type PayslipAccessActor,
+} from '../services/payroll-compliance.service';
 import {
   ApprovePayrollCycleDto,
   ApprovePayrollCycleResponseDto,
+  BulkPayslipPdfRequestDto,
   CalculateFinalSettlementDto,
   CalculatePayrollCycleDto,
   CalculatePayrollCycleResponseDto,
@@ -52,10 +63,12 @@ import {
   PayrollComponentResponseDto,
   PayrollCycleListQueryDto,
   PayrollCycleResponseDto,
+  PayrollCyclesExportQueryDto,
   PayslipDetailResponseDto,
   PayslipExplainResponseDto,
   PayslipListEnvelopeDto,
   PayslipListQueryDto,
+  PayslipsExportQueryDto,
   ProblemDetailsDto,
   StatutoryParametersResponseDto,
   StatutoryPreviewDto,
@@ -65,6 +78,44 @@ import {
 
 interface RequestWithRbacContext {
   rbacContext?: RbacContext;
+}
+
+const COMPOSITE_PAYSLIP_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[1-9]\d{0,9}$/i;
+
+const CYCLES_EXPORT_CONTENT_DISPOSITION = buildContentDispositionHeader(
+  'nexhr-payroll-cycles.csv',
+);
+const PAYSLIPS_EXPORT_CONTENT_DISPOSITION = buildContentDispositionHeader(
+  'nexhr-payroll-payslips.csv',
+);
+
+/**
+ * NestJS pipe enforcing strict composite payslip ID format `<cycleUuid>:<positiveInt>`
+ * on `GET /payroll/payslips/:id/pdf` and `GET /payroll/payslips/:id/explain`.
+ * Prevents malformed cycle UUIDs from reaching Postgres (returns RFC 9457 400 instead of 500).
+ */
+@Injectable()
+export class StrictPayslipIdPipe implements PipeTransform<unknown, string> {
+  constructor(private readonly fieldName = 'id') {}
+
+  transform(value: unknown): string {
+    if (typeof value !== 'string' || !COMPOSITE_PAYSLIP_ID_RE.test(value)) {
+      throw new BadRequestException({
+        type: 'https://docs.nexhr.io/problems/invalid-parameter',
+        title: 'Bad Request',
+        detail: `${this.fieldName} must be a valid composite payslip identifier "<cycleUuid>:<positiveInt>".`,
+        errors: [
+          {
+            field: this.fieldName,
+            code: 'INVALID_PAYSLIP_ID',
+            message: `${this.fieldName} must be a valid composite payslip identifier "<cycleUuid>:<positiveInt>".`,
+          },
+        ],
+      });
+    }
+    return value;
+  }
 }
 
 @ApiTags('payroll-compliance')
@@ -86,6 +137,31 @@ export class PayrollComplianceController {
       throw new UnauthorizedException('Authenticated user context is required');
     }
     return user;
+  }
+
+  private buildPayslipAccessActor(
+    user: AuthenticatedUser | undefined,
+    req?: RequestWithRbacContext,
+  ): PayslipAccessActor {
+    const actor = this.requireUser(user);
+    const ctx = req?.rbacContext;
+    const effectiveScope: RequiredScopeTier =
+      ctx?.effectiveScope === 'TENANT' ||
+      ctx?.effectiveScope === 'BRANCH' ||
+      ctx?.effectiveScope === 'GROUP' ||
+      ctx?.effectiveScope === 'SELF'
+        ? ctx.effectiveScope
+        : 'SELF';
+
+    return {
+      userId: actor.userId,
+      roleKeys: actor.roleKeys,
+      effectiveScope,
+      hasTenantScope: effectiveScope === 'TENANT',
+      actorEmployeeId: ctx?.actorEmployeeId ?? null,
+      actorBranchId: ctx?.actorBranchId ?? null,
+      actorDepartmentId: ctx?.actorDepartmentId ?? null,
+    };
   }
 
   @Get('statutory-parameters')
@@ -191,6 +267,7 @@ export class PayrollComplianceController {
     type: [PayrollCycleResponseDto],
     description: 'Payroll cycles ordered by periodMonth descending',
   })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 401, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
   listCycles(
@@ -200,6 +277,30 @@ export class PayrollComplianceController {
     return this.payrollService.listCycles(this.requireTenant(tenantId), query);
   }
 
+  @Get('cycles/export')
+  @RequirePermission('payroll:cycles:read', 'TENANT')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', CYCLES_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary: 'Export filtered payroll cycles as a UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiProduces('text/csv')
+  @ApiOkResponse({
+    schema: { type: 'string' },
+    description: 'UTF-8 BOM CWE-1236-safe CSV export of filtered payroll cycles',
+  })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
+  @ApiResponse({ status: 401, type: ProblemDetailsDto })
+  @ApiResponse({ status: 403, type: ProblemDetailsDto })
+  exportCycles(
+    @CurrentTenant() tenantId: string | null,
+    @Query() query?: PayrollCyclesExportQueryDto,
+  ): Promise<string> {
+    return this.payrollService.exportCyclesCsv(this.requireTenant(tenantId), query);
+  }
+
   @Post('cycles')
   @RequirePermission('payroll:cycles:calculate', 'TENANT')
   @ApiOperation({ summary: 'Create a new DRAFT payroll cycle for the current tenant' })
@@ -207,6 +308,7 @@ export class PayrollComplianceController {
     type: PayrollCycleResponseDto,
     description: 'Created DRAFT payroll cycle',
   })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
   @ApiResponse({
     status: 409,
@@ -235,6 +337,7 @@ export class PayrollComplianceController {
   @ApiOperation({ summary: 'Get a single payroll cycle by ID' })
   @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
   @ApiOkResponse({ type: PayrollCycleResponseDto, description: 'Payroll cycle summary' })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
   @ApiResponse({
     status: 404,
@@ -243,7 +346,7 @@ export class PayrollComplianceController {
   })
   getCycleById(
     @CurrentTenant() tenantId: string | null,
-    @Param('id') cycleId: string,
+    @Param('id', new StrictUuidPipe('id')) cycleId: string,
   ) {
     return this.payrollService.getCycleById(this.requireTenant(tenantId), cycleId);
   }
@@ -313,6 +416,7 @@ export class PayrollComplianceController {
     type: FinalSettlementResponseDto,
     description: 'Consolidated employee final settlement breakdown',
   })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
   @ApiResponse({ status: 404, type: ProblemDetailsDto })
   @ApiResponse({ status: 409, type: ProblemDetailsDto })
@@ -320,7 +424,7 @@ export class PayrollComplianceController {
   calculateFinalSettlement(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') cycleId: string,
+    @Param('id', new StrictUuidPipe('id')) cycleId: string,
     @Body() dto: CalculateFinalSettlementDto,
   ) {
     return this.payrollService.calculateFinalSettlement({
@@ -344,7 +448,7 @@ export class PayrollComplianceController {
   @ApiResponse({
     status: 400,
     type: ProblemDetailsDto,
-    description: 'Server-side reconciliation blocking errors detected',
+    description: 'Invalid UUID or server-side reconciliation blocking errors detected',
   })
   @ApiResponse({
     status: 403,
@@ -364,7 +468,7 @@ export class PayrollComplianceController {
   approveCycle(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') cycleId: string,
+    @Param('id', new StrictUuidPipe('id')) cycleId: string,
     @Body() dto: ApprovePayrollCycleDto,
   ) {
     return this.payrollService.approveCycle(
@@ -379,14 +483,19 @@ export class PayrollComplianceController {
   @HttpCode(HttpStatus.OK)
   @RequirePermission('payroll:cycles:approve', 'TENANT')
   @ApiOperation({
-    summary: 'Transition a LOCKED payroll cycle to PAID after disbursement confirmation',
+    summary: 'Transition a LOCKED payroll cycle to PAID enforcing Four-Eyes SoD and WORM audit',
   })
   @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
   @ApiOkResponse({
     type: MarkPayrollCyclePaidResponseDto,
     description: 'Cycle marked PAID and WORM-audited',
   })
-  @ApiResponse({ status: 403, type: ProblemDetailsDto })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
+  @ApiResponse({
+    status: 403,
+    type: ProblemDetailsDto,
+    description: 'Four-Eyes Segregation of Duties violation',
+  })
   @ApiResponse({ status: 404, type: ProblemDetailsDto })
   @ApiResponse({
     status: 409,
@@ -396,7 +505,7 @@ export class PayrollComplianceController {
   markCyclePaid(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') cycleId: string,
+    @Param('id', new StrictUuidPipe('id')) cycleId: string,
     @Body() dto?: MarkPayrollCyclePaidDto,
   ) {
     return this.payrollService.markCyclePaid({
@@ -409,24 +518,116 @@ export class PayrollComplianceController {
   }
 
   @Get('cycles/:id/payslips')
-  @RequirePermission('payroll:payslips:read', 'TENANT', 'Sensitive')
-  @ApiOperation({ summary: 'List paginated payslips for a payroll cycle with bilingual search and facets' })
+  @RequirePermission('payroll:payslips:read', 'SELF', 'Sensitive')
+  @ApiOperation({
+    summary:
+      'List RBAC-scoped paginated payslips for a payroll cycle with bilingual search and facets (SELF/GROUP/BRANCH/TENANT)',
+  })
   @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
   @ApiOkResponse({
     type: PayslipListEnvelopeDto,
-    description: 'Paginated ListEnvelope of payslips belonging to the specified cycle',
+    description: 'Paginated ListEnvelope of RBAC-scoped payslips belonging to the specified cycle',
   })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
   listCyclePayslips(
     @CurrentTenant() tenantId: string | null,
-    @Param('id') cycleId: string,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('id', new StrictUuidPipe('id')) cycleId: string,
     @Query() query?: PayslipListQueryDto,
+    @Req() req?: RequestWithRbacContext,
   ) {
     return this.payrollService.listCyclePayslips(
       this.requireTenant(tenantId),
       cycleId,
       query,
+      this.buildPayslipAccessActor(user, req),
     );
+  }
+
+  @Get('cycles/:id/payslips/export')
+  @RequirePermission('payroll:payslips:read', 'SELF', 'Sensitive')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', PAYSLIPS_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export RBAC-scoped payslip register for a payroll cycle as a UTF-8 BOM CWE-1236-safe CSV with exact decimal totals',
+  })
+  @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
+  @ApiProduces('text/csv')
+  @ApiOkResponse({
+    schema: { type: 'string' },
+    description: 'UTF-8 BOM CWE-1236-safe CSV payslip register with exact decimal totals',
+  })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
+  @ApiResponse({ status: 401, type: ProblemDetailsDto })
+  @ApiResponse({ status: 403, type: ProblemDetailsDto })
+  @ApiResponse({ status: 404, type: ProblemDetailsDto })
+  exportCyclePayslips(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('id', new StrictUuidPipe('id')) cycleId: string,
+    @Query() query?: PayslipsExportQueryDto,
+    @Req() req?: RequestWithRbacContext,
+  ): Promise<string> {
+    return this.payrollService.exportCyclePayslipsCsv(
+      this.requireTenant(tenantId),
+      cycleId,
+      query,
+      this.buildPayslipAccessActor(user, req),
+    );
+  }
+
+  @Post('cycles/:id/payslips/bulk-pdf')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('payroll:payslips:read', 'SELF', 'Sensitive')
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Generate and download a ZIP archive of up to 200 RBAC-scoped payslip PDFs for a payroll cycle (WORM-audited)',
+  })
+  @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
+  @ApiProduces('application/zip')
+  @ApiOkResponse({
+    schema: { type: 'string', format: 'binary' },
+    description: 'application/zip binary archive of selected payslip PDFs',
+  })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
+  @ApiResponse({ status: 401, type: ProblemDetailsDto })
+  @ApiResponse({
+    status: 403,
+    type: ProblemDetailsDto,
+    description: 'RBAC scope violation (one or more requested payslips are out of scope)',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Payroll cycle or requested payslip not found in cycle',
+  })
+  async bulkDownloadCyclePayslipsPdf(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('id', new StrictUuidPipe('id')) cycleId: string,
+    @Body() dto: BulkPayslipPdfRequestDto,
+    @Req() req?: RequestWithRbacContext,
+  ): Promise<StreamableFile> {
+    const result = await this.payrollService.bulkDownloadCyclePayslipsZip(
+      this.requireTenant(tenantId),
+      cycleId,
+      dto?.ids ?? [],
+      this.buildPayslipAccessActor(user, req),
+    );
+    return new StreamableFile(result.buffer, {
+      type: 'application/zip',
+      disposition: buildContentDispositionHeader(
+        result.filename,
+        'nexhr-payslips.zip',
+      ),
+      length: result.buffer.byteLength,
+    });
   }
 
   @Get('payslips/me')
@@ -451,19 +652,23 @@ export class PayrollComplianceController {
 
   @Get('payslips/:id/pdf')
   @RequirePermission('payroll:payslips:read', 'SELF', 'Sensitive')
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
-    summary: 'Stream frozen R2 payslip PDF or render exact-KHR Khmer Typst payslip PDF (SELF or custom TENANT scope enforced)',
+    summary:
+      'Stream frozen R2 payslip PDF or render exact-KHR Khmer Typst payslip PDF (SELF/GROUP/BRANCH/TENANT scope enforced)',
   })
-  @ApiParam({ name: 'id', description: 'Composite payslip id "<cycleId>:<payslipSeq>"' })
+  @ApiParam({ name: 'id', description: 'Composite payslip id "<cycleUuid>:<payslipSeq>"' })
   @ApiProduces('application/pdf')
   @ApiOkResponse({
     schema: { type: 'string', format: 'binary' },
     description: 'application/pdf binary stream',
   })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({
     status: 403,
     type: ProblemDetailsDto,
-    description: 'SELF ownership violation',
+    description: 'RBAC scope violation',
   })
   @ApiResponse({
     status: 404,
@@ -473,22 +678,20 @@ export class PayrollComplianceController {
   async getPayslipPdf(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') payslipId: string,
+    @Param('id', new StrictPayslipIdPipe('id')) payslipId: string,
     @Req() req?: RequestWithRbacContext,
   ): Promise<StreamableFile> {
-    const actor = this.requireUser(user);
     const rendered = await this.payrollService.renderPayslipPdf(
       this.requireTenant(tenantId),
       payslipId,
-      {
-        userId: actor.userId,
-        roleKeys: actor.roleKeys,
-        hasTenantScope: req?.rbacContext?.effectiveScope === 'TENANT',
-      },
+      this.buildPayslipAccessActor(user, req),
     );
     return new StreamableFile(rendered.buffer, {
       type: rendered.contentType,
-      disposition: `inline; filename="${rendered.filename}"`,
+      disposition: buildContentDispositionHeader(rendered.filename, 'payslip.pdf').replace(
+        /^attachment;/,
+        'inline;',
+      ),
       length: rendered.byteLength,
     });
   }
@@ -496,17 +699,19 @@ export class PayrollComplianceController {
   @Get('payslips/:id/explain')
   @RequirePermission('payroll:payslips:read', 'SELF', 'Sensitive')
   @ApiOperation({
-    summary: 'Get RuleExecutionTrace explanation and dynamic line items for a payslip (SELF or custom TENANT scope enforced)',
+    summary:
+      'Get RuleExecutionTrace explanation and dynamic line items for a payslip (SELF/GROUP/BRANCH/TENANT scope enforced)',
   })
-  @ApiParam({ name: 'id', description: 'Composite payslip id "<cycleId>:<payslipSeq>"' })
+  @ApiParam({ name: 'id', description: 'Composite payslip id "<cycleUuid>:<payslipSeq>"' })
   @ApiOkResponse({
     type: PayslipExplainResponseDto,
     description: 'Explainability trace and line items',
   })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({
     status: 403,
     type: ProblemDetailsDto,
-    description: 'SELF ownership violation',
+    description: 'RBAC scope violation',
   })
   @ApiResponse({
     status: 404,
@@ -516,18 +721,13 @@ export class PayrollComplianceController {
   getPayslipExplain(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') payslipId: string,
+    @Param('id', new StrictPayslipIdPipe('id')) payslipId: string,
     @Req() req?: RequestWithRbacContext,
   ) {
-    const actor = this.requireUser(user);
     return this.payrollService.getPayslipExplain(
       this.requireTenant(tenantId),
       payslipId,
-      {
-        userId: actor.userId,
-        roleKeys: actor.roleKeys,
-        hasTenantScope: req?.rbacContext?.effectiveScope === 'TENANT',
-      },
+      this.buildPayslipAccessActor(user, req),
     );
   }
 
@@ -541,13 +741,14 @@ export class PayrollComplianceController {
     type: ExportArtifactResponseDto,
     description: 'Bank CSV export artifact',
   })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
   @ApiResponse({ status: 404, type: ProblemDetailsDto })
   @ApiResponse({ status: 422, type: ProblemDetailsDto })
   exportBankFile(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') cycleId: string,
+    @Param('id', new StrictUuidPipe('id')) cycleId: string,
     @Body() dto: ExportBankFileDto,
   ) {
     return this.payrollService.exportBankFile(
@@ -569,12 +770,13 @@ export class PayrollComplianceController {
     type: ExportArtifactResponseDto,
     description: 'GL journal JSON export artifact',
   })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
   @ApiResponse({ status: 404, type: ProblemDetailsDto })
   exportGlJournal(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') cycleId: string,
+    @Param('id', new StrictUuidPipe('id')) cycleId: string,
     @Body() dto: ExportGlJournalDto,
   ) {
     return this.payrollService.exportGlJournal(
@@ -595,12 +797,13 @@ export class PayrollComplianceController {
     type: ExportArtifactResponseDto,
     description: 'NSSF portal CSV export artifact',
   })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
   @ApiResponse({ status: 404, type: ProblemDetailsDto })
   exportNssfPortal(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') cycleId: string,
+    @Param('id', new StrictUuidPipe('id')) cycleId: string,
     @Body() dto: ExportStatutoryDto,
   ) {
     return this.payrollService.exportNssfPortal(
@@ -621,12 +824,13 @@ export class PayrollComplianceController {
     type: ExportArtifactResponseDto,
     description: 'GDT e-Tax CSV export artifact',
   })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
   @ApiResponse({ status: 404, type: ProblemDetailsDto })
   exportGdtEtax(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') cycleId: string,
+    @Param('id', new StrictUuidPipe('id')) cycleId: string,
     @Body() dto: ExportStatutoryDto,
   ) {
     return this.payrollService.exportGdtEtax(
@@ -647,12 +851,13 @@ export class PayrollComplianceController {
     type: ExportArtifactResponseDto,
     description: 'Bakong KHQR JSON batch export artifact',
   })
+  @ApiResponse({ status: 400, type: ProblemDetailsDto })
   @ApiResponse({ status: 403, type: ProblemDetailsDto })
   @ApiResponse({ status: 404, type: ProblemDetailsDto })
   exportBakongKhqr(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('id') cycleId: string,
+    @Param('id', new StrictUuidPipe('id')) cycleId: string,
     @Body() dto: ExportStatutoryDto,
   ) {
     return this.payrollService.exportBakongKhqr(

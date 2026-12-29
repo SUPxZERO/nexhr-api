@@ -2,6 +2,8 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  ArrayMinSize,
+  ArrayUnique,
   IsArray,
   IsBoolean,
   IsEnum,
@@ -10,13 +12,16 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
-  IsUUID,
   Matches,
   Max,
   MaxLength,
   Min,
+  Validate,
   ValidateNested,
+  ValidatorConstraint,
+  type ValidatorConstraintInterface,
 } from 'class-validator';
+import { MAX_BULK_ITEMS } from '../../../../common/dto/bulk-action.dto';
 import {
   ProblemDetailsDto,
   ProblemDetailsErrorDto,
@@ -26,6 +31,7 @@ import {
   SortDirection,
   createListEnvelopeDto,
 } from '../../../../common/dto/list-query.dto';
+import { UUID_REGEX } from '../../../../common/utils/uuid.util';
 import type { FormulaNode } from '../../services/sub-modules/statutory-inheritance-formula.service';
 
 export {
@@ -44,6 +50,41 @@ const SAFE_VAR_NAME_RE =
   /^(?!__(?:proto|defineGetter|defineSetter|lookupGetter|lookupSetter)__$)(?!constructor$)(?!prototype$)[A-Za-z_][A-Za-z0-9_]*$/;
 const SAFE_COMPONENT_CODE_RE =
   /^(?!__(?:proto|defineGetter|defineSetter|lookupGetter|lookupSetter)__$)(?!constructor$)(?!prototype$)[A-Za-z][A-Za-z0-9_]*$/;
+const SAFE_STATUS_FILTER_RE = /^[A-Za-z_]{1,32}$/;
+
+/**
+ * Matches either a canonical composite payslip identifier `<cycleUuid>:<positiveInt>`
+ * (matching `PayslipDetailResponseDto.payslipId`) or an employee UUID within the cycle.
+ */
+export const PAYSLIP_BULK_ID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?::[1-9]\d{0,9})?$/i;
+
+export function isValidStrictCalendarDate(value: unknown): boolean {
+  if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) {
+    return false;
+  }
+  const [y, m, d] = value.split('-').map((n) => Number.parseInt(n, 10));
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+@ValidatorConstraint({ name: 'strictPayrollCalendarDate', async: false })
+export class StrictPayrollCalendarDateConstraint
+  implements ValidatorConstraintInterface
+{
+  validate(value: unknown): boolean {
+    if (value === undefined || value === null) return true;
+    return isValidStrictCalendarDate(value);
+  }
+
+  defaultMessage(): string {
+    return 'Date must be a valid calendar date in YYYY-MM-DD format (no impossible dates such as 2026-02-31).';
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Formula AST Recursive Sub-DTO (replaces bare `Object` on formulaAst & ast)
@@ -61,6 +102,7 @@ export class FormulaAstNodeDto implements FormulaNode {
   @ApiPropertyOptional({ type: String, example: '0.05' })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(SIGNED_DECIMAL_RE, {
     message: 'Formula CONST value must be a finite decimal string',
   })
@@ -95,6 +137,7 @@ export class StatutoryPreviewDto {
     description: 'Base salary in KHR (non-negative decimal string)',
   })
   @IsString()
+  @MaxLength(24)
   @Matches(NON_NEGATIVE_DECIMAL_RE, {
     message: 'baseSalaryKhr must be a non-negative decimal string',
   })
@@ -103,6 +146,7 @@ export class StatutoryPreviewDto {
   @ApiPropertyOptional({ type: String, example: '200000' })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(NON_NEGATIVE_DECIMAL_RE, {
     message: 'allowancesKhr must be a non-negative decimal string',
   })
@@ -111,12 +155,14 @@ export class StatutoryPreviewDto {
   @ApiPropertyOptional({ type: String, example: '0' })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(SIGNED_DECIMAL_RE)
   overtimePayKhr?: string;
 
   @ApiPropertyOptional({ type: String, example: '0' })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(NON_NEGATIVE_DECIMAL_RE, {
     message: 'bonusKhr must be a non-negative decimal string',
   })
@@ -125,6 +171,7 @@ export class StatutoryPreviewDto {
   @ApiPropertyOptional({ type: String, example: '0' })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(NON_NEGATIVE_DECIMAL_RE, {
     message: 'fringeBenefitAmountKhr must be a non-negative decimal string',
   })
@@ -187,6 +234,7 @@ export class StatutoryPreviewDto {
   @IsArray()
   @ArrayMaxSize(12)
   @IsString({ each: true })
+  @MaxLength(24, { each: true })
   @Matches(NON_NEGATIVE_DECIMAL_RE, { each: true })
   opening6mWageHistoryKhr?: string[];
 
@@ -198,12 +246,14 @@ export class StatutoryPreviewDto {
   @ApiPropertyOptional({ type: String, example: '0' })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(NON_NEGATIVE_DECIMAL_RE)
   priorFdcGrossWagesTotalKhr?: string;
 
   @ApiPropertyOptional({ type: String, example: '0' })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(NON_NEGATIVE_DECIMAL_RE)
   currentFdcGrossWagesTotalKhr?: string;
 
@@ -215,6 +265,7 @@ export class StatutoryPreviewDto {
   @ApiPropertyOptional({ type: String, example: '0' })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(NON_NEGATIVE_DECIMAL_RE, {
     message: 'loanDeductionKhr must be non-negative',
   })
@@ -223,6 +274,7 @@ export class StatutoryPreviewDto {
   @ApiPropertyOptional({ type: String, example: '0' })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(NON_NEGATIVE_DECIMAL_RE, {
     message: 'advanceDeductionKhr must be non-negative',
   })
@@ -233,6 +285,7 @@ export class CalculatePayrollCycleDto {
   @ApiProperty({ type: String, format: 'uuid', example: '00000000-0000-0000-0000-000000000010' })
   @IsString()
   @IsNotEmpty()
+  @Matches(UUID_REGEX, { message: 'cycleId must be a valid UUID.' })
   cycleId!: string;
 
   @ApiProperty({ type: String, example: '2026-12' })
@@ -253,6 +306,7 @@ export class CalculatePayrollCycleDto {
   })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(24)
   nbcUsdKhrRate!: string;
 
   @ApiPropertyOptional({ type: Boolean, default: false })
@@ -272,7 +326,8 @@ export class CalculateFinalSettlementDto {
     format: 'uuid',
     description: 'Target terminating/offboarded employee UUID',
   })
-  @IsUUID()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'employeeId must be a valid UUID.' })
   employeeId!: string;
 
   @ApiProperty({
@@ -283,6 +338,7 @@ export class CalculateFinalSettlementDto {
   })
   @IsString()
   @Matches(ISO_DATE_RE, { message: 'terminationDate must be YYYY-MM-DD' })
+  @Validate(StrictPayrollCalendarDateConstraint)
   terminationDate!: string;
 
   @ApiPropertyOptional({
@@ -292,6 +348,7 @@ export class CalculateFinalSettlementDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(STRICT_POSITIVE_DECIMAL_RE)
   nbcUsdKhrRate?: string;
 
@@ -302,6 +359,7 @@ export class CalculateFinalSettlementDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(NON_NEGATIVE_DECIMAL_RE)
   unusedAnnualLeaveDays?: string;
 
@@ -312,6 +370,7 @@ export class CalculateFinalSettlementDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(NON_NEGATIVE_DECIMAL_RE)
   unpaidAdvanceOverrideKhr?: string;
 
@@ -322,6 +381,7 @@ export class CalculateFinalSettlementDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(NON_NEGATIVE_DECIMAL_RE)
   includePre2019BackPayDays?: string;
 
@@ -426,12 +486,14 @@ export class CreatePayrollCycleDto {
 
   @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   @IsOptional()
-  @IsUUID()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'branchId must be a valid UUID.' })
   branchId?: string | null;
 
   @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   @IsOptional()
-  @IsUUID()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'payGroupId must be a valid UUID.' })
   payGroupId?: string | null;
 
   @ApiPropertyOptional({ type: Number, example: 30, default: 30 })
@@ -445,12 +507,14 @@ export class CreatePayrollCycleDto {
   @IsOptional()
   @IsString()
   @Matches(ISO_DATE_RE)
+  @Validate(StrictPayrollCalendarDateConstraint)
   serviceStartDate?: string;
 
   @ApiPropertyOptional({ type: String, format: 'date', example: '2026-12-31' })
   @IsOptional()
   @IsString()
   @Matches(ISO_DATE_RE)
+  @Validate(StrictPayrollCalendarDateConstraint)
   serviceEndDate?: string;
 
   @ApiProperty({
@@ -460,11 +524,13 @@ export class CreatePayrollCycleDto {
   })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(24)
   nbcUsdKhrRate!: string;
 
   @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   @IsOptional()
-  @IsUUID()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'snapshotId must be a valid UUID.' })
   snapshotId?: string | null;
 }
 
@@ -518,6 +584,7 @@ export class CreatePayGroupDto {
   @ApiPropertyOptional({ type: String, example: '0', default: '0' })
   @IsOptional()
   @IsString()
+  @MaxLength(24)
   @Matches(NON_NEGATIVE_DECIMAL_RE)
   minNetPayKhr?: string;
 }
@@ -1365,6 +1432,9 @@ export class PayslipDetailResponseDto {
   @ApiProperty({ type: String, nullable: true })
   departmentName!: string | null;
 
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  employeeManagerId?: string | null;
+
   @ApiProperty({ type: String, nullable: true })
   positionTitle!: string | null;
 
@@ -1579,7 +1649,8 @@ export class PayslipListQueryDto extends ListQueryDto {
     description: 'Filter payslips by payroll cycle UUID.',
   })
   @IsOptional()
-  @IsUUID()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'cycleId must be a valid UUID.' })
   cycleId?: string;
 
   @ApiPropertyOptional({
@@ -1588,7 +1659,8 @@ export class PayslipListQueryDto extends ListQueryDto {
     description: 'Filter payslips by employee branch UUID.',
   })
   @IsOptional()
-  @IsUUID()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'branchId must be a valid UUID.' })
   branchId?: string;
 
   @ApiPropertyOptional({
@@ -1597,7 +1669,8 @@ export class PayslipListQueryDto extends ListQueryDto {
     description: 'Filter payslips by employee department UUID.',
   })
   @IsOptional()
-  @IsUUID()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'departmentId must be a valid UUID.' })
   departmentId?: string;
 
   @ApiPropertyOptional({
@@ -1608,6 +1681,9 @@ export class PayslipListQueryDto extends ListQueryDto {
   @IsOptional()
   @IsString()
   @MaxLength(32)
+  @Matches(SAFE_STATUS_FILTER_RE, {
+    message: 'status must contain only letters and underscores.',
+  })
   status?: string;
 
   @ApiPropertyOptional({
@@ -1670,7 +1746,8 @@ export class PayrollCycleListQueryDto extends PayrollAdditiveListQueryDto {
     description: 'Filter payroll cycles by cycle UUID.',
   })
   @IsOptional()
-  @IsUUID()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'cycleId must be a valid UUID.' })
   cycleId?: string;
 
   @ApiPropertyOptional({
@@ -1679,7 +1756,8 @@ export class PayrollCycleListQueryDto extends PayrollAdditiveListQueryDto {
     description: 'Filter payroll cycles by branch UUID.',
   })
   @IsOptional()
-  @IsUUID()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'branchId must be a valid UUID.' })
   branchId?: string;
 
   @ApiPropertyOptional({
@@ -1690,6 +1768,9 @@ export class PayrollCycleListQueryDto extends PayrollAdditiveListQueryDto {
   @IsOptional()
   @IsString()
   @MaxLength(32)
+  @Matches(SAFE_STATUS_FILTER_RE, {
+    message: 'status must contain only letters and underscores.',
+  })
   status?: string;
 
   @ApiPropertyOptional({
@@ -1701,6 +1782,179 @@ export class PayrollCycleListQueryDto extends PayrollAdditiveListQueryDto {
   @IsString()
   @Matches(PERIOD_MONTH_RE, { message: 'period must be YYYY-MM' })
   period?: string;
+}
+
+export class PayrollCyclesExportQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Bilingual search query (Khmer / English).',
+    example: 'MAIN',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  q?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    description: 'Filter payroll cycles by cycle UUID.',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'cycleId must be a valid UUID.' })
+  cycleId?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    description: 'Filter payroll cycles by branch UUID.',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'branchId must be a valid UUID.' })
+  branchId?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Filter payroll cycles by cycle status (e.g. DRAFT, CALCULATED, LOCKED, PAID).',
+    example: 'LOCKED',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  @Matches(SAFE_STATUS_FILTER_RE, {
+    message: 'status must contain only letters and underscores.',
+  })
+  status?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Filter payroll cycles by period month (YYYY-MM).',
+    example: '2026-12',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(PERIOD_MONTH_RE, { message: 'period must be YYYY-MM' })
+  period?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Allowlisted sort field key.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  sortBy?: string;
+
+  @ApiPropertyOptional({
+    enum: SortDirection,
+    description: 'Sort direction (asc or desc).',
+  })
+  @IsOptional()
+  @IsEnum(SortDirection)
+  sortDir?: SortDirection;
+}
+
+export class PayslipsExportQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Bilingual search query (Khmer / English employee name or code).',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  q?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    description: 'Filter payslips by employee branch UUID.',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'branchId must be a valid UUID.' })
+  branchId?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    description: 'Filter payslips by employee department UUID.',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(UUID_REGEX, { message: 'departmentId must be a valid UUID.' })
+  departmentId?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Filter payslips by status (e.g. CALCULATED, LOCKED, PAID).',
+    example: 'LOCKED',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  @Matches(SAFE_STATUS_FILTER_RE, {
+    message: 'status must contain only letters and underscores.',
+  })
+  status?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Filter payslips by payroll period month (YYYY-MM).',
+    example: '2026-12',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(PERIOD_MONTH_RE, { message: 'period must be YYYY-MM' })
+  period?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Allowlisted sort field key.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  sortBy?: string;
+
+  @ApiPropertyOptional({
+    enum: SortDirection,
+    description: 'Sort direction (asc or desc).',
+  })
+  @IsOptional()
+  @IsEnum(SortDirection)
+  sortDir?: SortDirection;
+}
+
+/**
+ * Request DTO for `POST /payroll/cycles/:id/payslips/bulk-pdf`.
+ * Matches `BulkIdsRequestDto` bounds (1..200 case-insensitive unique identifiers).
+ * Accepts canonical composite payslip IDs (`<cycleUuid>:<payslipSeq>`) as returned by
+ * `PayslipDetailResponseDto.payslipId` as well as employee UUIDs within the target cycle.
+ */
+export class BulkPayslipPdfRequestDto {
+  @ApiProperty({
+    type: [String],
+    minItems: 1,
+    maxItems: MAX_BULK_ITEMS,
+    uniqueItems: true,
+    description: `Target payslip identifiers within the cycle (1 to ${MAX_BULK_ITEMS} case-insensitive unique "<cycleUuid>:<payslipSeq>" composite IDs or employee UUIDs).`,
+    example: ['44444444-4444-4444-8444-444444444441:1'],
+  })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_BULK_ITEMS)
+  @ArrayUnique((id: unknown) =>
+    typeof id === 'string' ? id.trim().toLowerCase() : id,
+  )
+  @IsString({ each: true })
+  @Matches(PAYSLIP_BULK_ID_REGEX, {
+    each: true,
+    message:
+      'Each id must be a valid composite payslip identifier "<cycleUuid>:<positiveInt>" or employee UUID.',
+  })
+  ids!: string[];
 }
 
 export const PayslipListEnvelopeDto = createListEnvelopeDto(

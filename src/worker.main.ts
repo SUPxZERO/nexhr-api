@@ -10,11 +10,12 @@ import {
   RankTier,
   RawLogMapStatus,
 } from '@prisma/client';
-import { Queue, Worker, type ConnectionOptions } from 'bullmq';
-import Redis from 'ioredis';
+import { Queue, UnrecoverableError, Worker, type ConnectionOptions } from 'bullmq';
+import Redis, { type RedisOptions } from 'ioredis';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { AppModule } from './app.module';
+import { isValidUuid } from './common/utils/uuid.util';
 import {
   setActiveServiceProfile,
   validateEnv,
@@ -25,6 +26,7 @@ import {
 } from './core/crypto/field-encryption.service';
 import { TenantPrismaService } from './core/prisma/tenant-prisma.service';
 import {
+  buildTenantScopedJobId,
   CORE_QUEUE_NAMES,
   getQueueDefaultJobOptions,
   NOTIFICATIONS_QUEUE,
@@ -37,9 +39,10 @@ import { TypstPayslipService } from './core/typst/typst-payslip.service';
 import { ResilienceEgressFirewallService } from './modules/integrations/services/sub-modules/resilience-egress-firewall.service';
 import type { AttendanceModeKey } from './modules/attendance-leave/services/constants/statutory-attendance.constants';
 import {
+  buildBullmqWorkerOptions,
   BULLMQ_QUEUE_CONCURRENCY,
+  BULLMQ_QUEUE_DEFAULT_JOB_OPTIONS,
   BULLMQ_QUEUE_SPECS,
-  CANONICAL_UUID_RE,
   parseRedisConnectionOptions,
   routeQueueJob,
   type QueueProcessorRegistry,
@@ -71,7 +74,9 @@ import {
 } from './worker/processors';
 
 export {
+  buildBullmqWorkerOptions,
   BULLMQ_QUEUE_CONCURRENCY,
+  BULLMQ_QUEUE_DEFAULT_JOB_OPTIONS,
   BULLMQ_QUEUE_SPECS,
   parseRedisConnectionOptions,
   routeQueueJob,
@@ -80,13 +85,17 @@ export {
 
 export const WORKER_LIVENESS_KEY = 'worker:liveness';
 export const WORKER_LIVENESS_TTL_SECONDS = 60;
+export const WORKER_LIVENESS_DRAINING_TTL_SECONDS = 15;
 export const WORKER_LIVENESS_INTERVAL_MS = 20_000;
+export const WORKER_SHUTDOWN_TIMEOUT_MS = 30_000;
 
 const workerLogger = new Logger('Worker');
+const cvEvalLogger = new Logger('Worker:cv-eval-local');
+const wormLogger = new Logger('Worker:maintenance-worm');
 
 export interface StructuredWorkerFailureEvent {
-  level: 'error';
-  event: 'bullmq.job.failed' | 'bullmq.worker.error';
+  level: 'error' | 'warn';
+  event: 'bullmq.job.failed' | 'bullmq.worker.error' | 'bullmq.job.stalled';
   service: 'nexhr-worker';
   queue: string;
   jobId: string | null;
@@ -106,30 +115,45 @@ export interface RedisLivenessClient {
     expiryMode: 'EX',
     ttlSeconds: number,
   ): Promise<unknown>;
+  del?(key: string): Promise<unknown>;
   quit?(): Promise<unknown>;
+}
+
+export interface WorkerLivenessHandle {
+  markDraining: () => Promise<void>;
+  stop: () => Promise<void>;
+}
+
+export interface ClosableWorker {
+  name?: string;
+  close(force?: boolean): Promise<void>;
 }
 
 function asPrismaTx(rawTx: unknown): Prisma.TransactionClient {
   return rawTx as Prisma.TransactionClient;
 }
 
+/**
+ * Extracts only a strict canonical UUID `tenantId` for structured logs.
+ * Non-UUID or untrusted values return `null` so malformed payloads/PII never leak to logs.
+ */
 function extractTenantIdFromJobData(data: unknown): string | null {
   if (!data || typeof data !== 'object') return null;
   const tenantId = (data as Record<string, unknown>).tenantId;
-  if (typeof tenantId !== 'string') return null;
-  const trimmed = tenantId.trim();
-  if (!trimmed) return null;
-  return CANONICAL_UUID_RE.test(trimmed) ? trimmed.toLowerCase() : redactSecrets(trimmed).slice(0, 64);
+  if (!isValidUuid(tenantId)) return null;
+  return tenantId.toLowerCase();
 }
 
 /**
- * Attaches structured `failed` and `error` listeners across all BullMQ workers
- * with secret redaction so failed notification/webhook jobs never leak credentials.
+ * Attaches structured `failed`, `error`, and `stalled` listeners across all BullMQ workers
+ * with secret/PII redaction so failed notification/webhook/payroll jobs never leak credentials or salaries.
  */
 export function attachWorkerFailureHandlers(
   workers: ReadonlyArray<Pick<Worker, 'name' | 'on'>>,
   emit: (payload: StructuredWorkerFailureEvent) => void = (payload) =>
-    workerLogger.error(JSON.stringify(payload)),
+    payload.level === 'warn'
+      ? workerLogger.warn(JSON.stringify(payload))
+      : workerLogger.error(JSON.stringify(payload)),
 ): void {
   for (const worker of workers) {
     worker.on('failed', (job, err) => {
@@ -167,37 +191,66 @@ export function attachWorkerFailureHandlers(
         timestamp: new Date().toISOString(),
       });
     });
+
+    worker.on('stalled', (jobId) => {
+      emit({
+        level: 'warn',
+        event: 'bullmq.job.stalled',
+        service: 'nexhr-worker',
+        queue: worker.name,
+        jobId: typeof jobId === 'string' ? jobId : null,
+        jobName: null,
+        tenantId: null,
+        attemptsMade: 0,
+        maxAttempts: 0,
+        exhausted: false,
+        error: 'Job stalled before lock renewal; BullMQ will recover or fail according to maxStalledCount.',
+        timestamp: new Date().toISOString(),
+      });
+    });
   }
 }
 
 /**
- * Maintains the periodic Redis worker liveness key (`worker:liveness`, `EX 60`).
+ * Maintains the periodic Redis worker liveness key (`worker:liveness`, `EX 60`),
+ * preventing overlapping in-flight writes and cleaning up the liveness key on drain/stop
+ * so Docker `HEALTHCHECK` never observes a stale `"alive"` state after shutdown.
  */
 export async function startWorkerLivenessHeartbeat(
   redisClient: RedisLivenessClient,
   queueNames: readonly string[],
   intervalMs = WORKER_LIVENESS_INTERVAL_MS,
-): Promise<{ stop: () => Promise<void> }> {
-  const writeHeartbeat = async () => {
-    const payload = JSON.stringify({
-      status: 'alive',
-      service: 'nexhr-worker',
-      pid: process.pid,
-      queues: queueNames,
-      updatedAt: new Date().toISOString(),
-    });
-    await redisClient.set(
-      WORKER_LIVENESS_KEY,
-      payload,
-      'EX',
-      WORKER_LIVENESS_TTL_SECONDS,
-    );
+): Promise<WorkerLivenessHandle> {
+  let stopped = false;
+  let draining = false;
+  let inFlight = false;
+
+  const writeHeartbeat = async (
+    status: 'alive' | 'draining',
+    ttlSeconds: number,
+  ) => {
+    if (stopped || (status === 'alive' && (draining || inFlight))) {
+      return;
+    }
+    inFlight = true;
+    try {
+      const payload = JSON.stringify({
+        status,
+        service: 'nexhr-worker',
+        pid: process.pid,
+        queues: queueNames,
+        updatedAt: new Date().toISOString(),
+      });
+      await redisClient.set(WORKER_LIVENESS_KEY, payload, 'EX', ttlSeconds);
+    } finally {
+      inFlight = false;
+    }
   };
 
-  await writeHeartbeat();
+  await writeHeartbeat('alive', WORKER_LIVENESS_TTL_SECONDS);
 
   const timer = setInterval(() => {
-    void writeHeartbeat().catch((err) => {
+    void writeHeartbeat('alive', WORKER_LIVENESS_TTL_SECONDS).catch((err) => {
       workerLogger.error(
         JSON.stringify({
           level: 'error',
@@ -214,8 +267,22 @@ export async function startWorkerLivenessHeartbeat(
   timer.unref?.();
 
   return {
-    async stop() {
+    async markDraining() {
+      if (stopped || draining) return;
+      draining = true;
       clearInterval(timer);
+      await writeHeartbeat('draining', WORKER_LIVENESS_DRAINING_TTL_SECONDS).catch(
+        () => undefined,
+      );
+    },
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      draining = true;
+      clearInterval(timer);
+      if (redisClient.del) {
+        await redisClient.del(WORKER_LIVENESS_KEY).catch(() => undefined);
+      }
       if (redisClient.quit) {
         await redisClient.quit().catch(() => undefined);
       }
@@ -223,17 +290,89 @@ export async function startWorkerLivenessHeartbeat(
   };
 }
 
+/**
+ * Builds an idempotent graceful `SIGTERM`/`SIGINT` shutdown handler that:
+ * 1. Marks the Redis liveness heartbeat as draining (stopping new `"alive"` writes),
+ * 2. Drains all BullMQ workers cleanly within a bounded timeout (forcing close on hang),
+ * 3. Deletes `worker:liveness` & closes the liveness Redis client,
+ * 4. Closes the Nest application context and returns a deterministic process exit code.
+ */
+export function createGracefulWorkerShutdown(deps: {
+  workers: ReadonlyArray<ClosableWorker>;
+  liveness: Partial<WorkerLivenessHandle> & Pick<WorkerLivenessHandle, 'stop'>;
+  app: { close: () => Promise<void> };
+  drainTimeoutMs?: number;
+  logger?: Pick<Logger, 'log' | 'warn' | 'error'>;
+}): (signal: NodeJS.Signals) => Promise<number> {
+  const log = deps.logger ?? workerLogger;
+  const drainTimeoutMs = deps.drainTimeoutMs ?? WORKER_SHUTDOWN_TIMEOUT_MS;
+  let shutdownPromise: Promise<number> | null = null;
+
+  return (signal: NodeJS.Signals): Promise<number> => {
+    if (shutdownPromise) {
+      return shutdownPromise;
+    }
+
+    shutdownPromise = (async () => {
+      let exitCode = 0;
+      log.log(
+        `Received ${signal}; draining ${deps.workers.length} BullMQ workers (timeout=${drainTimeoutMs}ms)...`,
+      );
+      try {
+        await deps.liveness.markDraining?.().catch(() => undefined);
+
+        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        const timedOut = await Promise.race([
+          Promise.allSettled(deps.workers.map((w) => w.close())).then(
+            () => false,
+          ),
+          new Promise<boolean>((resolveTimeout) => {
+            timeoutHandle = setTimeout(() => resolveTimeout(true), drainTimeoutMs);
+            timeoutHandle.unref?.();
+          }),
+        ]);
+        if (timeoutHandle) {
+          clearTimeout(timeoutHandle);
+        }
+
+        if (timedOut) {
+          exitCode = 1;
+          log.warn(
+            `Worker drain exceeded ${drainTimeoutMs}ms; forcing immediate close of remaining BullMQ workers.`,
+          );
+          await Promise.allSettled(deps.workers.map((w) => w.close(true)));
+        }
+
+        await deps.liveness.stop().catch(() => undefined);
+        await deps.app.close();
+        log.log('nexhr-worker shutdown complete.');
+      } catch (err) {
+        exitCode = 1;
+        log.error(
+          `Error during worker shutdown: ${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500)}`,
+        );
+      }
+      return exitCode;
+    })();
+
+    return shutdownPromise;
+  };
+}
+
 function createLocalStorageFallback(): ObjectStoragePort {
   const baseDir = resolve(process.env.STORAGE_LOCAL_DIR ?? '.nexhr-storage');
   return {
     async putObject({ key, body, tenantId }) {
-      const safeKey = tenantId
-        ? assertTenantKeyPrefix(tenantId, key)
-        : key.replace(/\.\./g, '_').replace(/^\/+/, '');
+      if (!tenantId || !isValidUuid(tenantId)) {
+        throw new UnrecoverableError(
+          'Local storage fallback requires a canonical UUID tenantId for key isolation.',
+        );
+      }
+      const safeKey = assertTenantKeyPrefix(tenantId, key);
       const fullPath = resolve(join(baseDir, safeKey));
       const rel = relative(baseDir, fullPath);
       if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
-        throw new Error(`Invalid storage object key: "${key}"`);
+        throw new UnrecoverableError(`Invalid storage object key: "${key}"`);
       }
       await mkdir(dirname(fullPath), { recursive: true });
       await writeFile(fullPath, body);
@@ -308,6 +447,11 @@ export function buildWorkerProcessorRegistry(
     NOTIFICATIONS_QUEUE,
   );
 
+  if (!r2Service && process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'FATAL WORKER DI: R2StorageService is missing in production.',
+    );
+  }
   const storage: ObjectStoragePort = r2Service
     ? wrapR2StorageService(r2Service)
     : createLocalStorageFallback();
@@ -321,7 +465,7 @@ export function buildWorkerProcessorRegistry(
               'FATAL WORKER DI: TypstPayslipService is missing in production.',
             );
           }
-          const content = `%PDF-1.4\n% NEXHR Typst fallback payslip ${input.employeeCode}:${input.payPeriod}:${input.payslipSeq} net=${input.netPayKhr} KHR\n`;
+          const content = `%PDF-1.4\n% NEXHR Typst fallback payslip ${input.employeeCode}:${input.payPeriod}:${input.payslipSeq}\n`;
           return Buffer.from(content, 'utf8');
         },
       };
@@ -334,6 +478,7 @@ export function buildWorkerProcessorRegistry(
     const response = await fetch(input.endpointUrl, {
       method: 'POST',
       headers: input.headers,
+      redirect: 'error',
       signal: AbortSignal.timeout(10_000),
       body: input.rawBody,
     });
@@ -364,8 +509,8 @@ export function buildWorkerProcessorRegistry(
                 select: { enrollmentId: true, employeeId: true },
               });
               if (!enrollment) return null;
-              const employee = await tx.employee.findUnique({
-                where: { employeeId: enrollment.employeeId },
+              const employee = await tx.employee.findFirst({
+                where: { tenantId, employeeId: enrollment.employeeId },
                 select: { branchId: true },
               });
               if (!employee) return null;
@@ -487,27 +632,48 @@ export function buildWorkerProcessorRegistry(
               if (existing) {
                 return { punchId: existing.punchId, duplicate: true };
               }
-              const created = await tx.attendancePunch.create({
-                data: {
-                  tenantId: input.tenantId,
-                  employeeId: input.employeeId,
-                  branchId: input.branchId,
-                  deviceId: input.deviceId,
-                  rawLogId: input.rawLogId,
-                  shiftId: input.shiftId ?? null,
-                  dailySchedId: input.dailySchedId ?? null,
-                  punchedAt: input.punchedAt,
-                  source: input.source as PunchSource,
-                  fsmState: input.fsmState ? (input.fsmState as FsmState) : null,
-                  debounced: input.debounced ?? false,
-                  clockSkewSeconds: input.clockSkewSeconds ?? 0,
-                  overtimeMinutes: input.overtimeMinutes ?? 0,
-                  nightMinutes2205: input.nightMinutes2205 ?? 0,
-                  idempotencyKey: input.idempotencyKey,
-                },
-                select: { punchId: true },
-              });
-              return { punchId: created.punchId, duplicate: false };
+              try {
+                const created = await tx.attendancePunch.create({
+                  data: {
+                    tenantId: input.tenantId,
+                    employeeId: input.employeeId,
+                    branchId: input.branchId,
+                    deviceId: input.deviceId,
+                    rawLogId: input.rawLogId,
+                    shiftId: input.shiftId ?? null,
+                    dailySchedId: input.dailySchedId ?? null,
+                    punchedAt: input.punchedAt,
+                    source: input.source as PunchSource,
+                    fsmState: input.fsmState
+                      ? (input.fsmState as FsmState)
+                      : null,
+                    debounced: input.debounced ?? false,
+                    clockSkewSeconds: input.clockSkewSeconds ?? 0,
+                    overtimeMinutes: input.overtimeMinutes ?? 0,
+                    nightMinutes2205: input.nightMinutes2205 ?? 0,
+                    idempotencyKey: input.idempotencyKey,
+                  },
+                  select: { punchId: true },
+                });
+                return { punchId: created.punchId, duplicate: false };
+              } catch (err) {
+                if ((err as { code?: string })?.code === 'P2002') {
+                  const raced = await tx.attendancePunch.findFirst({
+                    where: {
+                      tenantId: input.tenantId,
+                      OR: [
+                        { idempotencyKey: input.idempotencyKey },
+                        { rawLogId: input.rawLogId },
+                      ],
+                    },
+                    select: { punchId: true },
+                  });
+                  if (raced) {
+                    return { punchId: raced.punchId, duplicate: true };
+                  }
+                }
+                throw err;
+              }
             }, input.tenantId),
 
           upsertDailyAttendanceSummary: (input) =>
@@ -611,8 +777,8 @@ export function buildWorkerProcessorRegistry(
           ) =>
             prisma.runInTenantTransaction(async (rawTx) => {
               const tx = asPrismaTx(rawTx);
-              await tx.biometricRawLog.update({
-                where: { rawLogId },
+              await tx.biometricRawLog.updateMany({
+                where: { tenantId, rawLogId },
                 data: {
                   mapStatus: status as RawLogMapStatus,
                   mappedEmployeeId: mappedEmployeeId ?? null,
@@ -630,12 +796,18 @@ export function buildWorkerProcessorRegistry(
           renderer,
           storage,
           payslips: {
-            findLockedPayslip: ({ tenantId, cycleId, payslipSeq }) =>
+            findLockedPayslip: ({ tenantId, cycleId, payslipSeq, employeeId }) =>
               prisma.runInTenantTransaction(
                 async (rawTx): Promise<LockedPayslipSnapshot | null> => {
                   const tx = asPrismaTx(rawTx);
                   const row = await tx.payslip.findFirst({
-                    where: { tenantId, cycleId, payslipSeq },
+                    where: {
+                      tenantId,
+                      cycleId,
+                      payslipSeq,
+                      ...(employeeId ? { employeeId } : {}),
+                      isReversed: false,
+                    },
                     include: {
                       lineItems: {
                         orderBy: { lineSeq: 'asc' },
@@ -754,12 +926,15 @@ export function buildWorkerProcessorRegistry(
             }) =>
               prisma.runInTenantTransaction(async (rawTx) => {
                 const tx = asPrismaTx(rawTx);
-                await tx.payslip.update({
-                  where: {
-                    cycleId_payslipSeq: { cycleId, payslipSeq },
-                  },
+                const updated = await tx.payslip.updateMany({
+                  where: { tenantId, cycleId, payslipSeq },
                   data: { pdfObjectKey },
                 });
+                if (updated.count !== 1) {
+                  throw new UnrecoverableError(
+                    `[payroll-pdf-generate] Payslip update affected ${updated.count} rows for cycle=${cycleId} payslipSeq=${payslipSeq}.`,
+                  );
+                }
               }, tenantId),
           },
         },
@@ -784,13 +959,21 @@ export function buildWorkerProcessorRegistry(
             }, tenantId),
           saveScore: (result) =>
             prisma.runInTenantTransaction(async (rawTx) => {
+              if (!isValidUuid(result.applicationId)) {
+                throw new UnrecoverableError(
+                  '[cv-eval-local] Invalid job payload: "applicationId" must be a canonical UUID.',
+                );
+              }
               const tx = asPrismaTx(rawTx);
               const canonicalTier: RankTier = scoreToRankTier(
                 result.compositeScore,
                 result.knockoutPassed,
               );
-              await tx.candidateApplication.update({
-                where: { applicationId: result.applicationId },
+              const updated = await tx.candidateApplication.updateMany({
+                where: {
+                  tenantId: result.tenantId,
+                  applicationId: result.applicationId,
+                },
                 data: {
                   detScore: result.detScore,
                   bm25Score: result.bm25Score,
@@ -801,6 +984,11 @@ export function buildWorkerProcessorRegistry(
                   stage: 'SCREENED',
                 },
               });
+              if (updated.count === 0) {
+                throw new UnrecoverableError(
+                  `[cv-eval-local] CandidateApplication not found in tenant=${result.tenantId} for applicationId=${result.applicationId}.`,
+                );
+              }
 
               if (
                 result.cvEmbedding.length === 384 &&
@@ -815,7 +1003,7 @@ export function buildWorkerProcessorRegistry(
                 `;
               }
 
-              new Logger('Worker:cv-eval-local').log(
+              cvEvalLogger.log(
                 `persisted application=${result.applicationId} tenant=${result.tenantId} composite=${result.compositeScore} tier=${canonicalTier}`,
               );
             }, result.tenantId),
@@ -834,6 +1022,11 @@ export function buildWorkerProcessorRegistry(
         {
           claimPendingOutbox: (tenantId, limit, outboxId) =>
             prisma.runInTenantTransaction(async (rawTx) => {
+              if (outboxId && !isValidUuid(outboxId)) {
+                throw new UnrecoverableError(
+                  '[notifications-dispatch] Invalid job payload: "outboxId" must be a canonical UUID.',
+                );
+              }
               const tx = asPrismaTx(rawTx);
               const rows = outboxId
                 ? await tx.$queryRaw<
@@ -920,8 +1113,8 @@ export function buildWorkerProcessorRegistry(
           markSent: (tenantId, outboxId, scrubbedPayloadJson) =>
             prisma.runInTenantTransaction(async (rawTx) => {
               const tx = asPrismaTx(rawTx);
-              await tx.telegramOutbox.update({
-                where: { outboxId },
+              await tx.telegramOutbox.updateMany({
+                where: { tenantId, outboxId },
                 data: {
                   status: OutboxStatus.SENT,
                   lastError: null,
@@ -940,8 +1133,8 @@ export function buildWorkerProcessorRegistry(
           ) =>
             prisma.runInTenantTransaction(async (rawTx) => {
               const tx = asPrismaTx(rawTx);
-              await tx.telegramOutbox.update({
-                where: { outboxId },
+              await tx.telegramOutbox.updateMany({
+                where: { tenantId, outboxId },
                 data: {
                   status:
                     nextStatus === 'DEAD_LETTER'
@@ -950,6 +1143,17 @@ export function buildWorkerProcessorRegistry(
                   retryCount: nextRetryCount,
                   nextAttemptAt,
                   lastError: safeError,
+                },
+              });
+            }, tenantId),
+
+          scrubDeadLetterPayload: (tenantId, outboxId, scrubbedPayloadJson) =>
+            prisma.runInTenantTransaction(async (rawTx) => {
+              const tx = asPrismaTx(rawTx);
+              await tx.telegramOutbox.updateMany({
+                where: { tenantId, outboxId },
+                data: {
+                  payloadJson: scrubbedPayloadJson as Prisma.InputJsonValue,
                 },
               });
             }, tenantId),
@@ -970,7 +1174,11 @@ export function buildWorkerProcessorRegistry(
               {
                 ...opts,
                 delay: delayMs,
-                jobId: `outbox-retry:${outboxId}:attempt-${retryCount}`,
+                jobId: buildTenantScopedJobId(
+                  'outbox-retry',
+                  tenantId,
+                  `${outboxId}-attempt-${retryCount}`,
+                ),
               },
             );
           },
@@ -979,6 +1187,7 @@ export function buildWorkerProcessorRegistry(
             const response = await fetch(endpointUrl, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
+              redirect: 'error',
               signal: AbortSignal.timeout(10_000),
               body: JSON.stringify({
                 chat_id: chatId,
@@ -1073,7 +1282,7 @@ export function buildWorkerProcessorRegistry(
               return deleted.count;
             }, tenantId),
           async recordCheckpoint(checkpoint) {
-            new Logger('Worker:maintenance-worm').log(
+            wormLogger.log(
               `tenant=${checkpoint.tenantId} valid=${String(checkpoint.valid)} checked=${checkpoint.checkedCount} merkleRoot=${checkpoint.merkleRoot} anchor=${checkpoint.anchorObjectKey ?? 'none'} brokenAt=${checkpoint.brokenAtAuditId ?? 'none'} overdueDeleteUser=${checkpoint.overdueDeleteUserCount ?? 0} prunedDraftSnapshots=${checkpoint.prunedSnapshotCount ?? 0}`,
             );
           },
@@ -1086,6 +1295,8 @@ export async function bootstrapWorkers(): Promise<{
   app: INestApplicationContext;
   workers: Worker[];
   connection: ConnectionOptions;
+  liveness: WorkerLivenessHandle;
+  shutdown: (signal: NodeJS.Signals) => Promise<number>;
 }> {
   setActiveServiceProfile('worker');
   validateEnv(process.env, 'worker');
@@ -1109,16 +1320,14 @@ export async function bootstrapWorkers(): Promise<{
             { id: job.id, name: job.name, data: job.data },
             registry,
           ),
-        {
-          connection,
-          concurrency: spec.concurrency,
-        },
+        buildBullmqWorkerOptions(spec, connection),
       ),
   );
 
   attachWorkerFailureHandlers(workers);
 
-  const livenessRedis = new Redis(redisUrl, {
+  const livenessRedis = new Redis({
+    ...(connection as RedisOptions),
     maxRetriesPerRequest: 2,
     enableReadyCheck: false,
   });
@@ -1132,31 +1341,25 @@ export async function bootstrapWorkers(): Promise<{
     BULLMQ_QUEUE_SPECS.map((s) => s.name),
   );
 
-  let shuttingDown = false;
-  const shutdown = async (signal: NodeJS.Signals) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    workerLogger.log(`Received ${signal}; draining ${workers.length} BullMQ workers...`);
-    try {
-      await Promise.allSettled(workers.map((w) => w.close()));
-      await liveness.stop();
-      await app.close();
-      workerLogger.log('nexhr-worker shutdown complete.');
-    } catch (err) {
-      workerLogger.error(
-        `Error during worker shutdown: ${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500)}`,
-      );
-    }
-  };
+  const shutdown = createGracefulWorkerShutdown({
+    workers,
+    liveness,
+    app,
+    drainTimeoutMs: WORKER_SHUTDOWN_TIMEOUT_MS,
+  });
 
-  process.once('SIGINT', () => void shutdown('SIGINT').finally(() => process.exit(0)));
-  process.once('SIGTERM', () => void shutdown('SIGTERM').finally(() => process.exit(0)));
+  process.once('SIGINT', () => {
+    void shutdown('SIGINT').then((code) => process.exit(code));
+  });
+  process.once('SIGTERM', () => {
+    void shutdown('SIGTERM').then((code) => process.exit(code));
+  });
 
   workerLogger.log(
     `nexhr-worker started ${workers.length} BullMQ queues with Redis liveness key "${WORKER_LIVENESS_KEY}" (EX ${WORKER_LIVENESS_TTL_SECONDS}s) on ${(connection as { host?: string }).host}:${(connection as { port?: number }).port}`,
   );
 
-  return { app, workers, connection };
+  return { app, workers, connection, liveness, shutdown };
 }
 
 if (require.main === module) {

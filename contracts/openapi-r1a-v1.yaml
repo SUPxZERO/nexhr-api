@@ -5145,6 +5145,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/PayrollCycleResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: ''
           content:
@@ -5179,6 +5185,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PayrollCycleResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -5203,6 +5215,91 @@ paths:
       summary: Create a new DRAFT payroll cycle for the current tenant
       tags:
         - payroll-compliance
+  /api/v1/payroll/cycles/export:
+    get:
+      operationId: PayrollComplianceController_exportCycles
+      parameters:
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query (Khmer / English).
+          schema:
+            example: MAIN
+            type: string
+        - name: cycleId
+          required: false
+          in: query
+          description: Filter payroll cycles by cycle UUID.
+          schema:
+            format: uuid
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          description: Filter payroll cycles by branch UUID.
+          schema:
+            format: uuid
+            type: string
+        - name: status
+          required: false
+          in: query
+          description: Filter payroll cycles by cycle status (e.g. DRAFT, CALCULATED, LOCKED, PAID).
+          schema:
+            example: LOCKED
+            type: string
+        - name: period
+          required: false
+          in: query
+          description: Filter payroll cycles by period month (YYYY-MM).
+          schema:
+            example: 2026-12
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field key.
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction (asc or desc).
+          schema:
+            type: string
+            enum:
+              - asc
+              - desc
+      responses:
+        '200':
+          description: UTF-8 BOM CWE-1236-safe CSV export of filtered payroll cycles
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - bearer: []
+        - cookieAuth: []
+      summary: Export filtered payroll cycles as a UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - payroll-compliance
   /api/v1/payroll/cycles/{id}:
     get:
       operationId: PayrollComplianceController_getCycleById
@@ -5220,6 +5317,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PayrollCycleResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -5337,6 +5440,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FinalSettlementResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -5393,7 +5502,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApprovePayrollCycleResponseDto'
         '400':
-          description: Server-side reconciliation blocking errors detected
+          description: Invalid UUID or server-side reconciliation blocking errors detected
           content:
             application/json:
               schema:
@@ -5447,8 +5556,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MarkPayrollCyclePaidResponseDto'
-        '403':
+        '400':
           description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Four-Eyes Segregation of Duties violation
           content:
             application/json:
               schema:
@@ -5468,7 +5583,7 @@ paths:
       security:
         - bearer: []
         - cookieAuth: []
-      summary: Transition a LOCKED payroll cycle to PAID after disbursement confirmation
+      summary: Transition a LOCKED payroll cycle to PAID enforcing Four-Eyes SoD and WORM audit
       tags:
         - payroll-compliance
   /api/v1/payroll/cycles/{id}/payslips:
@@ -5578,11 +5693,17 @@ paths:
             type: string
       responses:
         '200':
-          description: Paginated ListEnvelope of payslips belonging to the specified cycle
+          description: Paginated ListEnvelope of RBAC-scoped payslips belonging to the specified cycle
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/PayslipListEnvelopeDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -5592,7 +5713,161 @@ paths:
       security:
         - bearer: []
         - cookieAuth: []
-      summary: List paginated payslips for a payroll cycle with bilingual search and facets
+      summary: >-
+        List RBAC-scoped paginated payslips for a payroll cycle with bilingual search and facets
+        (SELF/GROUP/BRANCH/TENANT)
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/cycles/{id}/payslips/export:
+    get:
+      operationId: PayrollComplianceController_exportCyclePayslips
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Payroll cycle UUID
+          schema:
+            type: string
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query (Khmer / English employee name or code).
+          schema:
+            type: string
+        - name: branchId
+          required: false
+          in: query
+          description: Filter payslips by employee branch UUID.
+          schema:
+            format: uuid
+            type: string
+        - name: departmentId
+          required: false
+          in: query
+          description: Filter payslips by employee department UUID.
+          schema:
+            format: uuid
+            type: string
+        - name: status
+          required: false
+          in: query
+          description: Filter payslips by status (e.g. CALCULATED, LOCKED, PAID).
+          schema:
+            example: LOCKED
+            type: string
+        - name: period
+          required: false
+          in: query
+          description: Filter payslips by payroll period month (YYYY-MM).
+          schema:
+            example: 2026-12
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field key.
+          schema:
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction (asc or desc).
+          schema:
+            type: string
+            enum:
+              - asc
+              - desc
+      responses:
+        '200':
+          description: UTF-8 BOM CWE-1236-safe CSV payslip register with exact decimal totals
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: ''
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - bearer: []
+        - cookieAuth: []
+      summary: >-
+        Export RBAC-scoped payslip register for a payroll cycle as a UTF-8 BOM CWE-1236-safe CSV with exact decimal
+        totals
+      tags:
+        - payroll-compliance
+  /api/v1/payroll/cycles/{id}/payslips/bulk-pdf:
+    post:
+      operationId: PayrollComplianceController_bulkDownloadCyclePayslipsPdf
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Payroll cycle UUID
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkPayslipPdfRequestDto'
+      responses:
+        '200':
+          description: application/zip binary archive of selected payslip PDFs
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: ''
+          content:
+            application/zip:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: ''
+          content:
+            application/zip:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: RBAC scope violation (one or more requested payslips are out of scope)
+          content:
+            application/zip:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: Payroll cycle or requested payslip not found in cycle
+          content:
+            application/zip:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - bearer: []
+        - cookieAuth: []
+      summary: Generate and download a ZIP archive of up to 200 RBAC-scoped payslip PDFs for a payroll cycle (WORM-audited)
       tags:
         - payroll-compliance
   /api/v1/payroll/payslips/me:
@@ -5657,7 +5932,7 @@ paths:
         - name: id
           required: true
           in: path
-          description: Composite payslip id "<cycleId>:<payslipSeq>"
+          description: Composite payslip id "<cycleUuid>:<payslipSeq>"
           schema:
             type: string
       responses:
@@ -5668,8 +5943,14 @@ paths:
               schema:
                 type: string
                 format: binary
+        '400':
+          description: ''
+          content:
+            application/pdf:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
-          description: SELF ownership violation
+          description: RBAC scope violation
           content:
             application/pdf:
               schema:
@@ -5683,7 +5964,9 @@ paths:
       security:
         - bearer: []
         - cookieAuth: []
-      summary: Stream frozen R2 payslip PDF or render exact-KHR Khmer Typst payslip PDF (SELF or custom TENANT scope enforced)
+      summary: >-
+        Stream frozen R2 payslip PDF or render exact-KHR Khmer Typst payslip PDF (SELF/GROUP/BRANCH/TENANT scope
+        enforced)
       tags:
         - payroll-compliance
   /api/v1/payroll/payslips/{id}/explain:
@@ -5693,7 +5976,7 @@ paths:
         - name: id
           required: true
           in: path
-          description: Composite payslip id "<cycleId>:<payslipSeq>"
+          description: Composite payslip id "<cycleUuid>:<payslipSeq>"
           schema:
             type: string
       responses:
@@ -5703,8 +5986,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PayslipExplainResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
-          description: SELF ownership violation
+          description: RBAC scope violation
           content:
             application/json:
               schema:
@@ -5718,7 +6007,9 @@ paths:
       security:
         - bearer: []
         - cookieAuth: []
-      summary: Get RuleExecutionTrace explanation and dynamic line items for a payslip (SELF or custom TENANT scope enforced)
+      summary: >-
+        Get RuleExecutionTrace explanation and dynamic line items for a payslip (SELF/GROUP/BRANCH/TENANT scope
+        enforced)
       tags:
         - payroll-compliance
   /api/v1/payroll/cycles/{id}/exports/bank-csv:
@@ -5744,6 +6035,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ExportArtifactResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -5791,6 +6088,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ExportArtifactResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -5832,6 +6135,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ExportArtifactResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -5873,6 +6182,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ExportArtifactResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -5914,6 +6229,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ExportArtifactResponseDto'
+        '400':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '403':
           description: ''
           content:
@@ -15036,6 +15357,11 @@ components:
           type:
             - string
             - 'null'
+        employeeManagerId:
+          type:
+            - string
+            - 'null'
+          format: uuid
         positionTitle:
           type:
             - string
@@ -15164,6 +15490,23 @@ components:
       required:
         - items
         - pageInfo
+    BulkPayslipPdfRequestDto:
+      type: object
+      properties:
+        ids:
+          minItems: 1
+          maxItems: 200
+          uniqueItems: true
+          description: >-
+            Target payslip identifiers within the cycle (1 to 200 case-insensitive unique "<cycleUuid>:<payslipSeq>"
+            composite IDs or employee UUIDs).
+          example:
+            - 44444444-4444-4444-8444-444444444441:1
+          type: array
+          items:
+            type: string
+      required:
+        - ids
     PayrollTraceFactsSummaryDto:
       type: object
       properties:

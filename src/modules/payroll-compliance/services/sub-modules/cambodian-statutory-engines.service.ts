@@ -6,9 +6,12 @@ import {
   NSSF_HEALTH_EMPLOYEE_RATE,
   NSSF_HEALTH_EMPLOYER_CAP_KHR,
   clampDecimal,
+  parseStrictIsoCalendarDate,
   roundToNearest100Khr,
 } from '../constants/cambodian-statutory.constants';
 import type { EffectiveStatutoryPolicy } from './statutory-inheritance-formula.service';
+
+const ONE = new Decimal('1');
 
 function assertFiniteDecimal(value: Decimal, label: string): Decimal {
   if (!(value instanceof Decimal) || !value.isFinite()) {
@@ -33,11 +36,82 @@ function assertPositiveDecimal(value: Decimal, label: string): Decimal {
   return value;
 }
 
+function assertUnitRateDecimal(value: Decimal, label: string): Decimal {
+  assertNonNegativeDecimal(value, label);
+  if (value.gt(ONE)) {
+    throw new UnprocessableEntityException(`${label} cannot exceed 1.00 (100%)`);
+  }
+  return value;
+}
+
 function assertNonNegativeInt(value: number, label: string): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 0
+  ) {
     throw new UnprocessableEntityException(`${label} must be a non-negative integer`);
   }
   return value;
+}
+
+function assertPositiveInt(value: number, label: string): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value <= 0
+  ) {
+    throw new UnprocessableEntityException(`${label} must be a strictly positive integer`);
+  }
+  return value;
+}
+
+function assertContractType(value: unknown, label: string): 'UDC' | 'FDC' {
+  if (value !== 'UDC' && value !== 'FDC') {
+    throw new UnprocessableEntityException(`${label} must be 'UDC' or 'FDC'`);
+  }
+  return value;
+}
+
+function assertResidencyStatus(value: unknown, label: string): 'RESIDENT' | 'NON_RESIDENT' {
+  if (value !== 'RESIDENT' && value !== 'NON_RESIDENT') {
+    throw new UnprocessableEntityException(`${label} must be 'RESIDENT' or 'NON_RESIDENT'`);
+  }
+  return value;
+}
+
+function countUtcCalendarDaysInclusive(start: Date, end: Date): number {
+  if (end.getTime() < start.getTime()) return 0;
+  return Math.floor((end.getTime() - start.getTime()) / 86_400_000) + 1;
+}
+
+function countUtcMonSatWorkingDaysInclusive(start: Date, end: Date): number {
+  if (end.getTime() < start.getTime()) return 0;
+  let count = 0;
+  const cursor = new Date(start.getTime());
+  while (cursor.getTime() <= end.getTime()) {
+    if (cursor.getUTCDay() !== 0) {
+      count += 1;
+    }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return count;
+}
+
+export interface PeriodProrationCalendarResult {
+  periodStart: Date;
+  periodEnd: Date;
+  effectiveStart: Date;
+  effectiveEnd: Date;
+  calendarDaysInPeriod: number;
+  activeCalendarDays: number;
+  workingDaysInPeriod: number;
+  activeWorkingDays: number;
+}
+
+export interface ProratedSalaryResult {
+  prorationFactor: Decimal;
+  proratedSalaryKhr: Decimal;
 }
 
 export interface NssfResult {
@@ -115,10 +189,20 @@ export class CambodianStatutoryEnginesService {
     assertNonNegativeDecimal(policy.nssfRiskHealthMaxKhr, 'policy.nssfRiskHealthMaxKhr');
     assertNonNegativeDecimal(policy.nssfPensionMinKhr, 'policy.nssfPensionMinKhr');
     assertNonNegativeDecimal(policy.nssfPensionMaxKhr, 'policy.nssfPensionMaxKhr');
-    assertNonNegativeDecimal(policy.nssfRiskEmployerRate, 'policy.nssfRiskEmployerRate');
-    assertNonNegativeDecimal(policy.nssfHealthEmployerRate, 'policy.nssfHealthEmployerRate');
-    assertNonNegativeDecimal(policy.nssfPensionEmployeeRate, 'policy.nssfPensionEmployeeRate');
-    assertNonNegativeDecimal(policy.nssfPensionEmployerRate, 'policy.nssfPensionEmployerRate');
+    if (policy.nssfRiskHealthMinKhr.gt(policy.nssfRiskHealthMaxKhr)) {
+      throw new UnprocessableEntityException(
+        'policy.nssfRiskHealthMinKhr cannot exceed policy.nssfRiskHealthMaxKhr',
+      );
+    }
+    if (policy.nssfPensionMinKhr.gt(policy.nssfPensionMaxKhr)) {
+      throw new UnprocessableEntityException(
+        'policy.nssfPensionMinKhr cannot exceed policy.nssfPensionMaxKhr',
+      );
+    }
+    assertUnitRateDecimal(policy.nssfRiskEmployerRate, 'policy.nssfRiskEmployerRate');
+    assertUnitRateDecimal(policy.nssfHealthEmployerRate, 'policy.nssfHealthEmployerRate');
+    assertUnitRateDecimal(policy.nssfPensionEmployeeRate, 'policy.nssfPensionEmployeeRate');
+    assertUnitRateDecimal(policy.nssfPensionEmployerRate, 'policy.nssfPensionEmployerRate');
 
     const healthCapKhr = assertNonNegativeDecimal(
       policy.nssfHealthEmployerCapKhr ?? NSSF_HEALTH_EMPLOYER_CAP_KHR,
@@ -179,9 +263,10 @@ export class CambodianStatutoryEnginesService {
     assertNonNegativeDecimal(taxableGrossKhr, 'taxableGrossKhr');
     assertNonNegativeDecimal(nssfEmployeeKhr, 'nssfEmployeeKhr');
     assertNonNegativeInt(dependentsCount, 'dependentsCount');
+    assertResidencyStatus(residencyStatus, 'residencyStatus');
     assertNonNegativeDecimal(fringeBenefitAmountKhr, 'fringeBenefitAmountKhr');
-    assertNonNegativeDecimal(policy.gdtFbtRate, 'policy.gdtFbtRate');
-    assertNonNegativeDecimal(policy.gdtNonResidentRate, 'policy.gdtNonResidentRate');
+    assertUnitRateDecimal(policy.gdtFbtRate, 'policy.gdtFbtRate');
+    assertUnitRateDecimal(policy.gdtNonResidentRate, 'policy.gdtNonResidentRate');
     assertNonNegativeDecimal(policy.gdtDependentReliefKhr, 'policy.gdtDependentReliefKhr');
 
     const fbtEmployerTaxKhr = fringeBenefitAmountKhr
@@ -222,8 +307,37 @@ export class CambodianStatutoryEnginesService {
     // Contiguous bracket matching: eliminates fractional KHR gaps (e.g. 1,500,000.50)
     // while keeping 100% identical behavior on every integer KHR value.
     const brackets = policy.gdtTosBrackets ?? GDT_TOS_BRACKETS_KHR;
-    if (brackets.length === 0) {
+    if (!Array.isArray(brackets) || brackets.length === 0) {
       throw new UnprocessableEntityException('GDT ToS bracket schedule cannot be empty');
+    }
+    for (let idx = 0; idx < brackets.length; idx += 1) {
+      const b = brackets[idx];
+      if (!b || typeof b !== 'object') {
+        throw new UnprocessableEntityException(`GDT ToS bracket[${idx}] is invalid`);
+      }
+      assertNonNegativeDecimal(b.minInclusiveKhr, `gdtTosBrackets[${idx}].minInclusiveKhr`);
+      if (b.maxInclusiveKhr !== null) {
+        assertNonNegativeDecimal(b.maxInclusiveKhr, `gdtTosBrackets[${idx}].maxInclusiveKhr`);
+        if (b.maxInclusiveKhr.lt(b.minInclusiveKhr)) {
+          throw new UnprocessableEntityException(
+            `gdtTosBrackets[${idx}].maxInclusiveKhr cannot be less than minInclusiveKhr`,
+          );
+        }
+      } else if (idx < brackets.length - 1) {
+        throw new UnprocessableEntityException(
+          `gdtTosBrackets[${idx}] cannot be unbounded before the final bracket`,
+        );
+      }
+      assertUnitRateDecimal(b.rate, `gdtTosBrackets[${idx}].rate`);
+      assertNonNegativeDecimal(b.deductionKhr, `gdtTosBrackets[${idx}].deductionKhr`);
+      if (idx > 0) {
+        const prevMax = brackets[idx - 1].maxInclusiveKhr;
+        if (prevMax !== null && b.minInclusiveKhr.lt(prevMax)) {
+          throw new UnprocessableEntityException(
+            `gdtTosBrackets[${idx}] overlaps previous bracket upper bound`,
+          );
+        }
+      }
     }
     let matchedBracket = null as (typeof brackets)[number] | null;
     for (let idx = 0; idx < brackets.length; idx += 1) {
@@ -274,12 +388,21 @@ export class CambodianStatutoryEnginesService {
     policy: EffectiveStatutoryPolicy,
     tenureMonths?: number,
   ): Prakas443Result {
+    assertContractType(contractType, 'contractType');
     assertNonNegativeInt(workedDaysInSemester, 'workedDaysInSemester');
     if (tenureMonths !== undefined) {
       assertNonNegativeInt(tenureMonths, 'tenureMonths');
     }
     assertPositiveDecimal(policy.prakas443Divisor, 'policy.prakas443Divisor');
+    assertPositiveInt(policy.prakas443SemesterDaysBase, 'policy.prakas443SemesterDaysBase');
+    assertNonNegativeInt(policy.prakas443MidSemesterMinDays, 'policy.prakas443MidSemesterMinDays');
+    assertNonNegativeInt(policy.prakas443MinTenureMonths, 'policy.prakas443MinTenureMonths');
+    assertNonNegativeDecimal(policy.prakas443FullSemesterDays, 'policy.prakas443FullSemesterDays');
+    assertNonNegativeDecimal(policy.prakas443MidSemesterDays, 'policy.prakas443MidSemesterDays');
     assertNonNegativeDecimal(policy.prakas443AnnualExemptionCapKhr, 'policy.prakas443AnnualExemptionCapKhr');
+    if (!Array.isArray(opening6mWageHistoryKhr)) {
+      throw new UnprocessableEntityException('opening6mWageHistoryKhr must be an array');
+    }
     for (const wage of opening6mWageHistoryKhr) {
       assertNonNegativeDecimal(wage, 'opening6mWageHistoryKhr[]');
     }
@@ -345,7 +468,14 @@ export class CambodianStatutoryEnginesService {
     assertNonNegativeInt(workedDaysInSemester, 'workedDaysInSemester');
     assertNonNegativeDecimal(pre2019BackPayDays, 'pre2019BackPayDays');
     assertPositiveDecimal(policy.prakas443Divisor, 'policy.prakas443Divisor');
+    assertPositiveInt(policy.prakas443SemesterDaysBase, 'policy.prakas443SemesterDaysBase');
+    assertNonNegativeInt(policy.prakas443UdcExitMinWorkedDays, 'policy.prakas443UdcExitMinWorkedDays');
+    assertNonNegativeDecimal(policy.prakas443FullSemesterDays, 'policy.prakas443FullSemesterDays');
+    assertNonNegativeDecimal(policy.prakas443UdcExitUnfinishedDays, 'policy.prakas443UdcExitUnfinishedDays');
     assertNonNegativeDecimal(policy.prakas443AnnualExemptionCapKhr, 'policy.prakas443AnnualExemptionCapKhr');
+    if (!Array.isArray(opening6mWageHistoryKhr)) {
+      throw new UnprocessableEntityException('opening6mWageHistoryKhr must be an array');
+    }
     for (const wage of opening6mWageHistoryKhr) {
       assertNonNegativeDecimal(wage, 'opening6mWageHistoryKhr[]');
     }
@@ -400,9 +530,10 @@ export class CambodianStatutoryEnginesService {
     currentFdcGrossWagesTotalKhr: Decimal,
     policy?: EffectiveStatutoryPolicy,
   ): Decimal {
+    assertContractType(contractType, 'contractType');
     assertNonNegativeDecimal(priorFdcGrossWagesTotalKhr, 'priorFdcGrossWagesTotalKhr');
     assertNonNegativeDecimal(currentFdcGrossWagesTotalKhr, 'currentFdcGrossWagesTotalKhr');
-    const rate = assertNonNegativeDecimal(
+    const rate = assertUnitRateDecimal(
       policy?.fdcSeveranceRate ?? FDC_SEVERANCE_RATE,
       'policy.fdcSeveranceRate',
     );
@@ -415,10 +546,123 @@ export class CambodianStatutoryEnginesService {
       .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
   }
 
+  /**
+   * Strictly validates payroll period & service proration calendar dates (`YYYY-MM-DD`).
+   * Rejects impossible calendar overflow dates (e.g. `2026-02-29`, `2026-02-31`, `2026-04-31`)
+   * and reversed date ranges (`end < start`) with `422 Unprocessable Entity`.
+   */
+  validatePeriodAndProrationDates(
+    periodStartIso: string,
+    periodEndIso: string,
+    serviceStartIso?: string,
+    serviceEndIso?: string,
+  ): PeriodProrationCalendarResult {
+    let periodStart: Date;
+    let periodEnd: Date;
+    let serviceStart: Date;
+    let serviceEnd: Date;
+    try {
+      periodStart = parseStrictIsoCalendarDate(periodStartIso, 'periodStartDate').utcDate;
+      periodEnd = parseStrictIsoCalendarDate(periodEndIso, 'periodEndDate').utcDate;
+      serviceStart =
+        serviceStartIso !== undefined
+          ? parseStrictIsoCalendarDate(serviceStartIso, 'serviceStartDate').utcDate
+          : periodStart;
+      serviceEnd =
+        serviceEndIso !== undefined
+          ? parseStrictIsoCalendarDate(serviceEndIso, 'serviceEndDate').utcDate
+          : periodEnd;
+    } catch (err) {
+      throw new UnprocessableEntityException(
+        err instanceof Error ? err.message : 'Invalid payroll calendar date',
+      );
+    }
+
+    if (periodEnd.getTime() < periodStart.getTime()) {
+      throw new UnprocessableEntityException(
+        'periodEndDate cannot be earlier than periodStartDate',
+      );
+    }
+    if (serviceEnd.getTime() < serviceStart.getTime()) {
+      throw new UnprocessableEntityException(
+        'serviceEndDate cannot be earlier than serviceStartDate',
+      );
+    }
+
+    const effectiveStart =
+      serviceStart.getTime() > periodStart.getTime() ? serviceStart : periodStart;
+    const effectiveEnd =
+      serviceEnd.getTime() < periodEnd.getTime() ? serviceEnd : periodEnd;
+
+    const calendarDaysInPeriod = countUtcCalendarDaysInclusive(periodStart, periodEnd);
+    const workingDaysInPeriod = countUtcMonSatWorkingDaysInclusive(periodStart, periodEnd);
+    const activeCalendarDays =
+      effectiveStart.getTime() <= effectiveEnd.getTime()
+        ? countUtcCalendarDaysInclusive(effectiveStart, effectiveEnd)
+        : 0;
+    const activeWorkingDays =
+      effectiveStart.getTime() <= effectiveEnd.getTime()
+        ? countUtcMonSatWorkingDaysInclusive(effectiveStart, effectiveEnd)
+        : 0;
+
+    return {
+      periodStart,
+      periodEnd,
+      effectiveStart,
+      effectiveEnd,
+      calendarDaysInPeriod,
+      activeCalendarDays,
+      workingDaysInPeriod,
+      activeWorkingDays,
+    };
+  }
+
+  /**
+   * Computes exact `decimal.js` (`ROUND_HALF_EVEN`) pro-rata salary with strict
+   * division-by-zero (`divisorDays <= 0`) and negative/NaN/Infinity guards.
+   */
+  calculateProratedSalary(
+    monthlySalaryKhr: Decimal,
+    activeDays: number | Decimal,
+    divisorDays: number | Decimal,
+  ): ProratedSalaryResult {
+    assertNonNegativeDecimal(monthlySalaryKhr, 'monthlySalaryKhr');
+    const activeDec =
+      activeDays instanceof Decimal
+        ? assertNonNegativeDecimal(activeDays, 'activeDays')
+        : assertNonNegativeDecimal(
+            typeof activeDays === 'number' && Number.isFinite(activeDays)
+              ? new Decimal(activeDays)
+              : new Decimal('NaN'),
+            'activeDays',
+          );
+    const divisorDec =
+      divisorDays instanceof Decimal
+        ? assertPositiveDecimal(divisorDays, 'divisorDays')
+        : assertPositiveDecimal(
+            typeof divisorDays === 'number' && Number.isFinite(divisorDays)
+              ? new Decimal(divisorDays)
+              : new Decimal('NaN'),
+            'divisorDays',
+          );
+
+    const prorationFactor = Decimal.min(ONE, activeDec.div(divisorDec));
+    const proratedSalaryKhr = monthlySalaryKhr
+      .mul(prorationFactor)
+      .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
+
+    return {
+      prorationFactor,
+      proratedSalaryKhr,
+    };
+  }
+
   computeEmployeePayroll(
     input: EmployeePayrollInput,
     policy: EffectiveStatutoryPolicy,
   ): EmployeePayrollCalculation {
+    assertContractType(input.contractType, 'contractType');
+    assertResidencyStatus(input.residencyStatus, 'residencyStatus');
     assertNonNegativeDecimal(input.baseSalaryKhr, 'baseSalaryKhr');
     assertNonNegativeDecimal(input.allowancesKhr, 'allowancesKhr');
     // `overtimePayKhr` may carry signed net adjustments (OT minus unpaid/sick leave deductions)
@@ -482,10 +726,13 @@ export class CambodianStatutoryEnginesService {
     );
     const shouldRoundTo100 =
       input.roundNetTo100Khr !== undefined ? input.roundNetTo100Khr : policy.roundNetTo100Khr;
-    const netPayRoundedKhr =
-      shouldRoundTo100 === false
-        ? netPayExactKhr.toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN)
-        : roundToNearest100Khr(netPayExactKhr, policy.netRoundingQuantumKhr);
+    let netPayRoundedKhr: Decimal;
+    if (shouldRoundTo100 === false) {
+      netPayRoundedKhr = netPayExactKhr.toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
+    } else {
+      assertPositiveDecimal(policy.netRoundingQuantumKhr, 'policy.netRoundingQuantumKhr');
+      netPayRoundedKhr = roundToNearest100Khr(netPayExactKhr, policy.netRoundingQuantumKhr);
+    }
 
     return {
       grossSalaryKhr,

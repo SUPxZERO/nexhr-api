@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { UnrecoverableError } from 'bullmq';
 import { AttendanceModeRegistry } from '../../modules/attendance-leave/services/attendance-mode.registry';
 import type { AttendanceModeKey } from '../../modules/attendance-leave/services/constants/statutory-attendance.constants';
 import {
@@ -300,9 +301,13 @@ export async function processAttendanceIngestJob(
   const deviceSn = assertNonEmptyString(raw.deviceSn, 'deviceSn', 'attendance-ingest');
   const deviceTime = assertNonEmptyString(raw.deviceTime, 'deviceTime', 'attendance-ingest');
   const enrollId = raw.enrollId;
-  if (typeof enrollId !== 'number' || !Number.isInteger(enrollId)) {
-    throw new Error(
-      '[attendance-ingest] Invalid job payload: "enrollId" must be an integer.',
+  if (
+    typeof enrollId !== 'number' ||
+    !Number.isSafeInteger(enrollId) ||
+    enrollId < 0
+  ) {
+    throw new UnrecoverableError(
+      '[attendance-ingest] Invalid job payload: "enrollId" must be a non-negative integer.',
     );
   }
   const inoutFlag =
@@ -338,7 +343,7 @@ export async function processAttendanceIngestJob(
           deviceId,
           deviceSn,
           enrollId,
-          deviceTime,
+          deviceTime: deviceTime.slice(0, 64),
           source,
         },
       });
@@ -354,8 +359,8 @@ export async function processAttendanceIngestJob(
   }
 
   if (Number.isNaN(parsedTime.getTime())) {
-    throw new Error(
-      `Invalid deviceTime for rawLogId=${rawLogId}: "${deviceTime}"`,
+    throw new UnrecoverableError(
+      `[attendance-ingest] Invalid deviceTime for rawLogId=${rawLogId}.`,
     );
   }
 

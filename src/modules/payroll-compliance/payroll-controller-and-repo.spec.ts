@@ -1,11 +1,23 @@
 import 'reflect-metadata';
-import { UnprocessableEntityException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+  StreamableFile,
+  UnprocessableEntityException,
+} from '@nestjs/common';
+import { HEADERS_METADATA, PATH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
 import { describe, expect, it, vi } from 'vitest';
 import Decimal from 'decimal.js';
+import { REQUIRE_PERMISSION_KEY } from '../../common/decorators';
+import { StrictUuidPipe } from '../../common/utils/uuid.util';
 import { FieldEncryptionService } from '../../core/crypto/field-encryption.service';
 import type { TenantPrismaService } from '../../core/prisma/tenant-prisma.service';
 import { RulePipelineRunner } from '../../core/rule-engine/rule-pipeline.runner';
-import { PayrollComplianceController } from './api/payroll-compliance.controller';
+import {
+  PayrollComplianceController,
+  StrictPayslipIdPipe,
+} from './api/payroll-compliance.controller';
 import * as PayrollDtos from './api/dto/payroll-compliance.dto';
 import type { IPayrollRepository } from './data-access/interfaces/payroll.repository.interface';
 import {
@@ -46,11 +58,17 @@ function createLocalMockRepo(overrides?: Partial<IPayrollRepository>): IPayrollR
     findPayslipDetail: vi.fn().mockResolvedValue(null),
     findPayslipTrace: vi.fn().mockResolvedValue(null),
     updatePayslipPdfKey: vi.fn().mockResolvedValue(undefined),
+    resolveActorEmployeeScope: vi.fn().mockResolvedValue(null),
+    recordWormAuditLog: vi.fn().mockResolvedValue({ auditId: 'worm-audit-1' }),
+    findCycleExportAggregates: vi.fn().mockResolvedValue(new Map()),
     ...overrides,
   };
 }
 
-function buildLocalService(repo: IPayrollRepository): PayrollComplianceService {
+function buildLocalService(
+  repo: IPayrollRepository,
+  customDelivery?: PayslipPdfDeliveryService,
+): PayrollComplianceService {
   const encryption = {
     encrypt: (value: string) => `enc:${value}`,
     decrypt: (value: string) => value.replace(/^enc:/, ''),
@@ -60,7 +78,7 @@ function buildLocalService(repo: IPayrollRepository): PayrollComplianceService {
     new StatutoryInheritanceFormulaService(),
     new CambodianStatutoryEnginesService(),
     new PayrollCycleTwoPhaseCommitService(),
-    new PayslipPdfDeliveryService(),
+    customDelivery ?? new PayslipPdfDeliveryService(),
     new StatutoryBankKhqrExportsService(),
     encryption,
     new RulePipelineRunner() as never,
@@ -155,6 +173,7 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
             {
               cycle_id: cycleId,
               cycle_status: 'LOCKED',
+              preparer_id: 'prep-1',
               period_month: '2026-12',
               cycle_code: 'MAIN',
               total_disbursement: '1500000',
@@ -316,7 +335,11 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
       journalPayload: { lines: [] },
       createdByUserId: 'user-1',
     });
-    expect(mockTx.glExportBatch.upsert).toHaveBeenCalledOnce();
+    expect(mockTx.glExportBatch.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { batchCode: 'GL-2026-12-00000000', tenantId },
+      }),
+    );
     expect(mockTx.payrollCycle.update).toHaveBeenCalledWith({
       where: { cycleId, tenantId },
       data: { glExportBatchId: 'GL-2026-12-00000000' },
@@ -634,14 +657,37 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
       listPayslipsForCycle: vi.fn().mockResolvedValue(payslips),
     });
     const controller = new PayrollComplianceController(buildLocalService(repo));
+    const tenantAdminUser = {
+      userId: 'admin-1',
+      sessionId: 'sess-admin-1',
+      tenantId: 'tenant-1',
+      email: 'admin@jl.kh',
+      roleKeys: ['HR_ADMIN'],
+      tokenVersion: 1,
+    };
+    const tenantReq = {
+      rbacContext: {
+        effectiveScope: 'TENANT' as const,
+        actorUserId: 'admin-1',
+        actorEmployeeId: null,
+        actorBranchId: null,
+        actorDepartmentId: null,
+      },
+    };
 
     // Bilingual Khmer search with zero-width space + facets
-    const khResult = await controller.listCyclePayslips('tenant-1', 'cycle-1', {
-      q: 'សុ\u200Bភា',
-      includeFacets: true,
-      limit: 25,
-      sortDir: 'asc' as never,
-    });
+    const khResult = await controller.listCyclePayslips(
+      'tenant-1',
+      tenantAdminUser,
+      'cycle-1',
+      {
+        q: 'សុ\u200Bភា',
+        includeFacets: true,
+        limit: 25,
+        sortDir: 'asc' as never,
+      },
+      tenantReq,
+    );
     expect(khResult.items).toHaveLength(1);
     expect(khResult.items[0].employeeCode).toBe('JL-002');
     expect(khResult.pageInfo.total).toBe(1);
@@ -649,12 +695,18 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
     expect(khResult.facets?.currency).toEqual([{ value: 'KHR', count: 1 }]);
 
     // Full facets + allowlisted sort by netPayRoundedKhr desc + keyset cursor pagination
-    const page1 = await controller.listCyclePayslips('tenant-1', 'cycle-1', {
-      includeFacets: true,
-      sortBy: 'netPayRoundedKhr',
-      sortDir: 'desc' as never,
-      limit: 2,
-    });
+    const page1 = await controller.listCyclePayslips(
+      'tenant-1',
+      tenantAdminUser,
+      'cycle-1',
+      {
+        includeFacets: true,
+        sortBy: 'netPayRoundedKhr',
+        sortDir: 'desc' as never,
+        limit: 2,
+      },
+      tenantReq,
+    );
     expect(page1.items.map((p) => p.employeeCode)).toEqual(['JL-001', 'JL-003']);
     expect(page1.pageInfo.hasNextPage).toBe(true);
     expect(page1.pageInfo.nextCursor).toBeTruthy();
@@ -668,24 +720,36 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
       { value: 'USD', count: 1 },
     ]);
 
-    const page2 = await controller.listCyclePayslips('tenant-1', 'cycle-1', {
-      includeFacets: false,
-      sortBy: 'netPayRoundedKhr',
-      sortDir: 'desc' as never,
-      cursor: page1.pageInfo.nextCursor ?? undefined,
-      limit: 2,
-    });
+    const page2 = await controller.listCyclePayslips(
+      'tenant-1',
+      tenantAdminUser,
+      'cycle-1',
+      {
+        includeFacets: false,
+        sortBy: 'netPayRoundedKhr',
+        sortDir: 'desc' as never,
+        cursor: page1.pageInfo.nextCursor ?? undefined,
+        limit: 2,
+      },
+      tenantReq,
+    );
     expect(page2.items.map((p) => p.employeeCode)).toEqual(['JL-002']);
     expect(page2.pageInfo.hasNextPage).toBe(false);
     expect(page2.pageInfo.nextCursor).toBeNull();
 
     // Status filter + facets computed on search-filtered set before status filter
-    const lockedOnly = await controller.listCyclePayslips('tenant-1', 'cycle-1', {
-      status: 'LOCKED',
-      includeFacets: true,
-      limit: 25,
-      sortDir: 'asc' as never,
-    });
+    const lockedOnly = await controller.listCyclePayslips(
+      'tenant-1',
+      tenantAdminUser,
+      'cycle-1',
+      {
+        status: 'LOCKED',
+        includeFacets: true,
+        limit: 25,
+        sortDir: 'asc' as never,
+      },
+      tenantReq,
+    );
     expect(lockedOnly.items.map((p) => p.employeeCode)).toEqual(['JL-001', 'JL-003']);
     expect(lockedOnly.facets?.status).toEqual([
       { value: 'LOCKED', count: 2 },
@@ -1149,15 +1213,36 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
 
     const controller = new PayrollComplianceController(buildLocalService(repo));
 
-    const slipRes = await controller.listCyclePayslips('t-1', cycleDec, {
-      branchId: branchHq,
-      departmentId: deptProd,
-      period: '2026-12',
-      cycleId: cycleDec,
-      includeFacets: true,
-      limit: 25,
-      sortDir: 'asc' as never,
-    });
+    const slipRes = await controller.listCyclePayslips(
+      't-1',
+      {
+        userId: 'admin-1',
+        sessionId: 'sess-1',
+        tenantId: 't-1',
+        email: 'admin@jl.kh',
+        roleKeys: ['OWNER'],
+        tokenVersion: 1,
+      },
+      cycleDec,
+      {
+        branchId: branchHq,
+        departmentId: deptProd,
+        period: '2026-12',
+        cycleId: cycleDec,
+        includeFacets: true,
+        limit: 25,
+        sortDir: 'asc' as never,
+      },
+      {
+        rbacContext: {
+          effectiveScope: 'TENANT',
+          actorUserId: 'admin-1',
+          actorEmployeeId: null,
+          actorBranchId: null,
+          actorDepartmentId: null,
+        },
+      },
+    );
     expect(slipRes.items.map((p) => p.employeeCode)).toEqual(['JL-001']);
     expect(slipRes.pageInfo.total).toBe(1);
     expect(slipRes.facets?.branchId).toEqual([
@@ -1415,5 +1500,869 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
     compDto.calcMode = 'FIXED';
     const compErrs = await validate(compDto);
     expect(compErrs.length).toBeGreaterThan(0);
+  });
+
+  // -------------------------------------------------------------------------
+  // Wave 5 Hardening Tests: COM-01, PAY-01 (SoD + 4-Tier Scope), Repo & Exports
+  // -------------------------------------------------------------------------
+
+  it('COM-01: binds StrictUuidPipe on all 12 cycles/:id routes, StrictPayslipIdPipe on payslips/:id routes, and registers GET cycles/export BEFORE GET cycles/:id', async () => {
+    const cycleIdHandlers = [
+      'getCycleById',
+      'calculateFinalSettlement',
+      'approveCycle',
+      'markCyclePaid',
+      'listCyclePayslips',
+      'exportCyclePayslips',
+      'bulkDownloadCyclePayslipsPdf',
+      'exportBankFile',
+      'exportGlJournal',
+      'exportNssfPortal',
+      'exportGdtEtax',
+      'exportBakongKhqr',
+    ] as const;
+
+    for (const handlerName of cycleIdHandlers) {
+      const routeArgs =
+        (Reflect.getMetadata(
+          ROUTE_ARGS_METADATA,
+          PayrollComplianceController,
+          handlerName,
+        ) as Record<string, { data?: string; pipes?: unknown[] }>) ?? {};
+      const idParam = Object.values(routeArgs).find((arg) => arg.data === 'id');
+      expect(idParam, `${handlerName} must bind @Param('id')`).toBeDefined();
+      expect(
+        idParam?.pipes?.some((p) => p instanceof StrictUuidPipe),
+        `${handlerName} must attach StrictUuidPipe on :id`,
+      ).toBe(true);
+    }
+
+    for (const handlerName of ['getPayslipPdf', 'getPayslipExplain'] as const) {
+      const routeArgs =
+        (Reflect.getMetadata(
+          ROUTE_ARGS_METADATA,
+          PayrollComplianceController,
+          handlerName,
+        ) as Record<string, { data?: string; pipes?: unknown[] }>) ?? {};
+      const idParam = Object.values(routeArgs).find((arg) => arg.data === 'id');
+      expect(idParam, `${handlerName} must bind @Param('id')`).toBeDefined();
+      expect(
+        idParam?.pipes?.some((p) => p instanceof StrictPayslipIdPipe),
+        `${handlerName} must attach StrictPayslipIdPipe on :id`,
+      ).toBe(true);
+    }
+
+    // Route registration order: GET cycles/export MUST precede GET cycles/:id
+    const methods = Object.getOwnPropertyNames(PayrollComplianceController.prototype);
+    expect(methods.indexOf('exportCycles')).toBeGreaterThan(-1);
+    expect(methods.indexOf('getCycleById')).toBeGreaterThan(-1);
+    expect(methods.indexOf('exportCycles')).toBeLessThan(methods.indexOf('getCycleById'));
+    expect(
+      Reflect.getMetadata(PATH_METADATA, PayrollComplianceController.prototype.exportCycles),
+    ).toBe('cycles/export');
+    expect(
+      Reflect.getMetadata(PATH_METADATA, PayrollComplianceController.prototype.getCycleById),
+    ).toBe('cycles/:id');
+
+    // Pipe runtime checks: malformed IDs throw 400 BadRequestException (never reach Postgres -> 500)
+    const uuidPipe = new StrictUuidPipe('id');
+    expect(uuidPipe.transform('00000000-0000-0000-0000-000000000010')).toBe(
+      '00000000-0000-0000-0000-000000000010',
+    );
+    for (const bad of ['export', 'not-a-uuid', '', '1234', '00000000-0000-0000-0000-000000000010 ']) {
+      expect(() => uuidPipe.transform(bad)).toThrow(BadRequestException);
+    }
+
+    const payslipPipe = new StrictPayslipIdPipe('id');
+    expect(payslipPipe.transform('00000000-0000-0000-0000-000000000010:12')).toBe(
+      '00000000-0000-0000-0000-000000000010:12',
+    );
+    for (const bad of [
+      'not-a-uuid:1',
+      '00000000-0000-0000-0000-000000000010',
+      '00000000-0000-0000-0000-000000000010:0',
+      '00000000-0000-0000-0000-000000000010:-5',
+      '00000000-0000-0000-0000-000000000010:1abc',
+      '',
+    ]) {
+      expect(() => payslipPipe.transform(bad)).toThrow(BadRequestException);
+    }
+
+    // Strict DTO validation checks (UUIDs, impossible calendar dates, BulkPayslipPdfRequestDto bounds)
+    const { validate } = await import('class-validator');
+    const badSettlement = new PayrollDtos.CalculateFinalSettlementDto();
+    badSettlement.employeeId = 'not-a-uuid';
+    badSettlement.terminationDate = '2026-02-31';
+    const settlementErrs = await validate(badSettlement);
+    expect(settlementErrs.map((e) => e.property)).toEqual(
+      expect.arrayContaining(['employeeId', 'terminationDate']),
+    );
+
+    const dupBulkDto = new PayrollDtos.BulkPayslipPdfRequestDto();
+    dupBulkDto.ids = [
+      '00000000-0000-4000-8000-00000000c001:1',
+      '00000000-0000-4000-8000-00000000C001:1',
+    ];
+    expect((await validate(dupBulkDto)).length).toBeGreaterThan(0);
+
+    const validBulkDto = new PayrollDtos.BulkPayslipPdfRequestDto();
+    validBulkDto.ids = [
+      '00000000-0000-4000-8000-00000000c001:1',
+      '00000000-0000-4000-8000-00000000e002',
+    ];
+    expect(await validate(validBulkDto)).toHaveLength(0);
+  });
+
+  it('PAY-01 (SoD): enforces case-insensitive Four-Eyes SoD with WORM audit on BOTH approveCycle and markCyclePaid (service + repo FOR UPDATE)', async () => {
+    const tenantId = '00000000-0000-4000-8000-000000000001';
+    const cycleId = '00000000-0000-4000-8000-00000000c001';
+    const preparerLower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+    const preparerUpper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA1';
+    const approverId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2';
+
+    const recordWormAuditLog = vi.fn().mockResolvedValue({ auditId: 'worm-sod-1' });
+    const markCyclePaidAndAudit = vi.fn().mockResolvedValue({
+      cycleId,
+      cycleStatus: 'PAID' as const,
+      paidByUserId: approverId,
+      paidAt: new Date('2026-12-28T00:00:00Z'),
+      totalDisbursementKhr: '5000000',
+      auditId: 'worm-paid-1',
+    });
+
+    const lockedCycle = {
+      cycleId,
+      tenantId,
+      branchId: null,
+      payGroupId: null,
+      snapshotId: '00000000-0000-4000-8000-00000000s001',
+      periodMonth: '2026-12',
+      cycleCode: 'MAIN',
+      cycleType: 'MONTHLY',
+      payCycleDays: 30,
+      serviceStartDate: new Date('2026-12-01'),
+      serviceEndDate: new Date('2026-12-31'),
+      nbcUsdKhrRate: '4050.00',
+      cycleStatus: 'LOCKED',
+      totalDisbursement: '5000000',
+      preparerId: preparerLower,
+      approverId,
+      glExportBatchId: null,
+      lockedAt: new Date('2026-12-26T00:00:00Z'),
+      createdAt: new Date('2026-12-01T00:00:00Z'),
+      updatedAt: new Date('2026-12-26T00:00:00Z'),
+    };
+
+    const repo = createLocalMockRepo({
+      findCycleById: vi.fn().mockResolvedValue({
+        ...lockedCycle,
+        cycleStatus: 'CALCULATED',
+      }),
+      recordWormAuditLog,
+      markCyclePaidAndAudit,
+    });
+    const service = buildLocalService(repo);
+
+    // 1. approveCycle case-insensitive self-approval -> 403 + WORM audit
+    await expect(
+      service.approveCycle(tenantId, cycleId, preparerUpper, []),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(recordWormAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId,
+        actorUserId: preparerUpper,
+        action: 'PAYROLL_CYCLE_APPROVE_SOD_DENIED',
+        entityType: 'PayrollCycle',
+        entityId: cycleId,
+      }),
+    );
+
+    // 2. markCyclePaid case-insensitive self-mark-paid -> 403 + WORM audit
+    repo.findCycleById = vi.fn().mockResolvedValue(lockedCycle);
+    await expect(
+      service.markCyclePaid({
+        tenantId,
+        cycleId,
+        actorUserId: preparerUpper,
+        paymentReference: 'SELF-PAY-ATTEMPT',
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(recordWormAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId,
+        actorUserId: preparerUpper,
+        action: 'PAYROLL_CYCLE_MARK_PAID_SOD_DENIED',
+        entityType: 'PayrollCycle',
+        entityId: cycleId,
+      }),
+    );
+    expect(markCyclePaidAndAudit).not.toHaveBeenCalled();
+
+    // 3. Different actor succeeds on markCyclePaid
+    const paid = await service.markCyclePaid({
+      tenantId,
+      cycleId,
+      actorUserId: approverId,
+      paymentReference: 'ABA-BATCH-01',
+    });
+    expect(paid.status).toBe('PAID');
+    expect(markCyclePaidAndAudit).toHaveBeenCalledOnce();
+
+    // 4. Repository defense-in-depth: PrismaPayrollRepository.markCyclePaidAndAudit rejects case-insensitive preparer under FOR UPDATE
+    const encryption = new FieldEncryptionService({
+      piiKey: TEST_HEX_KEY_32,
+      telegramKey: TEST_TG_KEY_32,
+    });
+    const mockTx = {
+      $queryRaw: vi.fn().mockResolvedValue([
+        {
+          cycle_id: cycleId,
+          cycle_status: 'LOCKED',
+          preparer_id: preparerLower,
+          period_month: '2026-12',
+          cycle_code: 'MAIN',
+          total_disbursement: '5000000',
+        },
+      ]),
+      payrollCycle: { update: vi.fn() },
+      wormAuditLog: { create: vi.fn() },
+    };
+    const prismaRepo = new PrismaPayrollRepository(
+      {
+        runInTenantTransaction: vi.fn(async (cb: (tx: unknown) => Promise<unknown>) =>
+          cb(mockTx),
+        ),
+      } as unknown as TenantPrismaService,
+      encryption,
+    );
+    await expect(
+      prismaRepo.markCyclePaidAndAudit({
+        tenantId,
+        cycleId,
+        paidByUserId: preparerUpper,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(mockTx.payrollCycle.update).not.toHaveBeenCalled();
+  });
+
+  it('PAY-01 (4-Tier Scope): enforces SELF, GROUP (dept + direct reports, same-branch), BRANCH, and TENANT without falling open across getPayslipPdf, getPayslipExplain, and listCyclePayslips', async () => {
+    const tenantId = '00000000-0000-4000-8000-000000000001';
+    const cycleId = '00000000-0000-4000-8000-00000000c001';
+    const branchA = '00000000-0000-4000-8000-00000000b001';
+    const branchB = '00000000-0000-4000-8000-00000000b002';
+    const deptEng = '00000000-0000-4000-8000-00000000d001';
+    const deptSales = '00000000-0000-4000-8000-00000000d002';
+
+    const makeScopedSlip = (opts: {
+      seq: number;
+      employeeId: string;
+      userId: string;
+      code: string;
+      branchId: string;
+      departmentId: string;
+      managerId?: string | null;
+    }) => ({
+      payslipId: `${cycleId}:${opts.seq}`,
+      cycleId,
+      payslipSeq: opts.seq,
+      tenantId,
+      companyNameEn: 'JL Enterprise',
+      companyNameKh: 'សិប្បកម្ម ជេអិល',
+      employeeId: opts.employeeId,
+      employeeUserId: opts.userId,
+      employeeCode: opts.code,
+      fullNameEn: `Staff ${opts.code}`,
+      fullNameKh: `បុគ្គលិក ${opts.code}`,
+      branchId: opts.branchId,
+      branchName: opts.branchId === branchA ? 'Branch A' : 'Branch B',
+      departmentId: opts.departmentId,
+      departmentName: opts.departmentId === deptEng ? 'Engineering' : 'Sales',
+      employeeManagerId: opts.managerId ?? null,
+      positionTitle: 'Specialist',
+      contractType: 'UDC',
+      nssfId: 'NSSF-01',
+      bankCode: 'ABA',
+      bankAccountMasked: '****1234',
+      periodMonth: '2026-12',
+      nbcUsdKhrRate: '4050.00',
+      currency: 'KHR',
+      grossPayKhr: '2000000',
+      nssfContributions: {
+        riskEmployerKhr: '9600',
+        healthEmployerKhr: '31200',
+        pensionEmployeeKhr: '24000',
+        pensionEmployerKhr: '24000',
+      },
+      gdtTosTax: '25000',
+      fbtEmployerTax: '0',
+      seniorityIndemnity: '0',
+      fdcSeverance: '0',
+      loanDeduction: '0',
+      advanceDeduction: '0',
+      netPay: '1951000',
+      netPayRoundedKhr: '1951000',
+      snapshotSetHash: 'a'.repeat(64),
+      status: 'LOCKED',
+      pdfObjectKey: `tenants/${tenantId}/payroll/${cycleId}/payslip-${opts.seq}.pdf`,
+      isReversed: false,
+      createdAt: new Date('2026-12-28T00:00:00Z'),
+      lineItems: [],
+    });
+
+    const slipSelf = makeScopedSlip({
+      seq: 1,
+      employeeId: '00000000-0000-4000-8000-00000000e001',
+      userId: '00000000-0000-4000-8000-00000000u001',
+      code: 'JL-001',
+      branchId: branchA,
+      departmentId: deptEng,
+    });
+    const slipSameDept = makeScopedSlip({
+      seq: 2,
+      employeeId: '00000000-0000-4000-8000-00000000e002',
+      userId: '00000000-0000-4000-8000-00000000u002',
+      code: 'JL-002',
+      branchId: branchA,
+      departmentId: deptEng,
+    });
+    const slipDirectReport = makeScopedSlip({
+      seq: 3,
+      employeeId: '00000000-0000-4000-8000-00000000e003',
+      userId: '00000000-0000-4000-8000-00000000u003',
+      code: 'JL-003',
+      branchId: branchA,
+      departmentId: deptSales,
+      managerId: slipSelf.employeeId,
+    });
+    const slipSameBranchOtherDept = makeScopedSlip({
+      seq: 4,
+      employeeId: '00000000-0000-4000-8000-00000000e004',
+      userId: '00000000-0000-4000-8000-00000000u004',
+      code: 'JL-004',
+      branchId: branchA,
+      departmentId: deptSales,
+    });
+    const slipOtherBranch = makeScopedSlip({
+      seq: 5,
+      employeeId: '00000000-0000-4000-8000-00000000e005',
+      userId: '00000000-0000-4000-8000-00000000u005',
+      code: 'JL-005',
+      branchId: branchB,
+      departmentId: deptEng,
+    });
+
+    const allSlips = [
+      slipSelf,
+      slipSameDept,
+      slipDirectReport,
+      slipSameBranchOtherDept,
+      slipOtherBranch,
+    ];
+    const slipBySeq = new Map(allSlips.map((s) => [s.payslipSeq, s]));
+
+    const mockDelivery = new PayslipPdfDeliveryService();
+    vi.spyOn(mockDelivery, 'tryFetchStoredPayslipPdf').mockResolvedValue(
+      Buffer.from('%PDF-1.4\n%fake-pdf\n'),
+    );
+
+    const repo = createLocalMockRepo({
+      listPayslipsForCycle: vi.fn().mockResolvedValue(allSlips),
+      findPayslipDetail: vi.fn(async (_t, _c, seq) => slipBySeq.get(seq) ?? null),
+    });
+    const controller = new PayrollComplianceController(buildLocalService(repo, mockDelivery));
+
+    const actorUser = {
+      userId: slipSelf.employeeUserId,
+      sessionId: 'sess-scope',
+      tenantId,
+      email: 'lead@jl.kh',
+      roleKeys: ['CUSTOM_ROLE'],
+      tokenVersion: 1,
+    };
+
+    // 1. SELF scope: sees ONLY slip #1; denied on #2..#5
+    const selfReq = {
+      rbacContext: {
+        effectiveScope: 'SELF' as const,
+        actorUserId: actorUser.userId,
+        actorEmployeeId: slipSelf.employeeId,
+        actorBranchId: branchA,
+        actorDepartmentId: deptEng,
+      },
+    };
+    const selfList = await controller.listCyclePayslips(
+      tenantId,
+      actorUser,
+      cycleId,
+      { includeFacets: true, limit: 25, sortDir: 'asc' as never },
+      selfReq,
+    );
+    expect(selfList.items.map((p) => p.payslipSeq)).toEqual([1]);
+    expect(selfList.facets?.branchId).toEqual([{ value: branchA, count: 1 }]);
+    expect(
+      (await controller.getPayslipExplain(tenantId, actorUser, slipSelf.payslipId, selfReq))
+        .employeeCode,
+    ).toBe('JL-001');
+    await expect(
+      controller.getPayslipPdf(tenantId, actorUser, slipSameDept.payslipId, selfReq),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+
+    // 2. GROUP scope: sees own (#1), same-dept in same branch (#2), direct report (#3); DENIED on other dept (#4) and other branch (#5)!
+    const groupReq = {
+      rbacContext: {
+        effectiveScope: 'GROUP' as const,
+        actorUserId: actorUser.userId,
+        actorEmployeeId: slipSelf.employeeId,
+        actorBranchId: branchA,
+        actorDepartmentId: deptEng,
+      },
+    };
+    const groupList = await controller.listCyclePayslips(
+      tenantId,
+      actorUser,
+      cycleId,
+      { includeFacets: true, limit: 25, sortDir: 'asc' as never },
+      groupReq,
+    );
+    expect(groupList.items.map((p) => p.payslipSeq)).toEqual([1, 2, 3]);
+    expect(
+      await controller.getPayslipPdf(tenantId, actorUser, slipDirectReport.payslipId, groupReq),
+    ).toBeInstanceOf(StreamableFile);
+    await expect(
+      controller.getPayslipExplain(tenantId, actorUser, slipSameBranchOtherDept.payslipId, groupReq),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(
+      controller.getPayslipPdf(tenantId, actorUser, slipOtherBranch.payslipId, groupReq),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+
+    // 3. BRANCH scope: sees #1..#4 in Branch A; DENIED on #5 (Branch B) & DENIED on ?branchId=branchB & DENIED when actorBranchId is null!
+    const branchReq = {
+      rbacContext: {
+        effectiveScope: 'BRANCH' as const,
+        actorUserId: actorUser.userId,
+        actorEmployeeId: slipSelf.employeeId,
+        actorBranchId: branchA,
+        actorDepartmentId: deptEng,
+      },
+    };
+    const branchList = await controller.listCyclePayslips(
+      tenantId,
+      actorUser,
+      cycleId,
+      { includeFacets: false, limit: 25, sortDir: 'asc' as never },
+      branchReq,
+    );
+    expect(branchList.items.map((p) => p.payslipSeq)).toEqual([1, 2, 3, 4]);
+    await expect(
+      controller.getPayslipExplain(tenantId, actorUser, slipOtherBranch.payslipId, branchReq),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(
+      controller.listCyclePayslips(
+        tenantId,
+        actorUser,
+        cycleId,
+        { branchId: branchB, includeFacets: false, limit: 25, sortDir: 'asc' as never },
+        branchReq,
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(
+      controller.getPayslipPdf(tenantId, actorUser, slipOtherBranch.payslipId, {
+        rbacContext: {
+          effectiveScope: 'BRANCH',
+          actorUserId: 'unlinked-user',
+          actorEmployeeId: null,
+          actorBranchId: null,
+          actorDepartmentId: null,
+        },
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+
+    // 4. TENANT scope: sees all 5 payslips
+    const tenantReq = {
+      rbacContext: {
+        effectiveScope: 'TENANT' as const,
+        actorUserId: actorUser.userId,
+        actorEmployeeId: null,
+        actorBranchId: null,
+        actorDepartmentId: null,
+      },
+    };
+    const tenantList = await controller.listCyclePayslips(
+      tenantId,
+      actorUser,
+      cycleId,
+      { includeFacets: false, limit: 25, sortDir: 'asc' as never },
+      tenantReq,
+    );
+    expect(tenantList.items.map((p) => p.payslipSeq)).toEqual([1, 2, 3, 4, 5]);
+
+    // 5. DB fallback hydration when RbacContext omits actorBranchId
+    repo.resolveActorEmployeeScope = vi.fn().mockResolvedValue({
+      employeeId: slipSelf.employeeId,
+      branchId: branchA,
+      departmentId: deptEng,
+    });
+    const hydratedBranchList = await controller.listCyclePayslips(
+      tenantId,
+      actorUser,
+      cycleId,
+      { includeFacets: false, limit: 25, sortDir: 'asc' as never },
+      {
+        rbacContext: {
+          effectiveScope: 'BRANCH',
+          actorUserId: actorUser.userId,
+          actorEmployeeId: null,
+          actorBranchId: null,
+          actorDepartmentId: null,
+        },
+      },
+    );
+    expect(hydratedBranchList.items.map((p) => p.payslipSeq)).toEqual([1, 2, 3, 4]);
+    expect(repo.resolveActorEmployeeScope).toHaveBeenCalledWith(tenantId, actorUser.userId);
+  });
+
+  it('Perspective 2 exports: GET cycles/export, GET cycles/:id/payslips/export, and POST cycles/:id/payslips/bulk-pdf (headers, BOM, CWE-1236, RBAC fail-closed, valid ZIP, WORM audit)', async () => {
+    const tenantId = '00000000-0000-4000-8000-000000000001';
+    const cycleId = '00000000-0000-4000-8000-00000000c001';
+    const otherCycleId = '00000000-0000-4000-8000-00000000c002';
+    const branchA = '00000000-0000-4000-8000-00000000b001';
+    const branchB = '00000000-0000-4000-8000-00000000b002';
+
+    // Verify controller permissions and security headers on all 3 new routes
+    expect(
+      Reflect.getMetadata(REQUIRE_PERMISSION_KEY, PayrollComplianceController.prototype.exportCycles),
+    ).toEqual(
+      Reflect.getMetadata(REQUIRE_PERMISSION_KEY, PayrollComplianceController.prototype.listCycles),
+    );
+    expect(
+      Reflect.getMetadata(
+        REQUIRE_PERMISSION_KEY,
+        PayrollComplianceController.prototype.exportCyclePayslips,
+      ),
+    ).toEqual(
+      Reflect.getMetadata(
+        REQUIRE_PERMISSION_KEY,
+        PayrollComplianceController.prototype.listCyclePayslips,
+      ),
+    );
+    expect(
+      Reflect.getMetadata(
+        REQUIRE_PERMISSION_KEY,
+        PayrollComplianceController.prototype.bulkDownloadCyclePayslipsPdf,
+      ),
+    ).toEqual(
+      Reflect.getMetadata(
+        REQUIRE_PERMISSION_KEY,
+        PayrollComplianceController.prototype.getPayslipPdf,
+      ),
+    );
+
+    const cyclesHeaders =
+      (Reflect.getMetadata(
+        HEADERS_METADATA,
+        PayrollComplianceController.prototype.exportCycles,
+      ) as Array<{ name: string; value: string }>) ?? [];
+    expect(cyclesHeaders).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'Cache-Control', value: 'no-store' }),
+        expect.objectContaining({ name: 'X-Content-Type-Options', value: 'nosniff' }),
+        expect.objectContaining({ name: 'Content-Type', value: 'text/csv; charset=utf-8' }),
+      ]),
+    );
+    expect(
+      cyclesHeaders.find((h) => h.name === 'Content-Disposition')?.value,
+    ).toContain('nexhr-payroll-cycles.csv');
+
+    const payslipsHeaders =
+      (Reflect.getMetadata(
+        HEADERS_METADATA,
+        PayrollComplianceController.prototype.exportCyclePayslips,
+      ) as Array<{ name: string; value: string }>) ?? [];
+    expect(payslipsHeaders).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'Cache-Control', value: 'no-store' }),
+        expect.objectContaining({ name: 'X-Content-Type-Options', value: 'nosniff' }),
+      ]),
+    );
+
+    const bulkPdfHeaders =
+      (Reflect.getMetadata(
+        HEADERS_METADATA,
+        PayrollComplianceController.prototype.bulkDownloadCyclePayslipsPdf,
+      ) as Array<{ name: string; value: string }>) ?? [];
+    expect(bulkPdfHeaders).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'Cache-Control', value: 'no-store' }),
+        expect.objectContaining({ name: 'X-Content-Type-Options', value: 'nosniff' }),
+      ]),
+    );
+
+    const sampleCycle = {
+      cycleId,
+      tenantId,
+      branchId: branchA,
+      payGroupId: 'pg-1',
+      snapshotId: 'snap-1',
+      periodMonth: '2026-12',
+      cycleCode: ' =EVIL',
+      cycleType: 'MONTHLY',
+      payCycleDays: 30,
+      serviceStartDate: new Date('2026-12-01T00:00:00Z'),
+      serviceEndDate: new Date('2026-12-31T00:00:00Z'),
+      nbcUsdKhrRate: '4050.00',
+      cycleStatus: 'LOCKED',
+      totalDisbursement: '4050000',
+      preparerId: 'prep-1',
+      approverId: 'approver-2',
+      glExportBatchId: null,
+      lockedAt: new Date('2026-12-26T00:00:00Z'),
+      createdAt: new Date('2026-12-01T00:00:00Z'),
+      updatedAt: new Date('2026-12-26T00:00:00Z'),
+      payslipCount: 2,
+    };
+
+    const slipA = {
+      payslipId: `${cycleId}:1`,
+      cycleId,
+      payslipSeq: 1,
+      tenantId,
+      companyNameEn: 'JL Enterprise',
+      companyNameKh: 'សិប្បកម្ម ជេអិល',
+      employeeId: '00000000-0000-4000-8000-00000000e001',
+      employeeUserId: '00000000-0000-4000-8000-00000000u001',
+      employeeCode: 'JL-001',
+      fullNameEn: ' =CMD|calc',
+      fullNameKh: 'សុខ ដារ៉ា',
+      branchId: branchA,
+      branchName: 'HQ',
+      departmentId: '00000000-0000-4000-8000-00000000d001',
+      departmentName: 'Production',
+      employeeManagerId: null,
+      positionTitle: 'Operator',
+      contractType: 'UDC',
+      nssfId: 'NSSF-1',
+      bankCode: 'ABA',
+      bankAccountMasked: '****0001',
+      periodMonth: '2026-12',
+      nbcUsdKhrRate: '4050.00',
+      currency: 'KHR',
+      grossPayKhr: '2500000',
+      nssfContributions: {
+        riskEmployerKhr: '9600',
+        healthEmployerKhr: '31200',
+        pensionEmployeeKhr: '24000',
+        pensionEmployerKhr: '24000',
+      },
+      gdtTosTax: '50000',
+      fbtEmployerTax: '0',
+      seniorityIndemnity: '0',
+      fdcSeverance: '0',
+      loanDeduction: '0',
+      advanceDeduction: '0',
+      netPay: '2426000',
+      netPayRoundedKhr: '2426000',
+      snapshotSetHash: 'a'.repeat(64),
+      status: 'LOCKED',
+      pdfObjectKey: `tenants/${tenantId}/payroll/${cycleId}/payslip-1.pdf`,
+      isReversed: false,
+      createdAt: new Date('2026-12-26T00:00:00Z'),
+      lineItems: [],
+    };
+    const slipB = {
+      ...slipA,
+      payslipId: `${cycleId}:2`,
+      payslipSeq: 2,
+      employeeId: '00000000-0000-4000-8000-00000000e002',
+      employeeUserId: '00000000-0000-4000-8000-00000000u002',
+      employeeCode: 'JL-002',
+      fullNameEn: 'Chan Sophea',
+      fullNameKh: 'ចាន់ សុភា',
+      branchId: branchB,
+      branchName: 'Branch B',
+      grossPayKhr: '1700000',
+      gdtTosTax: '10000',
+      netPay: '1666000',
+      netPayRoundedKhr: '1666000',
+      pdfObjectKey: `tenants/${tenantId}/payroll/${cycleId}/payslip-2.pdf`,
+    };
+
+    const recordWormAuditLog = vi.fn().mockResolvedValue({ auditId: 'worm-bulk-1' });
+    const mockDelivery = new PayslipPdfDeliveryService();
+    const fetchPdfSpy = vi
+      .spyOn(mockDelivery, 'tryFetchStoredPayslipPdf')
+      .mockImplementation(async (_t, key) =>
+        Buffer.from(`%PDF-1.4\n%content-${key}\n%%EOF\n`, 'utf8'),
+      );
+
+    const repo = createLocalMockRepo({
+      listCycles: vi.fn().mockResolvedValue([sampleCycle]),
+      listPayGroups: vi.fn().mockResolvedValue([
+        {
+          payGroupId: 'pg-1',
+          tenantId,
+          code: 'HQ',
+          nameEn: ' +HQ Group',
+          nameKh: 'ទីស្នាក់ការ',
+          cycleType: 'MONTHLY',
+          divisorMode: 'FIXED_26',
+          defaultCurrency: 'USD',
+          mtdTaxTrueUp: true,
+          minNetPayKhr: '0',
+          version: 1,
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+        },
+      ]),
+      findCycleExportAggregates: vi.fn().mockResolvedValue(
+        new Map([
+          [
+            cycleId,
+            {
+              cycleId,
+              employeeCount: 2,
+              totalGrossKhr: '4200000',
+              totalNetKhr: '4092000',
+              totalTaxKhr: '60000',
+              totalNssfKhr: '177600',
+            },
+          ],
+        ]),
+      ),
+      findCycleById: vi.fn().mockResolvedValue(sampleCycle),
+      listPayslipsForCycle: vi.fn().mockResolvedValue([slipA, slipB]),
+      recordWormAuditLog,
+    });
+
+    const controller = new PayrollComplianceController(buildLocalService(repo, mockDelivery));
+    const tenantUser = {
+      userId: '00000000-0000-4000-8000-00000000a001',
+      sessionId: 'sess-1',
+      tenantId,
+      email: 'payroll@jl.kh',
+      roleKeys: ['OWNER'],
+      tokenVersion: 1,
+    };
+    const tenantReq = {
+      rbacContext: {
+        effectiveScope: 'TENANT' as const,
+        actorUserId: tenantUser.userId,
+        actorEmployeeId: null,
+        actorBranchId: null,
+        actorDepartmentId: null,
+      },
+    };
+    const branchAReq = {
+      rbacContext: {
+        effectiveScope: 'BRANCH' as const,
+        actorUserId: '00000000-0000-4000-8000-00000000b999',
+        actorEmployeeId: slipA.employeeId,
+        actorBranchId: branchA,
+        actorDepartmentId: slipA.departmentId,
+      },
+    };
+
+    // 1. GET /payroll/cycles/export -> UTF-8 BOM + leading-whitespace CWE-1236 neutralized + exact USD sums
+    const cyclesCsv = await controller.exportCycles(tenantId, { status: 'LOCKED' });
+    expect(cyclesCsv.startsWith('\uFEFF')).toBe(true);
+    expect(cyclesCsv).toContain("' +HQ Group");
+    expect(cyclesCsv).toContain('4050.00');
+    expect(cyclesCsv).toContain('1037.04'); // 4,200,000 / 4050 = 1037.04 USD
+    expect(cyclesCsv).toContain('1010.37'); // 4,092,000 / 4050 = 1010.37 USD
+
+    // 2. GET /payroll/cycles/:id/payslips/export -> RBAC-scoped (BRANCH A sees ONLY JL-001!) + CWE-1236 + BOM
+    const branchCsv = await controller.exportCyclePayslips(
+      tenantId,
+      tenantUser,
+      cycleId,
+      {},
+      branchAReq,
+    );
+    expect(branchCsv.startsWith('\uFEFF')).toBe(true);
+    expect(branchCsv).toContain('JL-001');
+    expect(branchCsv).toContain("' =CMD|calc");
+    expect(branchCsv).not.toContain('JL-002');
+    expect(branchCsv).toContain('2426000');
+
+    // 3. POST /payroll/cycles/:id/payslips/bulk-pdf -> fails closed 403 if an out-of-scope ID is sneaked in (ZERO PDFs rendered!)
+    await expect(
+      controller.bulkDownloadCyclePayslipsPdf(
+        tenantId,
+        tenantUser,
+        cycleId,
+        { ids: [slipA.payslipId, slipB.payslipId] },
+        branchAReq,
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(fetchPdfSpy).not.toHaveBeenCalled();
+    expect(recordWormAuditLog).not.toHaveBeenCalled();
+
+    // 4. Fails closed 404 on cross-cycle composite ID and 400 on empty / malformed / duplicate IDs
+    await expect(
+      controller.bulkDownloadCyclePayslipsPdf(
+        tenantId,
+        tenantUser,
+        cycleId,
+        { ids: [`${otherCycleId}:1`] },
+        tenantReq,
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+
+    await expect(
+      controller.bulkDownloadCyclePayslipsPdf(
+        tenantId,
+        tenantUser,
+        cycleId,
+        { ids: [] },
+        tenantReq,
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    await expect(
+      controller.bulkDownloadCyclePayslipsPdf(
+        tenantId,
+        tenantUser,
+        cycleId,
+        { ids: [slipA.payslipId, slipA.employeeId] },
+        tenantReq,
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    // 5. TENANT bulk-pdf succeeds with BOTH composite ID and employee UUID, returning a valid ZIP + WORM audit
+    const streamableZip = await controller.bulkDownloadCyclePayslipsPdf(
+      tenantId,
+      tenantUser,
+      cycleId,
+      { ids: [slipA.payslipId, slipB.employeeId] },
+      tenantReq,
+    );
+    expect(streamableZip).toBeInstanceOf(StreamableFile);
+    expect(streamableZip.getHeaders().type).toBe('application/zip');
+    expect(streamableZip.getHeaders().disposition).toContain('attachment;');
+    expect(streamableZip.getHeaders().disposition).toContain('.zip');
+
+    // Read stream buffer and verify ZIP magic bytes (PK\x03\x04 local header + PK\x05\x06 EOCD)
+    const chunks: Buffer[] = [];
+    for await (const chunk of streamableZip.getStream()) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const zipBuffer = Buffer.concat(chunks);
+    expect(zipBuffer.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe(true);
+    expect(zipBuffer.includes(Buffer.from([0x50, 0x4b, 0x05, 0x06]))).toBe(true);
+    expect(zipBuffer.toString('utf8')).toContain('payslip-JL-001-2026-12.pdf');
+    expect(zipBuffer.toString('utf8')).toContain('payslip-JL-002-2026-12.pdf');
+
+    expect(recordWormAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId,
+        actorUserId: tenantUser.userId,
+        action: 'PAYSLIPS_BULK_PDF_EXPORTED',
+        entityType: 'PayrollCycle',
+        entityId: cycleId,
+        beforeAfterJson: expect.objectContaining({
+          payslipCount: 2,
+          payslipSeqs: [1, 2],
+          effectiveScope: 'TENANT',
+        }),
+      }),
+    );
   });
 });

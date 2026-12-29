@@ -1,10 +1,16 @@
 import { EventEmitter } from 'node:events';
+import { UnrecoverableError } from 'bullmq';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  buildBullmqWorkerOptions,
   BULLMQ_QUEUE_CONCURRENCY,
+  BULLMQ_QUEUE_DEFAULT_JOB_OPTIONS,
   BULLMQ_QUEUE_SPECS,
+  DEFAULT_WORKER_MAX_STALLED_COUNT,
   parseRedisConnectionOptions,
   routeQueueJob,
+  WORKER_REMOVE_ON_COMPLETE,
+  WORKER_REMOVE_ON_FAIL,
   type QueueProcessorRegistry,
 } from './worker-queues';
 import {
@@ -15,6 +21,8 @@ import {
   computeWebhookHmacSignature,
   computeWormMerkleRoot,
   evaluateBiometricFsmTransition,
+  MAX_CV_TEXT_CHARS,
+  MAX_REQUIRED_SKILLS,
   processAttendanceIngestJob,
   processCvEvalLocalJob,
   processMaintenanceWormJob,
@@ -25,15 +33,19 @@ import {
   resolveTenantTelegramBotToken,
   scoreToRankTier,
   scrubOutboxPayload,
+  UTF8_BOM,
+  verifyWormHashChain,
   type CvEvalSaveInput,
   type ExactKhrPayslipRenderInput,
   type LockedPayslipSnapshot,
   type WebhookDispatchInput,
 } from './processors';
 import {
+  WORKER_LIVENESS_DRAINING_TTL_SECONDS,
   WORKER_LIVENESS_KEY,
   WORKER_LIVENESS_TTL_SECONDS,
   attachWorkerFailureHandlers,
+  createGracefulWorkerShutdown,
   startWorkerLivenessHeartbeat,
   type StructuredWorkerFailureEvent,
 } from '../worker.main';
@@ -126,13 +138,41 @@ describe('BullMQ Worker Queue Specs & Connection Parsing', () => {
     expect(conn.maxRetriesPerRequest).toBeNull();
   });
 
-  it('rejects invalid Redis db indexes in REDIS_URL', () => {
+  it('rejects invalid Redis protocol, db indexes, and ports in REDIS_URL', () => {
+    expect(() => parseRedisConnectionOptions('http://localhost:6379')).toThrow(
+      'Invalid Redis protocol',
+    );
     expect(() => parseRedisConnectionOptions('redis://localhost:6379/abc')).toThrow(
       'Invalid Redis db index',
     );
     expect(() => parseRedisConnectionOptions('redis://localhost:6379/-1')).toThrow(
       'Invalid Redis db index',
     );
+    expect(() => parseRedisConnectionOptions('redis://localhost:6379/16')).toThrow(
+      'Invalid Redis db index',
+    );
+  });
+
+  it('enforces bounded retries, exponential backoff, stalled caps, and retention limits across all 6 queues', () => {
+    const conn = parseRedisConnectionOptions('redis://localhost:6379/0');
+    expect((conn as Record<string, unknown>).connectTimeout).toBe(10_000);
+
+    for (const spec of BULLMQ_QUEUE_SPECS) {
+      const defaults = BULLMQ_QUEUE_DEFAULT_JOB_OPTIONS[spec.name];
+      expect(defaults).toBe(spec.defaultJobOptions);
+      expect(defaults.attempts).toBeGreaterThanOrEqual(3);
+      expect(defaults.attempts).toBeLessThanOrEqual(5);
+      expect(defaults.backoff).toEqual({ type: 'exponential', delay: 2000 });
+      expect(defaults.removeOnComplete).toBe(500);
+      expect(defaults.removeOnFail).toBe(1000);
+
+      const workerOpts = buildBullmqWorkerOptions(spec, conn);
+      expect(workerOpts.concurrency).toBe(spec.concurrency);
+      expect(workerOpts.lockDuration).toBeGreaterThanOrEqual(30_000);
+      expect(workerOpts.maxStalledCount).toBe(DEFAULT_WORKER_MAX_STALLED_COUNT);
+      expect(workerOpts.removeOnComplete).toEqual(WORKER_REMOVE_ON_COMPLETE);
+      expect(workerOpts.removeOnFail).toEqual(WORKER_REMOVE_ON_FAIL);
+    }
   });
 
   it('routes jobs to the matching queue handler and rejects unknown queues', async () => {
@@ -477,12 +517,22 @@ describe('Worker Queue Processors', () => {
     });
   });
 
-  it('report-exports neutralizes CSV formula injection and stores object', async () => {
-    const csv = buildCsvBuffer(
+  it('report-exports neutralizes CSV formula injection (including leading whitespace) with UTF-8 BOM and stores object', async () => {
+    const csvBuf = buildCsvBuffer(
       ['name', 'note'],
-      [{ name: '=SUM(A1:A2)', note: 'សួស្តី' }],
-    ).toString('utf8');
+      [
+        { name: '=SUM(A1:A2)', note: 'សួស្តី' },
+        { name: ' =1+1', note: '\t+1' },
+      ],
+    );
+    expect(csvBuf[0]).toBe(0xef);
+    expect(csvBuf[1]).toBe(0xbb);
+    expect(csvBuf[2]).toBe(0xbf);
+    const csv = csvBuf.toString('utf8');
+    expect(csv.startsWith(UTF8_BOM)).toBe(true);
     expect(csv).toContain("'=SUM(A1:A2)");
+    expect(csv).toContain("' =1+1");
+    expect(csv).toContain("'\t+1");
     expect(csv).toContain('សួស្តី');
 
     const putObject = vi.fn(async ({ key, body }: { key: string; body: Buffer }) => ({
@@ -996,6 +1046,510 @@ describe('Worker Queue Processors', () => {
           { putObject: vi.fn() },
         ),
       ).rejects.toThrow(/columns/);
+    });
+
+    it('fails closed immediately with UnrecoverableError on missing, blank, or whitespace-padded tenantId across all 6 processors', async () => {
+      const badTenants: unknown[] = [undefined, null, '', ` ${TEST_TENANT_ID} `];
+
+      for (const badTenant of badTenants) {
+        const tenantId = badTenant as string;
+        await expect(
+          processAttendanceIngestJob(
+            {
+              id: 'u-1',
+              data: {
+                tenantId,
+                rawLogId: 'r1',
+                deviceId: 'd1',
+                deviceSn: 'sn1',
+                enrollId: 1,
+                deviceTime: '2026-12-23T08:00:00Z',
+              },
+            },
+            {
+              resolveEnrollment: vi.fn(),
+              createIdempotentPunch: vi.fn(),
+              markRawLogStatus: vi.fn(),
+            },
+          ),
+        ).rejects.toThrow(UnrecoverableError);
+
+        await expect(
+          processPayrollPdfGenerateJob(
+            {
+              id: 'u-2',
+              data: {
+                tenantId,
+                cycleId: SAMPLE_LOCKED_PAYSLIP.cycleId,
+                employeeId: SAMPLE_LOCKED_PAYSLIP.employeeId,
+                payslipSeq: 1,
+              },
+            },
+            {
+              renderer: { renderPayslipPdf: vi.fn() },
+              storage: { putObject: vi.fn() },
+              payslips: {
+                findLockedPayslip: vi.fn(),
+                updatePdfObjectKey: vi.fn(),
+              },
+            },
+          ),
+        ).rejects.toThrow(UnrecoverableError);
+
+        await expect(
+          processCvEvalLocalJob(
+            {
+              id: 'u-3',
+              data: {
+                tenantId,
+                applicationId: 'a1',
+                jobId: 'j1',
+                requiredSkills: [],
+                cvText: 'text',
+              },
+            },
+            { saveScore: vi.fn() },
+          ),
+        ).rejects.toThrow(UnrecoverableError);
+
+        await expect(
+          processReportExportsJob(
+            {
+              id: 'u-4',
+              data: {
+                tenantId,
+                exportId: 'e1',
+                reportType: 'payroll',
+                columns: ['a'],
+                rows: [],
+              },
+            },
+            { putObject: vi.fn() },
+          ),
+        ).rejects.toThrow(UnrecoverableError);
+
+        await expect(
+          processNotificationsDispatchJob(
+            { id: 'u-5', data: { tenantId } },
+            {
+              claimPendingOutbox: vi.fn(),
+              markSent: vi.fn(),
+              markRetryOrFailed: vi.fn(),
+              sendTelegramMessage: vi.fn(),
+            },
+          ),
+        ).rejects.toThrow(UnrecoverableError);
+
+        await expect(
+          processMaintenanceWormJob(
+            { id: 'u-6', data: { tenantId } },
+            { listAuditChainRows: vi.fn(), recordCheckpoint: vi.fn() },
+          ),
+        ).rejects.toThrow(UnrecoverableError);
+      }
+    });
+  });
+
+  describe('Wave 5 Red-Team Hardening (RLS defense, SSRF, PII redaction, bounded caps, graceful drain)', () => {
+    it('blocks VOIDED cycle with stale LOCKED payslip, cross-tenant/cross-employee snapshots, and invalid PDF magic bytes', async () => {
+      expect(() =>
+        buildPayslipRenderInputFromSnapshot({
+          ...SAMPLE_LOCKED_PAYSLIP,
+          cycleStatus: 'VOIDED',
+          payslipStatus: 'LOCKED',
+        }),
+      ).toThrow(UnrecoverableError);
+
+      // Invalid KHR salary field error must NOT echo raw salary value
+      expect(() =>
+        buildPayslipRenderInputFromSnapshot({
+          ...SAMPLE_LOCKED_PAYSLIP,
+          grossPayKhr: 'SECRET_SALARY_999999',
+        }),
+      ).toThrow(/Invalid KHR numeric amount/);
+      try {
+        buildPayslipRenderInputFromSnapshot({
+          ...SAMPLE_LOCKED_PAYSLIP,
+          grossPayKhr: 'SECRET_SALARY_999999',
+        });
+      } catch (err) {
+        expect((err as Error).message).not.toContain('SECRET_SALARY_999999');
+      }
+
+      // Cross-tenant snapshot mismatch fails closed before rendering
+      const renderMock = vi.fn();
+      await expect(
+        processPayrollPdfGenerateJob(
+          {
+            id: 'pdf-cross',
+            data: {
+              tenantId: TEST_TENANT_ID,
+              cycleId: SAMPLE_LOCKED_PAYSLIP.cycleId,
+              employeeId: SAMPLE_LOCKED_PAYSLIP.employeeId,
+              payslipSeq: SAMPLE_LOCKED_PAYSLIP.payslipSeq,
+            },
+          },
+          {
+            renderer: { renderPayslipPdf: renderMock },
+            storage: { putObject: vi.fn() },
+            payslips: {
+              findLockedPayslip: async () => ({
+                ...SAMPLE_LOCKED_PAYSLIP,
+                tenantId: OTHER_TENANT_ID,
+              }),
+              updatePdfObjectKey: vi.fn(),
+            },
+          },
+        ),
+      ).rejects.toThrow(UnrecoverableError);
+      expect(renderMock).not.toHaveBeenCalled();
+
+      // Corrupt non-PDF renderer output is rejected before storage write
+      const putMock = vi.fn();
+      await expect(
+        processPayrollPdfGenerateJob(
+          {
+            id: 'pdf-bad-magic',
+            data: {
+              tenantId: TEST_TENANT_ID,
+              cycleId: SAMPLE_LOCKED_PAYSLIP.cycleId,
+              employeeId: SAMPLE_LOCKED_PAYSLIP.employeeId,
+              payslipSeq: SAMPLE_LOCKED_PAYSLIP.payslipSeq,
+            },
+          },
+          {
+            renderer: {
+              renderPayslipPdf: async () => Buffer.from('<html>not-a-pdf</html>'),
+            },
+            storage: { putObject: putMock },
+            payslips: {
+              findLockedPayslip: async () => SAMPLE_LOCKED_PAYSLIP,
+              updatePdfObjectKey: vi.fn(),
+            },
+          },
+        ),
+      ).rejects.toThrow(/invalid PDF payload/i);
+      expect(putMock).not.toHaveBeenCalled();
+    });
+
+    it('enforces CV text & skills size bounds, attendance negative enrollId/invalid deviceTime, and WORM anchorDate validation', async () => {
+      await expect(
+        processCvEvalLocalJob(
+          {
+            id: 'cv-oversized',
+            data: {
+              tenantId: TEST_TENANT_ID,
+              applicationId: 'app-1',
+              jobId: 'job-1',
+              requiredSkills: ['TS'],
+              cvText: 'a'.repeat(MAX_CV_TEXT_CHARS + 1),
+            },
+          },
+          { saveScore: vi.fn() },
+        ),
+      ).rejects.toThrow(UnrecoverableError);
+
+      await expect(
+        processCvEvalLocalJob(
+          {
+            id: 'cv-too-many-skills',
+            data: {
+              tenantId: TEST_TENANT_ID,
+              applicationId: 'app-1',
+              jobId: 'job-1',
+              requiredSkills: Array.from(
+                { length: MAX_REQUIRED_SKILLS + 1 },
+                (_, i) => `skill-${i}`,
+              ),
+              cvText: 'TS',
+            },
+          },
+          { saveScore: vi.fn() },
+        ),
+      ).rejects.toThrow(UnrecoverableError);
+
+      await expect(
+        processAttendanceIngestJob(
+          {
+            id: 'att-neg-enroll',
+            data: {
+              tenantId: TEST_TENANT_ID,
+              rawLogId: 'r1',
+              deviceId: 'd1',
+              deviceSn: 'sn1',
+              enrollId: -5,
+              deviceTime: '2026-12-23T08:00:00Z',
+            },
+          },
+          {
+            resolveEnrollment: vi.fn(),
+            createIdempotentPunch: vi.fn(),
+            markRawLogStatus: vi.fn(),
+          },
+        ),
+      ).rejects.toThrow(UnrecoverableError);
+
+      await expect(
+        processAttendanceIngestJob(
+          {
+            id: 'att-bad-time',
+            data: {
+              tenantId: TEST_TENANT_ID,
+              rawLogId: 'r1',
+              deviceId: 'd1',
+              deviceSn: 'sn1',
+              enrollId: 10,
+              deviceTime: 'not-a-timestamp',
+            },
+          },
+          {
+            resolveEnrollment: async () => ({
+              employeeId: 'emp-1',
+              branchId: 'br-1',
+              enrollmentId: 'enr-1',
+            }),
+            createIdempotentPunch: vi.fn(),
+            markRawLogStatus: vi.fn(),
+          },
+        ),
+      ).rejects.toThrow(UnrecoverableError);
+
+      await expect(
+        processMaintenanceWormJob(
+          {
+            id: 'worm-bad-date',
+            data: {
+              tenantId: TEST_TENANT_ID,
+              anchorDate: '2026-02-30',
+            },
+          },
+          { listAuditChainRows: vi.fn(), recordCheckpoint: vi.fn() },
+        ),
+      ).rejects.toThrow(UnrecoverableError);
+
+      expect(
+        verifyWormHashChain([
+          { auditId: 'a-0', tenantSeq: 1, prevHash: '0', rowHash: '' },
+        ]),
+      ).toMatchObject({ valid: false, brokenAtAuditId: 'a-0' });
+    });
+
+    it('blocks IPv4-mapped IPv6/internal SSRF, cross-tenant outbox rows, scrubs dead-letter OTPs, and redacts URL credentials/JWTs/PII', async () => {
+      expect(() =>
+        assertSafeOutboundUrl('https://[::ffff:127.0.0.1]/hook'),
+      ).toThrow();
+      expect(() => assertSafeOutboundUrl('https://[::]/hook')).toThrow();
+      expect(() => assertSafeOutboundUrl('https://0.1.2.3/hook')).toThrow();
+      expect(() => assertSafeOutboundUrl('https://redis/hook')).toThrow();
+      expect(() => assertSafeOutboundUrl('https://postgres/hook')).toThrow();
+      expect(() =>
+        assertSafeOutboundUrl('https://user:pass@hooks.example.com/hook'),
+      ).toThrow();
+      expect(() =>
+        assertSafeOutboundUrl('https://[fe90::1]/hook'),
+      ).toThrow();
+
+      const redacted = redactSecrets(
+        'connect rediss://default:s3cr3t@redis.internal:6380 failed for alice@example.com gross_pay=5000000 otp=482910 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456',
+      );
+      expect(redacted).not.toContain('s3cr3t');
+      expect(redacted).not.toContain('alice@example.com');
+      expect(redacted).not.toContain('5000000');
+      expect(redacted).not.toContain('482910');
+      expect(redacted).not.toContain('signature123456');
+
+      // Cross-tenant outbox row rejected immediately without dispatch
+      const sendTelegram = vi.fn();
+      await expect(
+        processNotificationsDispatchJob(
+          { id: 'ntf-cross', data: { tenantId: TEST_TENANT_ID } },
+          {
+            claimPendingOutbox: async () => [
+              {
+                outboxId: 'out-x',
+                tenantId: OTHER_TENANT_ID,
+                chatId: '999',
+                messageType: 'PAYSLIP',
+                payloadJson: { text: 'leaked' },
+                retryCount: 0,
+              },
+            ],
+            markSent: vi.fn(),
+            markRetryOrFailed: vi.fn(),
+            sendTelegramMessage: sendTelegram,
+          },
+        ),
+      ).rejects.toThrow(UnrecoverableError);
+      expect(sendTelegram).not.toHaveBeenCalled();
+
+      // Dead-lettered OTP invokes scrubDeadLetterPayload and never leaks raw OTP in safeError
+      const scrubDeadLetterPayload = vi.fn(
+        async (
+          _tenantId: string,
+          _outboxId: string,
+          _scrubbed: Record<string, unknown>,
+        ) => undefined,
+      );
+      const markRetryOrFailed = vi.fn(
+        async (
+          _tenantId: string,
+          _outboxId: string,
+          _nextRetry: number,
+          _safeError: string,
+          _nextStatus: 'PENDING' | 'DEAD_LETTER',
+          _nextAttemptAt: Date,
+        ) => undefined,
+      );
+      await processNotificationsDispatchJob(
+        { id: 'ntf-dlq-otp', data: { tenantId: TEST_TENANT_ID } },
+        {
+          claimPendingOutbox: async () => [
+            {
+              outboxId: 'out-otp-dlq',
+              tenantId: TEST_TENANT_ID,
+              chatId: '12345',
+              messageType: 'PASSWORD_RESET_OTP',
+              payloadJson: { otp: '778899', text: 'Code 778899' },
+              retryCount: 4,
+            },
+          ],
+          getBotToken: async () => '12345:Tok',
+          markSent: vi.fn(),
+          markRetryOrFailed,
+          scrubDeadLetterPayload,
+          sendTelegramMessage: async () => {
+            throw new Error('Upstream rejected message containing 778899');
+          },
+        },
+      );
+
+      expect(markRetryOrFailed.mock.calls[0]?.[3]).not.toContain('778899');
+      expect(scrubDeadLetterPayload).toHaveBeenCalledWith(
+        TEST_TENANT_ID,
+        'out-otp-dlq',
+        expect.objectContaining({
+          otpRedacted: true,
+          text: 'Code [REDACTED]',
+        }),
+      );
+      expect(
+        'otp' in (scrubDeadLetterPayload.mock.calls[0]?.[2] ?? {}),
+      ).toBe(false);
+    });
+
+    it('drops non-UUID tenantId in failure logs, logs stalled jobs, cleans liveness key on drain/stop, and gracefully drains on SIGTERM', async () => {
+      const fakeWorker = Object.assign(new EventEmitter(), {
+        name: 'payroll-pdf-generate',
+      });
+      const events: StructuredWorkerFailureEvent[] = [];
+
+      attachWorkerFailureHandlers(
+        [
+          fakeWorker as unknown as Parameters<
+            typeof attachWorkerFailureHandlers
+          >[0][number],
+        ],
+        (entry) => events.push(entry),
+      );
+
+      fakeWorker.emit(
+        'failed',
+        {
+          id: 'job-pii',
+          name: 'render',
+          data: { tenantId: 'alice.secret@company.com' },
+          attemptsMade: 1,
+          opts: { attempts: 3 },
+        },
+        new Error('gross_pay=4000000 failed'),
+      );
+      fakeWorker.emit('stalled', 'job-stalled-1');
+
+      expect(events).toHaveLength(2);
+      expect(events[0].tenantId).toBeNull();
+      expect(events[0].error).not.toContain('4000000');
+      expect(events[1]).toMatchObject({
+        level: 'warn',
+        event: 'bullmq.job.stalled',
+        jobId: 'job-stalled-1',
+      });
+
+      // Liveness markDraining + stop delete key & quit Redis
+      const setMock = vi.fn(async () => 'OK');
+      const delMock = vi.fn(async () => 1);
+      const quitMock = vi.fn(async () => 'OK');
+      const liveness = await startWorkerLivenessHeartbeat(
+        { set: setMock, del: delMock, quit: quitMock },
+        ['attendance-ingest'],
+        60_000,
+      );
+
+      const order: string[] = [];
+      const closeWorker = vi.fn(async () => {
+        order.push('worker.close');
+      });
+      const closeApp = vi.fn(async () => {
+        order.push('app.close');
+      });
+
+      const shutdown = createGracefulWorkerShutdown({
+        workers: [{ name: 'attendance-ingest', close: closeWorker }],
+        liveness: {
+          markDraining: async () => {
+            order.push('liveness.markDraining');
+            await liveness.markDraining();
+          },
+          stop: async () => {
+            order.push('liveness.stop');
+            await liveness.stop();
+          },
+        },
+        app: { close: closeApp },
+        drainTimeoutMs: 5_000,
+        logger: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      });
+
+      // Duplicate signals are idempotent (drain executes once)
+      const [code1, code2] = await Promise.all([
+        shutdown('SIGTERM'),
+        shutdown('SIGINT'),
+      ]);
+      expect(code1).toBe(0);
+      expect(code2).toBe(0);
+      expect(order).toEqual([
+        'liveness.markDraining',
+        'worker.close',
+        'liveness.stop',
+        'app.close',
+      ]);
+      expect(setMock).toHaveBeenLastCalledWith(
+        WORKER_LIVENESS_KEY,
+        expect.stringContaining('"status":"draining"'),
+        'EX',
+        WORKER_LIVENESS_DRAINING_TTL_SECONDS,
+      );
+      expect(delMock).toHaveBeenCalledWith(WORKER_LIVENESS_KEY);
+      expect(quitMock).toHaveBeenCalledTimes(1);
+      expect(closeWorker).toHaveBeenCalledTimes(1);
+      expect(closeApp).toHaveBeenCalledTimes(1);
+
+      // Hung worker triggers bounded timeout and force-close (exit code 1)
+      const hungClose = vi.fn(async (force?: boolean) => {
+        if (!force) {
+          await new Promise(() => undefined); // hangs forever
+        }
+      });
+      const timedOutShutdown = createGracefulWorkerShutdown({
+        workers: [{ name: 'stuck-worker', close: hungClose }],
+        liveness: { markDraining: vi.fn(async () => undefined), stop: vi.fn(async () => undefined) },
+        app: { close: vi.fn(async () => undefined) },
+        drainTimeoutMs: 25,
+        logger: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      });
+
+      const timeoutCode = await timedOutShutdown('SIGTERM');
+      expect(timeoutCode).toBe(1);
+      expect(hungClose).toHaveBeenCalledWith(true);
     });
   });
 });

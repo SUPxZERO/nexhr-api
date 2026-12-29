@@ -108,9 +108,126 @@ export const DEFAULT_PAY_GROUP_DIVISOR = new Decimal('26');
 /** Default variance threshold for microdiff anomaly flagging (15%). */
 export const PAYROLL_VARIANCE_FLAG_RATIO = new Decimal('0.15');
 
+/** Statutory night work window per Cambodia Labor Law Art. 144 & Prakas 80 (strictly 22:00-05:00). */
+export const STATUTORY_NIGHT_START_HOUR = 22;
+export const STATUTORY_NIGHT_END_HOUR = 5;
+export const STATUTORY_NIGHT_WINDOW_LABEL = '22:00-05:00';
+
+const STRICT_ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const STRICT_PERIOD_MONTH_RE = /^(\d{4})-(\d{2})$/;
+const MIN_CALENDAR_YEAR = 1900;
+const MAX_CALENDAR_YEAR = 2999;
+
+export interface ParsedCalendarDate {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+  readonly utcDate: Date;
+  readonly isoDate: string;
+}
+
+export interface ParsedPeriodMonth {
+  readonly year: number;
+  readonly month: number;
+  readonly periodMonth: string;
+  readonly periodStart: Date;
+  readonly periodEnd: Date;
+  readonly calendarDays: number;
+}
+
+/**
+ * Strictly validates and parses an ISO calendar date (`YYYY-MM-DD`).
+ * Rejects JavaScript Date overflow tricks such as `2026-02-29`, `2026-02-31`, or `2026-04-31`.
+ */
+export function parseStrictIsoCalendarDate(
+  raw: string,
+  label = 'date',
+): ParsedCalendarDate {
+  if (typeof raw !== 'string') {
+    throw new RangeError(`${label} must be a YYYY-MM-DD calendar date string`);
+  }
+  const trimmed = raw.trim();
+  const match = STRICT_ISO_DATE_RE.exec(trimmed);
+  if (!match) {
+    throw new RangeError(`${label} ("${trimmed}") must be in strict YYYY-MM-DD format`);
+  }
+  const year = Number.parseInt(match[1], 10);
+  const month = Number.parseInt(match[2], 10);
+  const day = Number.parseInt(match[3], 10);
+
+  if (
+    year < MIN_CALENDAR_YEAR ||
+    year > MAX_CALENDAR_YEAR ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    throw new RangeError(`${label} ("${trimmed}") is outside valid calendar bounds`);
+  }
+
+  const utcDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    Number.isNaN(utcDate.getTime()) ||
+    utcDate.getUTCFullYear() !== year ||
+    utcDate.getUTCMonth() !== month - 1 ||
+    utcDate.getUTCDate() !== day
+  ) {
+    throw new RangeError(`${label} ("${trimmed}") is not a valid calendar date`);
+  }
+
+  return {
+    year,
+    month,
+    day,
+    utcDate,
+    isoDate: trimmed,
+  };
+}
+
+/**
+ * Strictly validates and parses a payroll period month (`YYYY-MM`) and returns
+ * exact UTC month start/end dates and calendar day count.
+ */
+export function parseStrictPeriodMonth(
+  raw: string,
+  label = 'periodMonth',
+): ParsedPeriodMonth {
+  if (typeof raw !== 'string') {
+    throw new RangeError(`${label} must be a YYYY-MM string`);
+  }
+  const trimmed = raw.trim();
+  const match = STRICT_PERIOD_MONTH_RE.exec(trimmed);
+  if (!match) {
+    throw new RangeError(`${label} ("${trimmed}") must be in strict YYYY-MM format`);
+  }
+  const year = Number.parseInt(match[1], 10);
+  const month = Number.parseInt(match[2], 10);
+  if (year < MIN_CALENDAR_YEAR || year > MAX_CALENDAR_YEAR || month < 1 || month > 12) {
+    throw new RangeError(`${label} ("${trimmed}") is outside valid period bounds`);
+  }
+  const periodStart = new Date(Date.UTC(year, month - 1, 1));
+  const periodEnd = new Date(Date.UTC(year, month, 0));
+  return {
+    year,
+    month,
+    periodMonth: trimmed,
+    periodStart,
+    periodEnd,
+    calendarDays: periodEnd.getUTCDate(),
+  };
+}
+
 /** Helper to clamp a finite Decimal within [min, max]. */
 export function clampDecimal(value: Decimal, min: Decimal, max: Decimal): Decimal {
-  if (!value.isFinite() || !min.isFinite() || !max.isFinite()) {
+  if (
+    !(value instanceof Decimal) ||
+    !(min instanceof Decimal) ||
+    !(max instanceof Decimal) ||
+    !value.isFinite() ||
+    !min.isFinite() ||
+    !max.isFinite()
+  ) {
     throw new RangeError('clampDecimal requires finite Decimal arguments');
   }
   if (min.gt(max)) {
@@ -130,15 +247,14 @@ export function roundToNearest100Khr(
   amountKhr: Decimal,
   quantum: Decimal = NET_PAY_ROUNDING_KHR,
 ): Decimal {
-  if (!amountKhr.isFinite()) {
+  if (!(amountKhr instanceof Decimal) || !amountKhr.isFinite()) {
     throw new RangeError('roundToNearest100Khr requires a finite amount');
   }
-  if (!quantum.isFinite()) {
-    throw new RangeError('roundToNearest100Khr requires a finite quantum');
+  if (!(quantum instanceof Decimal) || !quantum.isFinite() || quantum.lte(0)) {
+    throw new RangeError('roundToNearest100Khr requires a finite strictly positive quantum');
   }
-  const safeQuantum = quantum.gt(0) ? quantum : NET_PAY_ROUNDING_KHR;
   return amountKhr
-    .div(safeQuantum)
+    .div(quantum)
     .toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN)
-    .mul(safeQuantum);
+    .mul(quantum);
 }

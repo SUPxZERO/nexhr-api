@@ -342,6 +342,7 @@ export interface PayslipDetailRecord {
   branchName?: string | null;
   departmentId?: string | null;
   departmentName: string | null;
+  employeeManagerId?: string | null;
   positionTitle: string | null;
   contractType: string | null;
   nssfId: string | null;
@@ -415,6 +416,31 @@ export interface SaveFinalSettlementInput {
   lineItems: Array<Omit<PayslipLineItemPersistRecord, 'payslipSeq'>>;
   trace: Omit<RuleTracePersistRecord, 'traceSeq'>;
   appliedAdvanceDeductionKhr: string;
+}
+
+export interface ActorEmployeeScopeRecord {
+  employeeId: string;
+  branchId: string | null;
+  departmentId: string | null;
+}
+
+export interface PayrollCycleExportAggregate {
+  cycleId: string;
+  employeeCount: number;
+  totalGrossKhr: string;
+  totalNetKhr: string;
+  totalTaxKhr: string;
+  totalNssfKhr: string;
+}
+
+export interface RecordPayrollWormAuditInput {
+  tenantId: string;
+  actorUserId: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  summaryEn: string;
+  beforeAfterJson: Record<string, unknown>;
 }
 
 export interface IPayrollRepository {
@@ -495,4 +521,18 @@ export interface IPayrollRepository {
   ): Promise<RuleTraceRecord | null>;
 
   updatePayslipPdfKey(tenantId: string, cycleId: string, payslipSeq: number, pdfObjectKey: string): Promise<void>;
+
+  resolveActorEmployeeScope?(
+    tenantId: string,
+    userId: string,
+  ): Promise<ActorEmployeeScopeRecord | null>;
+
+  recordWormAuditLog?(
+    input: RecordPayrollWormAuditInput,
+  ): Promise<{ auditId: string }>;
+
+  findCycleExportAggregates?(
+    tenantId: string,
+    cycleIds: string[],
+  ): Promise<Map<string, PayrollCycleExportAggregate>>;
 }

@@ -1,4 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
+import { UnrecoverableError } from 'bullmq';
 import { assertTenantKeyPrefix } from '../../core/storage/r2-storage.service';
 import {
   assertCanonicalTenantId,
@@ -195,8 +196,17 @@ export function verifyWormHashChain(rows: WormAuditChainRow[]): {
     };
   }
 
+  if (!rows[0].rowHash) {
+    return {
+      valid: false,
+      checkedCount: 1,
+      brokenAtAuditId: rows[0].auditId,
+      lastRowHash: null,
+    };
+  }
+
   for (let i = 1; i < rows.length; i += 1) {
-    if (rows[i].prevHash !== rows[i - 1].rowHash) {
+    if (!rows[i].rowHash || rows[i].prevHash !== rows[i - 1].rowHash) {
       return {
         valid: false,
         checkedCount: i + 1,
@@ -229,12 +239,40 @@ function resolveWormSigningSecret(explicitSecret?: string): string {
   return secret;
 }
 
+function resolveAnchorDate(rawAnchorDate: unknown, fallbackDate: Date): string {
+  if (rawAnchorDate === undefined) {
+    return fallbackDate.toISOString().slice(0, 10);
+  }
+  if (typeof rawAnchorDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(rawAnchorDate)) {
+    throw new UnrecoverableError(
+      '[maintenance-worm] Invalid job payload: "anchorDate" must be a valid YYYY-MM-DD calendar date.',
+    );
+  }
+  const [yStr, mStr, dStr] = rawAnchorDate.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  const utc = new Date(Date.UTC(y, m - 1, d));
+  if (
+    utc.getUTCFullYear() !== y ||
+    utc.getUTCMonth() + 1 !== m ||
+    utc.getUTCDate() !== d
+  ) {
+    throw new UnrecoverableError(
+      '[maintenance-worm] Invalid job payload: "anchorDate" is not a valid calendar date.',
+    );
+  }
+  return rawAnchorDate;
+}
+
 export async function processMaintenanceWormJob(
   job: { id?: string; data: MaintenanceWormJobData },
   port: MaintenanceWormPort,
 ): Promise<MaintenanceWormResult> {
   const raw = assertJobPayloadObject(job?.data, 'maintenance-worm');
   const tenantId = assertCanonicalTenantId(raw.tenantId, 'maintenance-worm');
+  const checkedAt = new Date();
+  const anchorDate = resolveAnchorDate(raw.anchorDate, checkedAt);
   const rawMaxRows = typeof raw.maxRows === 'number' && Number.isFinite(raw.maxRows) ? raw.maxRows : 10000;
   const maxRows = Math.min(Math.max(1, Math.floor(rawMaxRows)), 100000);
   const rows = await port.listAuditChainRows(tenantId, maxRows);
@@ -277,11 +315,6 @@ export async function processMaintenanceWormJob(
     prunedSnapshotCount = await port.pruneOldSnapshots(tenantId, ninetyDaysAgo);
   }
 
-  const checkedAt = new Date();
-  const anchorDate =
-    job.data.anchorDate && /^\d{4}-\d{2}-\d{2}$/.test(job.data.anchorDate)
-      ? job.data.anchorDate
-      : checkedAt.toISOString().slice(0, 10);
   const signingSecret = resolveWormSigningSecret(port.signingSecret);
 
   const artifact = buildSignedWormCheckpoint({
@@ -301,7 +334,14 @@ export async function processMaintenanceWormJob(
   let anchorObjectKey: string | undefined;
   if (port.storage) {
     const rawTargetKey = `tenants/${tenantId}/worm-anchors/${anchorDate}.json`;
-    const targetKey = assertTenantKeyPrefix(tenantId, rawTargetKey);
+    let targetKey: string;
+    try {
+      targetKey = assertTenantKeyPrefix(tenantId, rawTargetKey);
+    } catch (err) {
+      throw new UnrecoverableError(
+        err instanceof Error ? err.message : String(err),
+      );
+    }
     const stored = await port.storage.putObject({
       key: targetKey,
       body: Buffer.from(JSON.stringify(artifact, null, 2), 'utf8'),

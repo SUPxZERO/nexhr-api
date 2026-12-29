@@ -11,6 +11,7 @@ import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.servi
 import { FieldEncryptionService } from '../../../../core/crypto/field-encryption.service';
 import {
   parseOpening6mWageHistory,
+  type ActorEmployeeScopeRecord,
   type ApprovedPayrollAdjustmentFact,
   type ApproveCyclePersistInput,
   type BankExportArtifactInput,
@@ -25,11 +26,13 @@ import {
   type MarkCyclePaidPersistResult,
   type PayGroupRecord,
   type PayrollComponentRecord,
+  type PayrollCycleExportAggregate,
   type PayrollCycleSummary,
   type PayrollEmployeeFact,
   type PayslipDetailRecord,
   type PayslipLineItemPersistRecord,
   type PreviousCycleTotals,
+  type RecordPayrollWormAuditInput,
   type RuleTraceRecord,
   type SaveFinalSettlementInput,
   type SavePayrollRunInput,
@@ -491,6 +494,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       branchName: branch.branchName ? String(branch.branchName) : null,
       departmentId: employee.departmentId ? String(employee.departmentId) : null,
       departmentName: department.deptName ? String(department.deptName) : null,
+      employeeManagerId: employee.managerId ? String(employee.managerId) : null,
       positionTitle: employee.positionTitle ? String(employee.positionTitle) : null,
       contractType: activeContract?.contractType ? String(activeContract.contractType) : null,
       nssfId: employee.nssfId ? String(employee.nssfId) : null,
@@ -644,6 +648,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           },
           contracts: {
             where: {
+              tenantId,
               status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] },
               validFrom: { lte: periodEnd },
               OR: [{ validTo: null }, { validTo: { gte: periodStart } }],
@@ -1265,12 +1270,17 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     db: PrismaLikeClient,
     tenantId: string,
     cycleId: string,
+    employeeId?: string,
   ): Promise<void> {
     if (!db.staffAdvanceDeduction || !db.staffAdvance) {
       return;
     }
     const existingDeds = await db.staffAdvanceDeduction.findMany({
-      where: { tenantId, cycleId },
+      where: {
+        tenantId,
+        cycleId,
+        ...(employeeId ? { staffAdvance: { tenantId, employeeId } } : {}),
+      },
     });
     if (existingDeds.length === 0) {
       return;
@@ -1288,8 +1298,16 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     }
 
     const advances = await db.staffAdvance.findMany({
-      where: { tenantId, advanceId: { in: advanceIds } },
+      where: {
+        tenantId,
+        advanceId: { in: advanceIds },
+        ...(employeeId ? { employeeId } : {}),
+      },
     });
+    const scopedAdvanceIds = new Set(advances.map((a) => String(a.advanceId)));
+    if (scopedAdvanceIds.size === 0) {
+      return;
+    }
     const remainingByAdvId = new Map<string, Decimal>();
     for (const a of advances) {
       remainingByAdvId.set(
@@ -1300,6 +1318,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
 
     for (const d of existingDeds) {
       const advId = String(d.advanceId);
+      if (!scopedAdvanceIds.has(advId)) continue;
       const nextRemaining = (remainingByAdvId.get(advId) ?? new Decimal('0')).plus(
         String(d.amount ?? '0'),
       );
@@ -1317,7 +1336,11 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     }
 
     await db.staffAdvanceDeduction.deleteMany({
-      where: { tenantId, cycleId },
+      where: {
+        tenantId,
+        cycleId,
+        advanceId: { in: Array.from(scopedAdvanceIds) },
+      },
     });
   }
 
@@ -1641,6 +1664,13 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       let payslipSeq: number;
       if (existingPayslip) {
         payslipSeq = Number(existingPayslip.payslipSeq);
+        // Restore prior draft StaffAdvance deductions for this employee in this cycle before re-allocating
+        await this.restorePriorCycleAdvanceDeductionsInTx(
+          db,
+          input.tenantId,
+          input.cycleId,
+          input.employeeId,
+        );
         await db.payslipLineItem.deleteMany({
           where: { tenantId: input.tenantId, cycleId: input.cycleId, payslipSeq },
         });
@@ -1899,7 +1929,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       if (input.exportType === 'GL_JOURNAL') {
         if (db.glExportBatch) {
           await db.glExportBatch.upsert({
-            where: { batchCode: input.batchId },
+            where: { batchCode: input.batchId, tenantId: input.tenantId },
             update: {
               journalJson: input.journalPayload ?? {},
               exportedAt: new Date(),
@@ -2123,10 +2153,18 @@ export class PrismaPayrollRepository implements IPayrollRepository {
             `Invalid payroll cycle transition from ${locked.cycle_status} to LOCKED`,
           );
         }
-        if (locked.preparer_id === input.approverId) {
-          throw new ForbiddenException(
-            'Four-Eyes Segregation of Duties violation: preparer cannot approve their own payroll cycle',
-          );
+        if (
+          locked.preparer_id.trim().toLowerCase() ===
+          input.approverId.trim().toLowerCase()
+        ) {
+          const detail =
+            'Four-Eyes Segregation of Duties violation: preparer cannot approve their own payroll cycle';
+          throw new ForbiddenException({
+            title: 'Four-Eyes Segregation of Duties Violation',
+            message: detail,
+            detail,
+            code: 'PAYROLL_FOUR_EYES_SOD_VIOLATION',
+          });
         }
       } else {
         const existing = await db.payrollCycle.findFirst({
@@ -2145,10 +2183,18 @@ export class PrismaPayrollRepository implements IPayrollRepository {
             `Invalid payroll cycle transition from ${status} to LOCKED`,
           );
         }
-        if (String(existing.preparerId) === input.approverId) {
-          throw new ForbiddenException(
-            'Four-Eyes Segregation of Duties violation: preparer cannot approve their own payroll cycle',
-          );
+        if (
+          String(existing.preparerId).trim().toLowerCase() ===
+          input.approverId.trim().toLowerCase()
+        ) {
+          const detail =
+            'Four-Eyes Segregation of Duties violation: preparer cannot approve their own payroll cycle';
+          throw new ForbiddenException({
+            title: 'Four-Eyes Segregation of Duties Violation',
+            message: detail,
+            detail,
+            code: 'PAYROLL_FOUR_EYES_SOD_VIOLATION',
+          });
         }
       }
 
@@ -2211,12 +2257,13 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           Array<{
             cycle_id: string;
             cycle_status: string;
+            preparer_id?: string | null;
             period_month: string;
             cycle_code: string;
             total_disbursement: string | number;
           }>
         >`
-          SELECT cycle_id, cycle_status, period_month, cycle_code, total_disbursement
+          SELECT cycle_id, cycle_status, preparer_id, period_month, cycle_code, total_disbursement
             FROM payroll_cycles
            WHERE tenant_id = ${input.tenantId}::uuid
              AND cycle_id = ${input.cycleId}::uuid
@@ -2230,6 +2277,20 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           throw new ConflictException(
             `Invalid payroll cycle transition from ${locked.cycle_status} to PAID (cycle must be LOCKED first).`,
           );
+        }
+        if (
+          locked.preparer_id &&
+          String(locked.preparer_id).trim().toLowerCase() ===
+            input.paidByUserId.trim().toLowerCase()
+        ) {
+          const detail =
+            'Four-Eyes Segregation of Duties violation: preparer cannot mark their own payroll cycle as PAID.';
+          throw new ForbiddenException({
+            title: 'Four-Eyes Segregation of Duties Violation',
+            message: detail,
+            detail,
+            code: 'PAYROLL_FOUR_EYES_SOD_VIOLATION',
+          });
         }
         totalDisbursementKhr = new Decimal(String(locked.total_disbursement ?? '0')).toFixed(0);
         periodMonth = String(locked.period_month ?? '');
@@ -2245,6 +2306,20 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           throw new ConflictException(
             `Invalid payroll cycle transition from ${String(existing.cycleStatus)} to PAID (cycle must be LOCKED first).`,
           );
+        }
+        if (
+          existing.preparerId &&
+          String(existing.preparerId).trim().toLowerCase() ===
+            input.paidByUserId.trim().toLowerCase()
+        ) {
+          const detail =
+            'Four-Eyes Segregation of Duties violation: preparer cannot mark their own payroll cycle as PAID.';
+          throw new ForbiddenException({
+            title: 'Four-Eyes Segregation of Duties Violation',
+            message: detail,
+            detail,
+            code: 'PAYROLL_FOUR_EYES_SOD_VIOLATION',
+          });
         }
         totalDisbursementKhr = new Decimal(String(existing.totalDisbursement ?? '0')).toFixed(0);
         periodMonth = String(existing.periodMonth ?? '');
@@ -2306,6 +2381,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
               userId: true,
               branchId: true,
               departmentId: true,
+              managerId: true,
               employeeCode: true,
               fullNameEn: true,
               fullNameKh: true,
@@ -2315,7 +2391,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
               branch: { select: { branchName: true } },
               department: { select: { deptName: true } },
               contracts: {
-                where: { status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] } },
+                where: { tenantId, status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] } },
                 orderBy: { validFrom: 'desc' },
                 take: 1,
                 select: { contractType: true, status: true },
@@ -2367,6 +2443,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
               userId: true,
               branchId: true,
               departmentId: true,
+              managerId: true,
               employeeCode: true,
               fullNameEn: true,
               fullNameKh: true,
@@ -2376,7 +2453,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
               branch: { select: { branchName: true } },
               department: { select: { deptName: true } },
               contracts: {
-                where: { status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] } },
+                where: { tenantId, status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] } },
                 orderBy: { validFrom: 'desc' },
                 take: 1,
                 select: { contractType: true, status: true },
@@ -2432,6 +2509,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
               userId: true,
               branchId: true,
               departmentId: true,
+              managerId: true,
               employeeCode: true,
               fullNameEn: true,
               fullNameKh: true,
@@ -2441,7 +2519,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
               branch: { select: { branchName: true } },
               department: { select: { deptName: true } },
               contracts: {
-                where: { status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] } },
+                where: { tenantId, status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] } },
                 orderBy: { validFrom: 'desc' },
                 take: 1,
                 select: { contractType: true, status: true },
@@ -2553,6 +2631,128 @@ export class PrismaPayrollRepository implements IPayrollRepository {
         where: { cycleId_payslipSeq: { cycleId, payslipSeq }, tenantId },
         data: { pdfObjectKey },
       });
+    }, tenantId);
+  }
+
+  async resolveActorEmployeeScope(
+    tenantId: string,
+    userId: string,
+  ): Promise<ActorEmployeeScopeRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as PrismaLikeClient;
+      const emp = await db.employee.findFirst({
+        where: { tenantId, userId },
+        select: {
+          employeeId: true,
+          branchId: true,
+          departmentId: true,
+        },
+      });
+      if (!emp) {
+        return null;
+      }
+      return {
+        employeeId: String(emp.employeeId),
+        branchId: emp.branchId ? String(emp.branchId) : null,
+        departmentId: emp.departmentId ? String(emp.departmentId) : null,
+      };
+    }, tenantId);
+  }
+
+  async recordWormAuditLog(
+    input: RecordPayrollWormAuditInput,
+  ): Promise<{ auditId: string }> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as PrismaLikeClient;
+      const audit = await db.wormAuditLog.create({
+        data: {
+          tenantId: input.tenantId,
+          actorUserId: input.actorUserId,
+          actorKind: 'HUMAN',
+          action: input.action,
+          entityType: input.entityType,
+          entityId: input.entityId,
+          isStatutoryOverride: false,
+          summaryEn: input.summaryEn,
+          beforeAfterJson: input.beforeAfterJson,
+        },
+      });
+      return { auditId: String(audit.auditId) };
+    }, input.tenantId);
+  }
+
+  async findCycleExportAggregates(
+    tenantId: string,
+    cycleIds: string[],
+  ): Promise<Map<string, PayrollCycleExportAggregate>> {
+    if (cycleIds.length === 0) {
+      return new Map();
+    }
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as PrismaLikeClient;
+      const rows = await db.payslip.findMany({
+        where: { tenantId, cycleId: { in: cycleIds } },
+        select: {
+          cycleId: true,
+          grossPayEnc: true,
+          netPayRoundedKhr: true,
+          gdtTosTax: true,
+          nssfContributions: true,
+        },
+      });
+
+      const acc = new Map<
+        string,
+        {
+          employeeCount: number;
+          gross: Decimal;
+          net: Decimal;
+          tax: Decimal;
+          nssf: Decimal;
+        }
+      >();
+
+      for (const row of rows) {
+        const cId = String(row.cycleId);
+        const bucket = acc.get(cId) ?? {
+          employeeCount: 0,
+          gross: new Decimal('0'),
+          net: new Decimal('0'),
+          tax: new Decimal('0'),
+          nssf: new Decimal('0'),
+        };
+        const grossStr = this.decryptField(row.grossPayEnc, '0', {
+          tenantId,
+          table: 'payslips',
+          column: 'gross_pay_enc',
+        });
+        const nssf = (row.nssfContributions as Record<string, unknown> | undefined) ?? {};
+        const nssfTotal = new Decimal(String(nssf.riskEmployerKhr ?? '0'))
+          .plus(String(nssf.healthEmployerKhr ?? '0'))
+          .plus(String(nssf.healthEmployeeKhr ?? '0'))
+          .plus(String(nssf.pensionEmployeeKhr ?? '0'))
+          .plus(String(nssf.pensionEmployerKhr ?? '0'));
+
+        bucket.employeeCount += 1;
+        bucket.gross = bucket.gross.plus(grossStr || '0');
+        bucket.net = bucket.net.plus(String(row.netPayRoundedKhr ?? '0'));
+        bucket.tax = bucket.tax.plus(String(row.gdtTosTax ?? '0'));
+        bucket.nssf = bucket.nssf.plus(nssfTotal);
+        acc.set(cId, bucket);
+      }
+
+      const out = new Map<string, PayrollCycleExportAggregate>();
+      for (const [cId, bucket] of acc.entries()) {
+        out.set(cId, {
+          cycleId: cId,
+          employeeCount: bucket.employeeCount,
+          totalGrossKhr: ROUND0(bucket.gross).toFixed(0),
+          totalNetKhr: ROUND0(bucket.net).toFixed(0),
+          totalTaxKhr: ROUND0(bucket.tax).toFixed(0),
+          totalNssfKhr: ROUND0(bucket.nssf).toFixed(0),
+        });
+      }
+      return out;
     }, tenantId);
   }
 }

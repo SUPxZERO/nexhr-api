@@ -1,6 +1,10 @@
 import { Injectable, UnprocessableEntityException } from '@nestjs/common';
 import Decimal from 'decimal.js';
 import {
+  FORBIDDEN_PROTOTYPE_KEYS,
+  findPrototypePollutionKey,
+} from '../../../../common/utils/prototype-pollution.util';
+import {
   DEFAULT_PAY_GROUP_DIVISOR,
   FDC_SEVERANCE_RATE,
   GDT_DEPENDENT_RELIEF_KHR,
@@ -97,9 +101,16 @@ export interface ComponentDagSortResult<T extends ComponentDagNode> {
 
 const MAX_AST_DEPTH = 8;
 const MAX_AST_NODES = 64;
+const MAX_AST_ARGS = 64;
 const AST_EVAL_BUDGET_MS = 50;
 const MAX_CONST_LENGTH = 64;
 const MAX_VAR_NAME_LENGTH = 64;
+const MAX_FORMULA_EXPONENT = 18;
+const MAX_FORMULA_ABS_VALUE = new Decimal('1e18');
+const MAX_FORMULA_JSON_BYTES = 16_384;
+const MAX_GDT_BRACKETS = 32;
+const MAX_DAG_COMPONENTS = 256;
+const MAX_DAG_DEPS_PER_COMPONENT = 64;
 const DECIMAL_LITERAL_RE = /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/;
 const VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ALLOWED_OPS = new Set(['CONST', 'VAR', 'ADD', 'SUB', 'MUL', 'DIV', 'MIN', 'MAX']);
@@ -115,12 +126,44 @@ const FORBIDDEN_VAR_NAMES = new Set([
   '__lookupGetter__',
   '__lookupSetter__',
 ]);
+const FORBIDDEN_VAR_NAMES_LOWER = new Set(
+  Array.from(FORBIDDEN_VAR_NAMES, (name) => name.toLowerCase()),
+);
+
+function isForbiddenIdentifier(name: string): boolean {
+  return (
+    FORBIDDEN_VAR_NAMES.has(name) ||
+    FORBIDDEN_VAR_NAMES_LOWER.has(name.toLowerCase()) ||
+    FORBIDDEN_PROTOTYPE_KEYS.has(name) ||
+    FORBIDDEN_PROTOTYPE_KEYS.has(name.toLowerCase())
+  );
+}
+
+function hasForbiddenOwnKeys(obj: object): boolean {
+  const keys = Object.getOwnPropertyNames(obj);
+  for (const key of keys) {
+    if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertBoundedFiniteDecimal(value: Decimal, label: string): Decimal {
+  if (!(value instanceof Decimal) || !value.isFinite()) {
+    throw new Error(`${label} produced a non-finite decimal`);
+  }
+  if (!value.isZero() && (value.abs().gt(MAX_FORMULA_ABS_VALUE) || Math.abs(value.e) > MAX_FORMULA_EXPONENT)) {
+    throw new Error(`${label} exceeds safe decimal magnitude bounds (|x| <= 1e18)`);
+  }
+  return value;
+}
 
 function getNestedValue(obj: Record<string, unknown> | undefined, path: string[]): unknown {
   let cursor: unknown = obj;
   for (const key of path) {
     if (
-      FORBIDDEN_VAR_NAMES.has(key) ||
+      isForbiddenIdentifier(key) ||
       cursor === null ||
       typeof cursor !== 'object' ||
       Array.isArray(cursor) ||
@@ -165,6 +208,15 @@ export class StatutoryInheritanceFormulaService {
     overridePayload?: Record<string, unknown>,
     overrideReason?: string | null,
   ): EffectiveStatutoryPolicy {
+    if (overridePayload !== undefined && overridePayload !== null) {
+      const pollutedPath = findPrototypePollutionKey(overridePayload);
+      if (pollutedPath) {
+        throw new UnprocessableEntityException(
+          `Statutory override payload contains forbidden prototype key or exceeds max nesting depth at "${pollutedPath}"`,
+        );
+      }
+    }
+
     // Support both `{ statutory_parameters: { ... } }` envelopes and flat/nested payloads
     const nestedParams = getNestedValue(overridePayload, ['statutory_parameters']);
     const root: Record<string, unknown> | undefined =
@@ -192,17 +244,22 @@ export class StatutoryInheritanceFormulaService {
             `Statutory parameter "${path.join('.')}" must be finite`,
           );
         }
+        if (typeof raw === 'string' && raw.trim().length > MAX_CONST_LENGTH) {
+          throw new UnprocessableEntityException(
+            `Statutory parameter "${path.join('.')}" exceeds maximum literal length (${MAX_CONST_LENGTH})`,
+          );
+        }
         let parsed: Decimal;
         try {
-          parsed = new Decimal(raw);
+          parsed = new Decimal(typeof raw === 'string' ? raw.trim() : raw);
         } catch {
           throw new UnprocessableEntityException(
             `Statutory parameter "${path.join('.')}" is not a valid decimal`,
           );
         }
-        if (!parsed.isFinite()) {
+        if (!parsed.isFinite() || parsed.abs().gt(MAX_FORMULA_ABS_VALUE)) {
           throw new UnprocessableEntityException(
-            `Statutory parameter "${path.join('.')}" must be finite`,
+            `Statutory parameter "${path.join('.')}" must be finite and within safe bounds`,
           );
         }
         if (opts?.positiveOnly && parsed.lte(0)) {
@@ -233,19 +290,25 @@ export class StatutoryInheritanceFormulaService {
         }
         let parsed: number;
         if (typeof raw === 'number') {
-          if (!Number.isFinite(raw) || !Number.isInteger(raw)) {
+          if (!Number.isSafeInteger(raw)) {
             throw new UnprocessableEntityException(
               `Statutory parameter "${path.join('.')}" must be a finite integer`,
             );
           }
           parsed = raw;
         } else if (typeof raw === 'string' && raw.trim() !== '') {
-          if (!/^-?\d+$/.test(raw.trim())) {
+          const trimmed = raw.trim();
+          if (trimmed.length > 18 || !/^-?\d+$/.test(trimmed)) {
             throw new UnprocessableEntityException(
               `Statutory parameter "${path.join('.')}" must be a valid integer`,
             );
           }
-          parsed = Number.parseInt(raw.trim(), 10);
+          parsed = Number.parseInt(trimmed, 10);
+          if (!Number.isSafeInteger(parsed)) {
+            throw new UnprocessableEntityException(
+              `Statutory parameter "${path.join('.')}" is outside safe integer range`,
+            );
+          }
         } else {
           throw new UnprocessableEntityException(
             `Statutory parameter "${path.join('.')}" must be an integer`,
@@ -282,9 +345,9 @@ export class StatutoryInheritanceFormulaService {
         if (raw === undefined || raw === null) {
           continue;
         }
-        if (!Array.isArray(raw) || raw.length === 0) {
+        if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_GDT_BRACKETS) {
           throw new UnprocessableEntityException(
-            `Statutory parameter "${path.join('.')}" must be a non-empty array`,
+            `Statutory parameter "${path.join('.')}" must be an array of 1..${MAX_GDT_BRACKETS} brackets`,
           );
         }
         const parsed: GdtTosBracket[] = [];
@@ -319,16 +382,30 @@ export class StatutoryInheritanceFormulaService {
           if (
             !minDec.isFinite() ||
             minDec.lt(0) ||
-            (maxDec !== null && (!maxDec.isFinite() || maxDec.lt(minDec))) ||
+            minDec.abs().gt(MAX_FORMULA_ABS_VALUE) ||
+            (maxDec !== null &&
+              (!maxDec.isFinite() ||
+                maxDec.lt(minDec) ||
+                maxDec.abs().gt(MAX_FORMULA_ABS_VALUE))) ||
+            (maxDec === null && i < raw.length - 1) ||
             !rateDec.isFinite() ||
             rateDec.lt(0) ||
             rateDec.gt(1) ||
             !dedDec.isFinite() ||
-            dedDec.lt(0)
+            dedDec.lt(0) ||
+            dedDec.abs().gt(MAX_FORMULA_ABS_VALUE)
           ) {
             throw new UnprocessableEntityException(
               `GDT ToS bracket at index ${i} is out of valid statutory bounds`,
             );
+          }
+          if (i > 0) {
+            const prevMax = parsed[i - 1].maxInclusiveKhr;
+            if (prevMax !== null && minDec.lt(prevMax)) {
+              throw new UnprocessableEntityException(
+                `GDT ToS bracket at index ${i} overlaps previous bracket upper bound`,
+              );
+            }
           }
           parsed.push({
             minInclusiveKhr: minDec,
@@ -651,15 +728,38 @@ export class StatutoryInheritanceFormulaService {
   validateAndSortComponentsDag<T extends ComponentDagNode>(
     components: T[],
   ): ComponentDagSortResult<T> {
+    if (!Array.isArray(components)) {
+      return {
+        valid: false,
+        sorted: [],
+        cycleCodes: [],
+        error: 'Payroll components DAG input must be an array.',
+      };
+    }
+    if (components.length > MAX_DAG_COMPONENTS) {
+      return {
+        valid: false,
+        sorted: [],
+        cycleCodes: [],
+        error: `Payroll component DAG exceeds maximum allowed count (${MAX_DAG_COMPONENTS}).`,
+      };
+    }
+
     const byCode = new Map<string, T>();
     for (const comp of components) {
-      const code = comp.code.trim().toUpperCase();
-      if (!code || FORBIDDEN_VAR_NAMES.has(code)) {
+      const rawTrimmed = typeof comp?.code === 'string' ? comp.code.trim() : '';
+      const code = rawTrimmed.toUpperCase();
+      if (
+        !rawTrimmed ||
+        rawTrimmed.length > MAX_VAR_NAME_LENGTH ||
+        !VAR_NAME_RE.test(rawTrimmed) ||
+        isForbiddenIdentifier(rawTrimmed)
+      ) {
         return {
           valid: false,
           sorted: [],
           cycleCodes: [],
-          error: `Invalid payroll component code: "${comp.code}"`,
+          error: `Invalid payroll component code: "${String(comp?.code ?? '')}"`,
         };
       }
       if (byCode.has(code)) {
@@ -670,9 +770,27 @@ export class StatutoryInheritanceFormulaService {
           error: `Duplicate payroll component code "${code}" in DAG.`,
         };
       }
+      const rawDeps = comp.dependsOnCodes ?? [];
+      if (!Array.isArray(rawDeps) || rawDeps.length > MAX_DAG_DEPS_PER_COMPONENT) {
+        return {
+          valid: false,
+          sorted: [],
+          cycleCodes: [],
+          error: `Payroll component "${code}" exceeds maximum dependency count (${MAX_DAG_DEPS_PER_COMPONENT}).`,
+        };
+      }
       byCode.set(code, comp);
-      for (const rawDep of comp.dependsOnCodes ?? []) {
-        if (rawDep.trim().toUpperCase() === code) {
+      for (const rawDep of rawDeps) {
+        const trimmedDep = typeof rawDep === 'string' ? rawDep.trim() : '';
+        if (!trimmedDep || isForbiddenIdentifier(trimmedDep)) {
+          return {
+            valid: false,
+            sorted: [],
+            cycleCodes: [],
+            error: `Invalid dependency code "${String(rawDep)}" on component "${code}".`,
+          };
+        }
+        if (trimmedDep.toUpperCase() === code) {
           return {
             valid: false,
             sorted: [],
@@ -687,17 +805,19 @@ export class StatutoryInheritanceFormulaService {
     const dependents = new Map<string, string[]>();
 
     for (const [code, comp] of byCode.entries()) {
-      let deg = 0;
+      const uniqueDeps = new Set<string>();
       for (const rawDep of comp.dependsOnCodes ?? []) {
         const depCode = rawDep.trim().toUpperCase();
         if (byCode.has(depCode)) {
-          deg += 1;
-          const list = dependents.get(depCode) ?? [];
-          list.push(code);
-          dependents.set(depCode, list);
+          uniqueDeps.add(depCode);
         }
       }
-      inDegree.set(code, deg);
+      for (const depCode of uniqueDeps) {
+        const list = dependents.get(depCode) ?? [];
+        list.push(code);
+        dependents.set(depCode, list);
+      }
+      inDegree.set(code, uniqueDeps.size);
     }
 
     const compareCodes = (a: string, b: string): number => {
@@ -753,10 +873,17 @@ export class StatutoryInheritanceFormulaService {
     let maxDepth = 0;
     let nodeCount = 0;
     const variables = new Set<string>();
+    const activeAncestors = new Set<object>();
 
     const walk = (current: FormulaNode, depth: number): void => {
       if (!current || typeof current !== 'object' || Array.isArray(current)) {
         throw new Error('Formula AST node must be a plain object');
+      }
+      if (hasForbiddenOwnKeys(current)) {
+        throw new Error('Formula AST node contains a forbidden prototype key');
+      }
+      if (activeAncestors.has(current)) {
+        throw new Error('Formula AST contains a cyclic object reference');
       }
       if (!ALLOWED_OPS.has(current.op)) {
         throw new Error(`Unsupported formula AST operator: ${String(current.op)}`);
@@ -781,9 +908,7 @@ export class StatutoryInheritanceFormulaService {
           throw new Error('CONST node value must be a finite decimal literal');
         }
         const parsed = new Decimal(strVal);
-        if (!parsed.isFinite()) {
-          throw new Error('CONST node value must be a finite decimal number');
-        }
+        assertBoundedFiniteDecimal(parsed, 'CONST node value');
         return;
       }
 
@@ -793,7 +918,7 @@ export class StatutoryInheritanceFormulaService {
           current.name.length === 0 ||
           current.name.length > MAX_VAR_NAME_LENGTH ||
           !VAR_NAME_RE.test(current.name) ||
-          FORBIDDEN_VAR_NAMES.has(current.name)
+          isForbiddenIdentifier(current.name)
         ) {
           throw new Error(`Invalid formula variable name: ${typeof current.name === 'string' ? current.name : '<invalid>'}`);
         }
@@ -805,6 +930,9 @@ export class StatutoryInheritanceFormulaService {
         throw new Error(`${current.op} args must be an array`);
       }
       const args = current.args ?? [];
+      if (args.length > MAX_AST_ARGS) {
+        throw new Error(`${current.op} exceeds maximum allowed argument count (${MAX_AST_ARGS})`);
+      }
       if (current.op === 'SUB' && args.length < 2) {
         throw new Error('SUB requires at least 2 arguments');
       }
@@ -818,13 +946,24 @@ export class StatutoryInheritanceFormulaService {
         throw new Error(`${current.op} requires at least 1 argument`);
       }
 
-      for (const arg of args) {
-        walk(arg, depth + 1);
+      activeAncestors.add(current);
+      try {
+        for (const arg of args) {
+          walk(arg, depth + 1);
+        }
+      } finally {
+        activeAncestors.delete(current);
       }
     };
 
     try {
       walk(node, 1);
+      const serializedBytes = Buffer.byteLength(JSON.stringify(node), 'utf8');
+      if (serializedBytes > MAX_FORMULA_JSON_BYTES) {
+        throw new Error(
+          `Formula AST serialized size (${serializedBytes} bytes) exceeds maximum allowed limit (${MAX_FORMULA_JSON_BYTES} bytes)`,
+        );
+      }
       return {
         valid: true,
         depth: maxDepth,
@@ -845,6 +984,7 @@ export class StatutoryInheritanceFormulaService {
   evaluateFormulaAst(node: FormulaNode, variables: Record<string, Decimal>): Decimal {
     let visitedNodes = 0;
     const deadlineMs = performance.now() + AST_EVAL_BUDGET_MS;
+    const activeAncestors = new Set<object>();
 
     const evalNode = (current: FormulaNode, depth: number): Decimal => {
       if (performance.now() > deadlineMs) {
@@ -852,6 +992,12 @@ export class StatutoryInheritanceFormulaService {
       }
       if (!current || typeof current !== 'object' || Array.isArray(current)) {
         throw new Error('Formula AST node must be a plain object');
+      }
+      if (hasForbiddenOwnKeys(current)) {
+        throw new Error('Formula AST node contains a forbidden prototype key');
+      }
+      if (activeAncestors.has(current)) {
+        throw new Error('Formula AST contains a cyclic object reference');
       }
       if (depth > MAX_AST_DEPTH) {
         throw new Error(`Formula AST exceeds maximum allowed depth (${MAX_AST_DEPTH})`);
@@ -870,11 +1016,7 @@ export class StatutoryInheritanceFormulaService {
           if (strVal === '' || strVal.length > MAX_CONST_LENGTH || !DECIMAL_LITERAL_RE.test(strVal)) {
             throw new Error('CONST node value must be a finite decimal literal');
           }
-          const parsed = new Decimal(strVal);
-          if (!parsed.isFinite()) {
-            throw new Error('CONST node value must be a finite decimal number');
-          }
-          return parsed;
+          return assertBoundedFiniteDecimal(new Decimal(strVal), 'CONST node value');
         }
         case 'VAR': {
           if (
@@ -882,7 +1024,9 @@ export class StatutoryInheritanceFormulaService {
             current.name.length === 0 ||
             current.name.length > MAX_VAR_NAME_LENGTH ||
             !VAR_NAME_RE.test(current.name) ||
-            FORBIDDEN_VAR_NAMES.has(current.name) ||
+            isForbiddenIdentifier(current.name) ||
+            !variables ||
+            typeof variables !== 'object' ||
             !Object.prototype.hasOwnProperty.call(variables, current.name)
           ) {
             throw new Error(`Unknown formula variable: ${typeof current.name === 'string' ? current.name : '<invalid>'}`);
@@ -891,83 +1035,105 @@ export class StatutoryInheritanceFormulaService {
           if (!(val instanceof Decimal) || !val.isFinite()) {
             throw new Error(`Formula variable "${current.name}" is not a finite Decimal`);
           }
-          return val;
+          return assertBoundedFiniteDecimal(val, `Formula variable "${current.name}"`);
         }
         case 'ADD': {
-          if (!Array.isArray(current.args) || current.args.length === 0) {
+          if (!Array.isArray(current.args) || current.args.length === 0 || current.args.length > MAX_AST_ARGS) {
             throw new Error('ADD requires at least 1 argument');
           }
-          const res = current.args.reduce(
-            (acc, arg) => acc.plus(evalNode(arg, depth + 1)),
-            new Decimal('0'),
-          );
-          if (!res.isFinite()) {
-            throw new Error('Non-finite result in payroll formula AST ADD');
+          activeAncestors.add(current);
+          try {
+            const res = current.args.reduce(
+              (acc, arg) => acc.plus(evalNode(arg, depth + 1)),
+              new Decimal('0'),
+            );
+            return assertBoundedFiniteDecimal(res, 'payroll formula AST ADD');
+          } finally {
+            activeAncestors.delete(current);
           }
-          return res;
         }
         case 'SUB': {
-          if (!Array.isArray(current.args) || current.args.length < 2) {
+          if (!Array.isArray(current.args) || current.args.length < 2 || current.args.length > MAX_AST_ARGS) {
             throw new Error('SUB requires at least 2 arguments');
           }
-          const head = evalNode(current.args[0], depth + 1);
-          const res = current.args
-            .slice(1)
-            .reduce((acc, arg) => acc.minus(evalNode(arg, depth + 1)), head);
-          if (!res.isFinite()) {
-            throw new Error('Non-finite result in payroll formula AST SUB');
+          activeAncestors.add(current);
+          try {
+            const head = evalNode(current.args[0], depth + 1);
+            const res = current.args
+              .slice(1)
+              .reduce((acc, arg) => acc.minus(evalNode(arg, depth + 1)), head);
+            return assertBoundedFiniteDecimal(res, 'payroll formula AST SUB');
+          } finally {
+            activeAncestors.delete(current);
           }
-          return res;
         }
         case 'MUL': {
-          if (!Array.isArray(current.args) || current.args.length === 0) {
+          if (!Array.isArray(current.args) || current.args.length === 0 || current.args.length > MAX_AST_ARGS) {
             throw new Error('MUL requires at least 1 argument');
           }
-          const res = current.args.reduce(
-            (acc, arg) => acc.mul(evalNode(arg, depth + 1)),
-            new Decimal('1'),
-          );
-          if (!res.isFinite()) {
-            throw new Error('Non-finite result in payroll formula AST MUL');
+          activeAncestors.add(current);
+          try {
+            const res = current.args.reduce(
+              (acc, arg) => acc.mul(evalNode(arg, depth + 1)),
+              new Decimal('1'),
+            );
+            return assertBoundedFiniteDecimal(res, 'payroll formula AST MUL');
+          } finally {
+            activeAncestors.delete(current);
           }
-          return res;
         }
         case 'DIV': {
           if (!Array.isArray(current.args) || current.args.length !== 2) {
             throw new Error('DIV requires exactly 2 arguments');
           }
-          const numerator = evalNode(current.args[0], depth + 1);
-          const denominator = evalNode(current.args[1], depth + 1);
-          if (denominator.isZero()) {
-            throw new Error('Division by zero in payroll formula AST');
+          activeAncestors.add(current);
+          try {
+            const numerator = evalNode(current.args[0], depth + 1);
+            const denominator = evalNode(current.args[1], depth + 1);
+            if (denominator.isZero()) {
+              throw new Error('Division by zero in payroll formula AST');
+            }
+            return assertBoundedFiniteDecimal(
+              numerator.div(denominator),
+              'payroll formula AST DIV',
+            );
+          } finally {
+            activeAncestors.delete(current);
           }
-          const res = numerator.div(denominator);
-          if (!res.isFinite()) {
-            throw new Error('Non-finite result in payroll formula AST DIV');
-          }
-          return res;
         }
         case 'MIN': {
-          if (!Array.isArray(current.args) || current.args.length === 0) {
+          if (!Array.isArray(current.args) || current.args.length === 0 || current.args.length > MAX_AST_ARGS) {
             throw new Error('MIN requires at least 1 argument');
           }
-          return Decimal.min(...current.args.map((arg) => evalNode(arg, depth + 1)));
+          activeAncestors.add(current);
+          try {
+            return assertBoundedFiniteDecimal(
+              Decimal.min(...current.args.map((arg) => evalNode(arg, depth + 1))),
+              'payroll formula AST MIN',
+            );
+          } finally {
+            activeAncestors.delete(current);
+          }
         }
         case 'MAX': {
-          if (!Array.isArray(current.args) || current.args.length === 0) {
+          if (!Array.isArray(current.args) || current.args.length === 0 || current.args.length > MAX_AST_ARGS) {
             throw new Error('MAX requires at least 1 argument');
           }
-          return Decimal.max(...current.args.map((arg) => evalNode(arg, depth + 1)));
+          activeAncestors.add(current);
+          try {
+            return assertBoundedFiniteDecimal(
+              Decimal.max(...current.args.map((arg) => evalNode(arg, depth + 1))),
+              'payroll formula AST MAX',
+            );
+          } finally {
+            activeAncestors.delete(current);
+          }
         }
         default:
           throw new Error(`Unsupported formula AST operator: ${String(current.op)}`);
       }
     };
 
-    const result = evalNode(node, 1);
-    if (!result.isFinite()) {
-      throw new Error('Formula AST evaluation produced a non-finite result');
-    }
-    return result;
+    return assertBoundedFiniteDecimal(evalNode(node, 1), 'Formula AST evaluation');
   }
 }

@@ -1,3 +1,4 @@
+import { UnrecoverableError } from 'bullmq';
 import {
   HybridScoringTaxonomyService,
   normalizeRubricConfig,
@@ -81,6 +82,11 @@ export interface CvEvalLocalResult {
   status: 'SCORED';
 }
 
+export const MAX_CV_TEXT_CHARS = 200_000;
+export const MAX_JOB_DESC_CHARS = 50_000;
+export const MAX_REQUIRED_SKILLS = 100;
+export const MAX_SKILL_LABEL_CHARS = 128;
+
 const sharedHybridScorer = new HybridScoringTaxonomyService();
 
 /**
@@ -141,10 +147,52 @@ export async function processCvEvalLocalJob(
 ): Promise<CvEvalLocalResult> {
   const raw = assertJobPayloadObject(job?.data, 'cv-eval-local');
   const tenantId = assertCanonicalTenantId(raw.tenantId, 'cv-eval-local');
-  const applicationId = assertNonEmptyString(raw.applicationId, 'applicationId', 'cv-eval-local');
+  const applicationId = assertNonEmptyString(
+    raw.applicationId,
+    'applicationId',
+    'cv-eval-local',
+  );
   const jobId = assertNonEmptyString(raw.jobId, 'jobId', 'cv-eval-local');
   if (typeof raw.cvText !== 'string') {
-    throw new Error('[cv-eval-local] Invalid job payload: "cvText" must be a string.');
+    throw new UnrecoverableError(
+      '[cv-eval-local] Invalid job payload: "cvText" must be a string.',
+    );
+  }
+  if (raw.cvText.length > MAX_CV_TEXT_CHARS) {
+    throw new UnrecoverableError(
+      `[cv-eval-local] Invalid job payload: "cvText" exceeds maximum length of ${MAX_CV_TEXT_CHARS} characters.`,
+    );
+  }
+  if (
+    raw.requiredSkills !== undefined &&
+    (!Array.isArray(raw.requiredSkills) ||
+      raw.requiredSkills.length > MAX_REQUIRED_SKILLS ||
+      !raw.requiredSkills.every(
+        (s) => typeof s === 'string' && s.length <= MAX_SKILL_LABEL_CHARS,
+      ))
+  ) {
+    throw new UnrecoverableError(
+      `[cv-eval-local] Invalid job payload: "requiredSkills" must be a string array with at most ${MAX_REQUIRED_SKILLS} entries.`,
+    );
+  }
+  if (
+    raw.jobDescriptionText !== undefined &&
+    (typeof raw.jobDescriptionText !== 'string' ||
+      raw.jobDescriptionText.length > MAX_JOB_DESC_CHARS)
+  ) {
+    throw new UnrecoverableError(
+      `[cv-eval-local] Invalid job payload: "jobDescriptionText" must be a string up to ${MAX_JOB_DESC_CHARS} characters.`,
+    );
+  }
+  if (
+    raw.yearsSinceRelevantExperience !== undefined &&
+    (typeof raw.yearsSinceRelevantExperience !== 'number' ||
+      !Number.isFinite(raw.yearsSinceRelevantExperience) ||
+      raw.yearsSinceRelevantExperience < 0)
+  ) {
+    throw new UnrecoverableError(
+      '[cv-eval-local] Invalid job payload: "yearsSinceRelevantExperience" must be a non-negative number.',
+    );
   }
   const cvText = raw.cvText;
 
@@ -153,17 +201,17 @@ export async function processCvEvalLocalJob(
     : null;
 
   const effectiveSkills =
-    job.data.requiredSkills && job.data.requiredSkills.length > 0
-      ? job.data.requiredSkills
-      : (jobContext?.requiredSkills ?? []);
+    Array.isArray(raw.requiredSkills) && raw.requiredSkills.length > 0
+      ? (raw.requiredSkills as string[])
+      : (jobContext?.requiredSkills ?? []).slice(0, MAX_REQUIRED_SKILLS);
 
   const rawRubric = job.data.rubricWeights ?? jobContext?.rubricWeights;
   const rubric = normalizeRubricConfig(rawRubric);
 
   const jobDescriptionText =
-    job.data.jobDescriptionText ??
-    jobContext?.jobTitle ??
-    effectiveSkills.join(' ');
+    typeof raw.jobDescriptionText === 'string'
+      ? raw.jobDescriptionText
+      : (jobContext?.jobTitle ?? effectiveSkills.join(' '));
 
   const { score, matchedSkills, missingSkills } = scoreCvLocally(
     effectiveSkills,

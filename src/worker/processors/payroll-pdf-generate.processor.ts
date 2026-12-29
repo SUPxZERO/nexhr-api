@@ -1,4 +1,6 @@
+import { UnrecoverableError } from 'bullmq';
 import Decimal from 'decimal.js';
+import { isValidUuid } from '../../common/utils/uuid.util';
 import { assertTenantKeyPrefix } from '../../core/storage/r2-storage.service';
 import type { PayslipRenderInput } from '../../core/typst/typst-payslip.service';
 import {
@@ -127,9 +129,18 @@ function toExactIntKhrDecimal(raw: unknown): Decimal {
   if (!str) {
     return new Decimal(0);
   }
-  const parsed = new Decimal(str);
+  let parsed: Decimal;
+  try {
+    parsed = new Decimal(str);
+  } catch {
+    throw new UnrecoverableError(
+      '[payroll-pdf-generate] Invalid KHR numeric amount on locked payslip.',
+    );
+  }
   if (!parsed.isFinite()) {
-    throw new Error(`Invalid KHR amount "${str}" on locked payslip.`);
+    throw new UnrecoverableError(
+      '[payroll-pdf-generate] Non-finite KHR numeric amount on locked payslip.',
+    );
   }
   return parsed.toDecimalPlaces(0, Decimal.ROUND_HALF_EVEN);
 }
@@ -137,24 +148,24 @@ function toExactIntKhrDecimal(raw: unknown): Decimal {
 /**
  * Maps a persisted locked Payslip + PayslipLineItems + PayrollCycle + Tenant + Employee
  * into exact integer KHR & USD display fields for Typst rendering.
- * Strictly fails closed when PayrollCycle is unlocked or nbcUsdKhrRate is missing/non-positive
- * (NEVER falls back to $0.00 or hardcoded 4100 FX).
+ * Strictly fails closed when PayrollCycle or Payslip is unlocked or nbcUsdKhrRate is missing/non-positive
+ * (NEVER falls back to $0.00 or hardcoded 4100/4050 FX).
  */
 export function buildPayslipRenderInputFromSnapshot(
   snap: LockedPayslipSnapshot,
 ): ExactKhrPayslipRenderInput {
   if (
-    !LOCKED_PAYROLL_STATUSES.has(snap.cycleStatus) &&
+    !LOCKED_PAYROLL_STATUSES.has(snap.cycleStatus) ||
     !LOCKED_PAYROLL_STATUSES.has(snap.payslipStatus)
   ) {
-    throw new Error(
+    throw new UnrecoverableError(
       `Refusing to generate payslip PDF for unlocked payroll cycle ${snap.cycleId} (cycleStatus=${snap.cycleStatus}, payslipStatus=${snap.payslipStatus}).`,
     );
   }
 
   const rawFx = String(snap.nbcUsdKhrRate ?? '').trim();
   if (!rawFx) {
-    throw new Error(
+    throw new UnrecoverableError(
       `Missing NBC USD/KHR FX rate on PayrollCycle ${snap.cycleId}; refusing hardcoded fallback.`,
     );
   }
@@ -162,13 +173,13 @@ export function buildPayslipRenderInputFromSnapshot(
   try {
     fxRate = new Decimal(rawFx);
   } catch {
-    throw new Error(
-      `Invalid NBC USD/KHR FX rate "${rawFx}" on PayrollCycle ${snap.cycleId}.`,
+    throw new UnrecoverableError(
+      `Invalid NBC USD/KHR FX rate on PayrollCycle ${snap.cycleId}.`,
     );
   }
   if (!fxRate.isFinite() || fxRate.lte(0)) {
-    throw new Error(
-      `Non-positive NBC USD/KHR FX rate "${rawFx}" on PayrollCycle ${snap.cycleId}; refusing hardcoded fallback.`,
+    throw new UnrecoverableError(
+      `Non-positive NBC USD/KHR FX rate on PayrollCycle ${snap.cycleId}; refusing hardcoded fallback.`,
     );
   }
 
@@ -208,9 +219,11 @@ export function buildPayslipRenderInputFromSnapshot(
 
   const baseSalaryKhr = linesByCode.has('BASIC_SALARY')
     ? sumCodeKhr('BASIC_SALARY')
-    : hasEarningLines
-      ? new Decimal(0)
-      : grossKhr;
+    : linesByCode.has('BASE_SALARY')
+      ? sumCodeKhr('BASE_SALARY')
+      : hasEarningLines
+        ? new Decimal(0)
+        : grossKhr;
 
   const dayOtPayKhr = linesByCode.has('DAY_OT')
     ? sumCodeKhr('DAY_OT')
@@ -347,8 +360,12 @@ export async function processPayrollPdfGenerateJob(
   const cycleId = assertNonEmptyString(raw.cycleId, 'cycleId', 'payroll-pdf-generate');
   const employeeId = assertNonEmptyString(raw.employeeId, 'employeeId', 'payroll-pdf-generate');
   const payslipSeq = raw.payslipSeq;
-  if (typeof payslipSeq !== 'number' || !Number.isInteger(payslipSeq) || payslipSeq <= 0) {
-    throw new Error(
+  if (
+    typeof payslipSeq !== 'number' ||
+    !Number.isSafeInteger(payslipSeq) ||
+    payslipSeq <= 0
+  ) {
+    throw new UnrecoverableError(
       '[payroll-pdf-generate] Invalid job payload: "payslipSeq" must be a positive integer.',
     );
   }
@@ -356,7 +373,15 @@ export async function processPayrollPdfGenerateJob(
     typeof raw.objectKey === 'string' && raw.objectKey.trim().length > 0
       ? raw.objectKey
       : `tenants/${tenantId}/payslips/${cycleId}/payslip-${payslipSeq}.pdf`;
-  const objectKey = assertTenantKeyPrefix(tenantId, rawObjectKey);
+
+  let objectKey: string;
+  try {
+    objectKey = assertTenantKeyPrefix(tenantId, rawObjectKey);
+  } catch (err) {
+    throw new UnrecoverableError(
+      err instanceof Error ? err.message : String(err),
+    );
+  }
 
   const lockedPayslip = await deps.payslips.findLockedPayslip({
     tenantId,
@@ -371,8 +396,30 @@ export async function processPayrollPdfGenerateJob(
     );
   }
 
+  if (
+    !isValidUuid(lockedPayslip.tenantId) ||
+    lockedPayslip.tenantId.toLowerCase() !== tenantId ||
+    lockedPayslip.cycleId !== cycleId ||
+    lockedPayslip.payslipSeq !== payslipSeq ||
+    lockedPayslip.employeeId !== employeeId
+  ) {
+    throw new UnrecoverableError(
+      `[payroll-pdf-generate] Cross-tenant or employee ownership mismatch on payslip snapshot for cycle=${cycleId} payslipSeq=${payslipSeq}.`,
+    );
+  }
+
   const renderInput = buildPayslipRenderInputFromSnapshot(lockedPayslip);
   const pdfBuffer = await deps.renderer.renderPayslipPdf(renderInput);
+
+  if (
+    !Buffer.isBuffer(pdfBuffer) ||
+    pdfBuffer.byteLength < 5 ||
+    pdfBuffer.subarray(0, 5).toString('ascii') !== '%PDF-'
+  ) {
+    throw new Error(
+      `[payroll-pdf-generate] Renderer returned invalid PDF payload for cycle=${cycleId} payslipSeq=${payslipSeq}.`,
+    );
+  }
 
   const stored = await deps.storage.putObject({
     key: objectKey,

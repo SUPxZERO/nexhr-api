@@ -8,6 +8,8 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import Decimal from 'decimal.js';
+import type { RequiredScopeTier } from '../../../common/decorators';
+import { MAX_BULK_ITEMS } from '../../../common/dto/bulk-action.dto';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import {
   SortDirection,
@@ -37,6 +39,7 @@ import {
   type PayslipDetailRecord,
   type PayslipLineItemPersistRecord,
   type PayslipPersistRecord,
+  type RecordPayrollWormAuditInput,
   type RuleTracePersistRecord,
 } from '../data-access/interfaces/payroll.repository.interface';
 import {
@@ -80,6 +83,7 @@ import {
 import { PayslipPdfDeliveryService } from './sub-modules/payslip-pdf-delivery.service';
 import {
   StatutoryBankKhqrExportsService,
+  type CycleCsvExportRow,
   type ExportLineItem,
   type SupportedBankCode,
 } from './sub-modules/statutory-bank-khqr-exports.service';
@@ -102,8 +106,26 @@ export interface CreateCycleInput {
 export interface PayslipAccessActor {
   userId: string;
   roleKeys?: string[];
+  /** Explicit effectiveScope tier from Dynamic RBAC guard (strictly honored, never escalated). */
+  effectiveScope?: RequiredScopeTier;
+  /** Legacy compatibility flag (treated as TENANT when true, SELF when false). */
   hasTenantScope?: boolean;
+  actorEmployeeId?: string | null;
+  actorBranchId?: string | null;
+  actorDepartmentId?: string | null;
 }
+
+interface ResolvedPayslipScopeContext {
+  scope: RequiredScopeTier;
+  userId: string;
+  employeeId: string | null;
+  branchId: string | null;
+  departmentId: string | null;
+}
+
+const STRICT_POSITIVE_INT_RE = /^[1-9]\d{0,9}$/;
+const BULK_PAYSLIP_TARGET_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?::[1-9]\d{0,9})?$/i;
 
 export interface AdditiveListFilter {
   q?: string;
@@ -219,16 +241,6 @@ function applyAdditiveLimit<T>(items: T[], limit?: number): T[] {
   const safe = Math.min(200, Math.max(1, Math.trunc(limit)));
   return items.slice(0, safe);
 }
-
-const TENANT_PAYSLIP_ROLES = new Set([
-  'OWNER',
-  'SUPER_ADMIN',
-  'TENANT_ADMIN',
-  'HR_ADMIN',
-  'HR_MANAGER',
-  'PAYROLL_OFFICER',
-  'PAYROLL_APPROVER',
-]);
 
 export interface CalculateCycleInput {
   tenantId: string;
@@ -417,8 +429,14 @@ function parsePayslipCompositeId(id: string): { cycleId: string; payslipSeq: num
     );
   }
   const cycleId = parts[0].trim();
-  const payslipSeq = Number.parseInt(parts[1], 10);
-  if (!cycleId || !Number.isInteger(payslipSeq) || payslipSeq <= 0) {
+  const rawSeq = parts[1].trim();
+  if (!cycleId || !STRICT_POSITIVE_INT_RE.test(rawSeq)) {
+    throw new BadRequestException(
+      'Invalid payslip id format. Expected "<cycleId>:<positiveInt>".',
+    );
+  }
+  const payslipSeq = Number.parseInt(rawSeq, 10);
+  if (!Number.isSafeInteger(payslipSeq) || payslipSeq <= 0) {
     throw new BadRequestException(
       'Invalid payslip id format. Expected "<cycleId>:<positiveInt>".',
     );
@@ -671,26 +689,204 @@ export class PayrollComplianceService {
     >,
   ) {}
 
-  private assertPayslipReadAccess(payslip: PayslipDetailRecord, actor?: PayslipAccessActor): void {
+  private resolveEffectivePayslipScope(actor: PayslipAccessActor): RequiredScopeTier {
+    if (
+      actor.effectiveScope === 'SELF' ||
+      actor.effectiveScope === 'GROUP' ||
+      actor.effectiveScope === 'BRANCH' ||
+      actor.effectiveScope === 'TENANT'
+    ) {
+      return actor.effectiveScope;
+    }
+    if (actor.hasTenantScope === true) {
+      return 'TENANT';
+    }
+    // Fail closed to SELF whenever no explicit higher Dynamic RBAC effectiveScope was granted.
+    return 'SELF';
+  }
+
+  private async resolveActorScopeContext(
+    tenantId: string,
+    actor: PayslipAccessActor,
+  ): Promise<ResolvedPayslipScopeContext> {
+    const scope = this.resolveEffectivePayslipScope(actor);
+    let employeeId = actor.actorEmployeeId ?? null;
+    let branchId = actor.actorBranchId ?? null;
+    let departmentId = actor.actorDepartmentId ?? null;
+
+    if (scope !== 'TENANT') {
+      const needsLookup =
+        (scope === 'SELF' && !employeeId) ||
+        (scope === 'BRANCH' && !branchId) ||
+        (scope === 'GROUP' && (!employeeId || !departmentId || !branchId));
+
+      if (
+        needsLookup &&
+        typeof this.payrollRepo.resolveActorEmployeeScope === 'function'
+      ) {
+        const dbScope = await this.payrollRepo.resolveActorEmployeeScope(
+          tenantId,
+          actor.userId,
+        );
+        if (dbScope) {
+          employeeId = employeeId ?? dbScope.employeeId;
+          branchId = branchId ?? dbScope.branchId;
+          departmentId = departmentId ?? dbScope.departmentId;
+        }
+      }
+    }
+
+    return {
+      scope,
+      userId: actor.userId,
+      employeeId,
+      branchId,
+      departmentId,
+    };
+  }
+
+  private isSelfPayslip(
+    payslip: PayslipDetailRecord,
+    ctx: ResolvedPayslipScopeContext,
+  ): boolean {
+    if (
+      ctx.employeeId &&
+      payslip.employeeId &&
+      payslip.employeeId.toLowerCase() === ctx.employeeId.toLowerCase()
+    ) {
+      return true;
+    }
+    if (
+      ctx.userId &&
+      payslip.employeeUserId &&
+      payslip.employeeUserId.toLowerCase() === ctx.userId.toLowerCase()
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private matchesPayslipScope(
+    payslip: PayslipDetailRecord,
+    ctx: ResolvedPayslipScopeContext,
+  ): boolean {
+    if (ctx.scope === 'TENANT') {
+      return true;
+    }
+    if (this.isSelfPayslip(payslip, ctx)) {
+      return true;
+    }
+    if (ctx.scope === 'BRANCH') {
+      if (!ctx.branchId || !payslip.branchId) {
+        return false;
+      }
+      return payslip.branchId.toLowerCase() === ctx.branchId.toLowerCase();
+    }
+    if (ctx.scope === 'GROUP') {
+      if (!ctx.departmentId && !ctx.employeeId) {
+        return false;
+      }
+      if (
+        ctx.branchId &&
+        payslip.branchId &&
+        ctx.branchId.toLowerCase() !== payslip.branchId.toLowerCase()
+      ) {
+        return false;
+      }
+      const inSameDepartment = Boolean(
+        ctx.departmentId &&
+          payslip.departmentId &&
+          ctx.departmentId.toLowerCase() === payslip.departmentId.toLowerCase(),
+      );
+      const isDirectReport = Boolean(
+        ctx.employeeId &&
+          payslip.employeeManagerId &&
+          ctx.employeeId.toLowerCase() === payslip.employeeManagerId.toLowerCase(),
+      );
+      return inSameDepartment || isDirectReport;
+    }
+    return false;
+  }
+
+  private async assertPayslipReadAccess(
+    tenantId: string,
+    payslip: PayslipDetailRecord,
+    actor?: PayslipAccessActor,
+  ): Promise<void> {
     if (!actor) {
       return;
     }
-    if (payslip.employeeUserId && payslip.employeeUserId === actor.userId) {
+    const scopeCtx = await this.resolveActorScopeContext(tenantId, actor);
+    if (this.matchesPayslipScope(payslip, scopeCtx)) {
       return;
     }
-    if (actor.hasTenantScope === true) {
-      return;
+    if (scopeCtx.scope === 'BRANCH') {
+      throw new ForbiddenException(
+        'Access denied: payslip belongs to an employee outside your BRANCH scope.',
+      );
     }
-    // Only fall back to roleKeys when the caller did not supply an explicit RBAC effectiveScope decision.
-    if (actor.hasTenantScope === undefined) {
-      const roleKeys = actor.roleKeys ?? [];
-      if (roleKeys.some((r) => TENANT_PAYSLIP_ROLES.has(r.toUpperCase()))) {
-        return;
-      }
+    if (scopeCtx.scope === 'GROUP') {
+      throw new ForbiddenException(
+        'Access denied: payslip belongs to an employee outside your GROUP (department/direct-reports) scope.',
+      );
     }
     throw new ForbiddenException(
       'Access denied: you can only access your own payslip under SELF scope.',
     );
+  }
+
+  private async filterPayslipsByScope(
+    tenantId: string,
+    payslips: PayslipDetailRecord[],
+    actor?: PayslipAccessActor,
+    requestedBranchId?: string,
+  ): Promise<PayslipDetailRecord[]> {
+    if (!actor) {
+      return payslips;
+    }
+    const scopeCtx = await this.resolveActorScopeContext(tenantId, actor);
+    if (scopeCtx.scope === 'TENANT') {
+      return payslips;
+    }
+    if (scopeCtx.scope === 'BRANCH') {
+      if (!scopeCtx.branchId) {
+        throw new ForbiddenException(
+          'Access denied: BRANCH scope requires an assigned branch.',
+        );
+      }
+      if (
+        requestedBranchId &&
+        requestedBranchId.toLowerCase() !== scopeCtx.branchId.toLowerCase()
+      ) {
+        throw new ForbiddenException(
+          'Access denied: cannot query payslips for another branch under BRANCH scope.',
+        );
+      }
+    } else if (scopeCtx.scope === 'GROUP') {
+      if (!scopeCtx.departmentId && !scopeCtx.employeeId) {
+        throw new ForbiddenException(
+          'Access denied: GROUP scope requires an assigned department or employee record.',
+        );
+      }
+      if (
+        requestedBranchId &&
+        scopeCtx.branchId &&
+        requestedBranchId.toLowerCase() !== scopeCtx.branchId.toLowerCase()
+      ) {
+        throw new ForbiddenException(
+          'Access denied: cannot query payslips for another branch under GROUP scope.',
+        );
+      }
+    }
+    return payslips.filter((p) => this.matchesPayslipScope(p, scopeCtx));
+  }
+
+  private async recordWormAuditSafe(
+    input: RecordPayrollWormAuditInput,
+  ): Promise<void> {
+    if (typeof this.payrollRepo.recordWormAuditLog === 'function') {
+      await this.payrollRepo.recordWormAuditLog(input);
+    }
   }
 
   private parseRequiredFxRate(rawRate: string | undefined | null): Decimal {
@@ -946,11 +1142,10 @@ export class PayrollComplianceService {
     });
   }
 
-  async listCycles(
-    tenantId: string,
+  private filterAndSortCycles(
+    rows: PayrollCycleSummary[],
     query?: CycleListFilter,
-  ): Promise<PayrollCycleSummary[]> {
-    const rows = await this.payrollRepo.listCycles(tenantId);
+  ): PayrollCycleSummary[] {
     if (
       !query ||
       (!query.q &&
@@ -959,10 +1154,9 @@ export class PayrollComplianceService {
         !query.status &&
         !query.period &&
         !query.sortBy &&
-        !query.sortDir &&
-        !query.limit)
+        !query.sortDir)
     ) {
-      return rows;
+      return [...rows];
     }
     const q = normalizeBilingualQuery(query.q);
     const cycleIdFilter = query.cycleId?.trim() || undefined;
@@ -976,10 +1170,14 @@ export class PayrollComplianceService {
         )
       : [...rows];
     if (cycleIdFilter) {
-      filtered = filtered.filter((c) => c.cycleId === cycleIdFilter);
+      filtered = filtered.filter(
+        (c) => c.cycleId.toLowerCase() === cycleIdFilter.toLowerCase(),
+      );
     }
     if (branchIdFilter) {
-      filtered = filtered.filter((c) => c.branchId === branchIdFilter);
+      filtered = filtered.filter(
+        (c) => (c.branchId ?? '').toLowerCase() === branchIdFilter.toLowerCase(),
+      );
     }
     if (statusFilter) {
       filtered = filtered.filter((c) => c.cycleStatus.toUpperCase() === statusFilter);
@@ -1006,7 +1204,86 @@ export class PayrollComplianceService {
         );
       });
     }
+    return filtered;
+  }
+
+  async listCycles(
+    tenantId: string,
+    query?: CycleListFilter,
+  ): Promise<PayrollCycleSummary[]> {
+    const rows = await this.payrollRepo.listCycles(tenantId);
+    if (
+      !query ||
+      (!query.q &&
+        !query.cycleId &&
+        !query.branchId &&
+        !query.status &&
+        !query.period &&
+        !query.sortBy &&
+        !query.sortDir &&
+        !query.limit)
+    ) {
+      return rows;
+    }
+    const filtered = this.filterAndSortCycles(rows, query);
     return applyAdditiveLimit(filtered, query.limit);
+  }
+
+  async exportCyclesCsv(
+    tenantId: string,
+    query?: CycleListFilter,
+  ): Promise<string> {
+    const [allCycles, payGroups] = await Promise.all([
+      this.payrollRepo.listCycles(tenantId),
+      this.payrollRepo.listPayGroups(tenantId),
+    ]);
+    const filtered = this.filterAndSortCycles(allCycles, query);
+    const payGroupNameById = new Map<string, string>();
+    for (const pg of payGroups) {
+      payGroupNameById.set(pg.payGroupId, pg.nameEn || pg.code);
+    }
+
+    const aggregates =
+      filtered.length > 0 &&
+      typeof this.payrollRepo.findCycleExportAggregates === 'function'
+        ? await this.payrollRepo.findCycleExportAggregates(
+            tenantId,
+            filtered.map((c) => c.cycleId),
+          )
+        : new Map();
+
+    const csvRows: CycleCsvExportRow[] = filtered.map((c) => {
+      const agg = aggregates.get(c.cycleId);
+      const fx = new Decimal(c.nbcUsdKhrRate || '0');
+      const hasValidFx = fx.isFinite() && fx.gt(0);
+      const grossKhr = new Decimal(agg?.totalGrossKhr ?? '0');
+      const netKhr = new Decimal(agg?.totalNetKhr ?? c.totalDisbursement ?? '0');
+      const totalGrossUsd = hasValidFx
+        ? grossKhr.div(fx).toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toFixed(2)
+        : '';
+      const totalNetUsd = hasValidFx
+        ? netKhr.div(fx).toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN).toFixed(2)
+        : '';
+
+      return {
+        cycleId: c.cycleId,
+        periodLabel: `${c.periodMonth} (${c.cycleCode})`,
+        payGroupName: (c.payGroupId ? payGroupNameById.get(c.payGroupId) : null) ?? '',
+        status: c.cycleStatus,
+        employeeCount: agg?.employeeCount ?? c.payslipCount ?? 0,
+        totalGrossUsd,
+        totalNetUsd,
+        totalTaxKhr: agg?.totalTaxKhr ?? '0',
+        totalNssfKhr: agg?.totalNssfKhr ?? '0',
+        fxRate: hasValidFx ? fx.toFixed(2) : '',
+        createdAt: c.createdAt,
+        approvedAt: c.lockedAt ?? null,
+        paidAt: c.cycleStatus === 'PAID' ? c.updatedAt : null,
+      };
+    });
+
+    const artifact = this.exportsService.buildCyclesCsvExport(csvRows);
+    return artifact.content;
   }
 
   async getCycleById(tenantId: string, cycleId: string): Promise<PayrollCycleSummary> {
@@ -1288,14 +1565,9 @@ export class PayrollComplianceService {
     if (!existingCycle) {
       throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
     }
-    if (
-      existingCycle.cycleStatus !== 'DRAFT' &&
-      existingCycle.cycleStatus !== 'CALCULATED'
-    ) {
-      throw new ConflictException(
-        `Payroll cycle ${input.cycleId} is in status ${existingCycle.cycleStatus} and cannot be recalculated (only DRAFT or CALCULATED allowed).`,
-      );
-    }
+    this.cycleCommitService.assertMutableForCalculation(
+      existingCycle.cycleStatus as PayrollLifecycleStatus,
+    );
 
     // Load the cycle's pinned snapshotId (or active tenant snapshot); NEVER silently skip persistence!
     const snapshot = existingCycle.snapshotId
@@ -1864,13 +2136,9 @@ export class PayrollComplianceService {
       throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
     }
     const shouldPersist = input.persistToCycle !== false;
-    if (
-      shouldPersist &&
-      cycle.cycleStatus !== 'DRAFT' &&
-      cycle.cycleStatus !== 'CALCULATED'
-    ) {
-      throw new ConflictException(
-        `Payroll cycle ${input.cycleId} is in status ${cycle.cycleStatus} and cannot persist final settlement.`,
+    if (shouldPersist) {
+      this.cycleCommitService.assertMutableForCalculation(
+        cycle.cycleStatus as PayrollLifecycleStatus,
       );
     }
 
@@ -2410,7 +2678,30 @@ export class PayrollComplianceService {
       cycle.cycleStatus as PayrollLifecycleStatus,
       'LOCKED',
     );
-    this.cycleCommitService.assertFourEyesSod(cycle.preparerId, approverId);
+    try {
+      this.cycleCommitService.assertFourEyesSod(cycle.preparerId, approverId);
+    } catch (err) {
+      if (err instanceof ForbiddenException) {
+        await this.recordWormAuditSafe({
+          tenantId,
+          actorUserId: approverId,
+          action: 'PAYROLL_CYCLE_APPROVE_SOD_DENIED',
+          entityType: 'PayrollCycle',
+          entityId: cycleId,
+          summaryEn: `Four-Eyes SoD denied approval for cycle ${cycle.periodMonth} (${cycle.cycleCode}): preparer attempted self-approval`,
+          beforeAfterJson: {
+            cycleId,
+            periodMonth: cycle.periodMonth,
+            cycleCode: cycle.cycleCode,
+            attemptedAction: 'APPROVE',
+            preparerId: cycle.preparerId,
+            actorUserId: approverId,
+            decision: 'DENIED_FOUR_EYES_SOD',
+          },
+        });
+      }
+      throw err;
+    }
 
     const [payslips, payGroups, snapshot] = await Promise.all([
       this.payrollRepo.listPayslipsForCycle(tenantId, cycleId),
@@ -2479,6 +2770,34 @@ export class PayrollComplianceService {
       'PAID',
     );
 
+    try {
+      this.cycleCommitService.assertMarkPaidFourEyesSod(
+        cycle.preparerId,
+        input.actorUserId,
+      );
+    } catch (err) {
+      if (err instanceof ForbiddenException) {
+        await this.recordWormAuditSafe({
+          tenantId: input.tenantId,
+          actorUserId: input.actorUserId,
+          action: 'PAYROLL_CYCLE_MARK_PAID_SOD_DENIED',
+          entityType: 'PayrollCycle',
+          entityId: input.cycleId,
+          summaryEn: `Four-Eyes SoD denied mark-paid for cycle ${cycle.periodMonth} (${cycle.cycleCode}): preparer attempted self-disbursement confirmation`,
+          beforeAfterJson: {
+            cycleId: input.cycleId,
+            periodMonth: cycle.periodMonth,
+            cycleCode: cycle.cycleCode,
+            attemptedAction: 'MARK_PAID',
+            preparerId: cycle.preparerId,
+            actorUserId: input.actorUserId,
+            decision: 'DENIED_FOUR_EYES_SOD',
+          },
+        });
+      }
+      throw err;
+    }
+
     const persisted = await this.payrollRepo.markCyclePaidAndAudit({
       tenantId: input.tenantId,
       cycleId: input.cycleId,
@@ -2497,11 +2816,16 @@ export class PayrollComplianceService {
     };
   }
 
-  async listCyclePayslips(
+  private async queryScopedCyclePayslips(
     tenantId: string,
     cycleId: string,
     rawQuery?: CyclePayslipListFilter,
-  ): Promise<ListEnvelope<PayslipDetailRecord>> {
+    actor?: PayslipAccessActor,
+  ): Promise<{
+    parsed: ReturnType<typeof parseListQuery>;
+    searchFiltered: PayslipDetailRecord[];
+    filtered: PayslipDetailRecord[];
+  }> {
     const parsed = parseListQuery({
       ...(rawQuery ?? {}),
       sortDir: rawQuery?.sortDir ?? SortDirection.ASC,
@@ -2513,39 +2837,35 @@ export class PayrollComplianceService {
     const periodFilter = rawQuery?.period?.trim() || undefined;
 
     const allPayslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
+    const scopedPayslips = await this.filterPayslipsByScope(
+      tenantId,
+      allPayslips,
+      actor,
+      branchIdFilter,
+    );
 
     const searchFiltered = parsed.q
-      ? allPayslips.filter((p) =>
+      ? scopedPayslips.filter((p) =>
           matchesBilingual(parsed.q!, [p.employeeCode, p.fullNameEn, p.fullNameKh]),
         )
-      : allPayslips;
-
-    const countBy = (selector: (p: PayslipDetailRecord) => string | null | undefined) =>
-      buildFacetBuckets(
-        Array.from(
-          searchFiltered.reduce((map, p) => {
-            const key = selector(p);
-            if (key) {
-              map.set(key, (map.get(key) ?? 0) + 1);
-            }
-            return map;
-          }, new Map<string, number>()),
-        ).map(([value, count]) => ({ value, count })),
-      );
-
-    const facets = parsed.includeFacets
-      ? {
-          status: countBy((p) => p.status),
-          currency: countBy((p) => p.currency),
-          branchId: countBy((p) => p.branchId),
-          departmentId: countBy((p) => p.departmentId),
-        }
-      : undefined;
+      : scopedPayslips;
 
     const filtered = searchFiltered.filter((p) => {
-      if (cycleIdFilter && p.cycleId !== cycleIdFilter) return false;
-      if (branchIdFilter && p.branchId !== branchIdFilter) return false;
-      if (departmentIdFilter && p.departmentId !== departmentIdFilter) return false;
+      if (cycleIdFilter && p.cycleId.toLowerCase() !== cycleIdFilter.toLowerCase()) {
+        return false;
+      }
+      if (
+        branchIdFilter &&
+        (p.branchId ?? '').toLowerCase() !== branchIdFilter.toLowerCase()
+      ) {
+        return false;
+      }
+      if (
+        departmentIdFilter &&
+        (p.departmentId ?? '').toLowerCase() !== departmentIdFilter.toLowerCase()
+      ) {
+        return false;
+      }
       if (statusFilter && p.status.toUpperCase() !== statusFilter) return false;
       if (periodFilter && p.periodMonth !== periodFilter) return false;
       return true;
@@ -2570,6 +2890,40 @@ export class PayrollComplianceService {
         a.payslipSeq - b.payslipSeq
       );
     });
+
+    return { parsed, searchFiltered, filtered };
+  }
+
+  async listCyclePayslips(
+    tenantId: string,
+    cycleId: string,
+    rawQuery?: CyclePayslipListFilter,
+    actor?: PayslipAccessActor,
+  ): Promise<ListEnvelope<PayslipDetailRecord>> {
+    const { parsed, searchFiltered, filtered } =
+      await this.queryScopedCyclePayslips(tenantId, cycleId, rawQuery, actor);
+
+    const countBy = (selector: (p: PayslipDetailRecord) => string | null | undefined) =>
+      buildFacetBuckets(
+        Array.from(
+          searchFiltered.reduce((map, p) => {
+            const key = selector(p);
+            if (key) {
+              map.set(key, (map.get(key) ?? 0) + 1);
+            }
+            return map;
+          }, new Map<string, number>()),
+        ).map(([value, count]) => ({ value, count })),
+      );
+
+    const facets = parsed.includeFacets
+      ? {
+          status: countBy((p) => p.status),
+          currency: countBy((p) => p.currency),
+          branchId: countBy((p) => p.branchId),
+          departmentId: countBy((p) => p.departmentId),
+        }
+      : undefined;
 
     let startIndex = 0;
     if (parsed.cursor) {
@@ -2609,6 +2963,150 @@ export class PayrollComplianceService {
         total: filtered.length,
       },
       ...(facets !== undefined ? { facets } : {}),
+    };
+  }
+
+  async exportCyclePayslipsCsv(
+    tenantId: string,
+    cycleId: string,
+    rawQuery?: CyclePayslipListFilter,
+    actor?: PayslipAccessActor,
+  ): Promise<string> {
+    const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
+    if (!cycle) {
+      throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
+    }
+    const { filtered } = await this.queryScopedCyclePayslips(
+      tenantId,
+      cycleId,
+      rawQuery,
+      actor,
+    );
+    const artifact = this.exportsService.buildPayslipRegisterCsvExport(
+      cycle,
+      filtered,
+    );
+    return artifact.content;
+  }
+
+  async bulkDownloadCyclePayslipsZip(
+    tenantId: string,
+    cycleId: string,
+    rawIds: string[],
+    actor: PayslipAccessActor,
+  ): Promise<{ buffer: Buffer; filename: string; count: number }> {
+    if (!Array.isArray(rawIds) || rawIds.length < 1 || rawIds.length > MAX_BULK_ITEMS) {
+      throw new BadRequestException(
+        `ids must contain between 1 and ${MAX_BULK_ITEMS} payslip identifiers.`,
+      );
+    }
+
+    const seenRaw = new Set<string>();
+    const normalizedIds: string[] = [];
+    for (let i = 0; i < rawIds.length; i += 1) {
+      const value = typeof rawIds[i] === 'string' ? rawIds[i].trim() : '';
+      if (!BULK_PAYSLIP_TARGET_ID_RE.test(value)) {
+        throw new BadRequestException(
+          `ids[${i}] must be a valid composite payslip identifier "<cycleUuid>:<positiveInt>" or employee UUID.`,
+        );
+      }
+      const lower = value.toLowerCase();
+      if (seenRaw.has(lower)) {
+        throw new BadRequestException(
+          `ids must not contain duplicate identifiers (duplicate at index ${i}).`,
+        );
+      }
+      seenRaw.add(lower);
+      normalizedIds.push(value);
+    }
+
+    const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
+    if (!cycle) {
+      throw new NotFoundException(`Payroll cycle ${cycleId} not found`);
+    }
+
+    const scopeCtx = await this.resolveActorScopeContext(tenantId, actor);
+    const cyclePayslips = await this.payrollRepo.listPayslipsForCycle(tenantId, cycleId);
+
+    const bySeq = new Map<number, PayslipDetailRecord>();
+    const byEmployeeId = new Map<string, PayslipDetailRecord>();
+    for (const p of cyclePayslips) {
+      bySeq.set(p.payslipSeq, p);
+      byEmployeeId.set(p.employeeId.toLowerCase(), p);
+    }
+
+    // Fail-closed verification pass BEFORE rendering a single PDF
+    const targetPayslips: PayslipDetailRecord[] = [];
+    const seenResolved = new Set<string>();
+    for (const id of normalizedIds) {
+      let matched: PayslipDetailRecord | undefined;
+      const colonIdx = id.indexOf(':');
+      if (colonIdx > 0) {
+        const idCyclePart = id.slice(0, colonIdx);
+        const seqPart = Number.parseInt(id.slice(colonIdx + 1), 10);
+        if (idCyclePart.toLowerCase() !== cycleId.toLowerCase()) {
+          throw new NotFoundException(
+            `Payslip ${id} does not belong to payroll cycle ${cycleId}.`,
+          );
+        }
+        matched = bySeq.get(seqPart);
+      } else {
+        matched = byEmployeeId.get(id.toLowerCase());
+      }
+
+      if (!matched) {
+        throw new NotFoundException(
+          `Payslip ${id} was not found in payroll cycle ${cycleId}.`,
+        );
+      }
+      if (seenResolved.has(matched.payslipId)) {
+        throw new BadRequestException(
+          `Duplicate payslip target resolved for identifier "${id}".`,
+        );
+      }
+      if (!this.matchesPayslipScope(matched, scopeCtx)) {
+        throw new ForbiddenException(
+          `Access denied: payslip ${id} is outside your ${scopeCtx.scope} RBAC scope.`,
+        );
+      }
+      seenResolved.add(matched.payslipId);
+      targetPayslips.push(matched);
+    }
+
+    const entries: Array<{ filename: string; pdfBuffer: Buffer }> = [];
+    for (const slip of targetPayslips) {
+      const rendered = await this.renderPayslipForRecord(tenantId, slip);
+      entries.push({
+        filename: rendered.filename,
+        pdfBuffer: rendered.buffer,
+      });
+    }
+
+    const zipBuffer = this.payslipDeliveryService.buildBulkPayslipZipBuffer(entries);
+    const filename = `nexhr-payslips-${cycle.periodMonth}-${cycle.cycleCode}.zip`;
+
+    await this.recordWormAuditSafe({
+      tenantId,
+      actorUserId: actor.userId,
+      action: 'PAYSLIPS_BULK_PDF_EXPORTED',
+      entityType: 'PayrollCycle',
+      entityId: cycleId,
+      summaryEn: `Bulk exported ${entries.length} payslip PDF(s) as ZIP for cycle ${cycle.periodMonth} (${cycle.cycleCode})`,
+      beforeAfterJson: {
+        cycleId,
+        periodMonth: cycle.periodMonth,
+        cycleCode: cycle.cycleCode,
+        payslipCount: entries.length,
+        payslipSeqs: targetPayslips.map((p) => p.payslipSeq),
+        effectiveScope: scopeCtx.scope,
+        archiveBytes: zipBuffer.byteLength,
+      },
+    });
+
+    return {
+      buffer: zipBuffer,
+      filename,
+      count: entries.length,
     };
   }
 
@@ -2669,7 +3167,7 @@ export class PayrollComplianceService {
     if (!payslip) {
       throw new NotFoundException(`Payslip ${payslipId} not found`);
     }
-    this.assertPayslipReadAccess(payslip, actor);
+    await this.assertPayslipReadAccess(tenantId, payslip, actor);
 
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
     const trace = await this.payrollRepo.findPayslipTrace(
@@ -2707,21 +3205,14 @@ export class PayrollComplianceService {
     return buildPayslipRenderInputFromDetail(payslip);
   }
 
-  async renderPayslipPdf(
+  private async renderPayslipForRecord(
     tenantId: string,
-    payslipId: string,
-    actor?: PayslipAccessActor,
+    payslip: PayslipDetailRecord,
   ): Promise<PayslipRenderResult & { filename: string; objectKey: string }> {
-    const { cycleId, payslipSeq } = parsePayslipCompositeId(payslipId);
-    const payslip = await this.payrollRepo.findPayslipDetail(tenantId, cycleId, payslipSeq);
-    if (!payslip) {
-      throw new NotFoundException(`Payslip ${payslipId} not found`);
-    }
-    this.assertPayslipReadAccess(payslip, actor);
-
     const filename = `payslip-${payslip.employeeCode}-${payslip.periodMonth}.pdf`;
     const objectKey =
-      payslip.pdfObjectKey ?? `tenants/${tenantId}/payroll/${cycleId}/payslip-${payslipSeq}.pdf`;
+      payslip.pdfObjectKey ??
+      `tenants/${tenantId}/payroll/${payslip.cycleId}/payslip-${payslip.payslipSeq}.pdf`;
 
     // Once LOCKED (or PAID) and pdfObjectKey exists in R2, stream the frozen R2 PDF directly!
     if (
@@ -2752,13 +3243,32 @@ export class PayrollComplianceService {
     );
 
     if (rendered.stored && !payslip.pdfObjectKey) {
-      await this.payrollRepo.updatePayslipPdfKey(tenantId, cycleId, payslipSeq, objectKey);
+      await this.payrollRepo.updatePayslipPdfKey(
+        tenantId,
+        payslip.cycleId,
+        payslip.payslipSeq,
+        objectKey,
+      );
     }
 
     return {
       ...rendered,
       filename,
     };
+  }
+
+  async renderPayslipPdf(
+    tenantId: string,
+    payslipId: string,
+    actor?: PayslipAccessActor,
+  ): Promise<PayslipRenderResult & { filename: string; objectKey: string }> {
+    const { cycleId, payslipSeq } = parsePayslipCompositeId(payslipId);
+    const payslip = await this.payrollRepo.findPayslipDetail(tenantId, cycleId, payslipSeq);
+    if (!payslip) {
+      throw new NotFoundException(`Payslip ${payslipId} not found`);
+    }
+    await this.assertPayslipReadAccess(tenantId, payslip, actor);
+    return this.renderPayslipForRecord(tenantId, payslip);
   }
 
   queuePayslipPdfs(
