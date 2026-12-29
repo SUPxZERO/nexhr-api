@@ -3,11 +3,13 @@ import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { isIP } from 'node:net';
 import { Logger } from '@nestjs/common';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { assertNoPrototypePollution } from '../common/utils/prototype-pollution.util';
 import {
   assertOutboundCommandAllowed,
   getDeviceProtocolAdapter,
   isValidEnrollId,
   parseSafeDeviceTimestamp,
+  sanitizeProtocolString,
   type IDeviceProtocolAdapter,
   type OutboundDeviceCommand,
 } from './protocol';
@@ -19,7 +21,8 @@ import type {
   ResolvedDeviceContext,
 } from './device-gateway.types';
 
-const MAX_WS_PAYLOAD_BYTES = 256 * 1024;
+export const DEFAULT_MAX_WS_PAYLOAD_BYTES = 256 * 1024;
+const HARD_MAX_WS_PAYLOAD_BYTES = 1024 * 1024;
 const MAX_SENDLOG_RECORDS_PER_FRAME = 200;
 const MAX_MALFORMED_JSON_FRAMES = 3;
 const PING_INTERVAL_MS = 30_000;
@@ -29,13 +32,22 @@ export const STALE_IN_FLIGHT_MS = 60_000;
 const UPGRADE_RATE_WINDOW_MS = 60_000;
 const UPGRADE_RATE_MAX_PER_IP = 30;
 const UPGRADE_RATE_MAX_TRACKED_IPS = 10_000;
+const HTTP_HEALTH_RATE_WINDOW_MS = 60_000;
+const HTTP_HEALTH_RATE_MAX_PER_IP = 60;
 const WS_MSG_RATE_WINDOW_MS = 10_000;
 const WS_MSG_RATE_MAX_PER_CONN = 100;
-const MAX_DEVICE_HEADER_LENGTH = 128;
+const WS_MSG_RATE_MAX_PER_IP = 300;
+const MAX_ACTIVE_CONNECTIONS = 5_000;
+const MAX_IN_FLIGHT_COMMANDS_PER_CONN = 500;
 const MAX_FINGERPRINT_HEADER_LENGTH = 256;
+const SAFE_DEVICE_SN_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+const FINGERPRINT_FAILURE_WINDOW_MS = 10 * 60_000;
+const DEFAULT_QUARANTINE_AFTER_FP_FAILURES = 5;
+const MAX_TRACKED_FP_FAILURE_KEYS = 5_000;
 const HTTP_HEADERS_TIMEOUT_MS = 15_000;
 const HTTP_REQUEST_TIMEOUT_MS = 30_000;
 const HEALTH_PROBE_TIMEOUT_MS = 3_000;
+const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 5_000;
 
 const gatewayLogger = new Logger('DeviceGatewayServer');
 
@@ -46,6 +58,27 @@ const DEFAULT_PRIVATE_L7_PROXY_CIDRS = Object.freeze([
   '100.64.0.0/10',
   'fc00::/7',
 ]);
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sanitizeLogToken(value: string | undefined, maxLen = 64): string {
+  return sanitizeProtocolString(value, maxLen) ?? '<empty>';
+}
+
+function hashFingerprintPrefix(fingerprint: string): string {
+  return createHash('sha256')
+    .update(fingerprint, 'utf8')
+    .digest('hex')
+    .slice(0, 16);
+}
 
 export function loadGatewayConfig(): DeviceGatewayConfig {
   const rawPins = process.env.DEVICE_ALLOWED_PINS ?? '';
@@ -71,27 +104,38 @@ export function loadGatewayConfig(): DeviceGatewayConfig {
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
 
+  const rawTrustProxy = process.env.DEVICE_TRUST_PROXY?.trim().toLowerCase();
   const trustProxy =
-    process.env.DEVICE_TRUST_PROXY === 'true' ||
-    Boolean(process.env.RAILWAY_ENVIRONMENT);
+    rawTrustProxy === 'true'
+      ? true
+      : rawTrustProxy === 'false'
+        ? false
+        : Boolean(process.env.RAILWAY_ENVIRONMENT?.trim());
 
   const trustedProxyCidrs = new Set(
-    explicitProxies.length > 0
-      ? explicitProxies
-      : trustProxy
-        ? DEFAULT_PRIVATE_L7_PROXY_CIDRS
-        : [],
+    !trustProxy && rawTrustProxy === 'false'
+      ? []
+      : explicitProxies.length > 0
+        ? explicitProxies
+        : trustProxy
+          ? DEFAULT_PRIVATE_L7_PROXY_CIDRS
+          : [],
   );
 
-  const rawPort = process.env.PORT ?? process.env.DEVICE_GATEWAY_PORT;
+  const rawPort =
+    process.env.PORT?.trim() || process.env.DEVICE_GATEWAY_PORT?.trim();
   const parsedPort =
-    rawPort !== undefined && /^\d+$/.test(rawPort.trim())
-      ? Number.parseInt(rawPort.trim(), 10)
+    rawPort !== undefined && /^\d+$/.test(rawPort)
+      ? Number.parseInt(rawPort, 10)
       : 7788;
   const port =
     Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535
       ? parsedPort
       : 7788;
+
+  const quarantineOnFingerprintMismatch =
+    process.env.DEVICE_AUTO_QUARANTINE_ON_MISMATCH?.trim().toLowerCase() ===
+    'true';
 
   return {
     bindHost: '0.0.0.0',
@@ -100,14 +144,21 @@ export function loadGatewayConfig(): DeviceGatewayConfig {
     allowedIps,
     trustedProxyCidrs,
     trustProxy,
+    quarantineOnFingerprintMismatch,
   };
 }
 
+/**
+ * Constant-time string equality immune to byte-length timing oracles via
+ * fixed-width SHA-256 comparison plus byte-length verification.
+ */
 function safeTimingEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
+  const hashA = createHash('sha256').update(a, 'utf8').digest();
+  const hashB = createHash('sha256').update(b, 'utf8').digest();
+  const hashesEqual = timingSafeEqual(hashA, hashB);
+  return (
+    hashesEqual && Buffer.byteLength(a, 'utf8') === Buffer.byteLength(b, 'utf8')
+  );
 }
 
 export function isPinnedDevice(
@@ -118,30 +169,13 @@ export function isPinnedDevice(
   if (!serialNumber || !hwFingerprint) return false;
   if (cfg.pinnedDevices.size === 0) return false;
   const candidate = `${serialNumber}:${hwFingerprint}`;
+  let matched = false;
   for (const pin of cfg.pinnedDevices) {
     if (safeTimingEqual(pin, candidate)) {
-      return true;
+      matched = true;
     }
   }
-  return false;
-}
-
-export function normalizeIp(ip: string | undefined): string | undefined {
-  if (!ip) return undefined;
-  let cleaned = ip.trim();
-  if (cleaned.startsWith('[') && cleaned.includes(']')) {
-    cleaned = cleaned.slice(1, cleaned.indexOf(']'));
-  }
-  const zoneIdx = cleaned.indexOf('%');
-  if (zoneIdx !== -1) {
-    cleaned = cleaned.slice(0, zoneIdx);
-  }
-  const ipv4MappedMatch = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(cleaned);
-  if (ipv4MappedMatch) {
-    cleaned = ipv4MappedMatch[1];
-  }
-  cleaned = cleaned.toLowerCase();
-  return cleaned.length > 0 && isIP(cleaned) !== 0 ? cleaned : undefined;
+  return matched;
 }
 
 function ipv4ToInt(ip: string): number | null {
@@ -156,6 +190,10 @@ function ipv4ToInt(ip: string): number | null {
     result = ((result << 8) | n) >>> 0;
   }
   return result;
+}
+
+function intToIpv4(v4: number): string {
+  return `${(v4 >>> 24) & 0xff}.${(v4 >>> 16) & 0xff}.${(v4 >>> 8) & 0xff}.${v4 & 0xff}`;
 }
 
 function ipv6ToBigInt(rawIp: string): bigint | null {
@@ -204,6 +242,39 @@ function ipv6ToBigInt(rawIp: string): bigint | null {
 }
 
 /**
+ * Normalizes IPv4, bracketed IPv6, zone-suffixed IPv6, and ALL IPv4-mapped IPv6
+ * representations (`::ffff:1.2.3.4`, `::ffff:0102:0304`, `0:0:0:0:0:ffff:1.2.3.4`)
+ * to canonical lowercase IP strings.
+ */
+export function normalizeIp(ip: string | undefined): string | undefined {
+  if (!ip) return undefined;
+  let cleaned = ip.trim();
+  if (cleaned.startsWith('[') && cleaned.includes(']')) {
+    cleaned = cleaned.slice(1, cleaned.indexOf(']'));
+  }
+  const zoneIdx = cleaned.indexOf('%');
+  if (zoneIdx !== -1) {
+    cleaned = cleaned.slice(0, zoneIdx);
+  }
+  cleaned = cleaned.toLowerCase();
+  const family = isIP(cleaned);
+  if (family === 4) {
+    const v4 = ipv4ToInt(cleaned);
+    return v4 !== null ? intToIpv4(v4) : undefined;
+  }
+  if (family === 6) {
+    const v6 = ipv6ToBigInt(cleaned);
+    if (v6 === null) return undefined;
+    // Canonicalize ::ffff:0:0/96 (both dotted and hex/expanded forms) to IPv4
+    if ((v6 >> 32n) === 0xffffn) {
+      return intToIpv4(Number(v6 & 0xffffffffn));
+    }
+    return cleaned;
+  }
+  return undefined;
+}
+
+/**
  * Matches an IPv4 or IPv6 address against an exact IP or CIDR range (`/0..32` for IPv4, `/0..128` for IPv6).
  */
 export function ipMatchesCidr(rawIp: string, cidrOrIp: string): boolean {
@@ -232,20 +303,12 @@ export function ipMatchesCidr(rawIp: string, cidrOrIp: string): boolean {
   const [networkRaw, prefixStr] = slashParts;
   if (!/^\d+$/.test(prefixStr)) return false;
   const prefix = Number.parseInt(prefixStr, 10);
+  const netTrimmed = networkRaw.trim();
 
-  const normalizedNet = normalizeIp(networkRaw);
-  const netV4 = normalizedNet ? ipv4ToInt(normalizedNet) : null;
-  if (netV4 !== null) {
-    if (prefix < 0 || prefix > 32) return false;
-    const ipV4 = ipv4ToInt(ip);
-    if (ipV4 === null) return false;
-    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-    return (ipV4 & mask) === (netV4 & mask);
-  }
-
-  const netV6 = ipv6ToBigInt(networkRaw);
-  if (netV6 !== null) {
-    if (prefix < 0 || prefix > 128) return false;
+  // Preserve IPv6 CIDR semantics when networkRaw is written in IPv6 notation (e.g. ::ffff:203.0.113.0/120)
+  if (netTrimmed.includes(':')) {
+    const netV6 = ipv6ToBigInt(netTrimmed);
+    if (netV6 === null || prefix < 0 || prefix > 128) return false;
     let ipV6 = ipv6ToBigInt(ip);
     if (ipV6 === null) {
       const ipV4 = ipv4ToInt(ip);
@@ -255,8 +318,17 @@ export function ipMatchesCidr(rawIp: string, cidrOrIp: string): boolean {
     }
     if (ipV6 === null) return false;
     const shift = BigInt(128 - prefix);
-    const mask = prefix === 0 ? 0n : (((1n << BigInt(prefix)) - 1n) << shift);
+    const mask = prefix === 0 ? 0n : ((1n << BigInt(prefix)) - 1n) << shift;
     return (ipV6 & mask) === (netV6 & mask);
+  }
+
+  const netV4 = ipv4ToInt(netTrimmed);
+  if (netV4 !== null) {
+    if (prefix < 0 || prefix > 32) return false;
+    const ipV4 = ipv4ToInt(ip);
+    if (ipV4 === null) return false;
+    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    return (ipV4 & mask) === (netV4 & mask);
   }
 
   return false;
@@ -296,10 +368,25 @@ export function computeRawLogDedupKey(
     .digest('hex');
 }
 
-function extractHeader(req: IncomingMessage, name: string): string | undefined {
+/**
+ * Extracts a strictly single-valued header (rejects duplicate header smuggling).
+ */
+function extractSingleHeader(
+  req: IncomingMessage,
+  name: string,
+): string | undefined {
   const value = req.headers[name];
-  const str = Array.isArray(value) ? value[0] : value;
-  const trimmed = str?.trim();
+  if (Array.isArray(value)) {
+    return undefined;
+  }
+  const trimmed = value?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : undefined;
+}
+
+function extractForwardedForHeader(req: IncomingMessage): string | undefined {
+  const value = req.headers['x-forwarded-for'];
+  const joined = Array.isArray(value) ? value.join(', ') : value;
+  const trimmed = joined?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : undefined;
 }
 
@@ -315,9 +402,10 @@ function isTrustedProxyIp(
 
 /**
  * Extracts client IP safely across dual transports:
- * - On raw TCP `:7788` (no trusted proxy match): uses `req.socket.remoteAddress` and ignores spoofed `X-Forwarded-For`.
+ * - On raw TCP `:7788` (no trusted proxy match or `trustProxy === false`): uses `req.socket.remoteAddress`
+ *   and ignores spoofed `X-Forwarded-For`.
  * - Behind a trusted TLS L7 proxy (`:443`, socket peer matches `trustedProxyCidrs`): walks `X-Forwarded-For`
- *   right-to-left and returns the right-most non-proxy hop.
+ *   right-to-left and returns the right-most non-proxy hop, failing closed to `socketIp` on malformed hops.
  */
 export function extractClientIp(
   req: IncomingMessage,
@@ -325,6 +413,10 @@ export function extractClientIp(
 ): string | undefined {
   const socketIp = normalizeIp(req.socket?.remoteAddress);
   if (!socketIp) return undefined;
+
+  if (cfg?.trustProxy === false) {
+    return socketIp;
+  }
 
   const effectiveProxyCidrs =
     cfg?.trustedProxyCidrs && cfg.trustedProxyCidrs.size > 0
@@ -340,23 +432,24 @@ export function extractClientIp(
     return socketIp;
   }
 
-  const rawXff = extractHeader(req, 'x-forwarded-for');
+  const rawXff = extractForwardedForHeader(req);
   if (!rawXff) {
     return socketIp;
   }
 
-  const hops = rawXff
-    .split(',')
-    .map((h) => normalizeIp(h))
-    .filter((h): h is string => Boolean(h));
-
-  if (hops.length === 0) {
+  const rawHops = rawXff.split(',');
+  if (rawHops.length === 0) {
     return socketIp;
   }
 
-  for (let i = hops.length - 1; i >= 0; i -= 1) {
-    if (!isTrustedProxyIp(hops[i], effectiveProxyCidrs)) {
-      return hops[i];
+  for (let i = rawHops.length - 1; i >= 0; i -= 1) {
+    const normalizedHop = normalizeIp(rawHops[i]);
+    // Fail closed on malformed hop so attacker cannot inject garbage between proxy & spoofed left-most IP
+    if (!normalizedHop) {
+      return socketIp;
+    }
+    if (!isTrustedProxyIp(normalizedHop, effectiveProxyCidrs)) {
+      return normalizedHop;
     }
   }
 
@@ -376,6 +469,7 @@ async function runProbeWithTimeout(
           () => reject(new Error('health_probe_timeout')),
           HEALTH_PROBE_TIMEOUT_MS,
         );
+        timer.unref?.();
       }),
     ]);
     return ok ? 'up' : 'down';
@@ -383,6 +477,18 @@ async function runProbeWithTimeout(
     return 'down';
   } finally {
     if (timer) clearTimeout(timer);
+  }
+}
+
+function safeWsSend(ws: WebSocket, payload: string): boolean {
+  if (ws.readyState !== ws.OPEN) {
+    return false;
+  }
+  try {
+    ws.send(payload);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -394,6 +500,7 @@ interface InFlightCommandEntry {
 interface ActiveDeviceConnection {
   ws: WebSocket;
   device: ResolvedDeviceContext;
+  presentedFingerprint: string;
   adapter: IDeviceProtocolAdapter;
   remoteIp?: string;
   isAlive: boolean;
@@ -423,51 +530,103 @@ export interface CreateDeviceGatewayOptions {
   healthChecks?: DeviceGatewayHealthChecks;
 }
 
+const SECURITY_HTTP_HEADERS = Object.freeze({
+  'content-type': 'application/json; charset=utf-8',
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+});
+
 export async function createDeviceGatewayServer(
   options: CreateDeviceGatewayOptions,
 ): Promise<DeviceGatewayHandle> {
   const { config, store, enqueueAttendanceIngest, healthChecks } = options;
   const activeDevices = new Map<string, ActiveDeviceConnection>();
   const upgradeHitsByIp = new Map<string, number[]>();
+  const httpHitsByIp = new Map<string, number[]>();
+  const wsMessageHitsByIp = new Map<string, number[]>();
+  const fingerprintFailuresBySn = new Map<string, number[]>();
+  const inFlightMessages = new Set<Promise<void>>();
+
+  let isDraining = false;
+  let closePromise: Promise<void> | null = null;
+
+  const effectiveMaxPayloadBytes = Math.min(
+    Math.max(config.maxPayloadBytes ?? DEFAULT_MAX_WS_PAYLOAD_BYTES, 1024),
+    HARD_MAX_WS_PAYLOAD_BYTES,
+  );
+  const effectiveMaxMsgPerConn = Math.max(
+    config.maxMessagesPerConnWindow ?? WS_MSG_RATE_MAX_PER_CONN,
+    1,
+  );
+  const effectiveMaxMsgPerIp = Math.max(
+    config.maxMessagesPerIpWindow ?? WS_MSG_RATE_MAX_PER_IP,
+    1,
+  );
+  const effectiveHealthRateMax = Math.max(
+    config.healthRateMaxPerIp ?? HTTP_HEALTH_RATE_MAX_PER_IP,
+    1,
+  );
+  const effectiveFpQuarantineThreshold = config.quarantineOnFingerprintMismatch
+    ? 1
+    : Math.max(
+        config.quarantineAfterFingerprintFailures ??
+          DEFAULT_QUARANTINE_AFTER_FP_FAILURES,
+        1,
+      );
+  const effectiveDrainTimeoutMs = Math.max(
+    config.shutdownDrainTimeoutMs ?? DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+    100,
+  );
 
   const wss = new WebSocketServer({
     noServer: true,
-    maxPayload: MAX_WS_PAYLOAD_BYTES,
+    maxPayload: effectiveMaxPayloadBytes,
     perMessageDeflate: false,
   });
 
-  function pruneUpgradeRateMap(now: number): void {
-    const cutoff = now - UPGRADE_RATE_WINDOW_MS;
-    for (const [key, timestamps] of upgradeHitsByIp.entries()) {
+  function pruneWindowMap(
+    map: Map<string, number[]>,
+    windowMs: number,
+    now: number,
+  ): void {
+    const cutoff = now - windowMs;
+    for (const [key, timestamps] of map.entries()) {
       const recent = timestamps.filter((ts) => ts > cutoff);
       if (recent.length === 0) {
-        upgradeHitsByIp.delete(key);
+        map.delete(key);
       } else {
-        upgradeHitsByIp.set(key, recent);
+        map.set(key, recent);
       }
     }
   }
 
-  function allowUpgradeRate(ip: string): boolean {
+  function allowWindowRate(
+    map: Map<string, number[]>,
+    key: string,
+    windowMs: number,
+    maxPerWindow: number,
+    maxTrackedKeys: number,
+  ): boolean {
     const now = Date.now();
-    if (upgradeHitsByIp.size >= UPGRADE_RATE_MAX_TRACKED_IPS) {
-      pruneUpgradeRateMap(now);
-      if (upgradeHitsByIp.size >= UPGRADE_RATE_MAX_TRACKED_IPS) {
-        const oldestKey = upgradeHitsByIp.keys().next().value;
+    if (map.size >= maxTrackedKeys && !map.has(key)) {
+      pruneWindowMap(map, windowMs, now);
+      if (map.size >= maxTrackedKeys) {
+        const oldestKey = map.keys().next().value;
         if (oldestKey !== undefined) {
-          upgradeHitsByIp.delete(oldestKey);
+          map.delete(oldestKey);
         }
       }
     }
-    const cutoff = now - UPGRADE_RATE_WINDOW_MS;
-    const prev = upgradeHitsByIp.get(ip) ?? [];
+    const cutoff = now - windowMs;
+    const prev = map.get(key) ?? [];
     const recent = prev.filter((ts) => ts > cutoff);
-    if (recent.length >= UPGRADE_RATE_MAX_PER_IP) {
-      upgradeHitsByIp.set(ip, recent);
+    if (recent.length >= maxPerWindow) {
+      map.set(key, recent);
       return false;
     }
     recent.push(now);
-    upgradeHitsByIp.set(ip, recent);
+    map.set(key, recent);
     return true;
   }
 
@@ -475,18 +634,197 @@ export async function createDeviceGatewayServer(
     const now = Date.now();
     const cutoff = now - WS_MSG_RATE_WINDOW_MS;
     const recent = conn.messageTimestamps.filter((ts) => ts > cutoff);
-    if (recent.length >= WS_MSG_RATE_MAX_PER_CONN) {
+    if (recent.length >= effectiveMaxMsgPerConn) {
       conn.messageTimestamps = recent;
       return false;
     }
     recent.push(now);
     conn.messageTimestamps = recent;
-    return true;
+    return allowWindowRate(
+      wsMessageHitsByIp,
+      conn.remoteIp ?? 'unknown',
+      WS_MSG_RATE_WINDOW_MS,
+      effectiveMaxMsgPerIp,
+      UPGRADE_RATE_MAX_TRACKED_IPS,
+    );
+  }
+
+  function recordFingerprintFailureAndCheckThreshold(sn: string): number {
+    const now = Date.now();
+    if (
+      fingerprintFailuresBySn.size >= MAX_TRACKED_FP_FAILURE_KEYS &&
+      !fingerprintFailuresBySn.has(sn)
+    ) {
+      pruneWindowMap(fingerprintFailuresBySn, FINGERPRINT_FAILURE_WINDOW_MS, now);
+      if (fingerprintFailuresBySn.size >= MAX_TRACKED_FP_FAILURE_KEYS) {
+        const oldestKey = fingerprintFailuresBySn.keys().next().value;
+        if (oldestKey !== undefined) {
+          fingerprintFailuresBySn.delete(oldestKey);
+        }
+      }
+    }
+    const cutoff = now - FINGERPRINT_FAILURE_WINDOW_MS;
+    const prev = fingerprintFailuresBySn.get(sn) ?? [];
+    const recent = prev.filter((ts) => ts > cutoff);
+    recent.push(now);
+    fingerprintFailuresBySn.set(sn, recent);
+    return recent.length;
+  }
+
+  async function recordSecurityAuditSafe(input: {
+    tenantId: string;
+    deviceId?: string | null;
+    serialNumber: string;
+    action: string;
+    summaryEn: string;
+    details: Record<string, unknown>;
+  }): Promise<void> {
+    if (!store.recordSecurityAudit) return;
+    try {
+      await store.recordSecurityAudit(input);
+    } catch (err) {
+      gatewayLogger.warn(
+        `Security audit write failed (${input.action}, sn=${sanitizeLogToken(input.serialNumber)}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  async function quarantineDeviceSafe(input: {
+    tenantId: string;
+    deviceId: string;
+    serialNumber: string;
+    reason: string;
+    remoteIp?: string;
+  }): Promise<void> {
+    const active = activeDevices.get(input.serialNumber);
+    if (active) {
+      activeDevices.delete(input.serialNumber);
+      active.ws.close(1008, 'device_quarantined');
+    }
+    if (!store.quarantineDevice) return;
+    try {
+      await store.quarantineDevice(input);
+    } catch (err) {
+      gatewayLogger.error(
+        `Failed to quarantine device sn=${sanitizeLogToken(input.serialNumber)}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  /**
+   * Fail-closed live device gate: re-verifies that a connected device is STILL
+   * `ACTIVE`, not quarantined/decommissioned, still pinned, and still within
+   * its allowed CIDRs BEFORE ingesting punches or dispatching employee templates.
+   */
+  async function verifyConnectionStillActive(
+    conn: ActiveDeviceConnection,
+  ): Promise<boolean> {
+    let live: ResolvedDeviceContext | null;
+    try {
+      live = await store.resolveBiometricDeviceTenant(conn.device.serialNumber);
+    } catch (err) {
+      gatewayLogger.error(
+        `Live device status check failed (sn=${sanitizeLogToken(conn.device.serialNumber)}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+
+    const dbFp = live?.hwFingerprint?.trim() ?? '';
+    const revokedReason = !live
+      ? 'device_unregistered_or_inactive'
+      : live.deviceStatus !== 'ACTIVE' || live.isActive === false
+        ? `device_status_${sanitizeLogToken(live.deviceStatus ?? 'UNKNOWN', 32)}`
+        : live.tenantId !== conn.device.tenantId ||
+            live.deviceId !== conn.device.deviceId
+          ? 'device_tenant_context_changed'
+          : dbFp && !safeTimingEqual(dbFp, conn.presentedFingerprint)
+            ? 'device_fingerprint_rotated_or_mismatched'
+            : !isIpInDeviceAllowedCidrs(live.allowedCidrs, conn.remoteIp)
+              ? 'device_ip_allowlist_revoked'
+              : null;
+
+    if (!revokedReason) {
+      return true;
+    }
+
+    gatewayLogger.warn(
+      `Revoking live device session sn=${sanitizeLogToken(conn.device.serialNumber)} reason=${revokedReason}`,
+    );
+    if (activeDevices.get(conn.device.serialNumber)?.ws === conn.ws) {
+      activeDevices.delete(conn.device.serialNumber);
+    }
+    await recordSecurityAuditSafe({
+      tenantId: conn.device.tenantId,
+      deviceId: conn.device.deviceId,
+      serialNumber: conn.device.serialNumber,
+      action: 'DEVICE_SESSION_REVOKED',
+      summaryEn: `Revoked active gateway session for ${conn.device.serialNumber}: ${revokedReason}`,
+      details: {
+        reason: revokedReason,
+        remoteIp: conn.remoteIp ?? null,
+      },
+    });
+    if (conn.ws.readyState === conn.ws.OPEN) {
+      conn.ws.close(1008, 'device_access_revoked');
+    }
+    return false;
   }
 
   const server = createServer((req, res) => {
+    const clientIp = extractClientIp(req, config) ?? 'unknown';
+    if (
+      !allowWindowRate(
+        httpHitsByIp,
+        clientIp,
+        HTTP_HEALTH_RATE_WINDOW_MS,
+        effectiveHealthRateMax,
+        UPGRADE_RATE_MAX_TRACKED_IPS,
+      )
+    ) {
+      res.writeHead(429, {
+        ...SECURITY_HTTP_HEADERS,
+        'retry-after': '60',
+      });
+      res.end(
+        JSON.stringify({
+          error: 'Too Many Requests',
+        }),
+      );
+      return;
+    }
+
     const pathname = (req.url ?? '/').split('?')[0];
     if (pathname === '/health' || pathname === '/api/v1/health') {
+      const method = (req.method ?? 'GET').toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD') {
+        res.writeHead(405, {
+          ...SECURITY_HTTP_HEADERS,
+          allow: 'GET, HEAD',
+        });
+        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+        return;
+      }
+
+      if (isDraining) {
+        res.writeHead(503, SECURITY_HTTP_HEADERS);
+        if (method === 'HEAD') {
+          res.end();
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            status: 'degraded',
+            service: 'device-gateway',
+            dependencies: {
+              postgres: 'down',
+              redis: 'down',
+            },
+            timestamp: new Date().toISOString(),
+          }),
+        );
+        return;
+      }
+
       const dbProbe =
         healthChecks?.checkDatabase ??
         (store.pingDatabase ? () => store.pingDatabase!() : undefined);
@@ -496,22 +834,22 @@ export async function createDeviceGatewayServer(
         runProbeWithTimeout(dbProbe),
         runProbeWithTimeout(redisProbe),
       ]).then(([postgres, redis]) => {
-        const healthy = postgres === 'up' && redis === 'up';
-        res.writeHead(healthy ? 200 : 503, {
-          'content-type': 'application/json',
-        });
+        if (res.writableEnded || res.destroyed) return;
+        const healthy = !isDraining && postgres === 'up' && redis === 'up';
+        res.writeHead(healthy ? 200 : 503, SECURITY_HTTP_HEADERS);
+        if (method === 'HEAD') {
+          res.end();
+          return;
+        }
+        // Minimal public health probe: zero internal topology, device counts, or secrets
         res.end(
           JSON.stringify({
             status: healthy ? 'ok' : 'degraded',
-            service: 'nexhr-device-gateway',
-            connectedDevices: activeDevices.size,
+            service: 'device-gateway',
             dependencies: {
               postgres,
               redis,
             },
-            transports: ['railway-wss-443', 'railway-tcp-proxy-ws'],
-            pinnedCount: config.pinnedDevices.size,
-            ipAllowlistCount: config.allowedIps.size,
             timestamp: new Date().toISOString(),
           }),
         );
@@ -519,12 +857,15 @@ export async function createDeviceGatewayServer(
       return;
     }
 
-    res.writeHead(426, { 'content-type': 'application/json' });
+    res.writeHead(426, {
+      ...SECURITY_HTTP_HEADERS,
+      upgrade: 'websocket',
+      connection: 'Upgrade',
+    });
     res.end(
       JSON.stringify({
         error: 'Upgrade Required',
-        detail:
-          'Connect via WebSocket (Railway WSS :443 or TCP Proxy ws://) with x-device-sn and x-device-fingerprint.',
+        detail: 'WebSocket connection required.',
       }),
     );
   });
@@ -535,7 +876,8 @@ export async function createDeviceGatewayServer(
   async function flushPendingCommands(
     conn: ActiveDeviceConnection,
   ): Promise<void> {
-    if (conn.ws.readyState !== conn.ws.OPEN) return;
+    if (isDraining || conn.ws.readyState !== conn.ws.OPEN) return;
+    if (!(await verifyConnectionStillActive(conn))) return;
 
     const nowMs = Date.now();
     for (const [key, entry] of conn.inFlightCommands.entries()) {
@@ -557,21 +899,27 @@ export async function createDeviceGatewayServer(
       conn.device.deviceId,
     );
     for (const item of pending) {
+      if (conn.ws.readyState !== conn.ws.OPEN) break;
       try {
-        // Hard blocklist enforcement before any command hits the wire
+        assertNoPrototypePollution(item.command, 'outbound_command');
+        // Strict allowlist + blocklist enforcement before any command hits the wire
         const safeCmd = assertOutboundCommandAllowed(item.command.cmd);
         const encoded = conn.adapter.encodeOutboundCommand(item.command);
         const enrollKey =
           'enrollId' in item.command && item.command.enrollId !== undefined
             ? String(item.command.enrollId)
             : '';
+        if (conn.inFlightCommands.size >= MAX_IN_FLIGHT_COMMANDS_PER_CONN) {
+          const oldestKey = conn.inFlightCommands.keys().next().value;
+          if (oldestKey !== undefined) {
+            conn.inFlightCommands.delete(oldestKey);
+          }
+        }
         conn.inFlightCommands.set(`${safeCmd}:${enrollKey}`, {
           commandId: item.commandId,
           sentAt: Date.now(),
         });
-        if (conn.ws.readyState === conn.ws.OPEN) {
-          conn.ws.send(JSON.stringify(encoded));
-        }
+        safeWsSend(conn.ws, JSON.stringify(encoded));
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         await store.recordCommandAck({
@@ -594,8 +942,16 @@ export async function createDeviceGatewayServer(
 
     if (!allowMessageRate(conn)) {
       gatewayLogger.warn(
-        `Rate limit exceeded for device sn=${conn.device.serialNumber}; closing socket`,
+        `Rate limit exceeded for device sn=${sanitizeLogToken(conn.device.serialNumber)}; closing socket`,
       );
+      await recordSecurityAuditSafe({
+        tenantId: conn.device.tenantId,
+        deviceId: conn.device.deviceId,
+        serialNumber: conn.device.serialNumber,
+        action: 'DEVICE_MESSAGE_RATE_LIMIT_EXCEEDED',
+        summaryEn: `Closed socket for ${conn.device.serialNumber}: WebSocket message rate limit exceeded`,
+        details: { remoteIp: conn.remoteIp ?? null },
+      });
       conn.ws.close(1008, 'rate_limit_exceeded');
       return;
     }
@@ -616,6 +972,31 @@ export async function createDeviceGatewayServer(
       return;
     }
 
+    // Enforce prototype-pollution & nesting-depth protection BEFORE routing to any protocol adapter
+    try {
+      assertNoPrototypePollution(payload, 'ws_frame');
+    } catch (err) {
+      gatewayLogger.warn(
+        `Prototype pollution or nesting-depth violation rejected from device sn=${sanitizeLogToken(conn.device.serialNumber)}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      await recordSecurityAuditSafe({
+        tenantId: conn.device.tenantId,
+        deviceId: conn.device.deviceId,
+        serialNumber: conn.device.serialNumber,
+        action: 'DEVICE_PROTOTYPE_POLLUTION_REJECTED',
+        summaryEn: `Rejected prototype-pollution/deep-nesting frame from ${conn.device.serialNumber}`,
+        details: {
+          remoteIp: conn.remoteIp ?? null,
+          reason: sanitizeLogToken(
+            err instanceof Error ? err.message : String(err),
+            200,
+          ),
+        },
+      });
+      conn.ws.close(1008, 'prototype_pollution_rejected');
+      return;
+    }
+
     const frame = conn.adapter.parseInbound(payload);
 
     if (
@@ -624,13 +1005,27 @@ export async function createDeviceGatewayServer(
       frame.serialNumber !== conn.device.serialNumber
     ) {
       gatewayLogger.warn(
-        `Serial number mismatch on authenticated socket (auth=${conn.device.serialNumber}, frame=${frame.serialNumber})`,
+        `Serial number mismatch on authenticated socket (auth=${sanitizeLogToken(conn.device.serialNumber)}, frame=${sanitizeLogToken(frame.serialNumber)})`,
       );
+      await recordSecurityAuditSafe({
+        tenantId: conn.device.tenantId,
+        deviceId: conn.device.deviceId,
+        serialNumber: conn.device.serialNumber,
+        action: 'DEVICE_FRAME_SN_MISMATCH',
+        summaryEn: `Closed socket for ${conn.device.serialNumber}: spoofed frame serial number`,
+        details: {
+          remoteIp: conn.remoteIp ?? null,
+          frameSerialNumber: sanitizeLogToken(frame.serialNumber, 64),
+        },
+      });
       conn.ws.close(1008, 'serial_number_mismatch');
       return;
     }
 
     if (frame.kind === 'reg') {
+      if (!(await verifyConnectionStillActive(conn))) {
+        return;
+      }
       if (store.recordHeartbeat) {
         await store.recordHeartbeat({
           tenantId: conn.device.tenantId,
@@ -640,7 +1035,8 @@ export async function createDeviceGatewayServer(
           firmwareVersion: frame.firmwareVersion,
         });
       }
-      conn.ws.send(
+      safeWsSend(
+        conn.ws,
         JSON.stringify(conn.adapter.buildRegAck(conn.device.serialNumber)),
       );
       await flushPendingCommands(conn);
@@ -648,8 +1044,16 @@ export async function createDeviceGatewayServer(
     }
 
     if (frame.kind === 'sendlog') {
-      if (frame.records.length > MAX_SENDLOG_RECORDS_PER_FRAME) {
+      if (
+        frame.rawRecordCount > MAX_SENDLOG_RECORDS_PER_FRAME ||
+        frame.records.length > MAX_SENDLOG_RECORDS_PER_FRAME
+      ) {
         conn.ws.close(1009, 'sendlog_record_limit_exceeded');
+        return;
+      }
+
+      // Fail-closed quarantine/status gate BEFORE saving any attendance punches
+      if (!(await verifyConnectionStillActive(conn))) {
         return;
       }
 
@@ -658,17 +1062,20 @@ export async function createDeviceGatewayServer(
       // DURABLE ACK: Persist EVERY valid raw log BEFORE sending ret:'sendlog', result:true
       for (const rec of frame.records) {
         if (
-          !isValidEnrollId(rec.enrollId, conn.adapter.capabilities.maxEnrollDigits)
+          !isValidEnrollId(
+            rec.enrollId,
+            conn.adapter.capabilities.maxEnrollDigits,
+          )
         ) {
           gatewayLogger.warn(
-            `Skipping sendlog record with invalid enrollId=${rec.enrollId} (sn=${conn.device.serialNumber})`,
+            `Skipping sendlog record with invalid enrollId=${rec.enrollId} (sn=${sanitizeLogToken(conn.device.serialNumber)})`,
           );
           continue;
         }
         const deviceTime = parseSafeDeviceTimestamp(rec.deviceTime, now);
         if (!deviceTime) {
           gatewayLogger.warn(
-            `Skipping sendlog record with invalid/out-of-range timestamp="${rec.deviceTime}" (sn=${conn.device.serialNumber})`,
+            `Skipping sendlog record with invalid/out-of-range timestamp="${sanitizeLogToken(rec.deviceTime, 64)}" (sn=${sanitizeLogToken(conn.device.serialNumber)})`,
           );
           continue;
         }
@@ -724,7 +1131,8 @@ export async function createDeviceGatewayServer(
         }
       }
 
-      conn.ws.send(
+      safeWsSend(
+        conn.ws,
         JSON.stringify(
           conn.adapter.buildSendLogAck(persistedCount, frame.logIndex),
         ),
@@ -759,7 +1167,11 @@ export async function createDeviceGatewayServer(
 
   const heartbeatTimer = setInterval(() => {
     const now = Date.now();
-    pruneUpgradeRateMap(now);
+    pruneWindowMap(upgradeHitsByIp, UPGRADE_RATE_WINDOW_MS, now);
+    pruneWindowMap(httpHitsByIp, HTTP_HEALTH_RATE_WINDOW_MS, now);
+    pruneWindowMap(wsMessageHitsByIp, WS_MSG_RATE_WINDOW_MS, now);
+    pruneWindowMap(fingerprintFailuresBySn, FINGERPRINT_FAILURE_WINDOW_MS, now);
+
     for (const [sn, conn] of activeDevices.entries()) {
       if (!conn.isAlive || now - conn.lastActivityAt > IDLE_TIMEOUT_MS) {
         conn.ws.terminate();
@@ -773,10 +1185,11 @@ export async function createDeviceGatewayServer(
   heartbeatTimer.unref?.();
 
   const commandFlushTimer = setInterval(() => {
+    if (isDraining) return;
     for (const conn of activeDevices.values()) {
       void flushPendingCommands(conn).catch((err) => {
         gatewayLogger.error(
-          `Periodic command flush error (sn=${conn.device.serialNumber}): ${err instanceof Error ? err.message : String(err)}`,
+          `Periodic command flush error (sn=${sanitizeLogToken(conn.device.serialNumber)}): ${err instanceof Error ? err.message : String(err)}`,
         );
       });
     }
@@ -799,77 +1212,168 @@ export async function createDeviceGatewayServer(
       }
     };
 
+    if (isDraining || activeDevices.size >= MAX_ACTIVE_CONNECTIONS) {
+      rejectUpgrade('HTTP/1.1 503 Service Unavailable');
+      return;
+    }
+
     const clientIp = extractClientIp(req, config);
     const rateKey = clientIp ?? 'unknown';
 
-    if (!allowUpgradeRate(rateKey)) {
+    if (
+      !allowWindowRate(
+        upgradeHitsByIp,
+        rateKey,
+        UPGRADE_RATE_WINDOW_MS,
+        UPGRADE_RATE_MAX_PER_IP,
+        UPGRADE_RATE_MAX_TRACKED_IPS,
+      )
+    ) {
       rejectUpgrade('HTTP/1.1 429 Too Many Requests');
       return;
     }
 
     if (!isAllowedClientIp(config, clientIp)) {
+      gatewayLogger.warn(
+        `Rejected device upgrade from disallowed client IP=${sanitizeLogToken(clientIp, 64)}`,
+      );
       rejectUpgrade('HTTP/1.1 403 Forbidden');
       return;
     }
 
-    const serialNumber = extractHeader(req, 'x-device-sn');
-    const hwFingerprint = extractHeader(req, 'x-device-fingerprint');
+    const serialNumber = extractSingleHeader(req, 'x-device-sn');
+    const hwFingerprint = extractSingleHeader(req, 'x-device-fingerprint');
     if (
       !serialNumber ||
       !hwFingerprint ||
-      serialNumber.length > MAX_DEVICE_HEADER_LENGTH ||
+      !SAFE_DEVICE_SN_RE.test(serialNumber) ||
       hwFingerprint.length > MAX_FINGERPRINT_HEADER_LENGTH ||
-      /[\s\r\n\0]/.test(serialNumber) ||
-      /[\r\n\0]/.test(hwFingerprint)
+      hasControlChars(hwFingerprint)
     ) {
       rejectUpgrade('HTTP/1.1 401 Unauthorized');
       return;
     }
 
     const hasEnvPinAllowlist = config.pinnedDevices.size > 0;
-    if (hasEnvPinAllowlist && !isPinnedDevice(config, serialNumber, hwFingerprint)) {
-      rejectUpgrade('HTTP/1.1 403 Forbidden');
-      return;
-    }
+    const envPinMatched = hasEnvPinAllowlist
+      ? isPinnedDevice(config, serialNumber, hwFingerprint)
+      : true;
 
     void store
       .resolveBiometricDeviceTenant(serialNumber)
-      .then((resolved) => {
-        if (socket.destroyed || !socket.writable) {
-          return;
-        }
-        if (!resolved) {
-          rejectUpgrade('HTTP/1.1 403 Forbidden');
+      .then(async (resolved) => {
+        if (socket.destroyed || !socket.writable || isDraining) {
+          if (isDraining) rejectUpgrade('HTTP/1.1 503 Service Unavailable');
           return;
         }
 
         if (
-          resolved.deviceStatus !== undefined &&
-          resolved.deviceStatus !== 'ACTIVE'
+          !resolved ||
+          !resolved.tenantId?.trim() ||
+          !resolved.deviceId?.trim()
         ) {
+          gatewayLogger.warn(
+            `Rejected upgrade for unregistered device sn=${sanitizeLogToken(serialNumber)} ip=${sanitizeLogToken(clientIp, 64)}`,
+          );
+          rejectUpgrade('HTTP/1.1 403 Forbidden');
+          return;
+        }
+
+        // Fail-closed status gate: ONLY explicitly ACTIVE devices may connect
+        if (resolved.deviceStatus !== 'ACTIVE' || resolved.isActive === false) {
+          gatewayLogger.warn(
+            `Rejected upgrade for non-ACTIVE device sn=${sanitizeLogToken(serialNumber)} status=${sanitizeLogToken(resolved.deviceStatus ?? 'NULL', 32)}`,
+          );
+          await recordSecurityAuditSafe({
+            tenantId: resolved.tenantId,
+            deviceId: resolved.deviceId,
+            serialNumber,
+            action: 'DEVICE_UPGRADE_REJECTED_NOT_ACTIVE',
+            summaryEn: `Rejected WebSocket upgrade for non-ACTIVE device ${serialNumber} (status=${resolved.deviceStatus ?? 'NULL'})`,
+            details: {
+              deviceStatus: resolved.deviceStatus ?? null,
+              isActive: resolved.isActive ?? null,
+              remoteIp: clientIp ?? null,
+            },
+          });
+          rejectUpgrade('HTTP/1.1 403 Forbidden');
+          return;
+        }
+
+        // Enforce per-device allowed CIDRs BEFORE fingerprint mismatch quarantine tracking
+        if (!isIpInDeviceAllowedCidrs(resolved.allowedCidrs, clientIp)) {
+          gatewayLogger.warn(
+            `Rejected upgrade for device sn=${sanitizeLogToken(serialNumber)}: IP=${sanitizeLogToken(clientIp, 64)} not in device allowedCidrs`,
+          );
+          await recordSecurityAuditSafe({
+            tenantId: resolved.tenantId,
+            deviceId: resolved.deviceId,
+            serialNumber,
+            action: 'DEVICE_UPGRADE_REJECTED_IP',
+            summaryEn: `Rejected WebSocket upgrade for ${serialNumber}: source IP not in allowedCidrs`,
+            details: {
+              remoteIp: clientIp ?? null,
+            },
+          });
           rejectUpgrade('HTTP/1.1 403 Forbidden');
           return;
         }
 
         const dbFingerprint = resolved.hwFingerprint?.trim() ?? '';
-        if (!hasEnvPinAllowlist) {
-          // When DEVICE_ALLOWED_PINS env is blank, strictly authenticate against DB hwFingerprint
-          if (!dbFingerprint || !safeTimingEqual(dbFingerprint, hwFingerprint)) {
-            rejectUpgrade('HTTP/1.1 403 Forbidden');
-            return;
+        const dbPinMatched = !hasEnvPinAllowlist
+          ? Boolean(dbFingerprint) &&
+            safeTimingEqual(dbFingerprint, hwFingerprint)
+          : !dbFingerprint || safeTimingEqual(dbFingerprint, hwFingerprint);
+
+        if (!envPinMatched || !dbPinMatched) {
+          const presentedHashPrefix = hashFingerprintPrefix(hwFingerprint);
+          const failureCount =
+            recordFingerprintFailureAndCheckThreshold(serialNumber);
+          const shouldAutoQuarantine =
+            failureCount >= effectiveFpQuarantineThreshold;
+
+          gatewayLogger.warn(
+            `Hardware fingerprint mismatch for sn=${sanitizeLogToken(serialNumber)} ip=${sanitizeLogToken(clientIp, 64)} presentedSha256Prefix=${presentedHashPrefix} failures=${failureCount}/${effectiveFpQuarantineThreshold}`,
+          );
+
+          await recordSecurityAuditSafe({
+            tenantId: resolved.tenantId,
+            deviceId: resolved.deviceId,
+            serialNumber,
+            action: 'DEVICE_FINGERPRINT_MISMATCH',
+            summaryEn: `Rejected WebSocket upgrade for ${serialNumber}: hardware fingerprint mismatch`,
+            details: {
+              remoteIp: clientIp ?? null,
+              presentedSha256Prefix: presentedHashPrefix,
+              failureCount,
+              autoQuarantined: shouldAutoQuarantine,
+            },
+          });
+
+          if (shouldAutoQuarantine) {
+            await quarantineDeviceSafe({
+              tenantId: resolved.tenantId,
+              deviceId: resolved.deviceId,
+              serialNumber,
+              reason: `hardware_fingerprint_mismatch_threshold_reached (${failureCount})`,
+              remoteIp: clientIp,
+            });
           }
-        } else if (dbFingerprint && !safeTimingEqual(dbFingerprint, hwFingerprint)) {
+
           rejectUpgrade('HTTP/1.1 403 Forbidden');
           return;
         }
 
-        if (!isIpInDeviceAllowedCidrs(resolved.allowedCidrs, clientIp)) {
-          rejectUpgrade('HTTP/1.1 403 Forbidden');
-          return;
-        }
+        // Clear prior mismatch tracking after verified authentication
+        fingerprintFailuresBySn.delete(serialNumber);
 
         // Never trust client-supplied `x-device-profile`; always use DB-configured profile.
         const adapter = getDeviceProtocolAdapter(resolved.fieldMapProfile);
+
+        if (socket.destroyed || !socket.writable || isDraining) {
+          if (isDraining) rejectUpgrade('HTTP/1.1 503 Service Unavailable');
+          return;
+        }
 
         wss.handleUpgrade(req, socket, head, (ws) => {
           const existing = activeDevices.get(resolved.serialNumber);
@@ -880,6 +1384,7 @@ export async function createDeviceGatewayServer(
           const conn: ActiveDeviceConnection = {
             ws,
             device: resolved,
+            presentedFingerprint: hwFingerprint,
             adapter,
             remoteIp: clientIp,
             isAlive: true,
@@ -892,7 +1397,7 @@ export async function createDeviceGatewayServer(
 
           ws.on('error', (err) => {
             gatewayLogger.warn(
-              `WebSocket error (sn=${resolved.serialNumber}): ${err.message}`,
+              `WebSocket error (sn=${sanitizeLogToken(resolved.serialNumber)}): ${err.message}`,
             );
             if (activeDevices.get(resolved.serialNumber)?.ws === ws) {
               activeDevices.delete(resolved.serialNumber);
@@ -907,17 +1412,21 @@ export async function createDeviceGatewayServer(
           ws.on('message', (data, isBinary) => {
             if (isBinary) {
               gatewayLogger.warn(
-                `Rejecting binary frame from device sn=${resolved.serialNumber}`,
+                `Rejecting binary frame from device sn=${sanitizeLogToken(resolved.serialNumber)}`,
               );
               ws.close(1003, 'binary_frames_not_supported');
               return;
             }
             const text =
               typeof data === 'string' ? data : data.toString('utf8');
-            void handleDeviceMessage(conn, text).catch((err) => {
+            const task = handleDeviceMessage(conn, text).catch((err) => {
               gatewayLogger.error(
-                `Frame error (sn=${resolved.serialNumber}): ${err instanceof Error ? err.message : String(err)}`,
+                `Frame error (sn=${sanitizeLogToken(resolved.serialNumber)}): ${err instanceof Error ? err.message : String(err)}`,
               );
+            });
+            inFlightMessages.add(task);
+            void task.finally(() => {
+              inFlightMessages.delete(task);
             });
           });
 
@@ -932,7 +1441,7 @@ export async function createDeviceGatewayServer(
       })
       .catch((err) => {
         gatewayLogger.error(
-          `Upgrade lookup error (sn=${serialNumber}): ${err instanceof Error ? err.message : String(err)}`,
+          `Upgrade lookup error (sn=${sanitizeLogToken(serialNumber)}): ${err instanceof Error ? err.message : String(err)}`,
         );
         rejectUpgrade('HTTP/1.1 500 Internal Server Error');
       });
@@ -952,32 +1461,123 @@ export async function createDeviceGatewayServer(
     port: actualPort,
     getConnectedDeviceCount: () => activeDevices.size,
     async dispatchCommandToDevice(serialNumber, commandId, command) {
+      assertNoPrototypePollution(command, 'outbound_command');
       const safeCmd = assertOutboundCommandAllowed(command.cmd);
       const conn = activeDevices.get(serialNumber);
       if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
         throw new Error(`Device "${serialNumber}" is not connected`);
+      }
+      if (!(await verifyConnectionStillActive(conn))) {
+        throw new Error(
+          `Device "${serialNumber}" is not active or has been quarantined`,
+        );
       }
       const encoded = conn.adapter.encodeOutboundCommand(command);
       const enrollKey =
         'enrollId' in command && command.enrollId !== undefined
           ? String(command.enrollId)
           : '';
+      if (conn.inFlightCommands.size >= MAX_IN_FLIGHT_COMMANDS_PER_CONN) {
+        const oldestKey = conn.inFlightCommands.keys().next().value;
+        if (oldestKey !== undefined) {
+          conn.inFlightCommands.delete(oldestKey);
+        }
+      }
       conn.inFlightCommands.set(`${safeCmd}:${enrollKey}`, {
         commandId,
         sentAt: Date.now(),
       });
-      conn.ws.send(JSON.stringify(encoded));
+      safeWsSend(conn.ws, JSON.stringify(encoded));
     },
-    async close() {
-      clearInterval(heartbeatTimer);
-      clearInterval(commandFlushTimer);
-      for (const conn of activeDevices.values()) {
-        conn.ws.close(1001, 'server_shutting_down');
+    close() {
+      if (closePromise) {
+        return closePromise;
       }
-      activeDevices.clear();
-      upgradeHitsByIp.clear();
-      await new Promise<void>((resolve) => wss.close(() => resolve()));
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      isDraining = true;
+      closePromise = (async () => {
+        clearInterval(heartbeatTimer);
+        clearInterval(commandFlushTimer);
+
+        // 1. Wait briefly for in-flight raw log persistence / ACKs to finish cleanly
+        if (inFlightMessages.size > 0) {
+          let drainMsgTimer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            Promise.allSettled([...inFlightMessages]),
+            new Promise<void>((resolve) => {
+              drainMsgTimer = setTimeout(
+                resolve,
+                Math.min(effectiveDrainTimeoutMs, 2_000),
+              );
+              drainMsgTimer.unref?.();
+            }),
+          ]);
+          if (drainMsgTimer) clearTimeout(drainMsgTimer);
+        }
+
+        // 2. Gracefully close active WebSocket sessions, terminating unresponsive peers after deadline
+        const openConnections = [...activeDevices.values()];
+        if (openConnections.length > 0) {
+          const closeWaiters = openConnections.map(
+            (conn) =>
+              new Promise<void>((resolve) => {
+                if (conn.ws.readyState === conn.ws.CLOSED) {
+                  resolve();
+                  return;
+                }
+                conn.ws.once('close', () => resolve());
+                try {
+                  conn.ws.close(1001, 'server_shutting_down');
+                } catch {
+                  resolve();
+                }
+              }),
+          );
+          let wsTimer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            Promise.allSettled(closeWaiters),
+            new Promise<void>((resolve) => {
+              wsTimer = setTimeout(
+                resolve,
+                Math.min(effectiveDrainTimeoutMs, 2_000),
+              );
+              wsTimer.unref?.();
+            }),
+          ]);
+          if (wsTimer) clearTimeout(wsTimer);
+
+          for (const conn of openConnections) {
+            if (conn.ws.readyState !== conn.ws.CLOSED) {
+              conn.ws.terminate();
+            }
+          }
+        }
+
+        activeDevices.clear();
+        upgradeHitsByIp.clear();
+        httpHitsByIp.clear();
+        wsMessageHitsByIp.clear();
+        fingerprintFailuresBySn.clear();
+
+        // 3. Close WebSocketServer and HTTP/TCP server with bounded keep-alive eviction
+        server.closeIdleConnections?.();
+        let closeTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          Promise.all([
+            new Promise<void>((resolve) => wss.close(() => resolve())),
+            new Promise<void>((resolve) => server.close(() => resolve())),
+          ]),
+          new Promise<void>((resolve) => {
+            closeTimer = setTimeout(() => {
+              server.closeAllConnections?.();
+              resolve();
+            }, effectiveDrainTimeoutMs);
+            closeTimer.unref?.();
+          }),
+        ]);
+        if (closeTimer) clearTimeout(closeTimer);
+      })();
+
+      return closePromise;
     },
   };
 }

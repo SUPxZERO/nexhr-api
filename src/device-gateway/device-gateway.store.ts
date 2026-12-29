@@ -1,10 +1,19 @@
+import { Logger } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
+import { assertNoPrototypePollution } from '../common/utils/prototype-pollution.util';
+import { isValidUuid } from '../common/utils/uuid.util';
 import type { TenantPrismaService } from '../core/prisma/tenant-prisma.service';
-import type {
-  DeviceProtocolProfile,
-  OutboundDeviceCommand,
+import {
+  assertOutboundCommandAllowed,
+  isValidEnrollId,
+  parseIntOrUndefined,
+  sanitizeProtocolString,
+  type DeviceProtocolProfile,
+  type OutboundDeviceCommand,
 } from './protocol/device-protocol.interface';
 import type {
+  DeviceQuarantineInput,
+  DeviceSecurityAuditInput,
   IDeviceGatewayStore,
   PendingDeviceCommand,
   ResolvedDeviceContext,
@@ -15,8 +24,18 @@ import type {
 export const STALE_IN_FLIGHT_COMMAND_TIMEOUT_MS = 60_000;
 export const MAX_DEVICE_COMMAND_ATTEMPTS = 5;
 
+const SAFE_SERIAL_NUMBER_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+const storeLogger = new Logger('PrismaDeviceGatewayStore');
+
 function asPrismaTx(rawTx: unknown): Prisma.TransactionClient {
   return rawTx as Prisma.TransactionClient;
+}
+
+function assertStoreUuid(value: unknown, fieldName: string): string {
+  if (!isValidUuid(value)) {
+    throw new Error(`Invalid ${fieldName}: must be a canonical UUID`);
+  }
+  return value;
 }
 
 function normalizeProfile(
@@ -32,35 +51,75 @@ function mapPrismaCmdToOutbound(
   cmd: string,
   payloadRefJson: unknown,
 ): OutboundDeviceCommand {
+  if (payloadRefJson !== undefined && payloadRefJson !== null) {
+    assertNoPrototypePollution(payloadRefJson, 'device_command_payload');
+  }
   const ref =
     payloadRefJson &&
     typeof payloadRefJson === 'object' &&
     !Array.isArray(payloadRefJson)
       ? (payloadRefJson as Record<string, unknown>)
       : {};
-  const normalized = cmd.trim().toLowerCase();
+  const safeCmd = assertOutboundCommandAllowed(cmd);
 
-  if (normalized === 'set_user_info' || normalized === 'setuserinfo') {
+  if (safeCmd === 'setuserinfo') {
+    const enrollId = parseIntOrUndefined(ref.enrollId ?? ref.enrollid) ?? 0;
+    const backupNum = parseIntOrUndefined(ref.backupNum ?? ref.backupnum);
+    const admin = parseIntOrUndefined(ref.admin);
     return {
       cmd: 'setuserinfo',
-      enrollId: Number(ref.enrollId ?? ref.enrollid ?? 0),
-      name: String(ref.name ?? ''),
-      backupNum: ref.backupNum !== undefined ? Number(ref.backupNum) : 50,
-      admin: ref.admin !== undefined ? Number(ref.admin) : 0,
+      enrollId,
+      name: typeof ref.name === 'string' ? ref.name : '',
+      ...(backupNum !== undefined ? { backupNum } : {}),
+      ...(admin !== undefined ? { admin } : {}),
       ...(typeof ref.record === 'string' ? { record: ref.record } : {}),
     };
   }
-  if (normalized === 'delete_user' || normalized === 'deleteuser') {
+  if (safeCmd === 'deleteuser') {
+    const enrollId = parseIntOrUndefined(ref.enrollId ?? ref.enrollid) ?? 0;
+    const backupNum = parseIntOrUndefined(ref.backupNum ?? ref.backupnum);
     return {
       cmd: 'deleteuser',
-      enrollId: Number(ref.enrollId ?? ref.enrollid ?? 0),
-      backupNum: ref.backupNum !== undefined ? Number(ref.backupNum) : 12,
+      enrollId,
+      backupNum: backupNum ?? 12,
     };
   }
-
+  if (safeCmd === 'getuserinfo') {
+    const enrollId = parseIntOrUndefined(ref.enrollId ?? ref.enrollid) ?? 0;
+    const backupNum = parseIntOrUndefined(ref.backupNum ?? ref.backupnum);
+    return {
+      cmd: 'getuserinfo',
+      enrollId,
+      ...(backupNum !== undefined ? { backupNum } : {}),
+    };
+  }
+  if (safeCmd === 'getuserlist') {
+    return {
+      cmd: 'getuserlist',
+      stn: typeof ref.stn === 'boolean' ? ref.stn : true,
+    };
+  }
+  if (safeCmd === 'getnewlog') {
+    return {
+      cmd: 'getnewlog',
+      stn: typeof ref.stn === 'boolean' ? ref.stn : true,
+    };
+  }
+  if (safeCmd === 'getalllog') {
+    return {
+      cmd: 'getalllog',
+      stn: typeof ref.stn === 'boolean' ? ref.stn : true,
+      ...(typeof ref.from === 'string' ? { from: ref.from } : {}),
+      ...(typeof ref.to === 'string' ? { to: ref.to } : {}),
+    };
+  }
   return {
-    cmd: normalized,
-    ...ref,
+    cmd: 'settime',
+    ...(typeof ref.cloudTime === 'string'
+      ? { cloudTime: ref.cloudTime }
+      : typeof ref.cloudtime === 'string'
+        ? { cloudTime: ref.cloudtime }
+        : {}),
   };
 }
 
@@ -102,10 +161,51 @@ async function requeueStaleInFlightInTx(
   return requeued.count;
 }
 
+async function appendGatewayWormAuditInTx(
+  tx: Prisma.TransactionClient,
+  input: {
+    tenantId: string;
+    deviceId?: string | null;
+    action: string;
+    summaryEn: string;
+    beforeState: Record<string, unknown> | null;
+    afterState: Record<string, unknown> | null;
+  },
+): Promise<void> {
+  const membership = await tx.tenantMembership?.findFirst({
+    where: { tenantId: input.tenantId },
+    orderBy: { createdAt: 'asc' },
+    select: { userId: true },
+  });
+  if (!membership?.userId || !isValidUuid(membership.userId)) {
+    storeLogger.warn(
+      `Skipping WORM audit DB insert for ${input.action} (tenant=${input.tenantId}): no tenant actor user found`,
+    );
+    return;
+  }
+
+  await tx.wormAuditLog?.create({
+    data: {
+      tenantId: input.tenantId,
+      actorUserId: membership.userId,
+      actorKind: 'SYSTEM',
+      action: input.action.slice(0, 128),
+      entityType: 'device_gateway',
+      entityId: input.deviceId && isValidUuid(input.deviceId) ? input.deviceId : null,
+      summaryEn: sanitizeProtocolString(input.summaryEn, 500) ?? input.action,
+      beforeAfterJson: {
+        before: input.beforeState,
+        after: input.afterState,
+      } as Prisma.InputJsonValue,
+    },
+  });
+}
+
 /**
  * Prisma-backed device gateway store enforcing RLS via TenantPrismaService.
  * Uses PostgreSQL `resolve_biometric_device_tenant(serial)` SECURITY DEFINER lookup
- * prior to entering tenant-scoped transactions.
+ * prior to entering tenant-scoped transactions, and strictly validates canonical
+ * UUIDs (`isValidUuid`) on every tenant DB operation.
  */
 export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
   constructor(private readonly prisma: TenantPrismaService) {}
@@ -118,6 +218,11 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
   async resolveBiometricDeviceTenant(
     serialNumber: string,
   ): Promise<ResolvedDeviceContext | null> {
+    const cleanSerial = serialNumber.trim();
+    if (!SAFE_SERIAL_NUMBER_RE.test(cleanSerial)) {
+      return null;
+    }
+
     const rows = await this.prisma.$queryRaw<
       Array<{
         tenant_id: string;
@@ -126,17 +231,25 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
         field_map_profile: string | null;
         hw_fingerprint: string | null;
         allowed_cidrs: string[] | null;
+        is_active?: boolean | null;
       }>
-    >`SELECT tenant_id, device_id, device_status, field_map_profile, hw_fingerprint, allowed_cidrs FROM resolve_biometric_device_tenant(${serialNumber})`;
+    >`SELECT tenant_id, device_id, device_status, field_map_profile, hw_fingerprint, allowed_cidrs, is_active FROM resolve_biometric_device_tenant(${cleanSerial})`;
 
     const row = rows[0];
     if (!row) return null;
+    if (!isValidUuid(row.tenant_id) || !isValidUuid(row.device_id)) {
+      storeLogger.warn(
+        `Refusing malformed device resolution result for serial="${cleanSerial}" (non-UUID tenant_id or device_id)`,
+      );
+      return null;
+    }
 
     return {
       tenantId: row.tenant_id,
       deviceId: row.device_id,
-      serialNumber,
+      serialNumber: cleanSerial,
       deviceStatus: row.device_status,
+      isActive: row.is_active !== false,
       fieldMapProfile: normalizeProfile(row.field_map_profile),
       hwFingerprint: row.hw_fingerprint,
       allowedCidrs: row.allowed_cidrs,
@@ -148,6 +261,12 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
     deviceId: string,
     enrollId: number,
   ): Promise<boolean> {
+    assertStoreUuid(tenantId, 'tenantId');
+    assertStoreUuid(deviceId, 'deviceId');
+    if (!isValidEnrollId(enrollId, 9)) {
+      return false;
+    }
+
     return this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
       const found = await tx.employeeDeviceEnrollment.findFirst({
@@ -164,8 +283,27 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
   }
 
   async saveRawLog(input: SaveRawLogInput): Promise<SavedRawLogResult> {
+    assertStoreUuid(input.tenantId, 'tenantId');
+    assertStoreUuid(input.deviceId, 'deviceId');
+    assertNoPrototypePollution(input.rawPayload, 'rawPayload');
+
     return this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
+      const activeDevice = await tx.biometricDevice.findFirst({
+        where: {
+          tenantId: input.tenantId,
+          deviceId: input.deviceId,
+          deviceStatus: 'ACTIVE',
+          isActive: true,
+        },
+        select: { deviceId: true },
+      });
+      if (!activeDevice) {
+        throw new Error(
+          `Refusing to persist raw log: device "${input.deviceId}" is not active or is quarantined`,
+        );
+      }
+
       const existing = await tx.biometricRawLog.findFirst({
         where: {
           tenantId: input.tenantId,
@@ -185,7 +323,7 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
           data: {
             tenantId: input.tenantId,
             deviceId: input.deviceId,
-            deviceSn: input.deviceSn,
+            deviceSn: sanitizeProtocolString(input.deviceSn, 64) ?? '',
             enrollId: input.enrollId,
             deviceTime: input.deviceTime,
             verifyMode: input.verifyMode ?? null,
@@ -193,7 +331,8 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
             logIndex:
               input.logIndex !== undefined &&
               input.logIndex !== null &&
-              Number.isSafeInteger(input.logIndex)
+              Number.isSafeInteger(input.logIndex) &&
+              input.logIndex >= 0
                 ? BigInt(input.logIndex)
                 : null,
             dedupKey: input.dedupKey,
@@ -238,6 +377,9 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
     deviceId: string,
     asOf: Date = new Date(),
   ): Promise<number> {
+    assertStoreUuid(tenantId, 'tenantId');
+    assertStoreUuid(deviceId, 'deviceId');
+
     return this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
       return requeueStaleInFlightInTx(tx, tenantId, deviceId, asOf);
@@ -248,8 +390,24 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
     tenantId: string,
     deviceId: string,
   ): Promise<PendingDeviceCommand[]> {
+    assertStoreUuid(tenantId, 'tenantId');
+    assertStoreUuid(deviceId, 'deviceId');
+
     return this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
+      const activeDevice = await tx.biometricDevice.findFirst({
+        where: {
+          tenantId,
+          deviceId,
+          deviceStatus: 'ACTIVE',
+          isActive: true,
+        },
+        select: { deviceId: true },
+      });
+      if (!activeDevice) {
+        return [];
+      }
+
       const now = new Date();
       await requeueStaleInFlightInTx(tx, tenantId, deviceId, now);
 
@@ -270,12 +428,51 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
           payloadRefJson: true,
         },
       });
-      if (rows.length > 0) {
+
+      const validCommands: PendingDeviceCommand[] = [];
+      const validIds: string[] = [];
+
+      for (const row of rows) {
+        try {
+          const mapped = mapPrismaCmdToOutbound(
+            String(row.cmd),
+            row.payloadRefJson,
+          );
+          validCommands.push({
+            commandId: row.commandId,
+            tenantId: row.tenantId,
+            deviceId: row.deviceId,
+            command: mapped,
+          });
+          validIds.push(row.commandId);
+        } catch (err) {
+          const reason =
+            sanitizeProtocolString(
+              err instanceof Error ? err.message : String(err),
+              1000,
+            ) ?? 'blocked_outbound_command';
+          await tx.deviceCommandQueue.updateMany({
+            where: {
+              tenantId,
+              deviceId,
+              commandId: row.commandId,
+              status: 'PENDING',
+            },
+            data: {
+              status: 'FAILED',
+              ackedAt: now,
+              lastError: reason,
+            },
+          });
+        }
+      }
+
+      if (validIds.length > 0) {
         await tx.deviceCommandQueue.updateMany({
           where: {
             tenantId,
             deviceId,
-            commandId: { in: rows.map((r) => r.commandId) },
+            commandId: { in: validIds },
             status: 'PENDING',
           },
           data: {
@@ -287,12 +484,8 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
           },
         });
       }
-      return rows.map((row) => ({
-        commandId: row.commandId,
-        tenantId: row.tenantId,
-        deviceId: row.deviceId,
-        command: mapPrismaCmdToOutbound(String(row.cmd), row.payloadRefJson),
-      }));
+
+      return validCommands;
     }, tenantId);
   }
 
@@ -303,6 +496,10 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
     reason?: string;
     ackedAt: Date;
   }): Promise<void> {
+    assertStoreUuid(input.tenantId, 'tenantId');
+    assertStoreUuid(input.commandId, 'commandId');
+    const cleanReason = sanitizeProtocolString(input.reason, 1000);
+
     await this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
       await tx.deviceCommandQueue.updateMany({
@@ -313,7 +510,7 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
         data: {
           status: input.success ? 'ACKED' : 'FAILED',
           ackedAt: input.ackedAt,
-          lastError: input.success ? null : (input.reason ?? 'device_rejected'),
+          lastError: input.success ? null : (cleanReason ?? 'device_rejected'),
         },
       });
     }, input.tenantId);
@@ -326,20 +523,95 @@ export class PrismaDeviceGatewayStore implements IDeviceGatewayStore {
     modelName?: string;
     firmwareVersion?: string;
   }): Promise<void> {
+    assertStoreUuid(input.tenantId, 'tenantId');
+    assertStoreUuid(input.deviceId, 'deviceId');
+
+    const cleanIp = sanitizeProtocolString(input.remoteIp, 64);
+    const cleanModel = sanitizeProtocolString(input.modelName, 64);
+    const cleanFirmware = sanitizeProtocolString(input.firmwareVersion, 64);
+
     await this.prisma.runInTenantTransaction(async (rawTx) => {
       const tx = asPrismaTx(rawTx);
       await tx.biometricDevice.updateMany({
         where: {
           deviceId: input.deviceId,
           tenantId: input.tenantId,
+          deviceStatus: 'ACTIVE',
+          isActive: true,
         },
         data: {
           lastHeartbeatAt: new Date(),
-          ...(input.remoteIp ? { lastSeenIp: input.remoteIp } : {}),
-          ...(input.modelName ? { modelName: input.modelName } : {}),
-          ...(input.firmwareVersion
-            ? { firmwareVersion: input.firmwareVersion }
-            : {}),
+          ...(cleanIp ? { lastSeenIp: cleanIp } : {}),
+          ...(cleanModel ? { modelName: cleanModel } : {}),
+          ...(cleanFirmware ? { firmwareVersion: cleanFirmware } : {}),
+        },
+      });
+    }, input.tenantId);
+  }
+
+  async quarantineDevice(input: DeviceQuarantineInput): Promise<void> {
+    assertStoreUuid(input.tenantId, 'tenantId');
+    assertStoreUuid(input.deviceId, 'deviceId');
+    const cleanReason =
+      sanitizeProtocolString(input.reason, 300) ?? 'gateway_security_violation';
+    const cleanSerial = sanitizeProtocolString(input.serialNumber, 64) ?? '';
+    const cleanIp = sanitizeProtocolString(input.remoteIp, 64);
+
+    await this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = asPrismaTx(rawTx);
+      await tx.biometricDevice.updateMany({
+        where: {
+          tenantId: input.tenantId,
+          deviceId: input.deviceId,
+        },
+        data: {
+          deviceStatus: 'QUARANTINED',
+          isActive: false,
+        },
+      });
+
+      await appendGatewayWormAuditInTx(tx, {
+        tenantId: input.tenantId,
+        deviceId: input.deviceId,
+        action: 'BIOMETRIC_DEVICE_QUARANTINED_BY_GATEWAY',
+        summaryEn: `Gateway quarantined device ${cleanSerial}: ${cleanReason}`,
+        beforeState: {
+          deviceId: input.deviceId,
+          serialNumber: cleanSerial,
+          deviceStatus: 'ACTIVE',
+          isActive: true,
+        },
+        afterState: {
+          deviceId: input.deviceId,
+          serialNumber: cleanSerial,
+          deviceStatus: 'QUARANTINED',
+          isActive: false,
+          reason: cleanReason,
+          ...(cleanIp ? { remoteIp: cleanIp } : {}),
+        },
+      });
+    }, input.tenantId);
+  }
+
+  async recordSecurityAudit(input: DeviceSecurityAuditInput): Promise<void> {
+    assertStoreUuid(input.tenantId, 'tenantId');
+    if (input.deviceId !== undefined && input.deviceId !== null) {
+      assertStoreUuid(input.deviceId, 'deviceId');
+    }
+    assertNoPrototypePollution(input.details, 'security_audit_details');
+    const cleanSerial = sanitizeProtocolString(input.serialNumber, 64) ?? '';
+
+    await this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = asPrismaTx(rawTx);
+      await appendGatewayWormAuditInTx(tx, {
+        tenantId: input.tenantId,
+        deviceId: input.deviceId ?? null,
+        action: input.action,
+        summaryEn: input.summaryEn,
+        beforeState: null,
+        afterState: {
+          serialNumber: cleanSerial,
+          ...input.details,
         },
       });
     }, input.tenantId);

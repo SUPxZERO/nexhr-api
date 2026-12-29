@@ -34,6 +34,40 @@ export interface BlindScreenResult {
   policyTag: 'BR-22';
 }
 
+export interface CandidatePiiFields {
+  name?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  photo?: string | null;
+  gender?: string | null;
+  nationalId?: string | null;
+  address?: string | null;
+  fileName?: string | null;
+  candidate_id?: string | null;
+  anonymized_code?: string | null;
+  raw?: string | null;
+}
+
+export interface BlindSafeCandidateView {
+  name?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  fileName?: string | null;
+  candidate_id?: string | null;
+  anonymized_code?: string | null;
+  raw?: string | null;
+}
+
+export interface BlindScreeningMaskResult {
+  effectiveBlindMode: boolean;
+  candidate: BlindSafeCandidateView | null;
+  exportIdentity: {
+    candidateName: string;
+    email: string;
+    phone: string;
+  };
+}
+
 export interface CandidateConversionHandoff {
   applicationId: string;
   jobId: string;
@@ -79,9 +113,9 @@ const AGE_HINT_PATTERN =
 const GENDER_PATTERN =
   /\b(?:gender|sex)\s*[:#-]?\s*(?:male|female|non-binary|other|m|f)\b|ភេទ\s*[:៖-]?\s*(?:ប្រុស|ស្រី)/gi;
 const ADDRESS_PATTERN =
-  /\b(?:address|addr)\s*[:#-]?\s*[^\n\r]{4,120}|អាសយដ្ឋាន\s*[:៖-]?\s*[^\n\r]{4,120}/gi;
+  /\b(?:(?:home|residential)\s+)?(?:address|addr)\s*[:#-]?\s*[^\n\r]{4,120}|អាសយដ្ឋាន\s*[:៖-]?\s*[^\n\r]{4,120}/gi;
 const PHOTO_PATTERN =
-  /(?:data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+|\b(?:photo|avatar|headshot)\s*[:#-]?\s*(?:https?:\/\/\S+|[^\s,\n]+\.(?:png|jpe?g|webp|gif))\b)/gi;
+  /(?:data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+|\b(?:photo|avatar|headshot|portrait|picture|profile[_ -]?photo|avatar[_ -]?url)\s*[:#=-]?\s*(?:https?:\/\/\S+|[^\s,\n]+\.(?:png|jpe?g|webp|gif))\b)/gi;
 
 function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -165,6 +199,58 @@ export class JobPipelineBlindScreeningService {
         ...(photoMatches.length > 0 ? { photos: photoMatches.length } : {}),
       },
       policyTag: 'BR-22',
+    };
+  }
+
+  /**
+   * Enforces BR-22 / ADM-15 blind-screening PII stripping on structured candidate records.
+   * Strips name, email, phone, photo, gender, nationalId, address, and raw PII whenever
+   * `blindMode !== false` OR actor lacks explicit `hasPiiUnmask === true`.
+   */
+  applyBlindScreeningMask(
+    rawPii: CandidatePiiFields | null,
+    anonymizedCode: string,
+    options: { blindMode: boolean; hasPiiUnmask: boolean },
+  ): BlindScreeningMaskResult {
+    const effectiveBlindMode =
+      options.blindMode !== false || options.hasPiiUnmask !== true;
+
+    if (effectiveBlindMode) {
+      return {
+        effectiveBlindMode: true,
+        candidate: null,
+        exportIdentity: {
+          candidateName: anonymizedCode,
+          email: anonymizedCode,
+          phone: anonymizedCode,
+        },
+      };
+    }
+
+    const projected: BlindSafeCandidateView | null = rawPii
+      ? {
+          ...(rawPii.name !== undefined ? { name: rawPii.name } : {}),
+          ...(rawPii.email !== undefined ? { email: rawPii.email } : {}),
+          ...(rawPii.phone !== undefined ? { phone: rawPii.phone } : {}),
+          ...(rawPii.fileName !== undefined ? { fileName: rawPii.fileName } : {}),
+          ...(rawPii.candidate_id !== undefined
+            ? { candidate_id: rawPii.candidate_id }
+            : {}),
+          ...(rawPii.anonymized_code !== undefined
+            ? { anonymized_code: rawPii.anonymized_code }
+            : {}),
+          ...(rawPii.raw !== undefined ? { raw: rawPii.raw } : {}),
+        }
+      : null;
+
+    return {
+      effectiveBlindMode: false,
+      candidate: projected,
+      exportIdentity: {
+        candidateName: projected?.name?.trim() || anonymizedCode,
+        email: projected?.email?.trim() || '',
+        phone: projected?.phone?.trim() || '',
+      },
     };
   }
 

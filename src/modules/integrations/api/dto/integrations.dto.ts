@@ -20,6 +20,13 @@ import {
   ValidateNested,
   type ValidationOptions,
 } from 'class-validator';
+import Decimal from 'decimal.js';
+import {
+  BulkActionResponseDto,
+  BulkIdsRequestDto,
+  BulkItemResultDto,
+  BulkItemStatus,
+} from '../../../../common/dto/bulk-action.dto';
 import {
   createListEnvelopeDto,
   ListQueryDto,
@@ -29,15 +36,35 @@ import {
   ProblemDetailsDto,
   ProblemDetailsErrorDto,
 } from '../../../../common/dto/problem-details.dto';
+import { buildContentDispositionHeader } from '../../../../common/utils/csv-export.util';
 
-export { ProblemDetailsDto, ProblemDetailsErrorDto };
+export {
+  BulkActionResponseDto,
+  BulkItemResultDto,
+  BulkItemStatus,
+  ProblemDetailsDto,
+  ProblemDetailsErrorDto,
+};
+
+export const DEVICES_EXPORT_CONTENT_DISPOSITION = buildContentDispositionHeader(
+  'nexhr-biometric-devices.csv',
+);
+export const DEVICE_RAW_LOGS_EXPORT_CONTENT_DISPOSITION =
+  buildContentDispositionHeader('nexhr-device-raw-logs.csv');
+export const TELEGRAM_OUTBOX_EXPORT_CONTENT_DISPOSITION =
+  buildContentDispositionHeader('nexhr-telegram-outbox.csv');
+export const ENROLLMENTS_IMPORT_TEMPLATE_CONTENT_DISPOSITION =
+  buildContentDispositionHeader('nexhr-device-enrollments-import-template.csv');
 
 // ---------------------------------------------------------------------------
 // Custom Validation Decorators (Strict Calendar Date, FX Rate, Prototype Keys)
 // ---------------------------------------------------------------------------
 
 const CALENDAR_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const POSITIVE_DECIMAL_RATE_RE = /^\d+(?:\.\d{1,6})?$/;
+const POSITIVE_DECIMAL_RATE_RE = /^(?:0|[1-9]\d*)(?:\.\d{1,6})?$/;
+const STRICT_SERIAL_NUMBER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const NBC_MIN_RATE = new Decimal(3000);
+const NBC_MAX_RATE = new Decimal(6000);
 const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function hasForbiddenPrototypeKey(
@@ -90,6 +117,7 @@ function IsValidCalendarDate(options?: ValidationOptions) {
           const year = Number.parseInt(match[1], 10);
           const month = Number.parseInt(match[2], 10);
           const day = Number.parseInt(match[3], 10);
+          if (year < 1990 || year > 2100) return false;
           const utc = new Date(Date.UTC(year, month - 1, day));
           return (
             utc.getUTCFullYear() === year &&
@@ -117,8 +145,40 @@ function IsPositiveNbcRate(options?: ValidationOptions) {
           if (typeof value !== 'string') return false;
           const trimmed = value.trim();
           if (!POSITIVE_DECIMAL_RATE_RE.test(trimmed)) return false;
-          const numeric = Number(trimmed);
-          return Number.isFinite(numeric) && numeric >= 3000 && numeric <= 6000;
+          try {
+            const dec = new Decimal(trimmed);
+            return (
+              dec.isFinite() &&
+              dec.gt(0) &&
+              dec.gte(NBC_MIN_RATE) &&
+              dec.lte(NBC_MAX_RATE)
+            );
+          } catch {
+            return false;
+          }
+        },
+      },
+    });
+  };
+}
+
+function IsStrictSerialNumber(options?: ValidationOptions) {
+  return (object: object, propertyName: string) => {
+    registerDecorator({
+      name: 'isStrictSerialNumber',
+      target: object.constructor,
+      propertyName,
+      options: {
+        message: `${propertyName} must be 1-64 alphanumeric/._:- characters starting with alphanumeric and without ".." traversal`,
+        ...options,
+      },
+      validator: {
+        validate(value: unknown): boolean {
+          return (
+            typeof value === 'string' &&
+            STRICT_SERIAL_NUMBER_RE.test(value) &&
+            !value.includes('..')
+          );
         },
       },
     });
@@ -226,6 +286,7 @@ export class DeviceCommandPayloadRefDto {
   @IsOptional()
   @IsString()
   @MaxLength(64)
+  @NoControlChars()
   cmd?: string;
 
   @ApiPropertyOptional({
@@ -236,6 +297,7 @@ export class DeviceCommandPayloadRefDto {
   @IsOptional()
   @IsString()
   @MaxLength(64)
+  @NoControlChars()
   sn?: string;
 
   @ApiPropertyOptional({
@@ -246,7 +308,7 @@ export class DeviceCommandPayloadRefDto {
   @IsOptional()
   @IsInt()
   @Min(1)
-  @Max(2147483647)
+  @Max(999999999)
   enrollId?: number;
 
   @ApiPropertyOptional({
@@ -257,6 +319,7 @@ export class DeviceCommandPayloadRefDto {
   @IsOptional()
   @IsString()
   @MaxLength(128)
+  @NoControlChars()
   name?: string;
 
   @ApiPropertyOptional({
@@ -288,6 +351,7 @@ export class DeviceCommandPayloadRefDto {
   @IsOptional()
   @IsString()
   @MaxLength(512)
+  @NoControlChars()
   reason?: string;
 }
 
@@ -356,9 +420,7 @@ export class CreateBiometricDeviceDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(64)
-  @Matches(/^[A-Za-z0-9._:-]+$/, {
-    message: 'serialNumber may only contain alphanumeric characters, dots, underscores, colons, or hyphens',
-  })
+  @IsStrictSerialNumber()
   serialNumber!: string;
 
   @ApiPropertyOptional({
@@ -372,6 +434,7 @@ export class CreateBiometricDeviceDto {
   @IsOptional()
   @IsString()
   @MaxLength(64)
+  @NoControlChars()
   modelName?: string | null;
 
   @ApiPropertyOptional({
@@ -415,6 +478,7 @@ export class CreateBiometricDeviceDto {
   @IsOptional()
   @IsString()
   @MaxLength(128)
+  @NoControlChars()
   hwFingerprint?: string | null;
 
   @ApiPropertyOptional({
@@ -437,6 +501,7 @@ export class CreateBiometricDeviceDto {
   @IsOptional()
   @IsString()
   @MaxLength(64)
+  @NoControlChars()
   firmwareVersion?: string | null;
 
   @ApiPropertyOptional({ type: Boolean, default: true })
@@ -460,6 +525,7 @@ export class UpdateBiometricDeviceDto {
   @IsOptional()
   @IsString()
   @MaxLength(64)
+  @NoControlChars()
   modelName?: string | null;
 
   @ApiPropertyOptional({
@@ -506,6 +572,7 @@ export class UpdateBiometricDeviceDto {
   @IsOptional()
   @IsString()
   @MaxLength(128)
+  @NoControlChars()
   hwFingerprint?: string | null;
 
   @ApiPropertyOptional({
@@ -527,6 +594,7 @@ export class UpdateBiometricDeviceDto {
   @IsOptional()
   @IsString()
   @MaxLength(64)
+  @NoControlChars()
   firmwareVersion?: string | null;
 
   @ApiPropertyOptional({ type: Boolean, description: 'Active flag' })
@@ -544,6 +612,7 @@ export class ApproveBiometricDeviceDto {
   @IsOptional()
   @IsString()
   @MaxLength(128)
+  @NoControlChars()
   hwFingerprint?: string | null;
 
   @ApiPropertyOptional({
@@ -567,6 +636,7 @@ export class QuarantineBiometricDeviceDto {
   @IsOptional()
   @IsString()
   @MaxLength(255)
+  @NoControlChars()
   reason?: string | null;
 }
 
@@ -579,6 +649,7 @@ export class QueueDeviceSyncCommandDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(64)
+  @NoControlChars()
   command!: string;
 
   @ApiPropertyOptional({
@@ -600,6 +671,7 @@ export class QueueDeviceSyncCommandDto {
   @IsOptional()
   @IsString()
   @MaxLength(128)
+  @NoControlChars()
   dedupeKey?: string;
 }
 
@@ -614,12 +686,12 @@ export class CreateDeviceEnrollmentDto {
 
   @ApiProperty({
     type: Number,
-    description: 'Device-local positive integer enroll ID',
+    description: 'Device-local positive integer enroll ID (1 to 999999999)',
     example: 101,
   })
   @IsInt()
   @Min(1)
-  @Max(2147483647)
+  @Max(999999999)
   enrollId!: number;
 
   @ApiPropertyOptional({
@@ -631,6 +703,7 @@ export class CreateDeviceEnrollmentDto {
   @IsOptional()
   @IsString()
   @MaxLength(32)
+  @NoControlChars()
   syncSource?: string;
 }
 
@@ -644,6 +717,7 @@ export class UpsertTelegramGroupConfigDto {
   @IsOptional()
   @IsString()
   @MaxLength(256)
+  @NoControlChars()
   botToken?: string | null;
 
   @ApiProperty({
@@ -735,6 +809,7 @@ export class UpsertNbcFxRateDto {
   @IsOptional()
   @IsString()
   @MaxLength(64)
+  @NoControlChars()
   source?: string;
 }
 
@@ -747,6 +822,7 @@ export class CheckBiometricCommandDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(64)
+  @NoControlChars()
   command!: string;
 }
 
@@ -1223,4 +1299,281 @@ export class EgressValidationResponseDto {
 
   @ApiPropertyOptional({ type: [String] })
   resolvedAddresses?: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Wave 6 Perspective 2 DTOs: Exports, Enrollment CSV Import & Bulk Device Actions
+// ---------------------------------------------------------------------------
+
+export class ExportDevicesQueryDto {
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Bilingual search query matching serial, model, firmware, or IP.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  @NoControlChars()
+  q?: string;
+
+  @ApiPropertyOptional({
+    enum: DeviceStatusDtoEnum,
+    description: 'Filter by biometric device lifecycle status.',
+  })
+  @IsOptional()
+  @IsEnum(DeviceStatusDtoEnum)
+  status?: DeviceStatusDtoEnum;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['createdAt', 'serialNumber', 'modelName', 'deviceStatus', 'protocol', 'isActive'],
+    description: 'Allowlisted sort field.',
+    example: 'createdAt',
+  })
+  @IsOptional()
+  @IsString()
+  @IsIn(['createdAt', 'serialNumber', 'modelName', 'deviceStatus', 'protocol', 'isActive'])
+  sortBy?: string;
+
+  @ApiPropertyOptional({
+    enum: SortDirection,
+    default: SortDirection.DESC,
+    description: 'Sort direction.',
+  })
+  @IsOptional()
+  @IsEnum(SortDirection)
+  sortDir?: SortDirection;
+}
+
+export class ExportDeviceRawLogsQueryDto {
+  @ApiPropertyOptional({ type: String, description: 'Search by serial number or enrollId.' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  @NoControlChars()
+  q?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['PENDING', 'MAPPED', 'UNMAPPED_ENROLL_ID', 'POST_TERMINATION', 'DUPLICATE'],
+    description: 'Filter raw logs by mapStatus.',
+  })
+  @IsOptional()
+  @IsString()
+  @IsIn(['PENDING', 'MAPPED', 'UNMAPPED_ENROLL_ID', 'POST_TERMINATION', 'DUPLICATE'])
+  status?: string;
+
+  @ApiPropertyOptional({ type: String, description: 'Inclusive lower receivedAt date (ISO-8601).' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  @NoControlChars()
+  dateFrom?: string;
+
+  @ApiPropertyOptional({ type: String, description: 'Inclusive upper receivedAt date (ISO-8601).' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  @NoControlChars()
+  dateTo?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['receivedAt', 'deviceTime', 'enrollId', 'mapStatus', 'deviceSn'],
+    description: 'Allowlisted sort field.',
+  })
+  @IsOptional()
+  @IsString()
+  @IsIn(['receivedAt', 'deviceTime', 'enrollId', 'mapStatus', 'deviceSn'])
+  sortBy?: string;
+
+  @ApiPropertyOptional({ enum: SortDirection, default: SortDirection.DESC })
+  @IsOptional()
+  @IsEnum(SortDirection)
+  sortDir?: SortDirection;
+}
+
+export class ExportTelegramOutboxQueryDto {
+  @ApiPropertyOptional({ type: String, description: 'Search by chatId, messageType, dedupeKey, or error.' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  @NoControlChars()
+  q?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['PENDING', 'SENDING', 'SENT', 'FAILED', 'DEAD_LETTER'],
+    description: 'Filter outbox entries by delivery status.',
+  })
+  @IsOptional()
+  @IsString()
+  @IsIn(['PENDING', 'SENDING', 'SENT', 'FAILED', 'DEAD_LETTER'])
+  status?: string;
+
+  @ApiPropertyOptional({ type: String, description: 'Inclusive lower createdAt date (ISO-8601).' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  @NoControlChars()
+  dateFrom?: string;
+
+  @ApiPropertyOptional({ type: String, description: 'Inclusive upper createdAt date (ISO-8601).' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  @NoControlChars()
+  dateTo?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: ['createdAt', 'updatedAt', 'status', 'messageType', 'chatId', 'retryCount'],
+    description: 'Allowlisted sort field.',
+  })
+  @IsOptional()
+  @IsString()
+  @IsIn(['createdAt', 'updatedAt', 'status', 'messageType', 'chatId', 'retryCount'])
+  sortBy?: string;
+
+  @ApiPropertyOptional({ enum: SortDirection, default: SortDirection.DESC })
+  @IsOptional()
+  @IsEnum(SortDirection)
+  sortDir?: SortDirection;
+}
+
+export enum BiometricEnrollmentMethodDtoEnum {
+  FACE = 'FACE',
+  FINGERPRINT = 'FINGERPRINT',
+  CARD = 'CARD',
+  PIN = 'PIN',
+  PALM = 'PALM',
+}
+
+export enum DeviceEnrollmentImportRowActionDtoEnum {
+  CREATE = 'CREATE',
+  UPDATE = 'UPDATE',
+  UNCHANGED = 'UNCHANGED',
+  INVALID = 'INVALID',
+}
+
+export class ImportDeviceEnrollmentsCsvDto {
+  @ApiProperty({
+    type: String,
+    minLength: 1,
+    maxLength: 1_000_000,
+    description:
+      'UTF-8 CSV text with required headers: employeeCode,deviceUserId,biometricMethod',
+    example: 'employeeCode,deviceUserId,biometricMethod\nEMP-001,101,FACE',
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(1_000_000)
+  csvText!: string;
+
+  @ApiPropertyOptional({
+    type: Boolean,
+    default: false,
+    description: 'When true, validates and previews rows without modifying database state.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  dryRun?: boolean;
+}
+
+export class DeviceEnrollmentImportRowPreviewDto {
+  @ApiProperty({ type: Number, example: 1 })
+  rowNumber!: number;
+
+  @ApiProperty({ type: Number, example: 2 })
+  lineNumber!: number;
+
+  @ApiProperty({ type: String, example: 'EMP-001' })
+  employeeCode!: string;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  resolvedEmployeeId!: string | null;
+
+  @ApiPropertyOptional({ type: Number, nullable: true, example: 101 })
+  deviceUserId!: number | null;
+
+  @ApiProperty({ type: String, example: 'FACE' })
+  biometricMethod!: string;
+
+  @ApiProperty({
+    enum: DeviceEnrollmentImportRowActionDtoEnum,
+    enumName: 'DeviceEnrollmentImportRowActionDtoEnum',
+    example: DeviceEnrollmentImportRowActionDtoEnum.CREATE,
+  })
+  action!: DeviceEnrollmentImportRowActionDtoEnum;
+
+  @ApiProperty({ type: Boolean, example: true })
+  valid!: boolean;
+
+  @ApiProperty({ type: [String], example: [] })
+  errors!: string[];
+}
+
+export class ImportDeviceEnrollmentsCsvResponseDto {
+  @ApiProperty({ type: String, format: 'uuid' })
+  deviceId!: string;
+
+  @ApiProperty({ type: Boolean, example: false })
+  dryRun!: boolean;
+
+  @ApiProperty({ type: Boolean, example: true })
+  valid!: boolean;
+
+  @ApiProperty({ type: Number, example: 25 })
+  totalRows!: number;
+
+  @ApiProperty({ type: Number, example: 25 })
+  validRows!: number;
+
+  @ApiProperty({ type: Number, example: 0 })
+  invalidRows!: number;
+
+  @ApiProperty({ type: Number, example: 20 })
+  createdCount!: number;
+
+  @ApiProperty({ type: Number, example: 3 })
+  updatedCount!: number;
+
+  @ApiProperty({ type: Number, example: 2 })
+  skippedCount!: number;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  auditId!: string | null;
+
+  @ApiProperty({ type: [DeviceEnrollmentImportRowPreviewDto] })
+  rows!: DeviceEnrollmentImportRowPreviewDto[];
+}
+
+export enum BulkDeviceActionTypeDtoEnum {
+  APPROVE = 'APPROVE',
+  QUARANTINE = 'QUARANTINE',
+  SYNC_TIME = 'SYNC_TIME',
+}
+
+export class BulkDeviceActionDto extends BulkIdsRequestDto {
+  @ApiProperty({
+    enum: BulkDeviceActionTypeDtoEnum,
+    enumName: 'BulkDeviceActionTypeDtoEnum',
+    description: 'Bulk lifecycle/sync action to apply to each selected biometric device.',
+    example: BulkDeviceActionTypeDtoEnum.APPROVE,
+  })
+  @IsEnum(BulkDeviceActionTypeDtoEnum)
+  action!: BulkDeviceActionTypeDtoEnum;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    maxLength: 255,
+    description: 'Optional audit reason for quarantine, approval, or time sync.',
+    example: 'Factory batch onboarding',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  @NoControlChars()
+  reason?: string | null;
 }

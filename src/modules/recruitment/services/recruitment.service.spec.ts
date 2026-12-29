@@ -11,7 +11,8 @@ import { writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import type { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
+import { BulkItemStatus } from '../../../common/dto/bulk-action.dto';
+import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import { CV_EVAL_QUEUE } from '../../../core/queues/queues.tokens';
 import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
 import type { R2StorageService } from '../../../core/storage/r2-storage.service';
@@ -24,9 +25,18 @@ import type {
   WormAuditInput,
 } from '../data-access/interfaces/recruitment.repository.interface';
 import {
+  CANDIDATE_APPLICATIONS_TABLE,
+  CANDIDATE_PII_ENC_COLUMN,
+  CONTRACT_BASE_SALARY_ENC_COLUMN,
   CV_EVAL_LOCAL_QUEUE,
+  EMPLOYEES_TABLE,
+  EMPLOYEE_EMAIL_ENC_COLUMN,
+  EMPLOYEE_NATIONAL_ID_ENC_COLUMN,
+  EMPLOYEE_PHONE_ENC_COLUMN,
+  EMPLOYMENT_CONTRACTS_TABLE,
   type CvEvalQueuePort,
   RecruitmentService,
+  computeFdcDurationMonths,
 } from './recruitment.service';
 import {
   DETERMINISTIC_EMBEDDING_LABEL,
@@ -197,6 +207,9 @@ function createHarness() {
           c.applicationId === input.applicationId && c.tenantId === input.tenantId,
       );
       if (!target) {
+        return { outcome: 'NOT_FOUND' as const };
+      }
+      if (input.expectedJobId && target.jobId !== input.expectedJobId) {
         return { outcome: 'NOT_FOUND' as const };
       }
       if (target.stage !== input.expectedFromStage) {
@@ -376,18 +389,11 @@ function createHarness() {
     }),
   } as unknown as R2StorageService;
 
-  const fieldEncryption = {
-    isEncrypted: vi.fn((v: string) => v.startsWith('v1:') || v.startsWith('v2:')),
-    encrypt: vi.fn(
-      (plaintext: string) =>
-        `v1:mock-iv:mock-tag:${Buffer.from(plaintext).toString('base64')}`,
-    ),
-    decrypt: vi.fn((envelope: string) => {
-      if (!envelope.startsWith('v1:')) return envelope;
-      const b64 = envelope.split(':')[3] ?? '';
-      return Buffer.from(b64, 'base64').toString('utf8');
-    }),
-  } as unknown as FieldEncryptionService;
+  const fieldEncryption = new FieldEncryptionService({
+    piiKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    telegramKey:
+      'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+  });
 
   const pipelineService = new JobPipelineBlindScreeningService();
   const parserOcrService = new ZeroCostParserOcrService();
@@ -828,8 +834,15 @@ describe('RecruitmentModule', () => {
   });
 
   it('uploads CV to R2 with opaque tenant key, validates cvObjectKey prefix, rejects non-OPEN jobs, and reads real persisted knockoutPassed', async () => {
-    const { service, storedObjects, vectors, auditLogs, savedCandidates, defaultJob } =
-      createHarness();
+    const {
+      service,
+      storedObjects,
+      vectors,
+      auditLogs,
+      savedCandidates,
+      defaultJob,
+      fieldEncryption,
+    } = createHarness();
 
     // Canonical CV_EVAL_QUEUE token parity
     expect(CV_EVAL_LOCAL_QUEUE).toBe(CV_EVAL_QUEUE);
@@ -891,7 +904,10 @@ describe('RecruitmentModule', () => {
         applicationId: 'app-tier-d-passed-ko',
         tenantId: defaultJob.tenantId,
         jobId: defaultJob.jobId,
-        candidatePiiEnc: 'v1:a:b:c',
+        // Legacy v1: envelope to confirm backwards-compatible decrypt fallback
+        candidatePiiEnc: fieldEncryption.encrypt(
+          JSON.stringify({ name: 'Legacy V1 Candidate', email: 'legacy@example.kh' }),
+        ),
         sourceChannel: 'DIRECT',
         cvObjectKey: `tenants/${defaultJob.tenantId}/cvs/low-pass.pdf`,
         detScore: 32,
@@ -909,7 +925,14 @@ describe('RecruitmentModule', () => {
         applicationId: 'app-tier-d-failed-ko',
         tenantId: defaultJob.tenantId,
         jobId: defaultJob.jobId,
-        candidatePiiEnc: 'v1:a:b:c',
+        candidatePiiEnc: fieldEncryption.encrypt(
+          JSON.stringify({ name: 'KO Failed Candidate' }),
+          FieldEncryptionService.formatAad(
+            defaultJob.tenantId,
+            CANDIDATE_APPLICATIONS_TABLE,
+            CANDIDATE_PII_ENC_COLUMN,
+          ),
+        ),
         sourceChannel: 'DIRECT',
         cvObjectKey: `tenants/${defaultJob.tenantId}/cvs/ko-fail.pdf`,
         detScore: 70,
@@ -1160,14 +1183,42 @@ describe('RecruitmentModule', () => {
     expect(converted.jobStatus).toBe('CLOSED');
     expect(savedCandidates[0].convertedEmployeeId).toBe(converted.employeeId);
 
-    // Verify phone, email, nationalId, and baseSalary were AES-256-GCM encrypted
+    // Verify phone, email, nationalId, and baseSalary were encrypted with v2: AES-256-GCM + Core HR matching AAD (REC-01)
     const savedEmp = createdEmployees[0];
-    expect(savedEmp.nationalIdEnc).toMatch(/^v1:/);
-    expect(fieldEncryption.decrypt(savedEmp.nationalIdEnc!)).toBe('KH-99887766');
-    expect(savedEmp.baseSalaryEnc).toMatch(/^v1:/);
-    expect(fieldEncryption.decrypt(savedEmp.baseSalaryEnc)).toBe('650');
-    expect(String(savedEmp.customFields.phoneEnc)).toMatch(/^v1:/);
-    expect(String(savedEmp.customFields.emailEnc)).toMatch(/^v1:/);
+    const nationalIdAad = FieldEncryptionService.formatAad(
+      defaultJob.tenantId,
+      EMPLOYEES_TABLE,
+      EMPLOYEE_NATIONAL_ID_ENC_COLUMN,
+    );
+    const salaryAad = FieldEncryptionService.formatAad(
+      defaultJob.tenantId,
+      EMPLOYMENT_CONTRACTS_TABLE,
+      CONTRACT_BASE_SALARY_ENC_COLUMN,
+    );
+    const phoneAad = FieldEncryptionService.formatAad(
+      defaultJob.tenantId,
+      EMPLOYEES_TABLE,
+      EMPLOYEE_PHONE_ENC_COLUMN,
+    );
+    const emailAad = FieldEncryptionService.formatAad(
+      defaultJob.tenantId,
+      EMPLOYEES_TABLE,
+      EMPLOYEE_EMAIL_ENC_COLUMN,
+    );
+    expect(savedEmp.nationalIdEnc).toMatch(/^v2:/);
+    expect(fieldEncryption.decryptStrict(savedEmp.nationalIdEnc!, nationalIdAad)).toBe(
+      'KH-99887766',
+    );
+    expect(savedEmp.baseSalaryEnc).toMatch(/^v2:/);
+    expect(fieldEncryption.decryptStrict(savedEmp.baseSalaryEnc, salaryAad)).toBe('650');
+    expect(String(savedEmp.customFields.phoneEnc)).toMatch(/^v2:/);
+    expect(
+      fieldEncryption.decryptStrict(String(savedEmp.customFields.phoneEnc), phoneAad),
+    ).toBe('+855 12 333 444');
+    expect(String(savedEmp.customFields.emailEnc)).toMatch(/^v2:/);
+    expect(
+      fieldEncryption.decryptStrict(String(savedEmp.customFields.emailEnc), emailAad),
+    ).toBe('sokha.meas@example.kh');
     expect(
       auditLogs.some(
         (a) => a.action === 'RECRUITMENT_CANDIDATE_CONVERTED_TO_EMPLOYEE',
@@ -1358,5 +1409,506 @@ describe('RecruitmentModule', () => {
         '99999999-9999-9999-9999-999999999999',
       ),
     ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('REC-01: binds candidatePiiEnc, employees.nationalIdEnc, and employment_contracts.baseSalaryEnc to v2: AES-256-GCM AAD, rejects cross-tenant decrypt, and keeps v1: fallback', async () => {
+    const {
+      service,
+      savedCandidates,
+      createdEmployees,
+      defaultJob,
+      fieldEncryption,
+    } = createHarness();
+
+    const piiAad = FieldEncryptionService.formatAad(
+      defaultJob.tenantId,
+      'candidate_applications',
+      'candidate_pii_enc',
+    );
+    const wrongTenantAad = FieldEncryptionService.formatAad(
+      '99999999-9999-9999-9999-999999999999',
+      'candidate_applications',
+      'candidate_pii_enc',
+    );
+
+    // 1. uploadAndEvaluateCandidate produces v2: AAD-bound candidatePiiEnc
+    await service.uploadAndEvaluateCandidate({
+      tenantId: defaultJob.tenantId,
+      actorUserId: 'user-hr-001',
+      jobId: defaultJob.jobId,
+      fileName: 'v2-upload.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('Cambodia Labor Law, NSSF, Payroll', 'utf8'),
+      candidateName: 'V2 Uploaded',
+      candidateEmail: 'v2.up@example.kh',
+      candidatePhone: '+855 12 111 222',
+    });
+    expect(savedCandidates[0].candidatePiiEnc).toMatch(/^v2:/);
+    expect(() =>
+      fieldEncryption.decryptStrict(savedCandidates[0].candidatePiiEnc, wrongTenantAad),
+    ).toThrow();
+    expect(
+      JSON.parse(
+        fieldEncryption.decryptStrict(savedCandidates[0].candidatePiiEnc, piiAad),
+      ),
+    ).toMatchObject({ name: 'V2 Uploaded', email: 'v2.up@example.kh' });
+
+    // 2. evaluateAndSaveCandidate upgrades legacy v1: ciphertext to v2: AAD-bound ciphertext
+    const legacyV1 = fieldEncryption.encrypt(
+      JSON.stringify({ name: 'Legacy Upgraded', email: 'legacy.up@example.kh' }),
+    );
+    expect(legacyV1).toMatch(/^v1:/);
+    await service.evaluateAndSaveCandidate({
+      tenantId: defaultJob.tenantId,
+      actorUserId: 'user-hr-001',
+      jobId: defaultJob.jobId,
+      candidatePiiEnc: legacyV1,
+      cvObjectKey: `tenants/${defaultJob.tenantId}/cvs/legacy-up.pdf`,
+      fileName: 'legacy-up.pdf',
+      extractedText: 'Cambodia Labor Law, NSSF, Payroll',
+    });
+    expect(savedCandidates[1].candidatePiiEnc).toMatch(/^v2:/);
+    expect(
+      JSON.parse(
+        fieldEncryption.decryptStrict(savedCandidates[1].candidatePiiEnc, piiAad),
+      ),
+    ).toMatchObject({ name: 'Legacy Upgraded' });
+
+    // 3. Legacy v1: row in DB still decrypts cleanly during unblind read & conversion
+    savedCandidates.push({
+      applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa901',
+      tenantId: defaultJob.tenantId,
+      jobId: defaultJob.jobId,
+      candidatePiiEnc: legacyV1,
+      sourceChannel: 'DIRECT',
+      cvObjectKey: `tenants/${defaultJob.tenantId}/cvs/legacy-row.pdf`,
+      detScore: 80,
+      bm25Score: 80,
+      semanticScore: 80,
+      compositeScore: 80,
+      rankTier: 'A',
+      knockoutPassed: true,
+      stage: 'HIRED',
+      convertedEmployeeId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const unblind = await service.listCandidatesForJob(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: false, hasPiiUnmask: true },
+    );
+    const legacyItem = unblind.items.find(
+      (i) => i.applicationId === 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa901',
+    );
+    expect(legacyItem?.candidate?.name).toBe('Legacy Upgraded');
+
+    // 4. Conversion writes exact core-hr AAD envelopes ('employees':'national_id_enc', 'employment_contracts':'base_salary_enc')
+    await service.convertCandidateToEmployee({
+      tenantId: defaultJob.tenantId,
+      actorUserId: 'user-hr-001',
+      applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa901',
+      employeeCode: 'JL-REC01',
+      fullNameEn: 'Legacy Upgraded',
+      fullNameKh: 'ឡេហ្គាស៊ី',
+      branchId: '55555555-5555-5555-5555-555555555555',
+      hireDate: '2026-01-01',
+      nationalId: 'KH-11223344',
+      contractType: 'FDC',
+      baseSalary: '725.50',
+      salaryCurrency: 'USD',
+      validTo: '2027-12-30',
+    });
+
+    const convertedEmp = createdEmployees[0];
+    expect(convertedEmp.nationalIdEnc).toMatch(/^v2:/);
+    expect(convertedEmp.baseSalaryEnc).toMatch(/^v2:/);
+    expect(
+      fieldEncryption.decryptStrict(
+        convertedEmp.nationalIdEnc!,
+        FieldEncryptionService.formatAad(
+          defaultJob.tenantId,
+          'employees',
+          'national_id_enc',
+        ),
+      ),
+    ).toBe('KH-11223344');
+    expect(
+      fieldEncryption.decryptStrict(
+        convertedEmp.baseSalaryEnc,
+        FieldEncryptionService.formatAad(
+          defaultJob.tenantId,
+          'employment_contracts',
+          'base_salary_enc',
+        ),
+      ),
+    ).toBe('725.50');
+    // Wrong-tenant AAD MUST fail on converted employee/contract ciphertexts
+    expect(() =>
+      fieldEncryption.decryptStrict(
+        convertedEmp.baseSalaryEnc,
+        FieldEncryptionService.formatAad(
+          '99999999-9999-9999-9999-999999999999',
+          'employment_contracts',
+          'base_salary_enc',
+        ),
+      ),
+    ).toThrow();
+  });
+
+  it('PAY-01 / FDC Art. 67 parity: rejects >= 24 exact calendar months and nonexistent dates while accepting 23.97 months', async () => {
+    const { service, savedCandidates, createdEmployees, defaultJob, fieldEncryption } =
+      createHarness();
+
+    expect(
+      computeFdcDurationMonths(
+        new Date('2025-01-01T00:00:00Z'),
+        new Date('2026-12-31T00:00:00Z'),
+      ),
+    ).toBe(24);
+    expect(
+      computeFdcDurationMonths(
+        new Date('2026-01-01T00:00:00Z'),
+        new Date('2027-12-30T00:00:00Z'),
+      ),
+    ).toBe(23.97);
+
+    savedCandidates.push({
+      applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa902',
+      tenantId: defaultJob.tenantId,
+      jobId: defaultJob.jobId,
+      candidatePiiEnc: fieldEncryption.encrypt(
+        JSON.stringify({ name: 'FDC Parity Candidate' }),
+        FieldEncryptionService.formatAad(
+          defaultJob.tenantId,
+          CANDIDATE_APPLICATIONS_TABLE,
+          CANDIDATE_PII_ENC_COLUMN,
+        ),
+      ),
+      sourceChannel: 'DIRECT',
+      cvObjectKey: `tenants/${defaultJob.tenantId}/cvs/fdc.pdf`,
+      detScore: 80,
+      bm25Score: 80,
+      semanticScore: 80,
+      compositeScore: 80,
+      rankTier: 'A',
+      knockoutPassed: true,
+      stage: 'HIRED',
+      convertedEmployeeId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    // Exactly 24 calendar months (2025-01-01..2026-12-31) MUST BE REJECTED (>= 24 Art. 67 cap)
+    await expect(
+      service.convertCandidateToEmployee({
+        tenantId: defaultJob.tenantId,
+        actorUserId: 'user-hr-001',
+        applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa902',
+        employeeCode: 'JL-FDC24',
+        fullNameEn: 'FDC Parity Candidate',
+        fullNameKh: 'បេក្ខជន FDC',
+        branchId: '55555555-5555-5555-5555-555555555555',
+        hireDate: '2025-01-01',
+        contractType: 'FDC',
+        baseSalary: 600,
+        validTo: '2026-12-31',
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    // Nonexistent calendar date (2026-02-31) MUST BE REJECTED
+    await expect(
+      service.convertCandidateToEmployee({
+        tenantId: defaultJob.tenantId,
+        actorUserId: 'user-hr-001',
+        applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa902',
+        employeeCode: 'JL-FDC24',
+        fullNameEn: 'FDC Parity Candidate',
+        fullNameKh: 'បេក្ខជន FDC',
+        branchId: '55555555-5555-5555-5555-555555555555',
+        hireDate: '2026-02-31',
+        contractType: 'FDC',
+        baseSalary: 600,
+        validTo: '2026-12-31',
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    // 23.97 months (2026-01-01..2027-12-30) MUST SUCCEED
+    const okRes = await service.convertCandidateToEmployee({
+      tenantId: defaultJob.tenantId,
+      actorUserId: 'user-hr-001',
+      applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa902',
+      employeeCode: 'JL-FDC23',
+      fullNameEn: 'FDC Parity Candidate',
+      fullNameKh: 'បេក្ខជន FDC',
+      branchId: '55555555-5555-5555-5555-555555555555',
+      hireDate: '2026-01-01',
+      contractType: 'FDC',
+      baseSalary: 600,
+      validTo: '2027-12-30',
+    });
+    expect(okRes.employeeCode).toBe('JL-FDC23');
+    expect(createdEmployees[0].cumulativeFdcMonths).toBe(23.97);
+  });
+
+  it('exports UTF-8 BOM CWE-1236-safe jobs CSV and blind-mode-safe candidates CSV that never leaks PII when blindMode=true or !hasPiiUnmask', async () => {
+    const { service, savedCandidates, defaultJob, fieldEncryption } = createHarness();
+
+    // Formula-injection title & Khmer text
+    defaultJob.jobTitle = '  =cmd|"/C calc"!A0 ជំនួយការ HR';
+    const jobsCsv = await service.exportJobsCsv(defaultJob.tenantId);
+    expect(jobsCsv.startsWith('\uFEFF')).toBe(true);
+    expect(jobsCsv).toContain(`"'  =cmd|""/C calc""!A0 ជំនួយការ HR"`);
+
+    const piiAad = FieldEncryptionService.formatAad(
+      defaultJob.tenantId,
+      CANDIDATE_APPLICATIONS_TABLE,
+      CANDIDATE_PII_ENC_COLUMN,
+    );
+    savedCandidates.push({
+      applicationId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1',
+      tenantId: defaultJob.tenantId,
+      jobId: defaultJob.jobId,
+      candidatePiiEnc: fieldEncryption.encrypt(
+        JSON.stringify({
+          name: '=HYPERLINK("http://evil") Sokha',
+          email: 'sokha.secret@example.kh',
+          phone: '+855 12 777 888',
+          photo: 'https://cdn.example.kh/face.jpg',
+          gender: 'Female',
+          nationalId: 'KH-SECRET-999',
+          address: '#99 St 271 Phnom Penh',
+        }),
+        piiAad,
+      ),
+      sourceChannel: 'TELEGRAM',
+      cvObjectKey: `tenants/${defaultJob.tenantId}/cvs/sokha-secret.pdf`,
+      detScore: 88,
+      bm25Score: 82,
+      semanticScore: 80,
+      compositeScore: 84.2,
+      rankTier: 'A',
+      knockoutPassed: true,
+      stage: 'SHORTLISTED',
+      convertedEmployeeId: null,
+      createdAt: new Date('2026-06-01T00:00:00Z'),
+      updatedAt: new Date('2026-06-01T00:00:00Z'),
+    });
+
+    // 1. Default blindMode=true (even with hasPiiUnmask=true) masks name/email/phone to ANON-BBBBBBBB
+    const blindCsv = await service.exportCandidatesCsv(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: true, hasPiiUnmask: true },
+    );
+    expect(blindCsv.startsWith('\uFEFF')).toBe(true);
+    expect(blindCsv).toContain('ANON-BBBBBBBB,true,ANON-BBBBBBBB,ANON-BBBBBBBB,ANON-BBBBBBBB');
+    expect(blindCsv).not.toContain('sokha.secret@example.kh');
+    expect(blindCsv).not.toContain('+855 12 777 888');
+    expect(blindCsv).not.toContain('HYPERLINK');
+    expect(blindCsv).not.toContain('KH-SECRET-999');
+
+    // 2. blindMode=false WITHOUT hasPiiUnmask STILL masks PII (prevents blind bypass via CSV export!)
+    const bypassAttemptCsv = await service.exportCandidatesCsv(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: false, hasPiiUnmask: false },
+    );
+    expect(bypassAttemptCsv).toContain('ANON-BBBBBBBB,true,ANON-BBBBBBBB,ANON-BBBBBBBB,ANON-BBBBBBBB');
+    expect(bypassAttemptCsv).not.toContain('sokha.secret@example.kh');
+    expect(bypassAttemptCsv).not.toContain('+855 12 777 888');
+
+    // 3. Blind search oracle blocked on export too
+    const blindSearchCsv = await service.exportCandidatesCsv(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: false, hasPiiUnmask: false, q: 'sokha.secret' },
+    );
+    expect(blindSearchCsv).not.toContain('ANON-BBBBBBBB');
+
+    // 4. blindMode=false WITH hasPiiUnmask=true unmasks name/email/phone with CWE-1236 neutralization and omits photo/gender/nationalId/address
+    const unmaskedCsv = await service.exportCandidatesCsv(
+      defaultJob.jobId,
+      defaultJob.tenantId,
+      { blindMode: false, hasPiiUnmask: true },
+    );
+    expect(unmaskedCsv).toContain(`"'=HYPERLINK(""http://evil"") Sokha"`);
+    expect(unmaskedCsv).toContain('sokha.secret@example.kh');
+    expect(unmaskedCsv).toContain(`'+855 12 777 888`);
+    expect(unmaskedCsv).not.toContain('face.jpg');
+    expect(unmaskedCsv).not.toContain('KH-SECRET-999');
+    expect(unmaskedCsv).not.toContain('St 271');
+  });
+
+  it('executes bulkTransitionCandidateStages with partial-failure isolation, cross-job rejection, WORM audit CANDIDATES_BULK_STAGE_UPDATED, and job close WORM audit', async () => {
+    const { service, savedCandidates, auditLogs, defaultJob, fieldEncryption } =
+      createHarness();
+
+    const piiAad = FieldEncryptionService.formatAad(
+      defaultJob.tenantId,
+      CANDIDATE_APPLICATIONS_TABLE,
+      CANDIDATE_PII_ENC_COLUMN,
+    );
+    const enc = fieldEncryption.encrypt(JSON.stringify({ name: 'Candidate' }), piiAad);
+
+    const validAppId = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1';
+    const invalidFsmAppId = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc2';
+    const crossJobAppId = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc3';
+    const missingAppId = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc4';
+
+    savedCandidates.push(
+      {
+        applicationId: validAppId,
+        tenantId: defaultJob.tenantId,
+        jobId: defaultJob.jobId,
+        candidatePiiEnc: enc,
+        sourceChannel: 'DIRECT',
+        cvObjectKey: `tenants/${defaultJob.tenantId}/cvs/1.pdf`,
+        detScore: 80,
+        bm25Score: 80,
+        semanticScore: 80,
+        compositeScore: 80,
+        rankTier: 'A',
+        knockoutPassed: true,
+        stage: 'SCREENING',
+        convertedEmployeeId: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        applicationId: invalidFsmAppId,
+        tenantId: defaultJob.tenantId,
+        jobId: defaultJob.jobId,
+        candidatePiiEnc: enc,
+        sourceChannel: 'DIRECT',
+        cvObjectKey: `tenants/${defaultJob.tenantId}/cvs/2.pdf`,
+        detScore: 80,
+        bm25Score: 80,
+        semanticScore: 80,
+        compositeScore: 80,
+        rankTier: 'A',
+        knockoutPassed: true,
+        stage: 'HIRED', // terminal stage -> cannot move to SHORTLISTED
+        convertedEmployeeId: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        applicationId: crossJobAppId,
+        tenantId: defaultJob.tenantId,
+        jobId: '99999999-9999-4999-8999-999999999991', // different job!
+        candidatePiiEnc: enc,
+        sourceChannel: 'DIRECT',
+        cvObjectKey: `tenants/${defaultJob.tenantId}/cvs/3.pdf`,
+        detScore: 80,
+        bm25Score: 80,
+        semanticScore: 80,
+        compositeScore: 80,
+        rankTier: 'A',
+        knockoutPassed: true,
+        stage: 'SCREENING',
+        convertedEmployeeId: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    );
+
+    const res = await service.bulkTransitionCandidateStages({
+      tenantId: defaultJob.tenantId,
+      actorUserId: 'user-hr-001',
+      jobId: defaultJob.jobId,
+      ids: [validAppId, invalidFsmAppId, crossJobAppId, missingAppId],
+      targetStage: 'SHORTLISTED',
+      reason: 'Shortlisted after panel review',
+    });
+
+    expect(res.total).toBe(4);
+    expect(res.succeeded).toBe(1);
+    expect(res.failed).toBe(3);
+    expect(res.results).toEqual([
+      {
+        id: validAppId,
+        status: BulkItemStatus.SUCCEEDED,
+        ok: true,
+        errorCode: null,
+        message: null,
+      },
+      expect.objectContaining({
+        id: invalidFsmAppId,
+        status: BulkItemStatus.FAILED,
+        ok: false,
+        errorCode: 'INVALID_STAGE_TRANSITION',
+      }),
+      expect.objectContaining({
+        id: crossJobAppId,
+        status: BulkItemStatus.FAILED,
+        ok: false,
+        errorCode: 'CROSS_JOB_MISMATCH',
+      }),
+      expect.objectContaining({
+        id: missingAppId,
+        status: BulkItemStatus.FAILED,
+        ok: false,
+        errorCode: 'NOT_FOUND',
+      }),
+    ]);
+
+    // Valid candidate persisted; cross-job candidate untouched
+    expect(savedCandidates.find((c) => c.applicationId === validAppId)?.stage).toBe(
+      'SHORTLISTED',
+    );
+    expect(savedCandidates.find((c) => c.applicationId === crossJobAppId)?.stage).toBe(
+      'SCREENING',
+    );
+
+    // WORM audit emitted with exact CANDIDATES_BULK_STAGE_UPDATED action
+    const bulkAudit = auditLogs.find(
+      (a) => a.action === 'CANDIDATES_BULK_STAGE_UPDATED',
+    );
+    expect(bulkAudit).toBeDefined();
+    expect(bulkAudit?.entityId).toBe(defaultJob.jobId);
+    expect(bulkAudit?.beforeAfterJson).toMatchObject({
+      after: {
+        jobId: defaultJob.jobId,
+        targetStage: 'SHORTLISTED',
+        total: 4,
+        succeeded: 1,
+        failed: 3,
+      },
+    });
+
+    // Reject case-insensitive duplicate UUIDs
+    await expect(
+      service.bulkTransitionCandidateStages({
+        tenantId: defaultJob.tenantId,
+        actorUserId: 'user-hr-001',
+        jobId: defaultJob.jobId,
+        ids: [validAppId.toLowerCase(), validAppId.toUpperCase()],
+        targetStage: 'INTERVIEW',
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    // Reject nonexistent jobId with 404
+    await expect(
+      service.bulkTransitionCandidateStages({
+        tenantId: defaultJob.tenantId,
+        actorUserId: 'user-hr-001',
+        jobId: '88888888-8888-4888-8888-888888888888',
+        ids: [validAppId],
+        targetStage: 'INTERVIEW',
+      }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+
+    // Closing a job writes explicit RECRUITMENT_JOB_CLOSED WORM audit with before/after
+    await service.updateJob(defaultJob.jobId, defaultJob.tenantId, 'user-hr-001', {
+      status: 'CLOSED',
+    });
+    const closeAudit = auditLogs.find((a) => a.action === 'RECRUITMENT_JOB_CLOSED');
+    expect(closeAudit).toBeDefined();
+    expect(closeAudit?.beforeAfterJson).toMatchObject({
+      before: { status: 'OPEN' },
+      after: { status: 'CLOSED' },
+    });
   });
 });

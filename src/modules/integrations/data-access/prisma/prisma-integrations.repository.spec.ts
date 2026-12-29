@@ -423,4 +423,189 @@ describe('PrismaIntegrationsRepository (Layer 4)', () => {
       }),
     );
   });
+
+  it('uses composite tenantId_branchId on updateDevice branch connect and explicit tenantId on export & employee queries', async () => {
+    const existing = {
+      deviceId: 'dev-1',
+      tenantId: TENANT_ID,
+      branchId: 'branch-1',
+      serialNumber: 'TM-AI06F-0001',
+      modelName: 'TM-AI06F',
+      protocol: 'TIMMY_AIFACE_WS',
+      deviceStatus: 'ACTIVE',
+      syncMode: 'MANUAL_ON_DEMAND',
+      fieldMapProfile: 'TIMMY_V1',
+      hwFingerprint: null,
+      allowedCidrs: [],
+      firmwareVersion: null,
+      lastSeenIp: null,
+      isActive: true,
+    };
+    const update = vi.fn().mockResolvedValue({ ...existing, branchId: 'branch-2' });
+    const deviceFindMany = vi.fn().mockResolvedValue([existing]);
+    const rawLogFindMany = vi.fn().mockResolvedValue([]);
+    const outboxFindMany = vi.fn().mockResolvedValue([]);
+    const employeeFindMany = vi.fn().mockResolvedValue([]);
+    const enrollmentFindMany = vi.fn().mockResolvedValue([]);
+
+    const prismaMock = {
+      runInTenantTransaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+        fn({
+          biometricDevice: {
+            findFirst: vi.fn().mockResolvedValue(existing),
+            update,
+            findMany: deviceFindMany,
+          },
+          biometricRawLog: { findMany: rawLogFindMany },
+          telegramOutbox: { findMany: outboxFindMany },
+          employee: { findMany: employeeFindMany },
+          employeeDeviceEnrollment: { findMany: enrollmentFindMany },
+        }),
+    };
+
+    const repo = new PrismaIntegrationsRepository(prismaMock as never);
+    await repo.updateDevice(TENANT_ID, 'dev-1', { branchId: 'branch-2' });
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { deviceId: 'dev-1', tenantId: TENANT_ID },
+        data: expect.objectContaining({
+          branch: {
+            connect: {
+              tenantId_branchId: { tenantId: TENANT_ID, branchId: 'branch-2' },
+            },
+          },
+        }),
+      }),
+    );
+
+    await repo.exportDevices(TENANT_ID, { status: 'ACTIVE', maxRows: 500 });
+    expect(deviceFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ tenantId: TENANT_ID, deviceStatus: 'ACTIVE' }),
+        take: 501,
+      }),
+    );
+
+    await repo.exportDeviceRawLogs(TENANT_ID, 'dev-1', { maxRows: 100 });
+    expect(rawLogFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { tenantId: TENANT_ID, deviceId: 'dev-1' },
+        take: 101,
+      }),
+    );
+
+    await repo.exportTelegramOutbox(TENANT_ID, { status: 'SENT', maxRows: 100 });
+    expect(outboxFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { tenantId: TENANT_ID, status: 'SENT' },
+        take: 101,
+      }),
+    );
+
+    await repo.findEmployeesByCodes(TENANT_ID, ['EMP-001', 'EMP-002']);
+    expect(employeeFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { tenantId: TENANT_ID, employeeCode: { in: ['EMP-001', 'EMP-002'] } },
+      }),
+    );
+
+    await repo.listActiveEnrollmentsForEmployee(TENANT_ID, 'emp-1');
+    expect(enrollmentFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          tenantId: TENANT_ID,
+          employeeId: 'emp-1',
+          validTo: null,
+          device: { tenantId: TENANT_ID, isActive: true },
+        },
+      }),
+    );
+  });
+
+  it('upserts biometric device enrollments atomically and idempotently with tenant-scoped updates and GiST-safe close/reopen', async () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const creates: Array<Record<string, unknown>> = [];
+    const baseTime = new Date('2026-01-01T00:00:00.000Z');
+
+    const prismaMock = {
+      runInTenantTransaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+        fn({
+          employeeDeviceEnrollment: {
+            findMany: vi.fn().mockResolvedValue([
+              {
+                enrollmentId: 'enr-unchanged',
+                employeeId: 'emp-1',
+                enrollId: 101,
+                syncSource: 'CSV_IMPORT:FACE',
+                version: 1,
+                validFrom: baseTime,
+              },
+              {
+                enrollmentId: 'enr-repin',
+                employeeId: 'emp-2',
+                enrollId: 102,
+                syncSource: 'MANUAL',
+                version: 1,
+                validFrom: baseTime,
+              },
+            ]),
+            update: vi.fn(async (args: Record<string, unknown>) => {
+              updates.push(args);
+              return { syncSource: 'CSV_IMPORT:CARD', version: 2 };
+            }),
+            create: vi.fn(async (args: { data: Record<string, unknown> }) => {
+              creates.push(args.data);
+              return {
+                enrollmentId: `new-${creates.length}`,
+                employeeId: args.data.employeeId,
+                enrollId: args.data.enrollId,
+                syncSource: args.data.syncSource,
+                version: args.data.version ?? 1,
+                validFrom: args.data.validFrom ?? new Date(),
+              };
+            }),
+          },
+        }),
+    };
+
+    const repo = new PrismaIntegrationsRepository(prismaMock as never);
+    const result = await repo.upsertDeviceEnrollmentsBatch(TENANT_ID, 'dev-1', [
+      { employeeId: 'emp-1', enrollId: 101, syncSource: 'CSV_IMPORT:FACE' }, // unchanged -> skip
+      { employeeId: 'emp-2', enrollId: 202, syncSource: 'CSV_IMPORT:FINGERPRINT' }, // changed enrollId -> close & create
+      { employeeId: 'emp-3', enrollId: 303, syncSource: 'CSV_IMPORT:CARD' }, // new -> create
+    ]);
+
+    expect(result).toEqual({ createdCount: 1, updatedCount: 1, skippedCount: 1 });
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({
+      where: { enrollmentId: 'enr-repin', tenantId: TENANT_ID },
+    });
+    expect(creates).toHaveLength(2);
+    expect(creates[0]).toMatchObject({
+      tenantId: TENANT_ID,
+      employeeId: 'emp-2',
+      enrollId: 202,
+      version: 2,
+    });
+    expect(creates[1]).toMatchObject({
+      tenantId: TENANT_ID,
+      employeeId: 'emp-3',
+      enrollId: 303,
+    });
+  });
+
+  it('rejects leading-zero NBC FX rates and outlier calendar years at repo boundary', async () => {
+    const prismaMock = {
+      runInTenantTransaction: vi.fn(),
+    };
+    const repo = new PrismaIntegrationsRepository(prismaMock as never);
+
+    await expect(
+      repo.upsertNbcRate(TENANT_ID, '2026-12-24', '004085', 'NBC_DAILY_FX'),
+    ).rejects.toThrow(/usdToKhr/);
+    await expect(
+      repo.upsertNbcRate(TENANT_ID, '1800-01-01', '4085', 'NBC_DAILY_FX'),
+    ).rejects.toThrow(/effectiveDate/);
+    expect(prismaMock.runInTenantTransaction).not.toHaveBeenCalled();
+  });
 });

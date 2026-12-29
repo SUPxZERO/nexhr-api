@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
 import {
   BiometricProtocol,
   DeviceCommandType,
@@ -9,6 +9,7 @@ import {
   Prisma,
   RawLogMapStatus,
 } from '@prisma/client';
+import Decimal from 'decimal.js';
 import {
   decodeCursor,
   encodeCursor,
@@ -19,6 +20,10 @@ import {
   normalizeBilingualQuery,
   resolveSortField,
 } from '../../../../common/utils/bilingual-search.util';
+import {
+  DEFAULT_MAX_EXPORT_ROWS,
+  HARD_MAX_EXPORT_ROWS,
+} from '../../../../common/utils/csv-export.util';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import type {
   ActiveEmployeeDeviceEnrollmentRecord,
@@ -28,8 +33,12 @@ import type {
   CreateBiometricDeviceInput,
   CreateEmployeeDeviceEnrollmentInput,
   DeliveryAttemptRecord,
+  DeviceActiveEnrollmentRecord,
   DeviceCommandRecord,
   EmployeeDeviceEnrollmentRecord,
+  ExportDeviceRawLogsQuery,
+  ExportDevicesQuery,
+  ExportTelegramOutboxQuery,
   IIntegrationsRepository,
   ListDeviceRawLogsQuery,
   ListDevicesQuery,
@@ -39,7 +48,10 @@ import type {
   QueueDeviceCommandInput,
   TelegramGroupConfigWithSecretRecord,
   TelegramOutboxRecord,
+  TenantEmployeeLookupRecord,
   UpdateBiometricDeviceInput,
+  UpsertDeviceEnrollmentItemInput,
+  UpsertDeviceEnrollmentsBatchResult,
 } from '../interfaces/integrations.repository.interface';
 
 const DEVICE_SORT_ALLOWLIST: Record<
@@ -84,12 +96,14 @@ const OUTBOX_SORT_ALLOWLIST: Record<
 const OUTBOX_STATUS_VALUES = new Set<string>(Object.values(OutboxStatus));
 
 const ISO_DATE_ONLY_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
-const STRICT_POSITIVE_DECIMAL_REGEX = /^\d+(?:\.\d{1,6})?$/;
+const STRICT_POSITIVE_DECIMAL_REGEX = /^(?:0|[1-9]\d*)(?:\.\d{1,6})?$/;
 const SAFE_CURSOR_ID_REGEX = /^[A-Za-z0-9._-]+$/;
 const MAX_CURSOR_RAW_LENGTH = 512;
 const MAX_CURSOR_ID_LENGTH = 128;
 const MAX_OUTBOX_RETRY_COUNT = 100;
 const MAX_LAST_ERROR_LENGTH = 1000;
+const MIN_CALENDAR_YEAR = 1990;
+const MAX_CALENDAR_YEAR = 2100;
 
 function isValidCalendarDateStr(raw: string): boolean {
   const match = ISO_DATE_ONLY_REGEX.exec(raw);
@@ -97,6 +111,7 @@ function isValidCalendarDateStr(raw: string): boolean {
   const year = Number.parseInt(match[1], 10);
   const month = Number.parseInt(match[2], 10);
   const day = Number.parseInt(match[3], 10);
+  if (year < MIN_CALENDAR_YEAR || year > MAX_CALENDAR_YEAR) return false;
   const utc = new Date(Date.UTC(year, month - 1, day));
   return (
     utc.getUTCFullYear() === year &&
@@ -116,8 +131,20 @@ function isValidCursorId(id: unknown): id is string {
 
 function isValidPositiveDecimalRate(raw: string): boolean {
   if (!STRICT_POSITIVE_DECIMAL_REGEX.test(raw)) return false;
-  const numeric = Number(raw);
-  return Number.isFinite(numeric) && numeric > 0;
+  try {
+    const dec = new Decimal(raw);
+    return dec.isFinite() && dec.gt(0);
+  } catch {
+    return false;
+  }
+}
+
+function resolveExportTake(maxRows?: number): number {
+  const cap =
+    maxRows !== undefined && Number.isInteger(maxRows) && maxRows >= 1
+      ? Math.min(maxRows, HARD_MAX_EXPORT_ROWS)
+      : DEFAULT_MAX_EXPORT_ROWS;
+  return cap + 1;
 }
 
 function parseDateBound(
@@ -167,7 +194,6 @@ interface ResolveDeviceTenantRow {
   device_status: string;
   hw_fingerprint: string | null;
   field_map_profile: string;
-  secret_hash: string | null;
   allowed_cidrs: string[] | null;
 }
 
@@ -256,6 +282,44 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     }, tenantId);
   }
 
+  async exportDevices(
+    tenantId: string,
+    query?: ExportDevicesQuery,
+  ): Promise<BiometricDeviceRecord[]> {
+    const q = normalizeBilingualQuery(query?.q);
+    const status = query?.status?.trim().toUpperCase();
+    const sortField = resolveSortField(
+      query?.sortBy,
+      DEVICE_SORT_ALLOWLIST,
+      'createdAt',
+    );
+    const sortDir = query?.sortDir === 'asc' ? 'asc' : 'desc';
+    const take = resolveExportTake(query?.maxRows);
+
+    const where: Prisma.BiometricDeviceWhereInput = { tenantId };
+    if (status && DEVICE_STATUS_VALUES.has(status)) {
+      where.deviceStatus = status as DeviceStatus;
+    }
+    if (q) {
+      where.OR = [
+        { serialNumber: { contains: q, mode: 'insensitive' } },
+        { modelName: { contains: q, mode: 'insensitive' } },
+        { firmwareVersion: { contains: q, mode: 'insensitive' } },
+        { lastSeenIp: { contains: q, mode: 'insensitive' } },
+      ];
+    }
+
+    return this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = asPrismaTx(rawTx);
+      const rows = await tx.biometricDevice.findMany({
+        where,
+        orderBy: [{ [sortField]: sortDir }, { deviceId: sortDir }],
+        take,
+      });
+      return rows.map(mapDevice);
+    }, tenantId);
+  }
+
   async findDeviceById(
     tenantId: string,
     deviceId: string,
@@ -283,10 +347,10 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
       }, tenantId);
     }
 
-    // Cross-tenant pre-auth resolution via SECURITY DEFINER SQL function
+    // Cross-tenant pre-auth resolution via SECURITY DEFINER SQL function (secret_hash omitted)
     const rows = await this.prisma.$queryRaw<ResolveDeviceTenantRow[]>`
       SELECT device_id, tenant_id, branch_id, protocol, device_status,
-             hw_fingerprint, field_map_profile, secret_hash, allowed_cidrs
+             hw_fingerprint, field_map_profile, allowed_cidrs
       FROM resolve_biometric_device_tenant(${serialNumber})
     `;
     const match = rows[0];
@@ -352,7 +416,11 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
       }
       const data: Prisma.BiometricDeviceUpdateInput = {};
       if (input.branchId !== undefined) {
-        data.branch = { connect: { branchId: input.branchId } };
+        data.branch = {
+          connect: {
+            tenantId_branchId: { tenantId, branchId: input.branchId },
+          },
+        };
       }
       if (input.modelName !== undefined) data.modelName = input.modelName;
       if (input.protocol !== undefined) {
@@ -573,6 +641,72 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
     }, tenantId);
   }
 
+  async exportDeviceRawLogs(
+    tenantId: string,
+    deviceId: string,
+    query?: ExportDeviceRawLogsQuery,
+  ): Promise<BiometricRawLogRecord[]> {
+    const q = normalizeBilingualQuery(query?.q);
+    const status = query?.status?.trim().toUpperCase();
+    const dateFrom = parseDateBound(query?.dateFrom, 'start');
+    const dateTo = parseDateBound(query?.dateTo, 'end');
+    const sortField = resolveSortField(
+      query?.sortBy,
+      RAW_LOG_SORT_ALLOWLIST,
+      'receivedAt',
+    );
+    const sortDir = query?.sortDir === 'asc' ? 'asc' : 'desc';
+    const take = resolveExportTake(query?.maxRows);
+
+    const where: Prisma.BiometricRawLogWhereInput = { tenantId, deviceId };
+    if (dateFrom || dateTo) {
+      where.receivedAt = {
+        ...(dateFrom ? { gte: dateFrom } : {}),
+        ...(dateTo ? { lte: dateTo } : {}),
+      };
+    }
+    if (status && RAW_LOG_STATUS_VALUES.has(status)) {
+      where.mapStatus = status as RawLogMapStatus;
+    }
+    if (q) {
+      const orConditions: Prisma.BiometricRawLogWhereInput[] = [
+        { deviceSn: { contains: q, mode: 'insensitive' } },
+      ];
+      if (/^\d+$/.test(q)) {
+        const parsedEnrollId = Number.parseInt(q, 10);
+        if (
+          Number.isSafeInteger(parsedEnrollId) &&
+          parsedEnrollId <= 2147483647
+        ) {
+          orConditions.push({ enrollId: parsedEnrollId });
+        }
+      }
+      where.OR = orConditions;
+    }
+
+    return this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = asPrismaTx(rawTx);
+      const rows = await tx.biometricRawLog.findMany({
+        where,
+        orderBy: [{ [sortField]: sortDir }, { rawLogId: sortDir }],
+        take,
+      });
+      return rows.map((row) => ({
+        rawLogId: row.rawLogId,
+        tenantId: row.tenantId,
+        deviceId: row.deviceId,
+        deviceSn: row.deviceSn,
+        enrollId: row.enrollId,
+        deviceTime: row.deviceTime,
+        verifyMode: row.verifyMode,
+        inoutFlag: row.inoutFlag,
+        clockSuspect: row.clockSuspect,
+        mapStatus: String(row.mapStatus),
+        receivedAt: row.receivedAt,
+      }));
+    }, tenantId);
+  }
+
   async listActiveEnrollmentsForEmployee(
     tenantId: string,
     employeeId: string,
@@ -584,7 +718,7 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
           tenantId,
           employeeId,
           validTo: null,
-          device: { isActive: true },
+          device: { tenantId, isActive: true },
         },
         include: {
           device: {
@@ -600,6 +734,80 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
         deviceSerialNumber: row.device.serialNumber,
         enrollId: row.enrollId,
       }));
+    }, tenantId);
+  }
+
+  async listActiveEnrollmentsForDevice(
+    tenantId: string,
+    deviceId: string,
+  ): Promise<DeviceActiveEnrollmentRecord[]> {
+    return this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = asPrismaTx(rawTx);
+      return tx.employeeDeviceEnrollment.findMany({
+        where: {
+          tenantId,
+          deviceId,
+          validTo: null,
+        },
+        select: {
+          enrollmentId: true,
+          tenantId: true,
+          employeeId: true,
+          deviceId: true,
+          enrollId: true,
+          syncSource: true,
+          version: true,
+          validFrom: true,
+        },
+      });
+    }, tenantId);
+  }
+
+  async findEmployeeById(
+    tenantId: string,
+    employeeId: string,
+  ): Promise<TenantEmployeeLookupRecord | null> {
+    return this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = asPrismaTx(rawTx);
+      const row = await tx.employee.findFirst({
+        where: { tenantId, employeeId },
+        select: {
+          employeeId: true,
+          employeeCode: true,
+          fullNameEn: true,
+          fullNameKh: true,
+          status: true,
+        },
+      });
+      return row ?? null;
+    }, tenantId);
+  }
+
+  async findEmployeesByCodes(
+    tenantId: string,
+    employeeCodes: string[],
+  ): Promise<TenantEmployeeLookupRecord[]> {
+    const cleaned = Array.from(
+      new Set(employeeCodes.map((c) => c.trim()).filter(Boolean)),
+    );
+    if (cleaned.length === 0) {
+      return [];
+    }
+    return this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = asPrismaTx(rawTx);
+      return tx.employee.findMany({
+        where: {
+          tenantId,
+          employeeCode: { in: cleaned },
+        },
+        select: {
+          employeeId: true,
+          employeeCode: true,
+          fullNameEn: true,
+          fullNameKh: true,
+          status: true,
+        },
+      });
     }, tenantId);
   }
 
@@ -634,6 +842,139 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
         validFrom: created.validFrom,
         validTo: created.validTo,
       };
+    }, tenantId);
+  }
+
+  /**
+   * Atomically and idempotently upserts biometric device enrollments inside a tenant transaction,
+   * preserving bi-temporal history (`validTo > validFrom`) and honoring GiST exclusion constraints.
+   */
+  async upsertDeviceEnrollmentsBatch(
+    tenantId: string,
+    deviceId: string,
+    items: UpsertDeviceEnrollmentItemInput[],
+  ): Promise<UpsertDeviceEnrollmentsBatchResult> {
+    return this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = asPrismaTx(rawTx);
+      const activeRows = await tx.employeeDeviceEnrollment.findMany({
+        where: { tenantId, deviceId, validTo: null },
+        select: {
+          enrollmentId: true,
+          employeeId: true,
+          enrollId: true,
+          syncSource: true,
+          version: true,
+          validFrom: true,
+        },
+      });
+
+      const byEmployeeId = new Map(activeRows.map((r) => [r.employeeId, r]));
+      const byEnrollId = new Map(activeRows.map((r) => [r.enrollId, r]));
+
+      let createdCount = 0;
+      let updatedCount = 0;
+      let skippedCount = 0;
+
+      for (const item of items) {
+        const existingOwner = byEnrollId.get(item.enrollId);
+        if (existingOwner && existingOwner.employeeId !== item.employeeId) {
+          throw new ConflictException(
+            `Device enrollId ${item.enrollId} is already assigned to another active employee on device ${deviceId}.`,
+          );
+        }
+
+        const existingForEmp = byEmployeeId.get(item.employeeId);
+        if (existingForEmp) {
+          if (existingForEmp.enrollId === item.enrollId) {
+            if (existingForEmp.syncSource === item.syncSource) {
+              skippedCount += 1;
+              continue;
+            }
+            const updated = await tx.employeeDeviceEnrollment.update({
+              where: {
+                enrollmentId: existingForEmp.enrollmentId,
+                tenantId,
+              },
+              data: {
+                syncSource: item.syncSource,
+                syncState: EnrollmentSyncState.PENDING_PUSH,
+                version: existingForEmp.version + 1,
+              },
+            });
+            byEmployeeId.set(item.employeeId, {
+              ...existingForEmp,
+              syncSource: updated.syncSource,
+              version: updated.version,
+            });
+            updatedCount += 1;
+            continue;
+          }
+
+          // Close prior active enrollment cleanly (validTo > validFrom) before opening new enrollId row
+          const closeAt = new Date(
+            Math.max(Date.now(), existingForEmp.validFrom.getTime() + 1),
+          );
+          await tx.employeeDeviceEnrollment.update({
+            where: {
+              enrollmentId: existingForEmp.enrollmentId,
+              tenantId,
+            },
+            data: {
+              validTo: closeAt,
+            },
+          });
+          byEnrollId.delete(existingForEmp.enrollId);
+
+          const recreated = await tx.employeeDeviceEnrollment.create({
+            data: {
+              tenantId,
+              employeeId: item.employeeId,
+              deviceId,
+              enrollId: item.enrollId,
+              syncState: EnrollmentSyncState.PENDING_PUSH,
+              syncSource: item.syncSource,
+              version: existingForEmp.version + 1,
+              validFrom: closeAt,
+            },
+          });
+          const nextEntry = {
+            enrollmentId: recreated.enrollmentId,
+            employeeId: recreated.employeeId,
+            enrollId: recreated.enrollId,
+            syncSource: recreated.syncSource,
+            version: recreated.version,
+            validFrom: recreated.validFrom,
+          };
+          byEmployeeId.set(item.employeeId, nextEntry);
+          byEnrollId.set(item.enrollId, nextEntry);
+          updatedCount += 1;
+          continue;
+        }
+
+        const created = await tx.employeeDeviceEnrollment.create({
+          data: {
+            tenantId,
+            employeeId: item.employeeId,
+            deviceId,
+            enrollId: item.enrollId,
+            syncState: EnrollmentSyncState.PENDING_PUSH,
+            syncSource: item.syncSource,
+          },
+        });
+        const newEntry = {
+          enrollmentId: created.enrollmentId,
+          employeeId: created.employeeId,
+          enrollId: created.enrollId,
+          syncSource: created.syncSource,
+          version: created.version,
+          validFrom: created.validFrom,
+        };
+        byEmployeeId.set(item.employeeId, newEntry);
+        byEnrollId.set(item.enrollId, newEntry);
+        createdCount += 1;
+      }
+
+      return { createdCount, updatedCount, skippedCount };
     }, tenantId);
   }
 
@@ -831,6 +1172,69 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
         },
         ...(facets !== undefined ? { facets } : {}),
       };
+    }, tenantId);
+  }
+
+  async exportTelegramOutbox(
+    tenantId: string,
+    query?: ExportTelegramOutboxQuery,
+  ): Promise<TelegramOutboxRecord[]> {
+    const q = normalizeBilingualQuery(query?.q);
+    const status = query?.status?.trim().toUpperCase();
+    const dateFrom = parseDateBound(query?.dateFrom, 'start');
+    const dateTo = parseDateBound(query?.dateTo, 'end');
+    const sortField = resolveSortField(
+      query?.sortBy,
+      OUTBOX_SORT_ALLOWLIST,
+      'createdAt',
+    );
+    const sortDir = query?.sortDir === 'asc' ? 'asc' : 'desc';
+    const take = resolveExportTake(query?.maxRows);
+
+    const where: Prisma.TelegramOutboxWhereInput = { tenantId };
+    if (dateFrom || dateTo) {
+      where.createdAt = {
+        ...(dateFrom ? { gte: dateFrom } : {}),
+        ...(dateTo ? { lte: dateTo } : {}),
+      };
+    }
+    if (status && OUTBOX_STATUS_VALUES.has(status)) {
+      where.status = status as OutboxStatus;
+    }
+    if (q) {
+      where.OR = [
+        { chatId: { contains: q, mode: 'insensitive' } },
+        { messageType: { contains: q, mode: 'insensitive' } },
+        { dedupeKey: { contains: q, mode: 'insensitive' } },
+        { lastError: { contains: q, mode: 'insensitive' } },
+      ];
+    }
+
+    return this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = asPrismaTx(rawTx);
+      const rows = await tx.telegramOutbox.findMany({
+        where,
+        orderBy: [{ [sortField]: sortDir }, { outboxId: sortDir }],
+        take,
+      });
+      return rows.map((row) => ({
+        outboxId: row.outboxId,
+        tenantId: row.tenantId,
+        chatId: row.chatId,
+        messageType: row.messageType,
+        payloadJson:
+          row.payloadJson &&
+          typeof row.payloadJson === 'object' &&
+          !Array.isArray(row.payloadJson)
+            ? (row.payloadJson as Record<string, unknown>)
+            : {},
+        dedupeKey: row.dedupeKey,
+        status: String(row.status),
+        retryCount: row.retryCount,
+        lastError: row.lastError,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      }));
     }, tenantId);
   }
 

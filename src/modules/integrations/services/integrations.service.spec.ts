@@ -29,6 +29,7 @@ const EMPLOYEE_ID = '33333333-3333-4333-8333-333333333333';
 function createMockRepository(): IIntegrationsRepository {
   return {
     listDevices: vi.fn().mockResolvedValue([]),
+    exportDevices: vi.fn().mockResolvedValue([]),
     findDeviceById: vi.fn().mockResolvedValue({
       deviceId: DEVICE_ID,
       tenantId: TENANT_ID,
@@ -46,7 +47,22 @@ function createMockRepository(): IIntegrationsRepository {
       isActive: true,
     }),
     findDeviceBySerial: vi.fn().mockResolvedValue(null),
-    createDevice: vi.fn(),
+    createDevice: vi.fn().mockImplementation(async (tenantId, input) => ({
+      deviceId: DEVICE_ID,
+      tenantId,
+      branchId: input.branchId,
+      serialNumber: input.serialNumber,
+      modelName: input.modelName ?? 'TM-AI06F',
+      protocol: input.protocol ?? 'TIMMY_AIFACE_WS',
+      deviceStatus: 'PENDING_APPROVAL',
+      syncMode: input.syncMode ?? 'MANUAL_ON_DEMAND',
+      fieldMapProfile: input.fieldMapProfile ?? 'TIMMY_V1',
+      hwFingerprint: input.hwFingerprint ?? null,
+      allowedCidrs: input.allowedCidrs ?? [],
+      firmwareVersion: input.firmwareVersion ?? null,
+      lastSeenIp: null,
+      isActive: input.isActive ?? true,
+    })),
     updateDevice: vi.fn().mockImplementation(async (tenantId, deviceId, input) => ({
       deviceId,
       tenantId,
@@ -79,7 +95,17 @@ function createMockRepository(): IIntegrationsRepository {
       items: [],
       pageInfo: { nextCursor: null, hasNextPage: false, limit: 25 },
     }),
+    exportDeviceRawLogs: vi.fn().mockResolvedValue([]),
     listActiveEnrollmentsForEmployee: vi.fn().mockResolvedValue([]),
+    listActiveEnrollmentsForDevice: vi.fn().mockResolvedValue([]),
+    findEmployeeById: vi.fn().mockResolvedValue({
+      employeeId: EMPLOYEE_ID,
+      employeeCode: 'EMP-001',
+      fullNameEn: 'Sokha Chan',
+      fullNameKh: 'សុខា ចាន់',
+      status: 'ACTIVE',
+    }),
+    findEmployeesByCodes: vi.fn().mockResolvedValue([]),
     createDeviceEnrollment: vi
       .fn()
       .mockImplementation(async (tenantId, input) => ({
@@ -97,6 +123,9 @@ function createMockRepository(): IIntegrationsRepository {
         validFrom: new Date(),
         validTo: null,
       })),
+    upsertDeviceEnrollmentsBatch: vi
+      .fn()
+      .mockResolvedValue({ createdCount: 0, updatedCount: 0, skippedCount: 0 }),
     getTelegramGroupConfig: vi.fn().mockResolvedValue(null),
     upsertTelegramGroupConfig: vi.fn().mockImplementation(async (input) => ({
       configId: '66666666-6666-4666-8666-666666666666',
@@ -111,6 +140,7 @@ function createMockRepository(): IIntegrationsRepository {
       items: [],
       pageInfo: { nextCursor: null, hasNextPage: false, limit: 25 },
     }),
+    exportTelegramOutbox: vi.fn().mockResolvedValue([]),
     logDeliveryAttempt: vi.fn().mockImplementation(async (input) => ({
       attemptId: '77777777-7777-4777-8777-777777777777',
       tenantId: input.tenantId,
@@ -762,6 +792,737 @@ describe('IntegrationsService', () => {
       expect(repository.listDevices).toHaveBeenLastCalledWith(TENANT_ID, {
         limit: 100,
       });
+    });
+  });
+
+  describe('Wave 6 Red-Team Hardening (SSRF, Prototype Bypass, Command Smuggling, Privilege Escalation, Crypto AAD)', () => {
+    it.each([
+      'https://2130706433/admin',
+      'https://0177.0.0.1/admin',
+      'https://0x7f000001/admin',
+      'https://127.1/admin',
+      'https://0177.0.0.1../admin',
+      'https://2130706433../admin',
+      'https://0x7f000001../admin',
+      'https://sub.localhost/admin',
+      'https://a.localdomain/admin',
+      'https://metadata.goog/computeMetadata/v1/',
+      'https://instance-data/latest/meta-data/',
+      'https://[::ffff:0:127.0.0.1]/v4-translated',
+      'https://[64:ff9b:1::127.0.0.1]/nat64-local',
+      'https://192.88.99.1/6to4-relay',
+      'https://hooks.example.com/a\r\nb',
+      'file:///etc/passwd',
+      'gopher://127.0.0.1:6379/',
+      'ftp://hooks.example.com/file',
+    ])('blocks Wave 6 red-team SSRF vector %s', (url) => {
+      const { service } = createHarness();
+      expect(service.validateWebhookTarget(url).allowed).toBe(false);
+    });
+
+    it('enforces redirect:error and DNS rebinding checks in safeFetch', async () => {
+      const { egressFirewall } = createHarness();
+      const mockFetch = vi.fn().mockResolvedValue(new Response('ok'));
+
+      await egressFirewall.safeFetch(
+        'https://hooks.example.com/nexhr',
+        { method: 'POST', redirect: 'follow' },
+        {
+          lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+          fetchFn: mockFetch as unknown as typeof fetch,
+          timeoutMs: 2500,
+        },
+      );
+      expect(mockFetch).toHaveBeenCalledWith(
+        'https://hooks.example.com/nexhr',
+        expect.objectContaining({
+          method: 'POST',
+          redirect: 'error',
+        }),
+      );
+
+      const blockedFetch = vi.fn();
+      await expect(
+        egressFirewall.safeFetch(
+          'https://rebind.example.com/hook',
+          { method: 'POST' },
+          {
+            lookupFn: async () => [{ address: '169.254.169.254', family: 4 }],
+            fetchFn: blockedFetch as unknown as typeof fetch,
+          },
+        ),
+      ).rejects.toThrow(ForbiddenException);
+      expect(blockedFetch).not.toHaveBeenCalled();
+    });
+
+    it('blocks prototype-property allowlist bypass ("constructor", "__proto__", "toString") and smuggled payloadRefJson commands', async () => {
+      const knowledgePrepMock = {
+        appendWormRecord: vi
+          .fn()
+          .mockResolvedValue({ entryId: 'worm-1', entryHash: 'abc' }),
+      };
+      const { service, repository, biometricAdapter } = createHarness(
+        undefined,
+        knowledgePrepMock,
+      );
+
+      for (const protoKey of [
+        'constructor',
+        '__proto__',
+        'toString',
+        'valueOf',
+        'hasOwnProperty',
+        'getnewlog\r\ninitsys',
+      ]) {
+        expect(
+          service.checkBiometricCommandSafety(protoKey).allowed,
+          `expected "${protoKey}" to be blocked`,
+        ).toBe(false);
+        await expect(
+          service.queueDeviceSyncCommand(TENANT_ID, DEVICE_ID, {
+            command: protoKey,
+          }),
+        ).rejects.toThrow(ForbiddenException);
+      }
+
+      // Smuggled destructive payloadRefJson.cmd rejected
+      await expect(
+        service.queueDeviceSyncCommand(TENANT_ID, DEVICE_ID, {
+          command: 'getnewlog',
+          payloadRefJson: { cmd: 'initsys' },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Mismatched payloadRefJson.sn rejected
+      await expect(
+        service.queueDeviceSyncCommand(TENANT_ID, DEVICE_ID, {
+          command: 'getnewlog',
+          payloadRefJson: { cmd: 'getnewlog', sn: 'OTHER-DEVICE-SN' },
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      // PENDING_APPROVAL device blocked from receiving commands
+      vi.mocked(repository.findDeviceById).mockResolvedValueOnce({
+        deviceId: DEVICE_ID,
+        tenantId: TENANT_ID,
+        branchId: '44444444-4444-4444-8444-444444444444',
+        serialNumber: 'TM-AI06F-0001',
+        modelName: 'TM-AI06F',
+        protocol: 'TIMMY_AIFACE_WS',
+        deviceStatus: 'PENDING_APPROVAL',
+        syncMode: 'MANUAL_ON_DEMAND',
+        fieldMapProfile: 'TIMMY_V1',
+        hwFingerprint: null,
+        allowedCidrs: [],
+        firmwareVersion: null,
+        lastSeenIp: null,
+        isActive: true,
+      });
+      await expect(
+        service.queueDeviceSyncCommand(TENANT_ID, DEVICE_ID, {
+          command: 'getnewlog',
+        }),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Constant-time hwFingerprint comparison
+      expect(biometricAdapter.verifyHwFingerprint('fp-abc', 'fp-abc')).toBe(true);
+      expect(biometricAdapter.verifyHwFingerprint('fp-abc', 'fp-xyz')).toBe(false);
+      expect(biometricAdapter.verifyHwFingerprint(null, 'fp-abc')).toBe(false);
+
+      // Valid command queues and records WORM audit
+      const actorId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      await service.queueDeviceSyncCommand(
+        TENANT_ID,
+        DEVICE_ID,
+        { command: 'settime', payloadRefJson: { cmd: 'settime', sn: 'TM-AI06F-0001' } },
+        actorId,
+      );
+      expect(knowledgePrepMock.appendWormRecord).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'BIOMETRIC_DEVICE_COMMAND_QUEUED',
+          entityId: DEVICE_ID,
+          actorId,
+        }),
+      );
+    });
+
+    it('blocks device approval/quarantine privilege escalation via PATCH updateDevice and validates employee on enrollment', async () => {
+      const knowledgePrepMock = {
+        appendWormRecord: vi
+          .fn()
+          .mockResolvedValue({ entryId: 'worm-2', entryHash: 'def' }),
+      };
+      const { service, repository } = createHarness(undefined, knowledgePrepMock);
+      const actorId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+      // Cannot escalate PENDING_APPROVAL -> ACTIVE or set isActive=true via updateDevice
+      vi.mocked(repository.findDeviceById).mockResolvedValueOnce({
+        deviceId: DEVICE_ID,
+        tenantId: TENANT_ID,
+        branchId: '44444444-4444-4444-8444-444444444444',
+        serialNumber: 'TM-AI06F-0001',
+        modelName: 'TM-AI06F',
+        protocol: 'TIMMY_AIFACE_WS',
+        deviceStatus: 'PENDING_APPROVAL',
+        syncMode: 'MANUAL_ON_DEMAND',
+        fieldMapProfile: 'TIMMY_V1',
+        hwFingerprint: null,
+        allowedCidrs: [],
+        firmwareVersion: null,
+        lastSeenIp: null,
+        isActive: false,
+      });
+      await expect(
+        service.updateDevice(TENANT_ID, DEVICE_ID, { deviceStatus: 'ACTIVE' }, actorId),
+      ).rejects.toThrow(ForbiddenException);
+
+      vi.mocked(repository.findDeviceById).mockResolvedValueOnce({
+        deviceId: DEVICE_ID,
+        tenantId: TENANT_ID,
+        branchId: '44444444-4444-4444-8444-444444444444',
+        serialNumber: 'TM-AI06F-0001',
+        modelName: 'TM-AI06F',
+        protocol: 'TIMMY_AIFACE_WS',
+        deviceStatus: 'QUARANTINED',
+        syncMode: 'MANUAL_ON_DEMAND',
+        fieldMapProfile: 'TIMMY_V1',
+        hwFingerprint: null,
+        allowedCidrs: [],
+        firmwareVersion: null,
+        lastSeenIp: null,
+        isActive: false,
+      });
+      await expect(
+        service.updateDevice(TENANT_ID, DEVICE_ID, { isActive: true }, actorId),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Enrollment rejects > 999_999_999, missing employee, and terminated employee
+      await expect(
+        service.createDeviceEnrollment(TENANT_ID, DEVICE_ID, {
+          employeeId: EMPLOYEE_ID,
+          enrollId: 1_000_000_000,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      vi.mocked(repository.findEmployeeById!).mockResolvedValueOnce(null);
+      await expect(
+        service.createDeviceEnrollment(TENANT_ID, DEVICE_ID, {
+          employeeId: EMPLOYEE_ID,
+          enrollId: 101,
+        }),
+      ).rejects.toThrow(NotFoundException);
+
+      vi.mocked(repository.findEmployeeById!).mockResolvedValueOnce({
+        employeeId: EMPLOYEE_ID,
+        employeeCode: 'EMP-TERM',
+        fullNameEn: 'Former Staff',
+        fullNameKh: 'អតីតបុគ្គលិក',
+        status: 'TERMINATED',
+      });
+      await expect(
+        service.createDeviceEnrollment(TENANT_ID, DEVICE_ID, {
+          employeeId: EMPLOYEE_ID,
+          enrollId: 101,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      // Valid enrollment records WORM audit
+      await service.createDeviceEnrollment(
+        TENANT_ID,
+        DEVICE_ID,
+        { employeeId: EMPLOYEE_ID, enrollId: 101 },
+        actorId,
+      );
+      expect(knowledgePrepMock.appendWormRecord).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'BIOMETRIC_DEVICE_ENROLLMENT_CREATED',
+          actorId,
+        }),
+      );
+    });
+
+    it('never trusts caller-supplied v1/v2 envelopes on upsertTelegramGroupConfig and upgrades legacy v1 rows on update', async () => {
+      const knowledgePrepMock = {
+        appendWormRecord: vi
+          .fn()
+          .mockResolvedValue({ entryId: 'worm-tg', entryHash: 'xyz' }),
+      };
+      const { service, repository, fieldEncryption } = createHarness(
+        undefined,
+        knowledgePrepMock,
+      );
+      const aad = FieldEncryptionService.formatAad(
+        TENANT_ID,
+        'telegram_bot_configs',
+        'bot_token_enc',
+      );
+      const fakeV1FromCaller = 'v1:AAAA:BBBB:CCCC';
+
+      await service.upsertTelegramGroupConfig(
+        {
+          tenantId: TENANT_ID,
+          botTokenEnc: fakeV1FromCaller,
+          botUsername: 'nexhr_bot',
+          hrGroupChatId: '-1001234',
+        },
+        'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      );
+
+      const savedArg = vi.mocked(repository.upsertTelegramGroupConfig).mock
+        .calls[0][0];
+      expect(savedArg.botTokenEnc).not.toBe(fakeV1FromCaller);
+      expect(savedArg.botTokenEnc.startsWith('v2:')).toBe(true);
+      expect(
+        fieldEncryption.decryptTelegramTokenStrict(savedArg.botTokenEnc, aad),
+      ).toBe(fakeV1FromCaller);
+
+      // WORM audit logs ONLY masked token
+      const wormCall = knowledgePrepMock.appendWormRecord.mock.calls[0][0];
+      expect(JSON.stringify(wormCall)).not.toContain(fakeV1FromCaller);
+
+      // Legacy v1 DB row is transparently upgraded to v2 on blank-token update
+      const legacyV1 = fieldEncryption.encryptTelegramToken(
+        '555555555:LEGACY_V1_BOT_TOKEN_1234',
+      );
+      expect(legacyV1.startsWith('v1:')).toBe(true);
+      vi.mocked(repository.getTelegramGroupConfig).mockResolvedValueOnce({
+        configId: '66666666-6666-4666-8666-666666666666',
+        tenantId: TENANT_ID,
+        botTokenEnc: legacyV1,
+        botUsername: 'nexhr_bot',
+        hrGroupChatId: '-1001234',
+        isEnabled: true,
+        updatedAt: new Date(),
+      });
+      await service.upsertTelegramGroupConfig({
+        tenantId: TENANT_ID,
+        botTokenEnc: '',
+        botUsername: 'nexhr_bot',
+        hrGroupChatId: '-1009999',
+      });
+      const upgradedArg = vi.mocked(repository.upsertTelegramGroupConfig).mock
+        .calls[1][0];
+      expect(upgradedArg.botTokenEnc.startsWith('v2:')).toBe(true);
+      expect(
+        fieldEncryption.decryptTelegramTokenStrict(upgradedArg.botTokenEnc, aad),
+      ).toBe('555555555:LEGACY_V1_BOT_TOKEN_1234');
+    });
+  });
+
+  describe('Wave 6 Perspective 2: CSV Exports, Enrollment CSV Import & Bulk Device Actions', () => {
+    it('exports devices CSV with UTF-8 BOM, CWE-1236 neutralization, and ZERO raw secrets/fingerprints', async () => {
+      const { service, repository } = createHarness();
+      vi.mocked(repository.exportDevices!).mockResolvedValueOnce([
+        {
+          deviceId: DEVICE_ID,
+          tenantId: TENANT_ID,
+          branchId: '44444444-4444-4444-8444-444444444444',
+          serialNumber: 'TM-AI06F-0001',
+          modelName: '=CMD|calc',
+          protocol: 'TIMMY_AIFACE_WS',
+          deviceStatus: 'ACTIVE',
+          syncMode: 'MANUAL_ON_DEMAND',
+          fieldMapProfile: 'TIMMY_V1',
+          hwFingerprint: 'SUPER_SECRET_HW_FINGERPRINT_RAW',
+          allowedCidrs: ['203.0.113.10/32'],
+          firmwareVersion: ' +1.2.3',
+          lastSeenIp: '203.0.113.10',
+          lastHeartbeatAt: new Date('2026-12-24T00:00:00.000Z'),
+          isActive: true,
+        },
+      ]);
+
+      const csv = await service.exportDevicesCsv(TENANT_ID);
+      expect(csv.startsWith('\uFEFF')).toBe(true);
+      expect(csv).toContain("'=CMD|calc");
+      expect(csv).toContain("' +1.2.3");
+      expect(csv).toContain(',true,');
+      expect(csv).not.toContain('SUPER_SECRET_HW_FINGERPRINT_RAW');
+    });
+
+    it('exports device raw logs CSV and fails 404 for missing/cross-tenant device', async () => {
+      const { service, repository } = createHarness();
+      vi.mocked(repository.exportDeviceRawLogs!).mockResolvedValueOnce([
+        {
+          rawLogId: 'raw-1',
+          tenantId: TENANT_ID,
+          deviceId: DEVICE_ID,
+          deviceSn: '=TM-SN',
+          enrollId: 101,
+          deviceTime: new Date('2026-12-24T01:00:00.000Z'),
+          verifyMode: 15,
+          inoutFlag: 0,
+          clockSuspect: false,
+          mapStatus: 'MAPPED',
+          receivedAt: new Date('2026-12-24T01:00:02.000Z'),
+        },
+      ]);
+
+      const csv = await service.exportDeviceRawLogsCsv(TENANT_ID, DEVICE_ID);
+      expect(csv.startsWith('\uFEFF')).toBe(true);
+      expect(csv).toContain("'=TM-SN");
+
+      vi.mocked(repository.findDeviceById).mockResolvedValueOnce(null);
+      await expect(
+        service.exportDeviceRawLogsCsv(TENANT_ID, DEVICE_ID),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('exports Telegram outbox CSV with UTF-8 BOM, CWE-1236 neutralization, and OTP/token redaction', async () => {
+      const { service, repository } = createHarness();
+      vi.mocked(repository.exportTelegramOutbox!).mockResolvedValueOnce([
+        {
+          outboxId: 'out-1',
+          tenantId: TENANT_ID,
+          chatId: '-100123456',
+          messageType: 'TELEGRAM:LOGIN_OTP',
+          payloadJson: { text: 'Your OTP is 987654' },
+          dedupeKey: 'dk-otp',
+          status: 'SENT',
+          retryCount: 0,
+          lastError:
+            'Failed https://api.telegram.org/bot123456789:ABCDEFGH_SECRET_TOKEN_XYZ/sendMessage',
+          createdAt: new Date('2026-12-24T01:00:00.000Z'),
+          updatedAt: new Date('2026-12-24T01:00:01.000Z'),
+        },
+        {
+          outboxId: 'out-2',
+          tenantId: TENANT_ID,
+          chatId: '-100123456',
+          messageType: 'TELEGRAM:ALERT',
+          payloadJson: { text: '=HYPERLINK("evil") verification code 445566' },
+          dedupeKey: 'dk-alert',
+          status: 'SENT',
+          retryCount: 0,
+          lastError: null,
+          createdAt: new Date('2026-12-24T02:00:00.000Z'),
+          updatedAt: new Date('2026-12-24T02:00:01.000Z'),
+        },
+      ]);
+
+      const csv = await service.exportTelegramOutboxCsv(TENANT_ID);
+      expect(csv.startsWith('\uFEFF')).toBe(true);
+      expect(csv).not.toContain('987654');
+      expect(csv).not.toContain('445566');
+      expect(csv).not.toContain('ABCDEFGH_SECRET_TOKEN_XYZ');
+      expect(csv).toContain('[REDACTED_OTP_MESSAGE]');
+      expect(csv).toContain('[REDACTED_BOT_TOKEN]');
+      expect(csv).toContain('[REDACTED_OTP]');
+      expect(csv).toContain(`"'=HYPERLINK(""evil"") [REDACTED_OTP]"`);
+    });
+
+    it('redacts OTP codes, bot tokens, JWTs, and Bearer/webhook secrets in JSON listTelegramOutbox (payloadJson, dedupeKey, lastError)', async () => {
+      const { service, repository } = createHarness();
+      vi.mocked(repository.listTelegramOutbox).mockResolvedValueOnce({
+        items: [
+          {
+            outboxId: 'out-otp-1',
+            tenantId: TENANT_ID,
+            chatId: '-100123456',
+            messageType: 'TELEGRAM:LOGIN_OTP',
+            payloadJson: {
+              channel: 'TELEGRAM',
+              text: 'Your one-time code is 987654',
+              nested: {
+                code: '987654',
+                notes: ['OTP 987654'],
+              },
+            },
+            dedupeKey: 'otp:bot123456789:ABCDEFGH_SECRET_TOKEN_XYZ',
+            status: 'SENT',
+            retryCount: 0,
+            lastError:
+              'Failed https://api.telegram.org/bot123456789:ABCDEFGH_SECRET_TOKEN_XYZ/sendMessage',
+            createdAt: new Date('2026-12-24T01:00:00.000Z'),
+            updatedAt: new Date('2026-12-24T01:00:01.000Z'),
+          },
+          {
+            outboxId: 'out-secret-2',
+            tenantId: TENANT_ID,
+            chatId: '-100123456',
+            messageType: 'WEBHOOK:ALERT',
+            payloadJson: {
+              channel: 'WEBHOOK',
+              text: 'verification code: 445566 Authorization: Bearer opaque_secret_token_9999',
+              jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijk',
+              signing: 'whsec_super_secret_key_123456',
+            },
+            dedupeKey: 'alert:otp 445566',
+            status: 'FAILED',
+            retryCount: 1,
+            lastError: 'Bearer opaque_secret_token_9999 rejected',
+            createdAt: new Date('2026-12-24T02:00:00.000Z'),
+            updatedAt: new Date('2026-12-24T02:00:01.000Z'),
+          },
+        ],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 25 },
+      });
+
+      const res = await service.listTelegramOutbox(TENANT_ID);
+      const serialized = JSON.stringify(res);
+
+      expect(serialized).not.toContain('987654');
+      expect(serialized).not.toContain('445566');
+      expect(serialized).not.toContain('ABCDEFGH_SECRET_TOKEN_XYZ');
+      expect(serialized).not.toContain('opaque_secret_token_9999');
+      expect(serialized).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+      expect(serialized).not.toContain('whsec_super_secret_key_123456');
+
+      expect(res.items[0].payloadJson).toEqual({
+        channel: 'TELEGRAM',
+        text: '[REDACTED_OTP_MESSAGE]',
+        nested: {
+          code: '[REDACTED_OTP_MESSAGE]',
+          notes: ['[REDACTED_OTP_MESSAGE]'],
+        },
+      });
+      expect(res.items[0].dedupeKey).toBe('otp:[REDACTED_BOT_TOKEN]');
+      expect(res.items[0].lastError).toContain('[REDACTED_BOT_TOKEN]');
+
+      expect(res.items[1].payloadJson).toEqual({
+        channel: 'WEBHOOK',
+        text: '[REDACTED_OTP] Authorization: Bearer [REDACTED]',
+        jwt: '[REDACTED_JWT]',
+        signing: '[REDACTED_SECRET]',
+      });
+      expect(res.items[1].dedupeKey).toBe('alert:[REDACTED_OTP]');
+      expect(res.items[1].lastError).toBe('Bearer [REDACTED] rejected');
+    });
+
+    it('generates enrollment CSV template and supports dry-run preview, validation errors, idempotent commit, and WORM audit', async () => {
+      const knowledgePrepMock = {
+        appendWormRecord: vi.fn().mockResolvedValue({
+          entryId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+          entryHash: 'hash1',
+        }),
+      };
+      const { service, repository } = createHarness(
+        undefined,
+        knowledgePrepMock,
+      );
+      const actorId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+      // Template check
+      const template = await service.getDeviceEnrollmentImportTemplateCsv(
+        TENANT_ID,
+        DEVICE_ID,
+      );
+      expect(template).toBe(
+        '\uFEFFemployeeCode,deviceUserId,biometricMethod\r\nEMP-001,101,FACE',
+      );
+
+      // Dry-run with mixed CREATE, UPDATE, UNCHANGED, and INVALID rows
+      vi.mocked(repository.findEmployeesByCodes!).mockResolvedValueOnce([
+        {
+          employeeId: '33333333-3333-4333-8333-333333333331',
+          employeeCode: 'EMP-001',
+          fullNameEn: 'Alice',
+          fullNameKh: 'អាលីស',
+          status: 'ACTIVE',
+        },
+        {
+          employeeId: '33333333-3333-4333-8333-333333333332',
+          employeeCode: 'EMP-002',
+          fullNameEn: 'Bob',
+          fullNameKh: 'បូប',
+          status: 'ACTIVE',
+        },
+        {
+          employeeId: '33333333-3333-4333-8333-333333333333',
+          employeeCode: 'EMP-TERM',
+          fullNameEn: 'Terminated',
+          fullNameKh: 'ឈប់ធ្វើការ',
+          status: 'TERMINATED',
+        },
+      ]);
+      vi.mocked(repository.listActiveEnrollmentsForDevice!).mockResolvedValueOnce([
+        {
+          enrollmentId: 'enr-existing',
+          tenantId: TENANT_ID,
+          employeeId: '33333333-3333-4333-8333-333333333332',
+          deviceId: DEVICE_ID,
+          enrollId: 202,
+          syncSource: 'CSV_IMPORT:FACE',
+          version: 1,
+          validFrom: new Date('2026-01-01T00:00:00.000Z'),
+        },
+      ]);
+
+      const dryResult = await service.importDeviceEnrollmentsCsv(
+        TENANT_ID,
+        DEVICE_ID,
+        {
+          dryRun: true,
+          csvText: [
+            'employeeCode,deviceUserId,biometricMethod',
+            'EMP-001,101,FACE',
+            'EMP-002,202,FACE',
+            'EMP-UNKNOWN,303,FINGERPRINT',
+            'EMP-TERM,404,CARD',
+          ].join('\n'),
+        },
+        actorId,
+      );
+      expect(dryResult.dryRun).toBe(true);
+      expect(dryResult.valid).toBe(false);
+      expect(dryResult.totalRows).toBe(4);
+      expect(dryResult.validRows).toBe(2);
+      expect(dryResult.invalidRows).toBe(2);
+      expect(dryResult.rows[0].action).toBe('CREATE');
+      expect(dryResult.rows[1].action).toBe('UNCHANGED');
+      expect(dryResult.rows[2].action).toBe('INVALID');
+      expect(dryResult.rows[3].action).toBe('INVALID');
+      expect(repository.upsertDeviceEnrollmentsBatch).not.toHaveBeenCalled();
+      expect(knowledgePrepMock.appendWormRecord).not.toHaveBeenCalled();
+
+      // Non-dry-run with invalid row fails closed with 400
+      vi.mocked(repository.findEmployeesByCodes!).mockResolvedValueOnce([]);
+      vi.mocked(repository.listActiveEnrollmentsForDevice!).mockResolvedValueOnce([]);
+      await expect(
+        service.importDeviceEnrollmentsCsv(
+          TENANT_ID,
+          DEVICE_ID,
+          {
+            dryRun: false,
+            csvText: 'employeeCode,deviceUserId,biometricMethod\nMISSING,101,FACE',
+          },
+          actorId,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      // Valid commit executes batch upsert + writes WORM audit
+      vi.mocked(repository.findEmployeesByCodes!).mockResolvedValueOnce([
+        {
+          employeeId: '33333333-3333-4333-8333-333333333331',
+          employeeCode: 'EMP-001',
+          fullNameEn: 'Alice',
+          fullNameKh: 'អាលីស',
+          status: 'ACTIVE',
+        },
+      ]);
+      vi.mocked(repository.listActiveEnrollmentsForDevice!).mockResolvedValueOnce([]);
+      vi.mocked(repository.upsertDeviceEnrollmentsBatch!).mockResolvedValueOnce({
+        createdCount: 1,
+        updatedCount: 0,
+        skippedCount: 0,
+      });
+
+      const committed = await service.importDeviceEnrollmentsCsv(
+        TENANT_ID,
+        DEVICE_ID,
+        {
+          dryRun: false,
+          csvText: 'employeeCode,deviceUserId,biometricMethod\nEMP-001,101,FACE',
+        },
+        actorId,
+      );
+      expect(committed.valid).toBe(true);
+      expect(committed.createdCount).toBe(1);
+      expect(committed.auditId).toBe('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee');
+      expect(knowledgePrepMock.appendWormRecord).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'BIOMETRIC_ENROLLMENTS_CSV_IMPORTED',
+          entityId: DEVICE_ID,
+          actorId,
+        }),
+      );
+    });
+
+    it('executes bulkDeviceAction (APPROVE, QUARANTINE, SYNC_TIME) with partial-failure isolation, tenant ownership check, and WORM audit', async () => {
+      const knowledgePrepMock = {
+        appendWormRecord: vi
+          .fn()
+          .mockResolvedValue({ entryId: 'worm-bulk', entryHash: 'h' }),
+      };
+      const { service, repository } = createHarness(
+        undefined,
+        knowledgePrepMock,
+      );
+      const actorId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const devActive = '22222222-2222-4222-8222-222222222221';
+      const devPending = '22222222-2222-4222-8222-222222222222';
+      const devMissing = '22222222-2222-4222-8222-222222222223';
+
+      // Case-insensitive duplicates rejected fail-closed
+      await expect(
+        service.bulkDeviceAction(TENANT_ID, {
+          ids: [
+            '22222222-2222-4222-8222-22222222222a',
+            '22222222-2222-4222-8222-22222222222A',
+          ],
+          action: 'APPROVE',
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      // SYNC_TIME succeeds on ACTIVE, fails on PENDING_APPROVAL and missing/cross-tenant device
+      vi.mocked(repository.findDeviceById)
+        .mockResolvedValueOnce({
+          deviceId: devActive,
+          tenantId: TENANT_ID,
+          branchId: '44444444-4444-4444-8444-444444444444',
+          serialNumber: 'TM-ACTIVE-01',
+          modelName: 'TM-AI06F',
+          protocol: 'TIMMY_AIFACE_WS',
+          deviceStatus: 'ACTIVE',
+          syncMode: 'MANUAL_ON_DEMAND',
+          fieldMapProfile: 'TIMMY_V1',
+          hwFingerprint: null,
+          allowedCidrs: [],
+          firmwareVersion: null,
+          lastSeenIp: null,
+          isActive: true,
+        })
+        .mockResolvedValueOnce({
+          deviceId: devPending,
+          tenantId: TENANT_ID,
+          branchId: '44444444-4444-4444-8444-444444444444',
+          serialNumber: 'TM-PENDING-02',
+          modelName: 'TM-AI06F',
+          protocol: 'TIMMY_AIFACE_WS',
+          deviceStatus: 'PENDING_APPROVAL',
+          syncMode: 'MANUAL_ON_DEMAND',
+          fieldMapProfile: 'TIMMY_V1',
+          hwFingerprint: null,
+          allowedCidrs: [],
+          firmwareVersion: null,
+          lastSeenIp: null,
+          isActive: true,
+        })
+        .mockResolvedValueOnce(null);
+
+      const syncSummary = await service.bulkDeviceAction(
+        TENANT_ID,
+        {
+          ids: [devActive, devPending, devMissing],
+          action: 'SYNC_TIME',
+          reason: 'NTP drift check',
+        },
+        actorId,
+      );
+      expect(syncSummary.total).toBe(3);
+      expect(syncSummary.succeeded).toBe(1);
+      expect(syncSummary.failed).toBe(2);
+      expect(syncSummary.results[0]).toMatchObject({
+        id: devActive,
+        status: 'SUCCEEDED',
+        ok: true,
+      });
+      expect(syncSummary.results[1]).toMatchObject({
+        id: devPending,
+        status: 'FAILED',
+        errorCode: 'DEVICE_NOT_ACTIVE',
+      });
+      expect(syncSummary.results[2]).toMatchObject({
+        id: devMissing,
+        status: 'FAILED',
+        errorCode: 'DEVICE_NOT_FOUND',
+      });
+      expect(knowledgePrepMock.appendWormRecord).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'BIOMETRIC_DEVICES_BULK_ACTION',
+          actorId,
+        }),
+      );
     });
   });
 });

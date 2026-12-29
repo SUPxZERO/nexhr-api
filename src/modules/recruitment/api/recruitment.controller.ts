@@ -4,15 +4,16 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Optional,
   Param,
-  ParseUUIDPipe,
   Patch,
   PayloadTooLargeException,
   Post,
   Query,
+  Req,
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
@@ -25,6 +26,7 @@ import {
   ApiOkResponse,
   ApiOperation,
   ApiParam,
+  ApiProduces,
   ApiQuery,
   ApiResponse,
   ApiTags,
@@ -35,11 +37,15 @@ import {
   CurrentUser,
   RequirePermission,
 } from '../../../common/decorators';
+import { BulkActionResponseDto } from '../../../common/dto/bulk-action.dto';
 import {
   type ListEnvelope,
   parseListQuery,
 } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import type { RbacContext } from '../../../common/guards/rbac.guard';
+import { buildContentDispositionHeader } from '../../../common/utils/csv-export.util';
+import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import { DynamicRbacEngineService } from '../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import {
   JobWithRubricRecord,
@@ -56,8 +62,11 @@ import {
 import { BlindScreenResult } from '../services/sub-modules/job-pipeline-blind-screening.service';
 import { LOCAL_CV_PARSER_CONFIG } from '../services/sub-modules/zero-cost-parser-ocr.service';
 import {
+  ATS_STAGES,
   BlindScreenPreviewDto,
   BlindScreenResultResponseDto,
+  BulkStageCandidatesDto,
+  CANDIDATE_SORT_FIELDS,
   CandidateShortlistListEnvelopeDto,
   ChannelAnalyticsQueryDto,
   ChannelAnalyticsResponseDto,
@@ -66,6 +75,9 @@ import {
   CreateJobDto,
   EvaluateCandidateDto,
   EvaluateCandidateOutcomeResponseDto,
+  ExportCandidatesQueryDto,
+  ExportJobsQueryDto,
+  JOB_SORT_FIELDS,
   JobFacetsQueryDto,
   JobRequisitionsFacetsResponseDto,
   JobWithRubricResponseDto,
@@ -87,7 +99,19 @@ interface UploadedCvFile {
   size: number;
 }
 
+export interface RecruitmentRequestLike {
+  user?: AuthenticatedUser;
+  rbacContext?: Partial<RbacContext>;
+}
+
 const MAX_BASE64_FIELD_BYTES = 15 * 1024 * 1024;
+const VALID_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const JOBS_EXPORT_DISPOSITION = buildContentDispositionHeader(
+  'nexhr-recruitment-jobs.csv',
+);
+const CANDIDATES_EXPORT_DISPOSITION = buildContentDispositionHeader(
+  'nexhr-recruitment-candidates.csv',
+);
 
 function requireTenant(tenantId: string | null): string {
   const trimmed = tenantId?.trim();
@@ -145,12 +169,57 @@ export class RecruitmentController {
     @Optional() private readonly dynamicRbac?: DynamicRbacEngineService,
   ) {}
 
+  /**
+   * Resolves ADM-15 `recruitment:pii:unmask` (Sensitive) clearance.
+   * When `req.rbacContext` is populated by `RbacGuard`, honors `rbacContext.hasPiiUnmask === true`
+   * strictly (fail closed). Falls back to `DynamicRbacEngineService` only when `rbacContext` is absent.
+   */
+  private async resolvePiiUnmaskClearance(
+    tenantId: string,
+    user: AuthenticatedUser | undefined,
+    req: RecruitmentRequestLike | undefined,
+    requireActorContext: boolean,
+  ): Promise<{ allowed: boolean; decisionCode: string }> {
+    if (req?.rbacContext !== undefined) {
+      const allowed = req.rbacContext.hasPiiUnmask === true;
+      return {
+        allowed,
+        decisionCode: allowed
+          ? 'ALLOW_RBAC_CONTEXT'
+          : 'DENY_NO_PII_UNMASK_GRANT',
+      };
+    }
+
+    const actorUserId = requireActorContext
+      ? requireActor(user)
+      : user?.userId?.trim();
+    if (!actorUserId || !this.dynamicRbac) {
+      return {
+        allowed: false,
+        decisionCode: 'DENY_RBAC_UNAVAILABLE',
+      };
+    }
+
+    const decision = await this.dynamicRbac.evaluatePermission({
+      tenantId,
+      userId: actorUserId,
+      permissionTarget: 'recruitment:pii:unmask',
+      requestedScope: 'TENANT',
+      fieldSensitivity: 'Sensitive',
+    });
+
+    return {
+      allowed: Boolean(decision?.allowed),
+      decisionCode: decision?.decisionCode ?? 'DENY_NO_GRANT',
+    };
+  }
+
   @Get('jobs')
   @RequirePermission('recruitment:jobs:read', 'TENANT')
   @ApiOperation({ summary: 'List job requisitions for the active tenant' })
   @ApiQuery({ name: 'status', required: false, enum: ['DRAFT', 'OPEN', 'CLOSED'] })
   @ApiQuery({ name: 'q', required: false, type: String })
-  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, enum: JOB_SORT_FIELDS, type: String })
   @ApiQuery({ name: 'sortDir', required: false, enum: ['asc', 'desc'] })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiOkResponse({
@@ -217,6 +286,42 @@ export class RecruitmentController {
     return this.recruitmentService.getJobFacets(requireTenant(tenantId), query.q);
   }
 
+  @Get('jobs/export')
+  @RequirePermission('recruitment:jobs:read', 'TENANT')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', JOBS_EXPORT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export filtered tenant job requisitions as a UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiProduces('text/csv')
+  @ApiQuery({ name: 'status', required: false, enum: ['DRAFT', 'OPEN', 'CLOSED'] })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'sortBy', required: false, enum: JOB_SORT_FIELDS, type: String })
+  @ApiQuery({ name: 'sortDir', required: false, enum: ['asc', 'desc'] })
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV export of filtered tenant job requisitions.',
+    schema: { type: 'string' },
+  })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid filter parameters or export row limit exceeded.',
+  })
+  async exportJobs(
+    @CurrentTenant() tenantId: string | null,
+    @Query() query: ExportJobsQueryDto,
+  ): Promise<string> {
+    return this.recruitmentService.exportJobsCsv(requireTenant(tenantId), {
+      ...(query.status !== undefined ? { status: query.status } : {}),
+      ...(query.q !== undefined ? { q: query.q } : {}),
+      ...(query.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
+      ...(query.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+    });
+  }
+
   @Get('jobs/:jobId')
   @RequirePermission('recruitment:jobs:read', 'TENANT')
   @ApiOperation({ summary: 'Get job requisition and hybrid scoring rubric (RCT-01)' })
@@ -232,7 +337,7 @@ export class RecruitmentController {
   })
   async getJobWithRubric(
     @CurrentTenant() tenantId: string | null,
-    @Param('jobId', new ParseUUIDPipe()) jobId: string,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
   ): Promise<JobWithRubricRecord> {
     return this.recruitmentService.getJobWithRubric(jobId, requireTenant(tenantId));
   }
@@ -258,7 +363,7 @@ export class RecruitmentController {
   async updateJob(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('jobId', new ParseUUIDPipe()) jobId: string,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
     @Body() dto: UpdateJobDto,
   ): Promise<JobWithRubricRecord> {
     return this.recruitmentService.updateJob(
@@ -278,10 +383,15 @@ export class RecruitmentController {
   @ApiParam({ name: 'jobId', format: 'uuid' })
   @ApiQuery({ name: 'blindMode', required: false, type: Boolean })
   @ApiQuery({ name: 'q', required: false, type: String })
-  @ApiQuery({ name: 'stage', required: false, type: String })
+  @ApiQuery({ name: 'stage', required: false, enum: ATS_STAGES, type: String })
   @ApiQuery({ name: 'rankTier', required: false, enum: ['A', 'B', 'C', 'D'] })
   @ApiQuery({ name: 'channel', required: false, type: String })
-  @ApiQuery({ name: 'sortBy', required: false, type: String })
+  @ApiQuery({
+    name: 'sortBy',
+    required: false,
+    enum: CANDIDATE_SORT_FIELDS,
+    type: String,
+  })
   @ApiQuery({ name: 'sortDir', required: false, enum: ['asc', 'desc'] })
   @ApiQuery({ name: 'cursor', required: false, type: String })
   @ApiQuery({ name: 'limit', required: false, type: Number })
@@ -298,36 +408,33 @@ export class RecruitmentController {
   async listCandidatesForJob(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('jobId', new ParseUUIDPipe()) jobId: string,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
     @Query() query: ListCandidatesQueryDto,
+    @Req() req?: RecruitmentRequestLike,
   ): Promise<ListEnvelope<CandidateShortlistItem>> {
     const resolvedTenantId = requireTenant(tenantId);
     const blindMode = parseBlindMode(query.blindMode);
+    let hasPiiUnmask = req?.rbacContext?.hasPiiUnmask === true;
 
     if (!blindMode) {
-      const actorUserId = requireActor(user);
-      if (!this.dynamicRbac) {
+      const clearance = await this.resolvePiiUnmaskClearance(
+        resolvedTenantId,
+        user,
+        req,
+        true,
+      );
+      if (!clearance.allowed) {
         throw new ForbiddenException(
-          'Access denied: recruitment:pii:unmask (Sensitive) check unavailable.',
+          `Access denied (${clearance.decisionCode}) for recruitment:pii:unmask.`,
         );
       }
-      const decision = await this.dynamicRbac.evaluatePermission({
-        tenantId: resolvedTenantId,
-        userId: actorUserId,
-        permissionTarget: 'recruitment:pii:unmask',
-        requestedScope: 'TENANT',
-        fieldSensitivity: 'Sensitive',
-      });
-      if (!decision.allowed) {
-        throw new ForbiddenException(
-          `Access denied (${decision.decisionCode}) for recruitment:pii:unmask.`,
-        );
-      }
+      hasPiiUnmask = true;
     }
 
     const parsed = parseListQuery(query as unknown as Record<string, unknown>);
     return this.recruitmentService.listCandidatesForJob(jobId, resolvedTenantId, {
       blindMode,
+      hasPiiUnmask,
       q: parsed.q,
       stage: query.stage,
       rankTier: query.rankTier,
@@ -337,6 +444,116 @@ export class RecruitmentController {
       cursor: parsed.cursor,
       limit: parsed.limit,
       includeFacets: parsed.includeFacets,
+    });
+  }
+
+  @Get('jobs/:jobId/candidates/export')
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', CANDIDATES_EXPORT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export scored candidates for a job requisition as a blind-mode-safe UTF-8 BOM CWE-1236 CSV',
+  })
+  @ApiParam({ name: 'jobId', format: 'uuid' })
+  @ApiProduces('text/csv')
+  @ApiQuery({ name: 'blindMode', required: false, type: Boolean })
+  @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'stage', required: false, enum: ATS_STAGES, type: String })
+  @ApiQuery({ name: 'rankTier', required: false, enum: ['A', 'B', 'C', 'D'] })
+  @ApiQuery({ name: 'channel', required: false, type: String })
+  @ApiQuery({
+    name: 'sortBy',
+    required: false,
+    enum: CANDIDATE_SORT_FIELDS,
+    type: String,
+  })
+  @ApiQuery({ name: 'sortDir', required: false, enum: ['asc', 'desc'] })
+  @ApiOkResponse({
+    description:
+      'UTF-8 BOM CSV export of job candidates (masks candidateName/email/phone to anonymized blind code whenever blindMode=true or caller lacks recruitment:pii:unmask Sensitive).',
+    schema: { type: 'string' },
+  })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid jobId, filter parameters, or export row limit exceeded.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
+  async exportCandidatesForJob(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
+    @Query() query: ExportCandidatesQueryDto,
+    @Req() req?: RecruitmentRequestLike,
+  ): Promise<string> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const requestedBlindMode = parseBlindMode(query.blindMode);
+
+    let hasPiiUnmask = false;
+    if (!requestedBlindMode) {
+      const clearance = await this.resolvePiiUnmaskClearance(
+        resolvedTenantId,
+        user,
+        req,
+        false,
+      );
+      hasPiiUnmask = clearance.allowed;
+    }
+
+    return this.recruitmentService.exportCandidatesCsv(jobId, resolvedTenantId, {
+      blindMode: requestedBlindMode,
+      hasPiiUnmask,
+      ...(query.q !== undefined ? { q: query.q } : {}),
+      ...(query.stage !== undefined ? { stage: query.stage } : {}),
+      ...(query.rankTier !== undefined ? { rankTier: query.rankTier } : {}),
+      ...(query.channel !== undefined ? { channel: query.channel } : {}),
+      ...(query.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
+      ...(query.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+    });
+  }
+
+  @Post('jobs/:jobId/candidates/bulk-stage')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('recruitment:candidates:write', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Bulk transition up to 200 candidate applications for a job requisition with per-item tenant/job ownership, ATS FSM enforcement, and WORM audit (CANDIDATES_BULK_STAGE_UPDATED)',
+  })
+  @ApiParam({ name: 'jobId', format: 'uuid' })
+  @ApiOkResponse({
+    type: BulkActionResponseDto,
+    description: 'Per-candidate bulk stage transition summary.',
+  })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid jobId, duplicate/malformed candidate UUIDs, or invalid targetStage.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
+  async bulkTransitionCandidateStages(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
+    @Body() dto: BulkStageCandidatesDto,
+  ): Promise<BulkActionResponseDto> {
+    return this.recruitmentService.bulkTransitionCandidateStages({
+      tenantId: requireTenant(tenantId),
+      actorUserId: requireActor(user),
+      jobId,
+      ids: dto.ids,
+      targetStage: dto.targetStage,
+      reason: dto.reason,
     });
   }
 
@@ -388,7 +605,7 @@ export class RecruitmentController {
   async uploadCandidateCv(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('jobId', new ParseUUIDPipe()) jobId: string,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
     @UploadedFile() file: UploadedCvFile | undefined,
     @Body() dto: UploadCandidateBase64Dto,
   ): Promise<EvaluateCandidateOutcome> {
@@ -409,7 +626,14 @@ export class RecruitmentController {
           'fileName is required when uploading fileBase64 JSON.',
         );
       }
-      const cleanedBase64 = dto.fileBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      const cleanedBase64 = dto.fileBase64
+        .replace(/^data:[^;]+;base64,/, '')
+        .replace(/\s+/g, '');
+      if (!cleanedBase64 || !VALID_BASE64_RE.test(cleanedBase64)) {
+        throw new BadRequestException(
+          'Invalid fileBase64 payload: must be valid base64-encoded content.',
+        );
+      }
       const estimatedBytes = Math.floor((cleanedBase64.length * 3) / 4);
       if (estimatedBytes > LOCAL_CV_PARSER_CONFIG.maxFileSizeBytes + 16) {
         throw new PayloadTooLargeException(
@@ -499,6 +723,40 @@ export class RecruitmentController {
     );
   }
 
+  @Post('candidates/semantic-query')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Query semantic top-K candidates from bilingual EN/KM text using canonical server-side 384d embedding + pgvector HNSW iterative scan',
+  })
+  @ApiOkResponse({
+    type: SemanticCandidateMatchResponseDto,
+    isArray: true,
+    description: 'Top-K semantic candidate matches.',
+  })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid semantic query payload.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
+  async semanticQuery(
+    @CurrentTenant() tenantId: string | null,
+    @Body() dto: SemanticTextQueryDto,
+  ): Promise<SemanticCandidateMatch[]> {
+    return this.recruitmentService.semanticQueryByText(
+      requireTenant(tenantId),
+      dto.textQuery,
+      dto.jobId,
+      clampLimit(dto.limit, 10, 100),
+    );
+  }
+
   @Patch('candidates/:applicationId/stage')
   @RequirePermission('recruitment:candidates:write', 'TENANT')
   @ApiOperation({
@@ -528,7 +786,7 @@ export class RecruitmentController {
   async transitionStage(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('applicationId', new ParseUUIDPipe()) applicationId: string,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
     @Body() dto: StageTransitionDto,
   ): Promise<PersistedStageTransitionResult> {
     return this.recruitmentService.transitionCandidateStage(
@@ -570,7 +828,7 @@ export class RecruitmentController {
   async convertCandidateToEmployee(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser() user: AuthenticatedUser | undefined,
-    @Param('applicationId', new ParseUUIDPipe()) applicationId: string,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
     @Body() dto: ConvertCandidateToEmployeeDto,
   ): Promise<ConvertCandidateToEmployeeResult> {
     return this.recruitmentService.convertCandidateToEmployee({
@@ -579,40 +837,6 @@ export class RecruitmentController {
       actorUserId: requireActor(user),
       applicationId,
     });
-  }
-
-  @Post('candidates/semantic-query')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermission('recruitment:candidates:read', 'TENANT')
-  @ApiOperation({
-    summary:
-      'Query semantic top-K candidates from bilingual EN/KM text using canonical server-side 384d embedding + pgvector HNSW iterative scan',
-  })
-  @ApiOkResponse({
-    type: SemanticCandidateMatchResponseDto,
-    isArray: true,
-    description: 'Top-K semantic candidate matches.',
-  })
-  @ApiResponse({
-    status: 400,
-    type: ProblemDetailsDto,
-    description: 'Invalid semantic query payload.',
-  })
-  @ApiResponse({
-    status: 404,
-    type: ProblemDetailsDto,
-    description: 'Job requisition not found.',
-  })
-  async semanticQuery(
-    @CurrentTenant() tenantId: string | null,
-    @Body() dto: SemanticTextQueryDto,
-  ): Promise<SemanticCandidateMatch[]> {
-    return this.recruitmentService.semanticQueryByText(
-      requireTenant(tenantId),
-      dto.textQuery,
-      dto.jobId,
-      clampLimit(dto.limit, 10, 100),
-    );
   }
 
   @Post('jobs/:jobId/semantic-search')
@@ -639,7 +863,7 @@ export class RecruitmentController {
   })
   async semanticSearch(
     @CurrentTenant() tenantId: string | null,
-    @Param('jobId', new ParseUUIDPipe()) jobId: string,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
     @Body() dto: SemanticSearchDto,
   ): Promise<SemanticCandidateMatch[]> {
     return this.recruitmentService.findSemanticTopK(

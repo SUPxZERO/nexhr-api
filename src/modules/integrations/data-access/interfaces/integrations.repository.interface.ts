@@ -10,6 +10,14 @@ export interface ListDevicesQuery {
   limit?: number;
 }
 
+export interface ExportDevicesQuery {
+  q?: string;
+  status?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  maxRows?: number;
+}
+
 export interface ListDeviceRawLogsQuery {
   q?: string;
   status?: string;
@@ -22,6 +30,16 @@ export interface ListDeviceRawLogsQuery {
   includeFacets?: boolean;
 }
 
+export interface ExportDeviceRawLogsQuery {
+  q?: string;
+  status?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  maxRows?: number;
+}
+
 export interface ListTelegramOutboxQuery {
   q?: string;
   status?: string;
@@ -32,6 +50,16 @@ export interface ListTelegramOutboxQuery {
   cursor?: string;
   limit?: number;
   includeFacets?: boolean;
+}
+
+export interface ExportTelegramOutboxQuery {
+  q?: string;
+  status?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  maxRows?: number;
 }
 
 export type IntegrationDeliveryChannel =
@@ -170,6 +198,37 @@ export interface EmployeeDeviceEnrollmentRecord {
   validTo: Date | null;
 }
 
+export interface TenantEmployeeLookupRecord {
+  employeeId: string;
+  employeeCode: string;
+  fullNameEn: string;
+  fullNameKh: string;
+  status: string;
+}
+
+export interface DeviceActiveEnrollmentRecord {
+  enrollmentId: string;
+  tenantId: string;
+  employeeId: string;
+  deviceId: string;
+  enrollId: number;
+  syncSource: string;
+  version: number;
+  validFrom: Date;
+}
+
+export interface UpsertDeviceEnrollmentItemInput {
+  employeeId: string;
+  enrollId: number;
+  syncSource: string;
+}
+
+export interface UpsertDeviceEnrollmentsBatchResult {
+  createdCount: number;
+  updatedCount: number;
+  skippedCount: number;
+}
+
 export interface UpsertTelegramGroupConfigInput {
   tenantId: string;
   botTokenEnc?: string | null;
@@ -249,6 +308,10 @@ export interface IIntegrationsRepository {
     tenantId: string,
     query?: ListDevicesQuery,
   ): Promise<BiometricDeviceRecord[]>;
+  exportDevices?(
+    tenantId: string,
+    query?: ExportDevicesQuery,
+  ): Promise<BiometricDeviceRecord[]>;
   findDeviceById(
     tenantId: string,
     deviceId: string,
@@ -275,14 +338,36 @@ export interface IIntegrationsRepository {
     deviceId: string,
     query?: ListDeviceRawLogsQuery,
   ): Promise<ListEnvelope<BiometricRawLogRecord>>;
+  exportDeviceRawLogs?(
+    tenantId: string,
+    deviceId: string,
+    query?: ExportDeviceRawLogsQuery,
+  ): Promise<BiometricRawLogRecord[]>;
   listActiveEnrollmentsForEmployee(
     tenantId: string,
     employeeId: string,
   ): Promise<ActiveEmployeeDeviceEnrollmentRecord[]>;
+  listActiveEnrollmentsForDevice?(
+    tenantId: string,
+    deviceId: string,
+  ): Promise<DeviceActiveEnrollmentRecord[]>;
+  findEmployeeById?(
+    tenantId: string,
+    employeeId: string,
+  ): Promise<TenantEmployeeLookupRecord | null>;
+  findEmployeesByCodes?(
+    tenantId: string,
+    employeeCodes: string[],
+  ): Promise<TenantEmployeeLookupRecord[]>;
   createDeviceEnrollment(
     tenantId: string,
     input: CreateEmployeeDeviceEnrollmentInput,
   ): Promise<EmployeeDeviceEnrollmentRecord>;
+  upsertDeviceEnrollmentsBatch?(
+    tenantId: string,
+    deviceId: string,
+    items: UpsertDeviceEnrollmentItemInput[],
+  ): Promise<UpsertDeviceEnrollmentsBatchResult>;
   getTelegramGroupConfig(
     tenantId: string,
   ): Promise<TelegramGroupConfigWithSecretRecord | null>;
@@ -293,6 +378,10 @@ export interface IIntegrationsRepository {
     tenantId: string,
     query?: ListTelegramOutboxQuery,
   ): Promise<ListEnvelope<TelegramOutboxRecord>>;
+  exportTelegramOutbox?(
+    tenantId: string,
+    query?: ExportTelegramOutboxQuery,
+  ): Promise<TelegramOutboxRecord[]>;
   logDeliveryAttempt(
     input: LogDeliveryAttemptInput,
   ): Promise<DeliveryAttemptRecord>;

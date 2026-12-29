@@ -4,18 +4,31 @@ import {
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { timingSafeEqual } from 'node:crypto';
-import { FieldEncryptionService } from '../../../../core/crypto/field-encryption.service';
+import {
+  FieldEncryptionService,
+  timingSafeEqualStrings,
+} from '../../../../core/crypto/field-encryption.service';
 
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
 export const TELEGRAM_MAX_REPORT_LINES = 100;
 export const TELEGRAM_REQUEST_TIMEOUT_MS = 10_000;
 export const TELEGRAM_RATE_LIMIT_PER_SEC = 30;
 export const TELEGRAM_GROUP_RATE_LIMIT_PER_MIN = 20;
+export const TELEGRAM_MAX_BOT_TOKEN_LENGTH = 256;
 
 const TELEGRAM_CHAT_ID_RE = /^(?:-?\d{1,20}|@[A-Za-z0-9_]{5,32})$/;
 const TELEGRAM_NUMERIC_CHAT_ID_RE = /^-?\d{1,20}$/;
 const TELEGRAM_BOT_TOKEN_RE = /(?<!\w)(?:bot)?\d{6,15}:[A-Za-z0-9_-]{20,}/g;
+const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi;
+const JWT_TOKEN_RE =
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const GENERIC_SECRET_RE =
+  /\b(?:whsec|sk_live|sk_test|pk_live|api[_-]?key|webhook[_-]?secret|bot[_-]?token)[_:= -]{1,4}[A-Za-z0-9._~+/=-]{8,}/gi;
+const INLINE_OTP_RE =
+  /\b(?:otp|one[- ]?time\s*(?:code|password)|verification\s*code|passcode|mfa\s*code|security\s*code|pin\s*code)[\s:=#-]{0,6}\d{4,8}\b/gi;
+const KHMER_OTP_RE = /(?:លេខកូដ(?:ផ្ទៀងផ្ទាត់|សម្ងាត់)?)[\s:=#-]{0,6}\d{4,8}\b/g;
+const OTP_MESSAGE_TYPE_RE =
+  /(?:^|[:_-])(OTP|MFA|VERIFY|VERIFICATION|PASSCODE|PASSWORD_RESET|LOGIN_CODE)(?:$|[:_-])/i;
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -104,20 +117,60 @@ export class TelegramBotReportingService {
   }
 
   /**
-   * Encrypts a Telegram bot token at rest using `TELEGRAM_BOT_SECRET_KEY` (AES-256-GCM, AAD-bound to tenantId).
+   * Scrubs bot tokens, JWTs, Bearer/API secrets, and OTP / verification codes
+   * from outbox messages or error diagnostics before API responses or CSV export.
+   */
+  redactSensitiveOutboxText(
+    input: string,
+    messageType?: string | null,
+    otpRedacted?: boolean,
+  ): string {
+    const raw = String(input ?? '');
+    if (
+      otpRedacted === true ||
+      (typeof messageType === 'string' && OTP_MESSAGE_TYPE_RE.test(messageType))
+    ) {
+      return '[REDACTED_OTP_MESSAGE]';
+    }
+    return raw
+      .replace(TELEGRAM_BOT_TOKEN_RE, '[REDACTED_BOT_TOKEN]')
+      .replace(JWT_TOKEN_RE, '[REDACTED_JWT]')
+      .replace(BEARER_TOKEN_RE, 'Bearer [REDACTED]')
+      .replace(GENERIC_SECRET_RE, '[REDACTED_SECRET]')
+      .replace(INLINE_OTP_RE, '[REDACTED_OTP]')
+      .replace(KHMER_OTP_RE, '[REDACTED_OTP]');
+  }
+
+  /**
+   * Masks a bot token so plaintext secret material is never returned in API responses or logs.
+   */
+  maskBotToken(rawToken: string): string {
+    const trimmed = String(rawToken ?? '').trim();
+    if (!trimmed || trimmed.length <= 8) {
+      return '****';
+    }
+    return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+  }
+
+  /**
+   * Encrypts a Telegram bot token at rest using `TELEGRAM_BOT_SECRET_KEY` (AES-256-GCM, v2 AAD-bound to tenantId).
    * Fails closed if `FieldEncryptionService` is unavailable.
    */
   encryptBotToken(tenantId: string, rawBotToken: string): string {
     const normalizedTenant = String(tenantId ?? '').trim();
     const trimmedToken = String(rawBotToken ?? '').trim();
-    if (!normalizedTenant) {
+    if (!normalizedTenant || hasControlChars(normalizedTenant)) {
       throw new UnprocessableEntityException(
         'tenantId is required to encrypt Telegram bot token.',
       );
     }
-    if (!trimmedToken) {
+    if (
+      !trimmedToken ||
+      trimmedToken.length > TELEGRAM_MAX_BOT_TOKEN_LENGTH ||
+      hasControlChars(trimmedToken)
+    ) {
       throw new UnprocessableEntityException(
-        'Telegram bot token must not be empty.',
+        `Telegram bot token must be 1-${TELEGRAM_MAX_BOT_TOKEN_LENGTH} characters without control characters.`,
       );
     }
     if (!this.fieldEncryption) {
@@ -134,8 +187,8 @@ export class TelegramBotReportingService {
   }
 
   /**
-   * Decrypts an AAD-bound encrypted Telegram bot token.
-   * Never leaks the token or ciphertext in error messages.
+   * Strictly decrypts an AAD-bound `v2:` encrypted Telegram bot token.
+   * Rejects plaintext and legacy `v1:` downgrade envelopes; never leaks secrets in errors.
    */
   decryptBotToken(tenantId: string, encryptedEnvelope: string): string {
     const normalizedTenant = String(tenantId ?? '').trim();
@@ -155,13 +208,18 @@ export class TelegramBotReportingService {
         'Refusing to use non-encrypted Telegram bot token.',
       );
     }
+    if (!this.fieldEncryption.isV2Encrypted(envelope)) {
+      throw new UnprocessableEntityException(
+        'Refusing to use legacy v1 Telegram bot token envelope; v2 AAD encryption is required.',
+      );
+    }
     const aad = FieldEncryptionService.formatAad(
       normalizedTenant,
       'telegram_bot_configs',
       'bot_token_enc',
     );
     try {
-      return this.fieldEncryption.decryptTelegramToken(envelope, aad);
+      return this.fieldEncryption.decryptTelegramTokenStrict(envelope, aad);
     } catch {
       throw new UnprocessableEntityException(
         'Failed to decrypt Telegram bot token envelope.',
@@ -259,11 +317,21 @@ export class TelegramBotReportingService {
     if (!expected || !actual) {
       return false;
     }
-    const a = Buffer.from(expected, 'utf8');
-    const b = Buffer.from(actual, 'utf8');
-    if (a.length !== b.length) {
+    return timingSafeEqualStrings(expected, actual);
+  }
+
+  /**
+   * Constant-time, length-leak-free verification for Telegram `X-Telegram-Bot-Api-Secret-Token`.
+   */
+  verifyWebhookSecretToken(
+    expectedSecret: string,
+    providedSecret: string,
+  ): boolean {
+    const expected = String(expectedSecret ?? '').trim();
+    const provided = String(providedSecret ?? '').trim();
+    if (!expected || !provided) {
       return false;
     }
-    return timingSafeEqual(a, b);
+    return timingSafeEqualStrings(expected, provided);
   }
 }

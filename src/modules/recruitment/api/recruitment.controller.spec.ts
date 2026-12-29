@@ -1,8 +1,21 @@
 import 'reflect-metadata';
-import { ForbiddenException, HttpStatus } from '@nestjs/common';
-import { HTTP_CODE_METADATA } from '@nestjs/common/constants';
+import {
+  BadRequestException,
+  ForbiddenException,
+  HttpStatus,
+} from '@nestjs/common';
+import {
+  HEADERS_METADATA,
+  HTTP_CODE_METADATA,
+  PATH_METADATA,
+  ROUTE_ARGS_METADATA,
+} from '@nestjs/common/constants';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { REQUIRE_PERMISSION_KEY } from '../../../common/decorators';
+import { BulkItemStatus } from '../../../common/dto/bulk-action.dto';
+import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import type { DynamicRbacEngineService } from '../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import type { RecruitmentService } from '../services/recruitment.service';
 import * as RecruitmentDtos from './dto/recruitment.dto';
@@ -32,7 +45,7 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
         'tenant-jl-001',
         { userId: 'u-1', tenantId: 'tenant-jl-001' } as never,
         '11111111-1111-1111-1111-111111111111',
-        { blindMode: 'false' } as RecruitmentDtos.ListCandidatesQueryDto,
+        { blindMode: 'false' } as unknown as RecruitmentDtos.ListCandidatesQueryDto,
       ),
     ).rejects.toBeInstanceOf(ForbiddenException);
 
@@ -353,5 +366,352 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
       100,
       'tenant-jl-001',
     );
+  });
+
+  it('binds StrictUuidPipe on every parameterized :jobId and :applicationId route and registers static paths before parameterized routes', () => {
+    const proto = RecruitmentController.prototype;
+    const parameterizedMethods: Array<{
+      method: keyof RecruitmentController;
+      paramName: string;
+    }> = [
+      { method: 'getJobWithRubric', paramName: 'jobId' },
+      { method: 'updateJob', paramName: 'jobId' },
+      { method: 'listCandidatesForJob', paramName: 'jobId' },
+      { method: 'exportCandidatesForJob', paramName: 'jobId' },
+      { method: 'bulkTransitionCandidateStages', paramName: 'jobId' },
+      { method: 'uploadCandidateCv', paramName: 'jobId' },
+      { method: 'transitionStage', paramName: 'applicationId' },
+      { method: 'convertCandidateToEmployee', paramName: 'applicationId' },
+      { method: 'semanticSearch', paramName: 'jobId' },
+    ];
+
+    for (const { method, paramName } of parameterizedMethods) {
+      const routeArgs = Reflect.getMetadata(
+        ROUTE_ARGS_METADATA,
+        RecruitmentController,
+        method,
+      ) as Record<string, { data?: string; pipes?: unknown[] }> | undefined;
+      expect(routeArgs, `${String(method)} must declare route params`).toBeDefined();
+      const paramEntry = Object.values(routeArgs ?? {}).find(
+        (entry) => entry.data === paramName,
+      );
+      expect(
+        paramEntry,
+        `${String(method)} must bind @Param('${paramName}')`,
+      ).toBeDefined();
+      const strictPipe = (paramEntry?.pipes ?? []).find(
+        (p): p is StrictUuidPipe => p instanceof StrictUuidPipe,
+      );
+      expect(
+        strictPipe,
+        `${String(method)} must bind StrictUuidPipe on :${paramName}`,
+      ).toBeInstanceOf(StrictUuidPipe);
+
+      expect(() => strictPipe!.transform('not-a-uuid')).toThrow(
+        BadRequestException,
+      );
+      expect(() =>
+        strictPipe!.transform('11111111-1111-1111-1111-111111111111 '),
+      ).toThrow(BadRequestException);
+      expect(
+        strictPipe!.transform('11111111-1111-1111-1111-111111111111'),
+      ).toBe('11111111-1111-1111-1111-111111111111');
+    }
+
+    // Verify static routes appear BEFORE parameterized routes on prototype
+    const methodOrder = Object.getOwnPropertyNames(proto).filter(
+      (name) => name !== 'constructor',
+    );
+    expect(methodOrder.indexOf('getJobFacets')).toBeLessThan(
+      methodOrder.indexOf('getJobWithRubric'),
+    );
+    expect(methodOrder.indexOf('exportJobs')).toBeLessThan(
+      methodOrder.indexOf('getJobWithRubric'),
+    );
+    expect(methodOrder.indexOf('semanticQuery')).toBeLessThan(
+      methodOrder.indexOf('transitionStage'),
+    );
+
+    // Verify exact route paths & security headers for all 3 new Perspective 2 routes
+    expect(Reflect.getMetadata(PATH_METADATA, proto.exportJobs)).toBe('jobs/export');
+    expect(Reflect.getMetadata(PATH_METADATA, proto.exportCandidatesForJob)).toBe(
+      'jobs/:jobId/candidates/export',
+    );
+    expect(
+      Reflect.getMetadata(PATH_METADATA, proto.bulkTransitionCandidateStages),
+    ).toBe('jobs/:jobId/candidates/bulk-stage');
+
+    expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.exportJobs)).toEqual({
+      target: 'recruitment:jobs:read',
+      scope: 'TENANT',
+    });
+    expect(
+      Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.exportCandidatesForJob),
+    ).toEqual({
+      target: 'recruitment:candidates:read',
+      scope: 'TENANT',
+    });
+    expect(
+      Reflect.getMetadata(
+        REQUIRE_PERMISSION_KEY,
+        proto.bulkTransitionCandidateStages,
+      ),
+    ).toEqual({
+      target: 'recruitment:candidates:write',
+      scope: 'TENANT',
+    });
+    expect(
+      Reflect.getMetadata(HTTP_CODE_METADATA, proto.bulkTransitionCandidateStages),
+    ).toBe(HttpStatus.OK);
+
+    const jobsHeaders = Reflect.getMetadata(HEADERS_METADATA, proto.exportJobs) as Array<{
+      name: string;
+      value: string;
+    }>;
+    expect(jobsHeaders).toEqual(
+      expect.arrayContaining([
+        { name: 'Content-Type', value: 'text/csv; charset=utf-8' },
+        { name: 'Cache-Control', value: 'no-store' },
+        { name: 'X-Content-Type-Options', value: 'nosniff' },
+      ]),
+    );
+    expect(
+      jobsHeaders.find((h) => h.name === 'Content-Disposition')?.value,
+    ).toContain('nexhr-recruitment-jobs.csv');
+
+    const candHeaders = Reflect.getMetadata(
+      HEADERS_METADATA,
+      proto.exportCandidatesForJob,
+    ) as Array<{ name: string; value: string }>;
+    expect(candHeaders).toEqual(
+      expect.arrayContaining([
+        { name: 'Content-Type', value: 'text/csv; charset=utf-8' },
+        { name: 'Cache-Control', value: 'no-store' },
+        { name: 'X-Content-Type-Options', value: 'nosniff' },
+      ]),
+    );
+    expect(
+      candHeaders.find((h) => h.name === 'Content-Disposition')?.value,
+    ).toContain('nexhr-recruitment-candidates.csv');
+  });
+
+  it('enforces ADM-15 rbacContext.hasPiiUnmask on listCandidatesForJob and blind-mode-safe exportCandidatesForJob, and delegates exportJobs and bulkTransitionCandidateStages', async () => {
+    const emptyEnvelope = {
+      items: [],
+      pageInfo: { nextCursor: null, hasNextPage: false, limit: 25, total: 0 },
+    };
+    const bulkResult = {
+      total: 2,
+      succeeded: 1,
+      failed: 1,
+      results: [
+        {
+          id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1',
+          status: BulkItemStatus.SUCCEEDED,
+          ok: true,
+          errorCode: null,
+          message: null,
+        },
+        {
+          id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2',
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'CROSS_JOB_MISMATCH',
+          message: 'Cross-job rejected',
+        },
+      ],
+    };
+    const service = {
+      listCandidatesForJob: vi.fn(async () => emptyEnvelope),
+      exportJobsCsv: vi.fn(async () => '\uFEFFjobId,jobTitle\r\n'),
+      exportCandidatesCsv: vi.fn(
+        async () => '\uFEFFapplicationId,anonymizedCode,candidateName\r\n',
+      ),
+      bulkTransitionCandidateStages: vi.fn(async () => bulkResult),
+    } as unknown as RecruitmentService;
+
+    const controller = new RecruitmentController(service);
+    const jobId = '11111111-1111-1111-1111-111111111111';
+    const user = { userId: 'u-1', tenantId: 'tenant-jl-001' } as never;
+
+    // 1. listCandidatesForJob honors rbacContext.hasPiiUnmask === false (403) vs true (allowed)
+    await expect(
+      controller.listCandidatesForJob(
+        'tenant-jl-001',
+        user,
+        jobId,
+        { blindMode: false } as RecruitmentDtos.ListCandidatesQueryDto,
+        { rbacContext: { hasPiiUnmask: false } },
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+
+    await controller.listCandidatesForJob(
+      'tenant-jl-001',
+      user,
+      jobId,
+      { blindMode: false } as RecruitmentDtos.ListCandidatesQueryDto,
+      { rbacContext: { hasPiiUnmask: true } },
+    );
+    expect(service.listCandidatesForJob).toHaveBeenLastCalledWith(
+      jobId,
+      'tenant-jl-001',
+      expect.objectContaining({ blindMode: false, hasPiiUnmask: true }),
+    );
+
+    // 2. exportJobs delegates filtered params
+    const jobsCsv = await controller.exportJobs('tenant-jl-001', {
+      status: 'OPEN',
+      q: 'HR',
+      sortBy: 'jobTitle',
+      sortDir: 'asc' as never,
+    });
+    expect(jobsCsv.startsWith('\uFEFF')).toBe(true);
+    expect(service.exportJobsCsv).toHaveBeenCalledWith('tenant-jl-001', {
+      status: 'OPEN',
+      q: 'HR',
+      sortBy: 'jobTitle',
+      sortDir: 'asc',
+    });
+
+    // 3. exportCandidatesForJob: blindMode=false WITHOUT hasPiiUnmask forces hasPiiUnmask=false (blind-safe!)
+    await controller.exportCandidatesForJob(
+      'tenant-jl-001',
+      user,
+      jobId,
+      { blindMode: false, stage: 'SCREENING' } as RecruitmentDtos.ExportCandidatesQueryDto,
+      { rbacContext: { hasPiiUnmask: false } },
+    );
+    expect(service.exportCandidatesCsv).toHaveBeenLastCalledWith(
+      jobId,
+      'tenant-jl-001',
+      expect.objectContaining({
+        blindMode: false,
+        hasPiiUnmask: false,
+        stage: 'SCREENING',
+      }),
+    );
+
+    // 4. exportCandidatesForJob: blindMode=false WITH hasPiiUnmask=true passes hasPiiUnmask=true
+    await controller.exportCandidatesForJob(
+      'tenant-jl-001',
+      user,
+      jobId,
+      { blindMode: false } as RecruitmentDtos.ExportCandidatesQueryDto,
+      { rbacContext: { hasPiiUnmask: true } },
+    );
+    expect(service.exportCandidatesCsv).toHaveBeenLastCalledWith(
+      jobId,
+      'tenant-jl-001',
+      expect.objectContaining({ blindMode: false, hasPiiUnmask: true }),
+    );
+
+    // 5. exportCandidatesForJob: default blindMode=true forces hasPiiUnmask=false even when actor has grant
+    await controller.exportCandidatesForJob(
+      'tenant-jl-001',
+      user,
+      jobId,
+      {} as RecruitmentDtos.ExportCandidatesQueryDto,
+      { rbacContext: { hasPiiUnmask: true } },
+    );
+    expect(service.exportCandidatesCsv).toHaveBeenLastCalledWith(
+      jobId,
+      'tenant-jl-001',
+      expect.objectContaining({ blindMode: true, hasPiiUnmask: false }),
+    );
+
+    // 6. bulkTransitionCandidateStages delegates strictly
+    const bulkRes = await controller.bulkTransitionCandidateStages(
+      'tenant-jl-001',
+      user,
+      jobId,
+      {
+        ids: [
+          'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1',
+          'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2',
+        ],
+        targetStage: 'SHORTLISTED',
+        reason: 'Batch review',
+      },
+    );
+    expect(bulkRes).toEqual(bulkResult);
+    expect(service.bulkTransitionCandidateStages).toHaveBeenCalledWith({
+      tenantId: 'tenant-jl-001',
+      actorUserId: 'u-1',
+      jobId,
+      ids: [
+        'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1',
+        'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2',
+      ],
+      targetStage: 'SHORTLISTED',
+      reason: 'Batch review',
+    });
+  });
+
+  it('strictly validates BulkStageCandidatesDto, ExportJobsQueryDto, ExportCandidatesQueryDto, and rejects malformed base64 upload', async () => {
+    // BulkStageCandidatesDto rejects case-insensitive duplicate UUIDs & > 200 items & invalid stage
+    const dupBulk = plainToInstance(RecruitmentDtos.BulkStageCandidatesDto, {
+      ids: [
+        '44444444-4444-4444-8444-444444444441',
+        '44444444-4444-4444-8444-444444444441'.toUpperCase(),
+      ],
+      targetStage: 'SHORTLISTED',
+    });
+    expect((await validate(dupBulk)).length).toBeGreaterThan(0);
+
+    const dupHexBulk = plainToInstance(RecruitmentDtos.BulkStageCandidatesDto, {
+      ids: [
+        'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
+        'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA1',
+      ],
+      targetStage: 'SHORTLISTED',
+    });
+    expect((await validate(dupHexBulk)).length).toBeGreaterThan(0);
+
+    const badStageBulk = plainToInstance(RecruitmentDtos.BulkStageCandidatesDto, {
+      ids: ['44444444-4444-4444-8444-444444444441'],
+      targetStage: 'BOGUS_STAGE',
+    });
+    expect((await validate(badStageBulk)).length).toBeGreaterThan(0);
+
+    const validBulk = plainToInstance(RecruitmentDtos.BulkStageCandidatesDto, {
+      ids: ['44444444-4444-4444-8444-444444444441'],
+      targetStage: 'shortlisted',
+      reason: 'Promoted',
+    });
+    expect(await validate(validBulk)).toHaveLength(0);
+    expect(validBulk.targetStage).toBe('SHORTLISTED');
+
+    // ExportJobsQueryDto rejects non-allowlisted sortBy
+    const badSortJobs = plainToInstance(RecruitmentDtos.ExportJobsQueryDto, {
+      sortBy: 'sql_injection; DROP TABLE',
+    });
+    expect((await validate(badSortJobs)).length).toBeGreaterThan(0);
+
+    // ExportCandidatesQueryDto parses 'false' -> false and rejects non-boolean strings
+    const validBlindFalse = plainToInstance(
+      RecruitmentDtos.ExportCandidatesQueryDto,
+      { blindMode: 'false', sortBy: 'compositeScore' },
+    );
+    expect(await validate(validBlindFalse)).toHaveLength(0);
+    expect(validBlindFalse.blindMode).toBe(false);
+
+    const invalidBlind = plainToInstance(
+      RecruitmentDtos.ExportCandidatesQueryDto,
+      { blindMode: 'not-a-bool' },
+    );
+    expect((await validate(invalidBlind)).length).toBeGreaterThan(0);
+
+    // uploadCandidateCv rejects invalid non-base64 content
+    const service = {} as unknown as RecruitmentService;
+    const controller = new RecruitmentController(service);
+    await expect(
+      controller.uploadCandidateCv(
+        'tenant-jl-001',
+        { userId: 'u-1', tenantId: 'tenant-jl-001' } as never,
+        '11111111-1111-1111-1111-111111111111',
+        undefined,
+        { fileName: 'cv.txt', fileBase64: '!!!not-base64!!!' },
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
   });
 });

@@ -160,6 +160,7 @@ export interface ListJobsFilter {
 export interface TransitionStageAtomicInput {
   tenantId: string;
   applicationId: string;
+  expectedJobId?: string;
   expectedFromStage: string;
   toStage: string;
   actorUserId: string;

@@ -10,7 +10,21 @@ import {
 import { OnEvent } from '@nestjs/event-emitter';
 import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
+import {
+  buildBulkActionResponse,
+  type BulkActionResponseDto,
+  type BulkItemResultDto,
+  BulkItemStatus,
+  MAX_BULK_ITEMS,
+} from '../../../common/dto/bulk-action.dto';
 import type { ListEnvelope } from '../../../common/dto/list-query.dto';
+import {
+  buildUtf8BomCsv,
+  DEFAULT_MAX_EXPORT_ROWS,
+  parseCsvText,
+} from '../../../common/utils/csv-export.util';
+import { assertNoPrototypePollution } from '../../../common/utils/prototype-pollution.util';
+import { assertUuidArray, isValidUuid } from '../../../common/utils/uuid.util';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import { KnowledgePrepService } from '../../../core/knowledge-prep/knowledge-prep.service';
 import { NOTIFICATIONS_QUEUE } from '../../../core/queues/queues.tokens';
@@ -24,6 +38,9 @@ import {
   type DeliveryAttemptRecord,
   type DeviceCommandRecord,
   type EmployeeDeviceEnrollmentRecord,
+  type ExportDeviceRawLogsQuery,
+  type ExportDevicesQuery,
+  type ExportTelegramOutboxQuery,
   type IIntegrationsRepository,
   type ListDeviceRawLogsQuery,
   type ListDevicesQuery,
@@ -32,11 +49,13 @@ import {
   type TelegramGroupConfigRecord,
   type TelegramOutboxRecord,
   type UpdateBiometricDeviceInput,
+  type UpsertDeviceEnrollmentItemInput,
   type UpsertTelegramGroupConfigInput,
 } from '../data-access/interfaces/integrations.repository.interface';
 import {
   BLOCKED_FACTORY_WIPE_COMMANDS,
   BiometricProtocolAdapterService,
+  MAX_ENROLL_ID,
   type BiometricTransportEndpoint,
   type CommandSafetyCheckResult,
   type TimmyFieldMapProfile,
@@ -49,7 +68,10 @@ import {
   SmsEmailWebhookAdapterService,
   type NbcRateResult,
 } from './sub-modules/sms-email-webhook-adapter.service';
-import { TelegramBotReportingService } from './sub-modules/telegram-bot-reporting.service';
+import {
+  TELEGRAM_MAX_BOT_TOKEN_LENGTH,
+  TelegramBotReportingService,
+} from './sub-modules/telegram-bot-reporting.service';
 
 export const NOTIFICATIONS_DISPATCH_QUEUE = NOTIFICATIONS_QUEUE;
 
@@ -86,13 +108,125 @@ export interface TelegramTestDispatchResult extends DeliveryAttemptRecord {
   dispatched: boolean;
 }
 
+export type BulkDeviceActionValue = 'APPROVE' | 'QUARANTINE' | 'SYNC_TIME';
+
+export type BiometricEnrollmentMethodValue =
+  | 'FACE'
+  | 'FINGERPRINT'
+  | 'CARD'
+  | 'PIN'
+  | 'PALM';
+
+export const ALLOWED_BIOMETRIC_METHODS = new Set<string>([
+  'FACE',
+  'FINGERPRINT',
+  'CARD',
+  'PIN',
+  'PALM',
+]);
+
+export const MAX_ENROLLMENT_CSV_BYTES = 1_000_000;
+export const MAX_ENROLLMENT_CSV_ROWS = 2_000;
+const ENROLLMENT_CSV_REQUIRED_HEADERS = [
+  'employeeCode',
+  'deviceUserId',
+  'biometricMethod',
+] as const;
+
+const DEVICES_EXPORT_HEADERS = [
+  'deviceId',
+  'branchId',
+  'serialNumber',
+  'modelName',
+  'protocol',
+  'deviceStatus',
+  'syncMode',
+  'fieldMapProfile',
+  'hwFingerprintPinned',
+  'allowedCidrs',
+  'firmwareVersion',
+  'lastSeenIp',
+  'lastHeartbeatAt',
+  'isActive',
+] as const;
+
+const RAW_LOGS_EXPORT_HEADERS = [
+  'rawLogId',
+  'deviceId',
+  'deviceSn',
+  'enrollId',
+  'deviceTime',
+  'verifyMode',
+  'inoutFlag',
+  'clockSuspect',
+  'mapStatus',
+  'receivedAt',
+] as const;
+
+const TELEGRAM_OUTBOX_EXPORT_HEADERS = [
+  'outboxId',
+  'chatId',
+  'messageType',
+  'status',
+  'retryCount',
+  'dedupeKey',
+  'messagePreview',
+  'lastError',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+export interface DeviceEnrollmentImportRowPreview {
+  rowNumber: number;
+  lineNumber: number;
+  employeeCode: string;
+  resolvedEmployeeId: string | null;
+  deviceUserId: number | null;
+  biometricMethod: string;
+  action: 'CREATE' | 'UPDATE' | 'UNCHANGED' | 'INVALID';
+  valid: boolean;
+  errors: string[];
+}
+
+export interface ImportDeviceEnrollmentsCsvResult {
+  deviceId: string;
+  dryRun: boolean;
+  valid: boolean;
+  totalRows: number;
+  validRows: number;
+  invalidRows: number;
+  createdCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  auditId: string | null;
+  rows: DeviceEnrollmentImportRowPreview[];
+}
+
+const FORMULA_PREFIX_RE = /^\s*[=+\-@]|^[\t\r\n]/;
+const POSITIVE_INT_RE = /^[1-9]\d{0,8}$/;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function validateAllowedCidrsList(cidrs?: string[]): string[] | undefined {
   if (cidrs === undefined) return undefined;
+  if (cidrs.length > 64) {
+    throw new BadRequestException('allowedCidrs cannot exceed 64 entries');
+  }
   const cleaned: string[] = [];
   for (const rawEntry of cidrs) {
     const trimmed = String(rawEntry ?? '').trim();
-    if (!trimmed) {
-      throw new BadRequestException('allowedCidrs entries must not be empty');
+    if (!trimmed || hasControlChars(trimmed)) {
+      throw new BadRequestException(
+        'allowedCidrs entries must not be empty or contain control characters',
+      );
     }
     if (trimmed.includes('/')) {
       const parts = trimmed.split('/');
@@ -121,8 +255,6 @@ function validateAllowedCidrsList(cidrs?: string[]): string[] | undefined {
 const MAX_LIST_LIMIT = 200;
 const DEFAULT_DEVICE_LIST_LIMIT = 100;
 const SYSTEM_ACTOR_UUID = '00000000-0000-0000-0000-000000000000';
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function clampListLimit(limit: number | undefined, fallback: number): number {
   if (limit === undefined || !Number.isFinite(limit)) {
@@ -180,34 +312,114 @@ export class IntegrationsService {
     return this.integrationsRepository.listDevices(tenantId, boundedQuery);
   }
 
-  createDevice(
+  async createDevice(
     tenantId: string,
     input: CreateBiometricDeviceInput,
+    actorUserId?: string,
   ): Promise<BiometricDeviceRecord> {
+    const serialNumber = this.biometricAdapter.validateSerialNumber(
+      input.serialNumber,
+    );
+    const hwFingerprint =
+      input.hwFingerprint && input.hwFingerprint.trim().length > 0
+        ? this.biometricAdapter.validateHwFingerprint(input.hwFingerprint)
+        : null;
     const allowedCidrs = validateAllowedCidrsList(input.allowedCidrs);
-    return this.integrationsRepository.createDevice(tenantId, {
+    const created = await this.integrationsRepository.createDevice(tenantId, {
       ...input,
+      serialNumber,
+      hwFingerprint,
       ...(allowedCidrs !== undefined ? { allowedCidrs } : {}),
     });
+    await this.recordWormAuditSafe({
+      tenantId,
+      action: 'BIOMETRIC_DEVICE_CREATED',
+      actorUserId,
+      entityId: created.deviceId,
+      summaryEn: `Registered biometric device ${created.serialNumber}`,
+      beforeState: null,
+      afterState: {
+        deviceId: created.deviceId,
+        branchId: created.branchId,
+        serialNumber: created.serialNumber,
+        deviceStatus: created.deviceStatus,
+        protocol: created.protocol,
+        hwFingerprintPinned: Boolean(created.hwFingerprint),
+        allowedCidrs: created.allowedCidrs ?? [],
+      },
+    });
+    return created;
   }
 
   async updateDevice(
     tenantId: string,
     deviceId: string,
     input: UpdateBiometricDeviceInput,
+    actorUserId?: string,
   ): Promise<BiometricDeviceRecord> {
+    const existing = await this.integrationsRepository.findDeviceById(
+      tenantId,
+      deviceId,
+    );
+    if (!existing) {
+      throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+    if (
+      input.deviceStatus !== undefined &&
+      input.deviceStatus !== existing.deviceStatus &&
+      (input.deviceStatus === 'ACTIVE' || input.deviceStatus === 'QUARANTINED')
+    ) {
+      throw new ForbiddenException(
+        'Device approval and quarantine transitions require the dedicated Sensitive approval endpoints (POST /integrations/devices/:id/approve or /quarantine).',
+      );
+    }
+    if (input.isActive === true && existing.deviceStatus !== 'ACTIVE') {
+      throw new ForbiddenException(
+        `Cannot activate biometric device "${deviceId}" while deviceStatus is "${existing.deviceStatus}". Approve the device first.`,
+      );
+    }
+    const hwFingerprint =
+      input.hwFingerprint !== undefined
+        ? input.hwFingerprint && input.hwFingerprint.trim().length > 0
+          ? this.biometricAdapter.validateHwFingerprint(input.hwFingerprint)
+          : null
+        : undefined;
     const allowedCidrs = validateAllowedCidrsList(input.allowedCidrs);
     const updated = await this.integrationsRepository.updateDevice(
       tenantId,
       deviceId,
       {
         ...input,
+        ...(hwFingerprint !== undefined ? { hwFingerprint } : {}),
         ...(allowedCidrs !== undefined ? { allowedCidrs } : {}),
       },
     );
     if (!updated) {
       throw new NotFoundException(`Biometric device "${deviceId}" not found`);
     }
+    await this.recordWormAuditSafe({
+      tenantId,
+      action: 'BIOMETRIC_DEVICE_UPDATED',
+      actorUserId,
+      entityId: deviceId,
+      summaryEn: `Updated biometric device ${updated.serialNumber}`,
+      beforeState: {
+        branchId: existing.branchId,
+        deviceStatus: existing.deviceStatus,
+        isActive: existing.isActive,
+        firmwareVersion: existing.firmwareVersion,
+        hwFingerprintPinned: Boolean(existing.hwFingerprint),
+        allowedCidrs: existing.allowedCidrs ?? [],
+      },
+      afterState: {
+        branchId: updated.branchId,
+        deviceStatus: updated.deviceStatus,
+        isActive: updated.isActive,
+        firmwareVersion: updated.firmwareVersion,
+        hwFingerprintPinned: Boolean(updated.hwFingerprint),
+        allowedCidrs: updated.allowedCidrs ?? [],
+      },
+    });
     return updated;
   }
 
@@ -218,12 +430,16 @@ export class IntegrationsService {
     actorUserId?: string,
   ): Promise<BiometricDeviceRecord> {
     const allowedCidrs = validateAllowedCidrsList(input?.allowedCidrs);
+    const hwFingerprint =
+      input?.hwFingerprint !== undefined
+        ? input.hwFingerprint && input.hwFingerprint.trim().length > 0
+          ? this.biometricAdapter.validateHwFingerprint(input.hwFingerprint)
+          : null
+        : undefined;
     const patch: UpdateBiometricDeviceInput = {
       deviceStatus: 'ACTIVE',
       isActive: true,
-      ...(input?.hwFingerprint !== undefined
-        ? { hwFingerprint: input.hwFingerprint?.trim() || null }
-        : {}),
+      ...(hwFingerprint !== undefined ? { hwFingerprint } : {}),
       ...(allowedCidrs !== undefined ? { allowedCidrs } : {}),
     };
 
@@ -247,7 +463,7 @@ export class IntegrationsService {
         serialNumber: updated.serialNumber,
         deviceStatus: updated.deviceStatus,
         isActive: updated.isActive,
-        hwFingerprint: updated.hwFingerprint,
+        hwFingerprintPinned: Boolean(updated.hwFingerprint),
         allowedCidrs: updated.allowedCidrs ?? [],
       },
     });
@@ -260,6 +476,12 @@ export class IntegrationsService {
     reason?: string | null,
     actorUserId?: string,
   ): Promise<BiometricDeviceRecord> {
+    const cleanReason = reason?.trim() || null;
+    if (cleanReason && (hasControlChars(cleanReason) || cleanReason.length > 255)) {
+      throw new BadRequestException(
+        'Quarantine reason must be <= 255 characters without control characters',
+      );
+    }
     const updated = await this.integrationsRepository.updateDevice(
       tenantId,
       deviceId,
@@ -271,7 +493,6 @@ export class IntegrationsService {
     if (!updated) {
       throw new NotFoundException(`Biometric device "${deviceId}" not found`);
     }
-    const cleanReason = reason?.trim() || null;
     if (cleanReason) {
       this.logger.warn(
         `Biometric device ${deviceId} quarantined (tenant=${tenantId}): ${cleanReason}`,
@@ -299,10 +520,8 @@ export class IntegrationsService {
     serialNumber: string,
     tenantId?: string,
   ): Promise<BiometricDeviceRecord | null> {
-    return this.integrationsRepository.findDeviceBySerial(
-      serialNumber,
-      tenantId,
-    );
+    const validSn = this.biometricAdapter.validateSerialNumber(serialNumber);
+    return this.integrationsRepository.findDeviceBySerial(validSn, tenantId);
   }
 
   async queueDeviceSyncCommand(
@@ -313,10 +532,27 @@ export class IntegrationsService {
       payloadRefJson?: Record<string, unknown> | null;
       dedupeKey?: string;
     },
+    actorUserId?: string,
   ): Promise<DeviceCommandRecord> {
     const mappedCmd = this.biometricAdapter.resolveSafeDeviceCommandType(
       input.command,
     );
+    if (input.payloadRefJson !== undefined && input.payloadRefJson !== null) {
+      assertNoPrototypePollution(input.payloadRefJson, 'payloadRefJson');
+      if (
+        typeof input.payloadRefJson.cmd === 'string' &&
+        input.payloadRefJson.cmd.trim().length > 0
+      ) {
+        const embeddedCmd = this.biometricAdapter.resolveSafeDeviceCommandType(
+          input.payloadRefJson.cmd,
+        );
+        if (embeddedCmd !== mappedCmd) {
+          throw new ForbiddenException(
+            `Embedded payloadRefJson.cmd "${input.payloadRefJson.cmd}" does not match requested command "${input.command}"`,
+          );
+        }
+      }
+    }
     const device = await this.integrationsRepository.findDeviceById(
       tenantId,
       deviceId,
@@ -324,34 +560,66 @@ export class IntegrationsService {
     if (!device) {
       throw new NotFoundException(`Biometric device "${deviceId}" not found`);
     }
-    if (
-      device.deviceStatus === 'QUARANTINED' ||
-      device.deviceStatus === 'DECOMMISSIONED' ||
-      !device.isActive
-    ) {
+    if (device.deviceStatus !== 'ACTIVE' || !device.isActive) {
       throw new ForbiddenException(
         `Cannot dispatch command to biometric device "${deviceId}" with status "${device.deviceStatus}" (isActive=${String(device.isActive)})`,
+      );
+    }
+    if (
+      input.payloadRefJson &&
+      typeof input.payloadRefJson.sn === 'string' &&
+      input.payloadRefJson.sn.trim().length > 0 &&
+      input.payloadRefJson.sn.trim() !== device.serialNumber
+    ) {
+      throw new ForbiddenException(
+        `Embedded payloadRefJson.sn does not match target device serialNumber "${device.serialNumber}"`,
       );
     }
     const dedupeKey = this.toHexDedupeKey(
       input.dedupeKey ??
         `${tenantId}:${deviceId}:${mappedCmd}:${randomUUID()}`,
     );
-    return this.integrationsRepository.queueDeviceCommand(tenantId, {
-      deviceId,
-      cmd: mappedCmd,
-      payloadRefJson: input.payloadRefJson ?? null,
-      dedupeKey,
+    const queued = await this.integrationsRepository.queueDeviceCommand(
+      tenantId,
+      {
+        deviceId,
+        cmd: mappedCmd,
+        payloadRefJson: input.payloadRefJson ?? null,
+        dedupeKey,
+      },
+    );
+    await this.recordWormAuditSafe({
+      tenantId,
+      action: 'BIOMETRIC_DEVICE_COMMAND_QUEUED',
+      actorUserId,
+      entityId: deviceId,
+      summaryEn: `Queued ${mappedCmd} command on biometric device ${device.serialNumber}`,
+      beforeState: null,
+      afterState: {
+        commandId: queued.commandId,
+        deviceId,
+        serialNumber: device.serialNumber,
+        cmd: mappedCmd,
+        dedupeKey: queued.dedupeKey,
+      },
     });
+    return queued;
   }
 
   async createDeviceEnrollment(
     tenantId: string,
     deviceId: string,
     input: Omit<CreateEmployeeDeviceEnrollmentInput, 'deviceId'>,
+    actorUserId?: string,
   ): Promise<EmployeeDeviceEnrollmentRecord> {
-    if (!Number.isInteger(input.enrollId) || input.enrollId <= 0) {
-      throw new BadRequestException('enrollId must be a positive integer');
+    if (
+      !Number.isInteger(input.enrollId) ||
+      input.enrollId <= 0 ||
+      input.enrollId > MAX_ENROLL_ID
+    ) {
+      throw new BadRequestException(
+        `enrollId must be an integer between 1 and ${MAX_ENROLL_ID}`,
+      );
     }
     const device = await this.integrationsRepository.findDeviceById(
       tenantId,
@@ -360,12 +628,595 @@ export class IntegrationsService {
     if (!device) {
       throw new NotFoundException(`Biometric device "${deviceId}" not found`);
     }
-    return this.integrationsRepository.createDeviceEnrollment(tenantId, {
-      deviceId,
-      employeeId: input.employeeId,
-      enrollId: input.enrollId,
-      syncSource: input.syncSource ?? 'MANUAL',
+    if (typeof this.integrationsRepository.findEmployeeById === 'function') {
+      const employee = await this.integrationsRepository.findEmployeeById(
+        tenantId,
+        input.employeeId,
+      );
+      if (!employee) {
+        throw new NotFoundException(
+          `Employee "${input.employeeId}" not found in active tenant`,
+        );
+      }
+      if (employee.status === 'TERMINATED') {
+        throw new BadRequestException(
+          `Cannot enroll terminated employee "${employee.employeeCode}" on a biometric device`,
+        );
+      }
+    }
+    const created = await this.integrationsRepository.createDeviceEnrollment(
+      tenantId,
+      {
+        deviceId,
+        employeeId: input.employeeId,
+        enrollId: input.enrollId,
+        syncSource: input.syncSource ?? 'MANUAL',
+      },
+    );
+    await this.recordWormAuditSafe({
+      tenantId,
+      action: 'BIOMETRIC_DEVICE_ENROLLMENT_CREATED',
+      actorUserId,
+      entityId: created.enrollmentId,
+      summaryEn: `Enrolled employee ${created.employeeId} on device ${device.serialNumber} as enrollId=${created.enrollId}`,
+      beforeState: null,
+      afterState: {
+        enrollmentId: created.enrollmentId,
+        deviceId,
+        serialNumber: device.serialNumber,
+        employeeId: created.employeeId,
+        enrollId: created.enrollId,
+        syncSource: created.syncSource,
+      },
     });
+    return created;
+  }
+
+  async exportDevicesCsv(
+    tenantId: string,
+    query?: ExportDevicesQuery,
+  ): Promise<string> {
+    const rows =
+      typeof this.integrationsRepository.exportDevices === 'function'
+        ? await this.integrationsRepository.exportDevices(tenantId, {
+            ...query,
+            maxRows: DEFAULT_MAX_EXPORT_ROWS,
+          })
+        : await this.integrationsRepository.listDevices(tenantId, {
+            q: query?.q,
+            status: query?.status,
+            sortBy: query?.sortBy,
+            sortDir: query?.sortDir,
+          });
+
+    return buildUtf8BomCsv(
+      DEVICES_EXPORT_HEADERS,
+      rows.map((device) => [
+        device.deviceId,
+        device.branchId,
+        device.serialNumber,
+        device.modelName ?? '',
+        device.protocol,
+        device.deviceStatus,
+        device.syncMode,
+        device.fieldMapProfile,
+        Boolean(device.hwFingerprint && device.hwFingerprint.trim().length > 0),
+        (device.allowedCidrs ?? []).join(';'),
+        device.firmwareVersion ?? '',
+        device.lastSeenIp ?? '',
+        device.lastHeartbeatAt ?? '',
+        device.isActive,
+      ]),
+      { maxRows: DEFAULT_MAX_EXPORT_ROWS },
+    );
+  }
+
+  async exportDeviceRawLogsCsv(
+    tenantId: string,
+    deviceId: string,
+    query?: ExportDeviceRawLogsQuery,
+  ): Promise<string> {
+    const device = await this.integrationsRepository.findDeviceById(
+      tenantId,
+      deviceId,
+    );
+    if (!device) {
+      throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+    const rows =
+      typeof this.integrationsRepository.exportDeviceRawLogs === 'function'
+        ? await this.integrationsRepository.exportDeviceRawLogs(
+            tenantId,
+            deviceId,
+            {
+              ...query,
+              maxRows: DEFAULT_MAX_EXPORT_ROWS,
+            },
+          )
+        : (
+            await this.integrationsRepository.listDeviceRawLogs(
+              tenantId,
+              deviceId,
+              {
+                q: query?.q,
+                status: query?.status,
+                dateFrom: query?.dateFrom,
+                dateTo: query?.dateTo,
+                sortBy: query?.sortBy,
+                sortDir: query?.sortDir,
+                limit: 200,
+              },
+            )
+          ).items;
+
+    return buildUtf8BomCsv(
+      RAW_LOGS_EXPORT_HEADERS,
+      rows.map((row) => [
+        row.rawLogId,
+        row.deviceId,
+        row.deviceSn,
+        row.enrollId,
+        row.deviceTime,
+        row.verifyMode ?? '',
+        row.inoutFlag ?? '',
+        row.clockSuspect,
+        row.mapStatus,
+        row.receivedAt,
+      ]),
+      { maxRows: DEFAULT_MAX_EXPORT_ROWS },
+    );
+  }
+
+  async getDeviceEnrollmentImportTemplateCsv(
+    tenantId: string,
+    deviceId: string,
+  ): Promise<string> {
+    const device = await this.integrationsRepository.findDeviceById(
+      tenantId,
+      deviceId,
+    );
+    if (!device) {
+      throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+    return buildUtf8BomCsv(ENROLLMENT_CSV_REQUIRED_HEADERS, [
+      ['EMP-001', '101', 'FACE'],
+    ]);
+  }
+
+  async importDeviceEnrollmentsCsv(
+    tenantId: string,
+    deviceId: string,
+    input: { csvText: string; dryRun?: boolean },
+    actorUserId?: string,
+  ): Promise<ImportDeviceEnrollmentsCsvResult> {
+    const device = await this.integrationsRepository.findDeviceById(
+      tenantId,
+      deviceId,
+    );
+    if (!device) {
+      throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+
+    const dryRun = Boolean(input.dryRun);
+    const parsed = parseCsvText(input.csvText, {
+      maxBytes: MAX_ENROLLMENT_CSV_BYTES,
+      maxRows: MAX_ENROLLMENT_CSV_ROWS,
+      maxColumns: 10,
+      requiredHeaders: ENROLLMENT_CSV_REQUIRED_HEADERS,
+    });
+
+    if (!dryRun && parsed.rows.length === 0) {
+      throw new BadRequestException(
+        'CSV payload contains no biometric enrollment rows to import.',
+      );
+    }
+
+    const candidateCodes = new Set<string>();
+    for (const row of parsed.rows) {
+      const code = (row.values.employeeCode ?? '').trim();
+      if (code) candidateCodes.add(code);
+    }
+
+    const [tenantEmployees, activeEnrollments] = await Promise.all([
+      typeof this.integrationsRepository.findEmployeesByCodes === 'function'
+        ? this.integrationsRepository.findEmployeesByCodes(
+            tenantId,
+            Array.from(candidateCodes),
+          )
+        : Promise.resolve([]),
+      typeof this.integrationsRepository.listActiveEnrollmentsForDevice ===
+      'function'
+        ? this.integrationsRepository.listActiveEnrollmentsForDevice(
+            tenantId,
+            deviceId,
+          )
+        : Promise.resolve([]),
+    ]);
+
+    const employeeByCode = new Map(
+      tenantEmployees.map((emp) => [emp.employeeCode.toLowerCase(), emp]),
+    );
+    const activeByEmployeeId = new Map(
+      activeEnrollments.map((enr) => [enr.employeeId, enr]),
+    );
+    const activeByEnrollId = new Map(
+      activeEnrollments.map((enr) => [enr.enrollId, enr]),
+    );
+
+    const seenCodes = new Set<string>();
+    const seenUserIds = new Set<number>();
+    const previews: DeviceEnrollmentImportRowPreview[] = [];
+    const itemsToCommit: UpsertDeviceEnrollmentItemInput[] = [];
+
+    for (const row of parsed.rows) {
+      const errors: string[] = [];
+      const employeeCode = (row.values.employeeCode ?? '').trim();
+      const rawUserId = (row.values.deviceUserId ?? '').trim();
+      const biometricMethod = (row.values.biometricMethod ?? '')
+        .trim()
+        .toUpperCase();
+
+      if (!employeeCode) {
+        errors.push('employeeCode is required.');
+      } else if (employeeCode.length > 64 || hasControlChars(employeeCode)) {
+        errors.push(
+          'employeeCode must be <= 64 characters without control characters.',
+        );
+      } else if (FORMULA_PREFIX_RE.test(employeeCode)) {
+        errors.push(
+          'employeeCode cannot start with a formula-injection character (=, +, -, @).',
+        );
+      } else {
+        const lowerCode = employeeCode.toLowerCase();
+        if (seenCodes.has(lowerCode)) {
+          errors.push(`Duplicate employeeCode "${employeeCode}" in CSV upload.`);
+        } else {
+          seenCodes.add(lowerCode);
+        }
+      }
+
+      let deviceUserId: number | null = null;
+      if (!rawUserId || !POSITIVE_INT_RE.test(rawUserId)) {
+        errors.push(
+          `deviceUserId "${rawUserId}" must be a positive integer between 1 and ${MAX_ENROLL_ID}.`,
+        );
+      } else {
+        const parsedId = Number.parseInt(rawUserId, 10);
+        if (
+          !Number.isSafeInteger(parsedId) ||
+          parsedId < 1 ||
+          parsedId > MAX_ENROLL_ID
+        ) {
+          errors.push(
+            `deviceUserId "${rawUserId}" must be between 1 and ${MAX_ENROLL_ID}.`,
+          );
+        } else {
+          deviceUserId = parsedId;
+          if (seenUserIds.has(parsedId)) {
+            errors.push(
+              `Duplicate deviceUserId "${parsedId}" in CSV upload.`,
+            );
+          } else {
+            seenUserIds.add(parsedId);
+          }
+        }
+      }
+
+      if (!ALLOWED_BIOMETRIC_METHODS.has(biometricMethod)) {
+        errors.push(
+          `biometricMethod "${biometricMethod}" must be one of FACE, FINGERPRINT, CARD, PIN, PALM.`,
+        );
+      }
+
+      const matchedEmployee = employeeCode
+        ? employeeByCode.get(employeeCode.toLowerCase()) ?? null
+        : null;
+      if (employeeCode && !matchedEmployee) {
+        errors.push(
+          `Employee code "${employeeCode}" was not found in active tenant.`,
+        );
+      } else if (matchedEmployee && matchedEmployee.status === 'TERMINATED') {
+        errors.push(
+          `Employee "${employeeCode}" is TERMINATED and cannot be enrolled on a biometric device.`,
+        );
+      }
+
+      const syncSource = `CSV_IMPORT:${biometricMethod}`;
+      let action: DeviceEnrollmentImportRowPreview['action'] = 'INVALID';
+
+      if (matchedEmployee && deviceUserId !== null) {
+        const ownerOfEnrollId = activeByEnrollId.get(deviceUserId);
+        if (
+          ownerOfEnrollId &&
+          ownerOfEnrollId.employeeId !== matchedEmployee.employeeId
+        ) {
+          errors.push(
+            `deviceUserId ${deviceUserId} is already assigned to another active employee on this device.`,
+          );
+        }
+      }
+
+      const isValid = errors.length === 0 && matchedEmployee !== null && deviceUserId !== null;
+      if (isValid && matchedEmployee && deviceUserId !== null) {
+        const existing = activeByEmployeeId.get(matchedEmployee.employeeId);
+        if (!existing) {
+          action = 'CREATE';
+        } else if (
+          existing.enrollId === deviceUserId &&
+          existing.syncSource === syncSource
+        ) {
+          action = 'UNCHANGED';
+        } else {
+          action = 'UPDATE';
+        }
+        itemsToCommit.push({
+          employeeId: matchedEmployee.employeeId,
+          enrollId: deviceUserId,
+          syncSource,
+        });
+      }
+
+      previews.push({
+        rowNumber: row.rowNumber,
+        lineNumber: row.lineNumber,
+        employeeCode,
+        resolvedEmployeeId: matchedEmployee?.employeeId ?? null,
+        deviceUserId,
+        biometricMethod,
+        action,
+        valid: isValid,
+        errors,
+      });
+    }
+
+    const validRows = previews.filter((r) => r.valid).length;
+    const invalidRows = previews.length - validRows;
+    const previewSkipped = previews.filter((r) => r.action === 'UNCHANGED').length;
+
+    if (dryRun) {
+      return {
+        deviceId,
+        dryRun: true,
+        valid: invalidRows === 0,
+        totalRows: previews.length,
+        validRows,
+        invalidRows,
+        createdCount: 0,
+        updatedCount: 0,
+        skippedCount: previewSkipped,
+        auditId: null,
+        rows: previews,
+      };
+    }
+
+    if (invalidRows > 0) {
+      throw new BadRequestException({
+        type: 'https://docs.nexhr.io/problems/csv-import-validation-failed',
+        title: 'Biometric Enrollment CSV Validation Failed',
+        detail: `Biometric enrollment CSV validation failed on ${invalidRows} of ${previews.length} row(s).`,
+        errors: previews
+          .filter((p) => !p.valid)
+          .flatMap((p) =>
+            p.errors.map((msg) => ({
+              field: `row[${p.rowNumber}]`,
+              code: 'CSV_ROW_INVALID',
+              message: `Line ${p.lineNumber}: ${msg}`,
+            })),
+          ),
+        rows: previews,
+      });
+    }
+
+    let createdCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    if (typeof this.integrationsRepository.upsertDeviceEnrollmentsBatch === 'function') {
+      const committed =
+        await this.integrationsRepository.upsertDeviceEnrollmentsBatch(
+          tenantId,
+          deviceId,
+          itemsToCommit,
+        );
+      createdCount = committed.createdCount;
+      updatedCount = committed.updatedCount;
+      skippedCount = committed.skippedCount;
+    } else {
+      for (const item of itemsToCommit) {
+        await this.integrationsRepository.createDeviceEnrollment(tenantId, {
+          deviceId,
+          employeeId: item.employeeId,
+          enrollId: item.enrollId,
+          syncSource: item.syncSource,
+        });
+        createdCount += 1;
+      }
+    }
+
+    const auditId = await this.recordWormAuditSafe({
+      tenantId,
+      action: 'BIOMETRIC_ENROLLMENTS_CSV_IMPORTED',
+      actorUserId,
+      entityId: deviceId,
+      summaryEn: `Imported ${itemsToCommit.length} biometric enrollment(s) to device ${device.serialNumber} (created=${createdCount}, updated=${updatedCount}, skipped=${skippedCount})`,
+      beforeState: null,
+      afterState: {
+        deviceId,
+        serialNumber: device.serialNumber,
+        totalRows: previews.length,
+        createdCount,
+        updatedCount,
+        skippedCount,
+      },
+    });
+
+    return {
+      deviceId,
+      dryRun: false,
+      valid: true,
+      totalRows: previews.length,
+      validRows,
+      invalidRows: 0,
+      createdCount,
+      updatedCount,
+      skippedCount,
+      auditId,
+      rows: previews,
+    };
+  }
+
+  async bulkDeviceAction(
+    tenantId: string,
+    input: {
+      ids: string[];
+      action: BulkDeviceActionValue;
+      reason?: string | null;
+    },
+    actorUserId?: string,
+  ): Promise<BulkActionResponseDto> {
+    const validatedIds = assertUuidArray(input.ids, 'ids', {
+      min: 1,
+      max: MAX_BULK_ITEMS,
+      unique: true,
+    });
+    if (
+      input.action !== 'APPROVE' &&
+      input.action !== 'QUARANTINE' &&
+      input.action !== 'SYNC_TIME'
+    ) {
+      throw new BadRequestException(
+        `Unsupported bulk device action "${String(input.action)}". Expected APPROVE, QUARANTINE, or SYNC_TIME.`,
+      );
+    }
+    const cleanReason = input.reason?.trim() || null;
+    if (cleanReason && (hasControlChars(cleanReason) || cleanReason.length > 255)) {
+      throw new BadRequestException(
+        'Bulk action reason must be <= 255 characters without control characters.',
+      );
+    }
+
+    const results: BulkItemResultDto[] = [];
+    for (const deviceId of validatedIds) {
+      try {
+        const device = await this.integrationsRepository.findDeviceById(
+          tenantId,
+          deviceId,
+        );
+        if (!device) {
+          results.push({
+            id: deviceId,
+            status: BulkItemStatus.FAILED,
+            ok: false,
+            errorCode: 'DEVICE_NOT_FOUND',
+            message: `Biometric device "${deviceId}" not found in active tenant.`,
+          });
+          continue;
+        }
+
+        if (input.action === 'APPROVE') {
+          if (device.deviceStatus === 'DECOMMISSIONED') {
+            results.push({
+              id: deviceId,
+              status: BulkItemStatus.FAILED,
+              ok: false,
+              errorCode: 'DEVICE_DECOMMISSIONED',
+              message: `Decommissioned device "${device.serialNumber}" cannot be re-approved.`,
+            });
+            continue;
+          }
+          await this.integrationsRepository.updateDevice(tenantId, deviceId, {
+            deviceStatus: 'ACTIVE',
+            isActive: true,
+          });
+          results.push({
+            id: deviceId,
+            status: BulkItemStatus.SUCCEEDED,
+            ok: true,
+            errorCode: null,
+            message: null,
+          });
+          continue;
+        }
+
+        if (input.action === 'QUARANTINE') {
+          await this.integrationsRepository.updateDevice(tenantId, deviceId, {
+            deviceStatus: 'QUARANTINED',
+            isActive: false,
+          });
+          results.push({
+            id: deviceId,
+            status: BulkItemStatus.SUCCEEDED,
+            ok: true,
+            errorCode: null,
+            message: null,
+          });
+          continue;
+        }
+
+        // SYNC_TIME
+        if (device.deviceStatus !== 'ACTIVE' || !device.isActive) {
+          results.push({
+            id: deviceId,
+            status: BulkItemStatus.FAILED,
+            ok: false,
+            errorCode: 'DEVICE_NOT_ACTIVE',
+            message: `Cannot queue SYNC_TIME for device "${device.serialNumber}" with status "${device.deviceStatus}".`,
+          });
+          continue;
+        }
+
+        const safeCmd =
+          this.biometricAdapter.resolveSafeDeviceCommandType('settime');
+        const dedupeKey = this.toHexDedupeKey(
+          `bulk-sync-time:${tenantId}:${deviceId}:${randomUUID()}`,
+        );
+        await this.integrationsRepository.queueDeviceCommand(tenantId, {
+          deviceId,
+          cmd: safeCmd,
+          payloadRefJson: {
+            cmd: 'settime',
+            sn: device.serialNumber,
+            reason: cleanReason ?? 'BULK_SYNC_TIME',
+          },
+          dedupeKey,
+        });
+        results.push({
+          id: deviceId,
+          status: BulkItemStatus.SUCCEEDED,
+          ok: true,
+          errorCode: null,
+          message: null,
+        });
+      } catch (err) {
+        results.push({
+          id: deviceId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'DEVICE_BULK_ACTION_FAILED',
+          message:
+            err instanceof Error ? err.message : 'Bulk device action failed',
+        });
+      }
+    }
+
+    const summary = buildBulkActionResponse(results);
+    await this.recordWormAuditSafe({
+      tenantId,
+      action: 'BIOMETRIC_DEVICES_BULK_ACTION',
+      actorUserId,
+      entityId: null,
+      summaryEn: `Bulk biometric device action ${input.action}: ${summary.succeeded}/${summary.total} succeeded${cleanReason ? ` (${cleanReason})` : ''}`,
+      beforeState: null,
+      afterState: {
+        action: input.action,
+        reason: cleanReason,
+        total: summary.total,
+        succeeded: summary.succeeded,
+        failed: summary.failed,
+        deviceIds: validatedIds,
+      },
+    });
+    return summary;
   }
 
   async listDeviceRawLogs(
@@ -470,6 +1321,7 @@ export class IntegrationsService {
 
   async upsertTelegramGroupConfig(
     input: UpsertTelegramGroupConfigInput,
+    actorUserId?: string,
   ): Promise<MaskedTelegramGroupConfigRecord> {
     const rawToken = (input.botTokenEnc ?? '').trim();
     const aad = FieldEncryptionService.formatAad(
@@ -480,9 +1332,16 @@ export class IntegrationsService {
 
     let encryptedToken: string;
     if (rawToken.length > 0) {
-      encryptedToken = this.fieldEncryption.isEncrypted(rawToken)
-        ? rawToken
-        : this.fieldEncryption.encryptTelegramToken(rawToken, aad);
+      if (
+        rawToken.length > TELEGRAM_MAX_BOT_TOKEN_LENGTH ||
+        hasControlChars(rawToken)
+      ) {
+        throw new BadRequestException(
+          `botToken must be 1-${TELEGRAM_MAX_BOT_TOKEN_LENGTH} characters without control characters`,
+        );
+      }
+      // Always encrypt user-supplied botToken with v2 AAD — never accept pre-encrypted v1/v2 blobs from HTTP callers
+      encryptedToken = this.fieldEncryption.encryptTelegramToken(rawToken, aad);
     } else {
       const existing = await this.integrationsRepository.getTelegramGroupConfig(
         input.tenantId,
@@ -492,7 +1351,19 @@ export class IntegrationsService {
           'botToken is required when creating initial Telegram bot configuration',
         );
       }
-      encryptedToken = existing.botTokenEnc;
+      // Upgrade legacy v1/plaintext envelopes transparently to v2 AAD on update
+      if (this.fieldEncryption.isV2Encrypted(existing.botTokenEnc)) {
+        encryptedToken = existing.botTokenEnc;
+      } else {
+        const legacyPlain = this.fieldEncryption.decryptTelegramToken(
+          existing.botTokenEnc,
+          aad,
+        );
+        encryptedToken = this.fieldEncryption.encryptTelegramToken(
+          legacyPlain,
+          aad,
+        );
+      }
     }
 
     const saved = await this.integrationsRepository.upsertTelegramGroupConfig({
@@ -502,10 +1373,26 @@ export class IntegrationsService {
       hrGroupChatId: input.hrGroupChatId,
       isEnabled: input.isEnabled,
     });
-    return this.toMaskedTelegramConfig(saved);
+    const masked = this.toMaskedTelegramConfig(saved);
+    await this.recordWormAuditSafe({
+      tenantId: input.tenantId,
+      action: 'TELEGRAM_CONFIG_UPDATED',
+      actorUserId,
+      entityId: masked.configId,
+      summaryEn: `Updated Telegram bot config @${masked.botUsername} (enabled=${String(masked.isEnabled)})`,
+      beforeState: null,
+      afterState: {
+        configId: masked.configId,
+        botUsername: masked.botUsername,
+        hrGroupChatId: masked.hrGroupChatId,
+        isEnabled: masked.isEnabled,
+        botTokenMasked: masked.botTokenMasked,
+      },
+    });
+    return masked;
   }
 
-  listTelegramOutbox(
+  async listTelegramOutbox(
     tenantId: string,
     query?: ListTelegramOutboxQuery,
   ): Promise<ListEnvelope<TelegramOutboxRecord>> {
@@ -513,9 +1400,137 @@ export class IntegrationsService {
       query?.limit !== undefined
         ? { ...query, limit: clampListLimit(query.limit, 25) }
         : query;
-    return this.integrationsRepository.listTelegramOutbox(
+    const envelope = await this.integrationsRepository.listTelegramOutbox(
       tenantId,
       boundedQuery,
+    );
+    return {
+      ...envelope,
+      items: envelope.items.map((item) => {
+        const otpRedacted = item.payloadJson?.otpRedacted === true;
+        return {
+          ...item,
+          dedupeKey: this.telegramReporting.redactSensitiveOutboxText(
+            item.dedupeKey,
+          ),
+          payloadJson: this.redactOutboxPayloadObject(
+            item.payloadJson,
+            item.messageType,
+            otpRedacted,
+          ),
+          lastError: item.lastError
+            ? this.telegramReporting.redactSensitiveOutboxText(item.lastError)
+            : null,
+        };
+      }),
+    };
+  }
+
+  private redactOutboxPayloadObject(
+    payload: Record<string, unknown>,
+    messageType: string,
+    otpRedacted: boolean,
+  ): Record<string, unknown> {
+    const SAFE_META_KEYS = new Set(['channel', 'queuedAt']);
+    const redactValue = (
+      value: unknown,
+      key: string | null,
+      depth: number,
+    ): unknown => {
+      if (depth > 8 || value === null || value === undefined) {
+        return value;
+      }
+      if (typeof value === 'string') {
+        if (key !== null && SAFE_META_KEYS.has(key)) {
+          return this.telegramReporting.redactSensitiveOutboxText(value);
+        }
+        return this.telegramReporting.redactSensitiveOutboxText(
+          value,
+          messageType,
+          otpRedacted,
+        );
+      }
+      if (Array.isArray(value)) {
+        return value.map((entry) => redactValue(entry, null, depth + 1));
+      }
+      if (typeof value === 'object') {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+            continue;
+          }
+          out[k] = redactValue(v, k, depth + 1);
+        }
+        return out;
+      }
+      return value;
+    };
+
+    const sanitized = redactValue(payload, null, 0);
+    return sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized)
+      ? (sanitized as Record<string, unknown>)
+      : {};
+  }
+
+  async exportTelegramOutboxCsv(
+    tenantId: string,
+    query?: ExportTelegramOutboxQuery,
+  ): Promise<string> {
+    const rows =
+      typeof this.integrationsRepository.exportTelegramOutbox === 'function'
+        ? await this.integrationsRepository.exportTelegramOutbox(tenantId, {
+            ...query,
+            maxRows: DEFAULT_MAX_EXPORT_ROWS,
+          })
+        : (
+            await this.integrationsRepository.listTelegramOutbox(tenantId, {
+              q: query?.q,
+              status: query?.status,
+              dateFrom: query?.dateFrom,
+              dateTo: query?.dateTo,
+              sortBy: query?.sortBy,
+              sortDir: query?.sortDir,
+              limit: 200,
+            })
+          ).items;
+
+    return buildUtf8BomCsv(
+      TELEGRAM_OUTBOX_EXPORT_HEADERS,
+      rows.map((row) => {
+        const rawPreview =
+          typeof row.payloadJson.text === 'string'
+            ? row.payloadJson.text
+            : typeof row.payloadJson.body === 'string'
+              ? row.payloadJson.body
+              : '';
+        const redactedPreview = this.telegramReporting.capMessageLength(
+          this.telegramReporting.redactSensitiveOutboxText(
+            rawPreview,
+            row.messageType,
+            row.payloadJson.otpRedacted === true,
+          ),
+          500,
+        );
+        const redactedError = row.lastError
+          ? this.telegramReporting.redactSensitiveOutboxText(row.lastError)
+          : '';
+        const redactedDedupe = this.telegramReporting.redactSensitiveOutboxText(
+          row.dedupeKey,
+        );
+        return [
+          row.outboxId,
+          row.chatId,
+          row.messageType,
+          row.status,
+          row.retryCount,
+          redactedDedupe,
+          redactedPreview,
+          redactedError,
+          row.createdAt,
+          row.updatedAt,
+        ];
+      }),
+      { maxRows: DEFAULT_MAX_EXPORT_ROWS },
     );
   }
 
@@ -534,6 +1549,9 @@ export class IntegrationsService {
       );
     }
     const dedupeKey = `telegram-test:${tenantId}:${randomUUID()}`;
+    const safeText = this.telegramReporting.capMessageLength(
+      message?.trim() || 'NEXHR Telegram integration test message',
+    );
     const attempt = await this.integrationsRepository.logDeliveryAttempt({
       tenantId,
       channel: 'TELEGRAM',
@@ -542,7 +1560,7 @@ export class IntegrationsService {
       dedupeKey,
       status: 'PENDING',
       payload: {
-        text: message?.trim() || 'NEXHR Telegram integration test message',
+        text: safeText,
         triggeredBy: actorUserId ?? 'system',
         queuedAt: new Date().toISOString(),
       },
@@ -558,8 +1576,11 @@ export class IntegrationsService {
         });
         dispatched = true;
       } catch (err) {
+        const safeErr = this.telegramReporting.redactBotToken(
+          err instanceof Error ? err.message : String(err),
+        );
         this.logger.warn(
-          `BullMQ notifications-dispatch enqueue skipped: ${err instanceof Error ? err.message : String(err)}`,
+          `BullMQ notifications-dispatch enqueue skipped: ${safeErr}`,
         );
       }
     }
@@ -693,15 +1714,15 @@ export class IntegrationsService {
     summaryEn: string;
     beforeState: Record<string, unknown> | null;
     afterState: Record<string, unknown> | null;
-  }): Promise<void> {
+  }): Promise<string | null> {
     if (!this.knowledgePrep) {
-      return;
+      return null;
     }
     const isHumanActor =
-      !!input.actorUserId && UUID_REGEX.test(input.actorUserId);
+      !!input.actorUserId && isValidUuid(input.actorUserId);
     const actorId = isHumanActor ? input.actorUserId! : SYSTEM_ACTOR_UUID;
     try {
-      await this.knowledgePrep.appendWormRecord({
+      const entry = await this.knowledgePrep.appendWormRecord({
         tenantId: input.tenantId,
         moduleKey: 'integrations',
         snapshotId: '',
@@ -713,10 +1734,12 @@ export class IntegrationsService {
         beforeState: input.beforeState,
         afterState: input.afterState,
       });
+      return entry?.entryId ?? null;
     } catch (err) {
       this.logger.warn(
         `WORM audit append failed for ${input.action} (tenant=${input.tenantId}): ${err instanceof Error ? err.message : String(err)}`,
       );
+      return null;
     }
   }
 

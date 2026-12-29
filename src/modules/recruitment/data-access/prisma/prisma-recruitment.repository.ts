@@ -229,10 +229,6 @@ interface RecruitmentTxClient {
         stage: string;
       };
     }) => Promise<PrismaCandidateRow>;
-    update: (args: {
-      where: { applicationId: string };
-      data: { stage?: string; convertedEmployeeId?: string | null };
-    }) => Promise<PrismaCandidateRow>;
   };
   ruleExecutionTrace: {
     aggregate: (args: {
@@ -481,6 +477,16 @@ function mapCandidateWithPiiRow(row: PrismaCandidateRow): CandidateWithPiiRecord
   };
 }
 
+function assertRequiredTenantId(tenantId: string | undefined): string {
+  const trimmed = typeof tenantId === 'string' ? tenantId.trim() : '';
+  if (!trimmed) {
+    throw new BadRequestException(
+      'Active tenantId is required for recruitment repository operations.',
+    );
+  }
+  return trimmed;
+}
+
 @Injectable()
 export class PrismaRecruitmentRepository implements IRecruitmentRepository {
   constructor(private readonly tenantPrisma: TenantPrismaService) {}
@@ -489,6 +495,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     tenantId: string,
     filter?: RecruitmentJobStatus | ListJobsFilter,
   ): Promise<JobWithRubricRecord[]> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
     const normalizedFilter: ListJobsFilter =
       typeof filter === 'string' ? { status: filter } : (filter ?? {});
     const status = normalizedFilter.status;
@@ -510,7 +517,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
       const tx = rawTx as RecruitmentTxClient;
       const rows = await tx.jobRequisition.findMany({
         where: {
-          tenantId,
+          tenantId: resolvedTenantId,
           ...(status ? { status } : {}),
           ...(q ? { jobTitle: { contains: q, mode: 'insensitive' as const } } : {}),
         },
@@ -518,14 +525,15 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         ...(take !== undefined ? { take } : {}),
       });
       return rows.map(mapJobRow);
-    }, tenantId);
+    }, resolvedTenantId);
   }
 
   async getJobStatusCounts(tenantId: string): Promise<JobStatusCountsRecord> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       const rows = await tx.jobRequisition.findMany({
-        where: { tenantId },
+        where: { tenantId: resolvedTenantId },
         select: { status: true },
       });
       const counts: JobStatusCountsRecord = { DRAFT: 0, OPEN: 0, CLOSED: 0 };
@@ -534,15 +542,16 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         counts[status] += 1;
       }
       return counts;
-    }, tenantId);
+    }, resolvedTenantId);
   }
 
   async createJob(input: CreateJobInput, tenantId: string): Promise<JobWithRubricRecord> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       const row = await tx.jobRequisition.create({
         data: {
-          tenantId,
+          tenantId: resolvedTenantId,
           departmentId: input.departmentId,
           snapshotId: input.snapshotId,
           jobTitle: input.jobTitle,
@@ -553,7 +562,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         },
       });
       return mapJobRow(row);
-    }, tenantId);
+    }, resolvedTenantId);
   }
 
   async updateJob(
@@ -561,10 +570,11 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     input: UpdateJobInput,
     tenantId: string,
   ): Promise<JobWithRubricRecord | null> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       const existing = await tx.jobRequisition.findFirst({
-        where: { jobId, tenantId },
+        where: { jobId, tenantId: resolvedTenantId },
       });
       if (!existing) {
         return null;
@@ -584,51 +594,54 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
       if (input.status !== undefined) data.status = input.status;
 
       const updated = await tx.jobRequisition.update({
-        where: { jobId, tenantId },
+        where: { jobId, tenantId: resolvedTenantId },
         data,
       });
       return mapJobRow(updated);
-    }, tenantId);
+    }, resolvedTenantId);
   }
 
   async findJobWithRubric(
     jobId: string,
     tenantId?: string,
   ): Promise<JobWithRubricRecord | null> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       const row = await tx.jobRequisition.findFirst({
-        where: tenantId ? { jobId, tenantId } : { jobId },
+        where: { jobId, tenantId: resolvedTenantId },
       });
       return row ? mapJobRow(row) : null;
-    }, tenantId);
+    }, resolvedTenantId);
   }
 
   async listCandidatesByJob(
     jobId: string,
     tenantId: string,
   ): Promise<CandidateWithPiiRecord[]> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       const rows = await tx.candidateApplication.findMany({
-        where: { tenantId, jobId },
+        where: { tenantId: resolvedTenantId, jobId },
         orderBy: [{ compositeScore: 'desc' }, { createdAt: 'desc' }],
       });
       return rows.map(mapCandidateWithPiiRow);
-    }, tenantId);
+    }, resolvedTenantId);
   }
 
   async findCandidateById(
     applicationId: string,
     tenantId: string,
   ): Promise<CandidateWithPiiRecord | null> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       const row = await tx.candidateApplication.findFirst({
-        where: { applicationId, tenantId },
+        where: { applicationId, tenantId: resolvedTenantId },
       });
       return row ? mapCandidateWithPiiRow(row) : null;
-    }, tenantId);
+    }, resolvedTenantId);
   }
 
   async updateCandidateStage(
@@ -636,10 +649,11 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     toStage: string,
     tenantId: string,
   ): Promise<SavedCandidateRecord | null> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       const existing = await tx.candidateApplication.findFirst({
-        where: { applicationId, tenantId },
+        where: { applicationId, tenantId: resolvedTenantId },
       });
       if (!existing) {
         return null;
@@ -649,7 +663,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         UPDATE candidate_applications
         SET stage = ${toStage},
             updated_at = NOW()
-        WHERE tenant_id = ${tenantId}::uuid
+        WHERE tenant_id = ${resolvedTenantId}::uuid
           AND application_id = ${applicationId}::uuid
           AND stage = ${existing.stage}
       `;
@@ -658,39 +672,53 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
       }
 
       const updated = await tx.candidateApplication.findFirst({
-        where: { applicationId, tenantId },
+        where: { applicationId, tenantId: resolvedTenantId },
       });
       return updated ? mapCandidateRow(updated) : null;
-    }, tenantId);
+    }, resolvedTenantId);
   }
 
   async transitionCandidateStageAtomic(
     input: TransitionStageAtomicInput,
   ): Promise<TransitionStageAtomicOutcome> {
+    const resolvedTenantId = assertRequiredTenantId(input.tenantId);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
 
-      const affected = await tx.$executeRaw`
-        UPDATE candidate_applications
-        SET stage = ${input.toStage},
-            updated_at = NOW()
-        WHERE tenant_id = ${input.tenantId}::uuid
-          AND application_id = ${input.applicationId}::uuid
-          AND stage = ${input.expectedFromStage}
-      `;
+      const affected = input.expectedJobId
+        ? await tx.$executeRaw`
+            UPDATE candidate_applications
+            SET stage = ${input.toStage},
+                updated_at = NOW()
+            WHERE tenant_id = ${resolvedTenantId}::uuid
+              AND application_id = ${input.applicationId}::uuid
+              AND job_id = ${input.expectedJobId}::uuid
+              AND stage = ${input.expectedFromStage}
+          `
+        : await tx.$executeRaw`
+            UPDATE candidate_applications
+            SET stage = ${input.toStage},
+                updated_at = NOW()
+            WHERE tenant_id = ${resolvedTenantId}::uuid
+              AND application_id = ${input.applicationId}::uuid
+              AND stage = ${input.expectedFromStage}
+          `;
 
       if (affected === 0) {
         const current = await tx.candidateApplication.findFirst({
-          where: { applicationId: input.applicationId, tenantId: input.tenantId },
+          where: { applicationId: input.applicationId, tenantId: resolvedTenantId },
         });
         if (!current) {
+          return { outcome: 'NOT_FOUND' };
+        }
+        if (input.expectedJobId && current.jobId !== input.expectedJobId) {
           return { outcome: 'NOT_FOUND' };
         }
         return { outcome: 'STAGE_CONFLICT', currentStage: current.stage };
       }
 
       const updated = await tx.candidateApplication.findFirst({
-        where: { applicationId: input.applicationId, tenantId: input.tenantId },
+        where: { applicationId: input.applicationId, tenantId: resolvedTenantId },
       });
       if (!updated) {
         return { outcome: 'NOT_FOUND' };
@@ -698,7 +726,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
 
       await tx.wormAuditLog.create({
         data: {
-          tenantId: input.tenantId,
+          tenantId: resolvedTenantId,
           actorUserId: input.actorUserId,
           actorKind: 'HUMAN',
           snapshotId: input.snapshotId ?? null,
@@ -715,17 +743,18 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
       });
 
       return { outcome: 'UPDATED', candidate: mapCandidateRow(updated) };
-    }, input.tenantId);
+    }, resolvedTenantId);
   }
 
   async convertHiredCandidateToEmployeeAtomic(
     input: ConvertCandidateToEmployeeRepoInput,
   ): Promise<ConvertCandidateToEmployeeRepoResult> {
+    const resolvedTenantId = assertRequiredTenantId(input.tenantId);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
 
       const candidate = await tx.candidateApplication.findFirst({
-        where: { applicationId: input.applicationId, tenantId: input.tenantId },
+        where: { applicationId: input.applicationId, tenantId: resolvedTenantId },
       });
       if (!candidate) {
         throw new NotFoundException(
@@ -904,11 +933,17 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     input: CandidateParsedCvInput,
     tenantId?: string,
   ): Promise<SavedCandidateRecord> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId ?? input.tenantId);
+    if (input.tenantId && input.tenantId.trim() !== resolvedTenantId) {
+      throw new BadRequestException(
+        'Candidate tenantId does not match active tenant context.',
+      );
+    }
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       const row = await tx.candidateApplication.create({
         data: {
-          tenantId: input.tenantId,
+          tenantId: resolvedTenantId,
           jobId: input.jobId,
           candidatePiiEnc: input.candidatePiiEnc,
           sourceChannel: input.sourceChannel,
@@ -923,7 +958,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         },
       });
       return mapCandidateRow(row);
-    }, tenantId ?? input.tenantId);
+    }, resolvedTenantId);
   }
 
   async upsertCvVectorPgvector(
@@ -931,6 +966,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     embedding: number[],
     tenantId: string,
   ): Promise<void> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
     const vectorLiteral = formatPgVector(embedding);
     await this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
@@ -938,10 +974,10 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         UPDATE candidate_applications
         SET cv_embedding = ${vectorLiteral}::vector(384),
             updated_at = NOW()
-        WHERE tenant_id = ${tenantId}::uuid
+        WHERE tenant_id = ${resolvedTenantId}::uuid
           AND application_id = ${applicationId}::uuid
       `;
-    }, tenantId);
+    }, resolvedTenantId);
   }
 
   async querySemanticTopK(
@@ -950,6 +986,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     topK: number,
     tenantId: string,
   ): Promise<SemanticCandidateMatch[]> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
     const safeTopK = Number.isFinite(topK)
       ? Math.max(1, Math.min(100, Math.floor(topK)))
       : 10;
@@ -970,7 +1007,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
               composite_score,
               1 - (cv_embedding <=> ${vectorLiteral}::vector(384)) AS cosine_similarity
             FROM candidate_applications
-            WHERE tenant_id = ${tenantId}::uuid
+            WHERE tenant_id = ${resolvedTenantId}::uuid
               AND job_id = ${jobId}::uuid
               AND cv_embedding IS NOT NULL
             ORDER BY cv_embedding <=> ${vectorLiteral}::vector(384) ASC
@@ -986,7 +1023,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
               composite_score,
               1 - (cv_embedding <=> ${vectorLiteral}::vector(384)) AS cosine_similarity
             FROM candidate_applications
-            WHERE tenant_id = ${tenantId}::uuid
+            WHERE tenant_id = ${resolvedTenantId}::uuid
               AND cv_embedding IS NOT NULL
             ORDER BY cv_embedding <=> ${vectorLiteral}::vector(384) ASC
             LIMIT ${safeTopK}
@@ -1004,18 +1041,25 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
             : Number(row.composite_score),
         cosineSimilarity: Number(row.cosine_similarity),
       }));
-    }, tenantId);
+    }, resolvedTenantId);
   }
 
   async saveEvaluationTrace(
     trace: EvaluationTraceInput,
     tenantId?: string,
   ): Promise<EvaluationTraceRecord> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId ?? trace.tenantId);
+    if (trace.tenantId && trace.tenantId.trim() !== resolvedTenantId) {
+      throw new BadRequestException(
+        'Evaluation trace tenantId does not match active tenant context.',
+      );
+    }
+    const lockScopeKey = `${resolvedTenantId}:${trace.snapshotId}`;
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${trace.snapshotId}))`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockScopeKey}))`;
       const agg = await tx.ruleExecutionTrace.aggregate({
-        where: { snapshotId: trace.snapshotId, tenantId: trace.tenantId },
+        where: { snapshotId: trace.snapshotId, tenantId: resolvedTenantId },
         _max: { traceSeq: true },
       });
       const nextSeq = (agg._max.traceSeq ?? 0) + 1;
@@ -1024,7 +1068,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         data: {
           snapshotId: trace.snapshotId,
           traceSeq: nextSeq,
-          tenantId: trace.tenantId,
+          tenantId: resolvedTenantId,
           moduleKey: 'RECRUITMENT',
           targetRecordId: trace.targetRecordId,
           factsSummary: trace.factsSummary,
@@ -1043,15 +1087,21 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         rankPosition: created.rankPosition,
         executedAt: created.executedAt,
       };
-    }, tenantId ?? trace.tenantId);
+    }, resolvedTenantId);
   }
 
   async appendWormAuditLog(entry: WormAuditInput, tenantId: string): Promise<void> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    if (entry.tenantId && entry.tenantId.trim() !== resolvedTenantId) {
+      throw new BadRequestException(
+        'Audit log tenantId does not match active tenant context.',
+      );
+    }
     await this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       await tx.wormAuditLog.create({
         data: {
-          tenantId: entry.tenantId,
+          tenantId: resolvedTenantId,
           actorUserId: entry.actorUserId,
           actorKind: 'HUMAN',
           snapshotId: entry.snapshotId ?? null,
@@ -1063,23 +1113,24 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
           beforeAfterJson: entry.beforeAfterJson,
         },
       });
-    }, tenantId);
+    }, resolvedTenantId);
   }
 
   async listChannelEntries(
     tenantId: string,
     jobId?: string,
   ): Promise<ChannelEntryRecord[]> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       const rows = await tx.candidateApplication.findMany({
-        where: jobId ? { tenantId, jobId } : { tenantId },
+        where: jobId ? { tenantId: resolvedTenantId, jobId } : { tenantId: resolvedTenantId },
         select: { sourceChannel: true, stage: true },
       });
       return rows.map((row) => ({
         sourceChannel: row.sourceChannel,
         stage: row.stage,
       }));
-    }, tenantId);
+    }, resolvedTenantId);
   }
 }

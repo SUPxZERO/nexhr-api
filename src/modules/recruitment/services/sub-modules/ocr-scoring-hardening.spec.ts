@@ -7,7 +7,9 @@ import {
   normalizeRubricConfig,
   type EducationTier,
 } from './hybrid-scoring-taxonomy.service';
+import { JobPipelineBlindScreeningService } from './job-pipeline-blind-screening.service';
 import {
+  MAX_PDF_PAGES,
   buildSanitizedExecEnv,
   inspectDocxZipSafety,
   ZeroCostParserOcrService,
@@ -74,6 +76,15 @@ describe('ZeroCostParserOcrService Security Hardening', () => {
     ]);
     expect(() => inspectDocxZipSafety(nonOoxml)).toThrow(BadRequestException);
 
+    // Non-DOCX OOXML archive (e.g. XLSX/PPTX missing word/document.xml) MUST be rejected
+    const xlsxDisguisedAsDocx = buildSyntheticZip([
+      { name: '[Content_Types].xml', compressedSize: 100, uncompressedSize: 200 },
+      { name: 'xl/workbook.xml', compressedSize: 100, uncompressedSize: 200 },
+    ]);
+    expect(() => inspectDocxZipSafety(xlsxDisguisedAsDocx)).toThrow(
+      BadRequestException,
+    );
+
     const zipBomb = buildSyntheticZip([
       {
         name: 'word/document.xml',
@@ -82,6 +93,85 @@ describe('ZeroCostParserOcrService Security Hardening', () => {
       },
     ]);
     expect(() => inspectDocxZipSafety(zipBomb)).toThrow(PayloadTooLargeException);
+  });
+
+  it('rejects PDFs exceeding MAX_PDF_PAGES and fileNames containing NUL bytes', async () => {
+    const parser = new ZeroCostParserOcrService();
+    (parser as unknown as { loadUnpdf: () => Promise<unknown> }).loadUnpdf = vi.fn(
+      async () => ({
+        extractText: async () => ({
+          totalPages: MAX_PDF_PAGES + 1,
+          text: 'oversized pdf',
+        }),
+      }),
+    );
+
+    await expect(
+      parser.extractTextFromBuffer(
+        Buffer.from('%PDF-1.7\nbody', 'utf8'),
+        'huge-pages.pdf',
+        'application/pdf',
+      ),
+    ).rejects.toBeInstanceOf(PayloadTooLargeException);
+
+    expect(() =>
+      parser.resolveAllowedMimeType(
+        'evil\0.txt',
+        new Uint8Array(Buffer.from('hello', 'utf8')),
+        'text/plain',
+      ),
+    ).toThrow(BadRequestException);
+  });
+
+  it('JobPipelineBlindScreeningService.applyBlindScreeningMask strips all PII unless blindMode=false AND hasPiiUnmask=true', () => {
+    const blindSvc = new JobPipelineBlindScreeningService();
+    const rawPii = {
+      name: 'Sokha Chan',
+      email: 'sokha@example.kh',
+      phone: '+855 12 345 678',
+      photo: 'https://cdn.example.kh/photo.jpg',
+      gender: 'Female',
+      nationalId: 'KH-12345678',
+      address: '#10 St 271 Phnom Penh',
+      fileName: 'sokha-cv.pdf',
+    };
+
+    const blindDefault = blindSvc.applyBlindScreeningMask(rawPii, 'ANON-1234ABCD', {
+      blindMode: true,
+      hasPiiUnmask: true,
+    });
+    expect(blindDefault.effectiveBlindMode).toBe(true);
+    expect(blindDefault.candidate).toBeNull();
+    expect(blindDefault.exportIdentity).toEqual({
+      candidateName: 'ANON-1234ABCD',
+      email: 'ANON-1234ABCD',
+      phone: 'ANON-1234ABCD',
+    });
+
+    const missingGrant = blindSvc.applyBlindScreeningMask(rawPii, 'ANON-1234ABCD', {
+      blindMode: false,
+      hasPiiUnmask: false,
+    });
+    expect(missingGrant.effectiveBlindMode).toBe(true);
+    expect(missingGrant.candidate).toBeNull();
+    expect(missingGrant.exportIdentity.candidateName).toBe('ANON-1234ABCD');
+
+    const unmasked = blindSvc.applyBlindScreeningMask(rawPii, 'ANON-1234ABCD', {
+      blindMode: false,
+      hasPiiUnmask: true,
+    });
+    expect(unmasked.effectiveBlindMode).toBe(false);
+    expect(unmasked.candidate).toEqual({
+      name: 'Sokha Chan',
+      email: 'sokha@example.kh',
+      phone: '+855 12 345 678',
+      fileName: 'sokha-cv.pdf',
+    });
+    expect(unmasked.exportIdentity).toEqual({
+      candidateName: 'Sokha Chan',
+      email: 'sokha@example.kh',
+      phone: '+855 12 345 678',
+    });
   });
 
   it('strips secrets from pdftoppm execFile environment allowlist', () => {

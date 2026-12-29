@@ -3,11 +3,26 @@ import {
   ForbiddenException,
   Injectable,
 } from '@nestjs/common';
+import { timingSafeEqualStrings } from '../../../../core/crypto/field-encryption.service';
 import type { DeviceCommandTypeValue } from '../../data-access/interfaces/integrations.repository.interface';
 
 export type TimmyFieldMapProfileName = 'TIMMY_V1' | 'TIMMY_ALT' | 'TM20';
 export type SupportedBiometricModel = 'TM-AI06F' | 'TM20';
 export type BiometricTransportScheme = 'WSS_443' | 'WS_TCP_PROXY';
+
+export const SERIAL_NUMBER_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+export const HW_FINGERPRINT_REGEX = /^[\x21-\x7e]{1,128}$/;
+export const MAX_ENROLL_ID = 999_999_999;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Hard blocklist of destructive / factory-wipe Timmy AiFace JSON WebSocket commands.
@@ -115,23 +130,23 @@ export const TIMMY_FIELD_MAP_PROFILES: Readonly<
   }),
 });
 
-const SAFE_COMMAND_TO_ENUM: Readonly<Record<string, DeviceCommandTypeValue>> =
-  Object.freeze({
-    setuserinfo: 'SET_USER_INFO',
-    set_user_info: 'SET_USER_INFO',
-    getuserinfo: 'GET_USER_INFO',
-    get_user_info: 'GET_USER_INFO',
-    getuserlist: 'GET_USER_LIST',
-    get_user_list: 'GET_USER_LIST',
-    deleteuser: 'DELETE_USER',
-    delete_user: 'DELETE_USER',
-    getnewlog: 'GET_NEW_LOG',
-    get_new_log: 'GET_NEW_LOG',
-    getalllog: 'GET_ALL_LOG',
-    get_all_log: 'GET_ALL_LOG',
-    settime: 'SET_TIME',
-    set_time: 'SET_TIME',
-  });
+const SAFE_COMMAND_TO_ENUM: ReadonlyMap<string, DeviceCommandTypeValue> =
+  new Map<string, DeviceCommandTypeValue>([
+    ['setuserinfo', 'SET_USER_INFO'],
+    ['set_user_info', 'SET_USER_INFO'],
+    ['getuserinfo', 'GET_USER_INFO'],
+    ['get_user_info', 'GET_USER_INFO'],
+    ['getuserlist', 'GET_USER_LIST'],
+    ['get_user_list', 'GET_USER_LIST'],
+    ['deleteuser', 'DELETE_USER'],
+    ['delete_user', 'DELETE_USER'],
+    ['getnewlog', 'GET_NEW_LOG'],
+    ['get_new_log', 'GET_NEW_LOG'],
+    ['getalllog', 'GET_ALL_LOG'],
+    ['get_all_log', 'GET_ALL_LOG'],
+    ['settime', 'SET_TIME'],
+    ['set_time', 'SET_TIME'],
+  ]);
 
 export interface TimmyCommandEnvelope {
   cmd: string;
@@ -167,7 +182,75 @@ export class BiometricProtocolAdapterService {
     return RULE_8_BIOMETRIC_TRANSPORTS;
   }
 
+  validateSerialNumber(raw: string): string {
+    if (typeof raw !== 'string') {
+      throw new BadRequestException(
+        'Device serial number (sn) must be a string',
+      );
+    }
+    const sn = raw.trim();
+    if (
+      !sn ||
+      sn.length > 64 ||
+      hasControlChars(sn) ||
+      sn.includes('..') ||
+      !SERIAL_NUMBER_REGEX.test(sn)
+    ) {
+      throw new BadRequestException(
+        'Device serial number (sn) must be 1-64 alphanumeric/._:- characters without control characters or path traversal',
+      );
+    }
+    return sn;
+  }
+
+  validateHwFingerprint(raw: string): string {
+    if (typeof raw !== 'string') {
+      throw new BadRequestException('hwFingerprint must be a string');
+    }
+    const fp = raw.trim();
+    if (
+      !fp ||
+      fp.length > 128 ||
+      hasControlChars(fp) ||
+      !HW_FINGERPRINT_REGEX.test(fp)
+    ) {
+      throw new BadRequestException(
+        'hwFingerprint must be 1-128 printable ASCII characters without spaces or control characters',
+      );
+    }
+    return fp;
+  }
+
+  /**
+   * Constant-time hardware fingerprint comparison (SHA-256 + timingSafeEqual).
+   */
+  verifyHwFingerprint(
+    expected: string | null | undefined,
+    provided: string | null | undefined,
+  ): boolean {
+    const exp = typeof expected === 'string' ? expected.trim() : '';
+    const got = typeof provided === 'string' ? provided.trim() : '';
+    if (!exp || !got) {
+      return false;
+    }
+    return timingSafeEqualStrings(exp, got);
+  }
+
   checkCommandSafety(command: string): CommandSafetyCheckResult {
+    if (typeof command !== 'string') {
+      return {
+        command: '',
+        allowed: false,
+        reason: 'Command name must be a non-empty string',
+      };
+    }
+    if (hasControlChars(command)) {
+      return {
+        command: command.trim(),
+        allowed: false,
+        reason: 'Command name must not contain control characters',
+      };
+    }
     const normalized = command.trim().toLowerCase();
     if (!normalized) {
       return {
@@ -183,14 +266,18 @@ export class BiometricProtocolAdapterService {
         reason: `Command "${normalized}" is permanently blocked by factory-wipe safety policy`,
       };
     }
-    if (/(wipe|reset|init|clean|format|reboot)/i.test(normalized)) {
+    if (
+      /(wipe|reset|init|clean|format|reboot|factory|erase|destroy|clear|shutdown)/i.test(
+        normalized,
+      )
+    ) {
       return {
         command: normalized,
         allowed: false,
         reason: `Command "${normalized}" matches destructive factory-wipe safety blocklist`,
       };
     }
-    if (!SAFE_COMMAND_TO_ENUM[normalized]) {
+    if (!SAFE_COMMAND_TO_ENUM.has(normalized)) {
       return {
         command: normalized,
         allowed: false,
@@ -215,7 +302,7 @@ export class BiometricProtocolAdapterService {
   resolveSafeDeviceCommandType(command: string): DeviceCommandTypeValue {
     this.assertCommandAllowed(command);
     const normalized = command.trim().toLowerCase();
-    const mapped = SAFE_COMMAND_TO_ENUM[normalized];
+    const mapped = SAFE_COMMAND_TO_ENUM.get(normalized);
     if (!mapped) {
       throw new ForbiddenException(
         `Command "${normalized}" is not in the whitelisted biometric command allowlist`,
@@ -228,17 +315,16 @@ export class BiometricProtocolAdapterService {
     envelope: TimmyCommandEnvelope,
   ): TimmyCommandEnvelope {
     this.assertCommandAllowed(envelope.cmd);
-    const sn = (envelope.sn ?? '').trim();
-    if (!sn || sn.length > 64 || !/^[A-Za-z0-9._:-]+$/.test(sn)) {
-      throw new BadRequestException(
-        'Device serial number (sn) must be 1-64 alphanumeric/._:- characters',
-      );
-    }
+    const sn = this.validateSerialNumber(envelope.sn);
     if (
       envelope.enrollid !== undefined &&
-      (!Number.isInteger(envelope.enrollid) || envelope.enrollid <= 0)
+      (!Number.isInteger(envelope.enrollid) ||
+        envelope.enrollid <= 0 ||
+        envelope.enrollid > MAX_ENROLL_ID)
     ) {
-      throw new BadRequestException('enrollid must be a positive integer');
+      throw new BadRequestException(
+        `enrollid must be an integer between 1 and ${MAX_ENROLL_ID}`,
+      );
     }
     return {
       ...envelope,

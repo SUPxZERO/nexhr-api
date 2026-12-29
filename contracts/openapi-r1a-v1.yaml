@@ -6279,8 +6279,12 @@ paths:
           in: query
           description: Allowlisted sort field (createdAt, updatedAt, jobTitle, status, headcount).
           schema:
-            maxLength: 64
-            example: createdAt
+            enum:
+              - createdAt
+              - updatedAt
+              - jobTitle
+              - status
+              - headcount
             type: string
         - name: sortDir
           required: false
@@ -6401,6 +6405,79 @@ paths:
         - cookieAuth: []
         - bearer: []
       summary: Get live status facet counts for tenant job requisitions
+      tags:
+        - recruitment
+  /api/v1/recruitment/jobs/export:
+    get:
+      operationId: RecruitmentController_exportJobs
+      parameters:
+        - name: status
+          required: false
+          in: query
+          schema:
+            enum:
+              - DRAFT
+              - OPEN
+              - CLOSED
+            type: string
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query matched against job title.
+          schema:
+            maxLength: 200
+            example: HR
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field (createdAt, updatedAt, jobTitle, status, headcount).
+          schema:
+            enum:
+              - createdAt
+              - updatedAt
+              - jobTitle
+              - status
+              - headcount
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction.
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of filtered tenant job requisitions.
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: Invalid filter parameters or export row limit exceeded.
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient RBAC permission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Export filtered tenant job requisitions as a UTF-8 BOM CWE-1236-safe CSV
       tags:
         - recruitment
   /api/v1/recruitment/jobs/{jobId}:
@@ -6530,9 +6607,22 @@ paths:
         - name: sortBy
           required: false
           in: query
-          description: Allowlisted sort field key.
+          description: Allowlisted candidate sort field.
           schema:
-            example: createdAt
+            enum:
+              - compositeScore
+              - totalScore
+              - detScore
+              - bm25Score
+              - semanticScore
+              - createdAt
+              - updatedAt
+              - stage
+              - rankTier
+              - tier
+              - sourceChannel
+              - channel
+              - applicationId
             type: string
         - name: sortDir
           required: false
@@ -6577,7 +6667,6 @@ paths:
           in: query
           description: Filter candidates by ATS pipeline stage.
           schema:
-            type: string
             enum:
               - APPLIED
               - SCREENING
@@ -6588,6 +6677,7 @@ paths:
               - HIRED
               - REJECTED
               - WITHDRAWN
+            type: string
         - name: rankTier
           required: false
           in: query
@@ -6638,6 +6728,191 @@ paths:
       summary: >-
         List scored candidate shortlist for a job requisition (blindMode=false requires recruitment:pii:unmask
         Sensitive)
+      tags:
+        - recruitment
+  /api/v1/recruitment/jobs/{jobId}/candidates/export:
+    get:
+      operationId: RecruitmentController_exportCandidatesForJob
+      parameters:
+        - name: jobId
+          required: true
+          in: path
+          schema:
+            format: uuid
+            type: string
+        - name: blindMode
+          required: false
+          in: query
+          description: >-
+            When true (default) or caller lacks recruitment:pii:unmask (Sensitive), masks candidate PII to anonymized
+            blind code (BR-22)
+          schema:
+            default: true
+            type: boolean
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query (never matches PII or cvObjectKey in blind mode).
+          schema:
+            maxLength: 200
+            example: TELEGRAM
+            type: string
+        - name: stage
+          required: false
+          in: query
+          description: Filter candidates by ATS pipeline stage.
+          schema:
+            enum:
+              - APPLIED
+              - SCREENING
+              - SCREENED
+              - SHORTLISTED
+              - INTERVIEW
+              - OFFER
+              - HIRED
+              - REJECTED
+              - WITHDRAWN
+            type: string
+        - name: rankTier
+          required: false
+          in: query
+          description: Filter candidates by hybrid ranking tier (A, B, C, D).
+          schema:
+            enum:
+              - A
+              - B
+              - C
+              - D
+            type: string
+        - name: channel
+          required: false
+          in: query
+          description: Filter candidates by source channel (case-insensitive, e.g. TELEGRAM, LINKEDIN, DIRECT).
+          schema:
+            maxLength: 64
+            example: TELEGRAM
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted candidate sort field.
+          schema:
+            enum:
+              - compositeScore
+              - totalScore
+              - detScore
+              - bm25Score
+              - semanticScore
+              - createdAt
+              - updatedAt
+              - stage
+              - rankTier
+              - tier
+              - sourceChannel
+              - channel
+              - applicationId
+            type: string
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction.
+          schema:
+            enum:
+              - asc
+              - desc
+            type: string
+      responses:
+        '200':
+          description: >-
+            UTF-8 BOM CSV export of job candidates (masks candidateName/email/phone to anonymized blind code whenever
+            blindMode=true or caller lacks recruitment:pii:unmask Sensitive).
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: Invalid jobId, filter parameters, or export row limit exceeded.
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient RBAC permission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: Job requisition not found.
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: Export scored candidates for a job requisition as a blind-mode-safe UTF-8 BOM CWE-1236 CSV
+      tags:
+        - recruitment
+  /api/v1/recruitment/jobs/{jobId}/candidates/bulk-stage:
+    post:
+      operationId: RecruitmentController_bulkTransitionCandidateStages
+      parameters:
+        - name: jobId
+          required: true
+          in: path
+          schema:
+            format: uuid
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkStageCandidatesDto'
+      responses:
+        '200':
+          description: Per-candidate bulk stage transition summary.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkActionResponseDto'
+        '400':
+          description: Invalid jobId, duplicate/malformed candidate UUIDs, or invalid targetStage.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient RBAC permission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: Job requisition not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: >-
+        Bulk transition up to 200 candidate applications for a job requisition with per-item tenant/job ownership, ATS
+        FSM enforcement, and WORM audit (CANDIDATES_BULK_STAGE_UPDATED)
       tags:
         - recruitment
   /api/v1/recruitment/jobs/{jobId}/candidates/upload:
@@ -6810,6 +7085,57 @@ paths:
       summary: Preview PII-scrubbed blind-screening output (BR-22)
       tags:
         - recruitment
+  /api/v1/recruitment/candidates/semantic-query:
+    post:
+      operationId: RecruitmentController_semanticQuery
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SemanticTextQueryDto'
+      responses:
+        '200':
+          description: Top-K semantic candidate matches.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SemanticCandidateMatchResponseDto'
+        '400':
+          description: Invalid semantic query payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient RBAC permission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: Job requisition not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: >-
+        Query semantic top-K candidates from bilingual EN/KM text using canonical server-side 384d embedding + pgvector
+        HNSW iterative scan
+      tags:
+        - recruitment
   /api/v1/recruitment/candidates/{applicationId}/stage:
     patch:
       operationId: RecruitmentController_transitionStage
@@ -6928,57 +7254,6 @@ paths:
       summary: >-
         Atomically convert a HIRED candidate into a Core HR Employee + RUNNING EmploymentContract with auto-close
         headcount check and WORM audit (RCT-03)
-      tags:
-        - recruitment
-  /api/v1/recruitment/candidates/semantic-query:
-    post:
-      operationId: RecruitmentController_semanticQuery
-      parameters: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SemanticTextQueryDto'
-      responses:
-        '200':
-          description: Top-K semantic candidate matches.
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/SemanticCandidateMatchResponseDto'
-        '400':
-          description: Invalid semantic query payload.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-        '401':
-          description: Authentication required.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-        '403':
-          description: Insufficient RBAC permission.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-        '404':
-          description: Job requisition not found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetailsDto'
-      security:
-        - cookieAuth: []
-        - bearer: []
-      summary: >-
-        Query semantic top-K candidates from bilingual EN/KM text using canonical server-side 384d embedding + pgvector
-        HNSW iterative scan
       tags:
         - recruitment
   /api/v1/recruitment/jobs/{jobId}/semantic-search:
@@ -7215,6 +7490,126 @@ paths:
         - cookieAuth: []
           csrfHeader: []
         - bearer: []
+  /api/v1/integrations/devices/export:
+    get:
+      operationId: IntegrationsController_exportDevices
+      parameters:
+        - name: q
+          required: false
+          in: query
+          description: Bilingual search query matching serial, model, firmware, or IP.
+          schema:
+            type: string
+        - name: status
+          required: false
+          in: query
+          description: Filter by biometric device lifecycle status.
+          schema:
+            type: string
+            enum:
+              - PENDING_APPROVAL
+              - ACTIVE
+              - QUARANTINED
+              - DECOMMISSIONED
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field.
+          schema:
+            example: createdAt
+            type: string
+            enum:
+              - createdAt
+              - serialNumber
+              - modelName
+              - deviceStatus
+              - protocol
+              - isActive
+        - name: sortDir
+          required: false
+          in: query
+          description: Sort direction.
+          schema:
+            default: desc
+            type: string
+            enum:
+              - asc
+              - desc
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of biometric devices
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: Invalid query parameters or export row limit exceeded
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication or active tenant context required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient RBAC permission or policy violation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export filtered tenant biometric devices as UTF-8 BOM CWE-1236-safe CSV (excludes raw secrets and tokens)
+      tags:
+        - integrations
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/integrations/devices/bulk-action:
+    post:
+      operationId: IntegrationsController_bulkDeviceAction
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkDeviceActionDto'
+      responses:
+        '200':
+          description: Canonical per-item bulk device action summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkActionResponseDto'
+        '400':
+          description: Invalid or duplicate device UUIDs or unsupported action
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication or active tenant context required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient RBAC permission or policy violation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Execute bulk APPROVE, QUARANTINE, or SYNC_TIME action across up to 200 unique tenant biometric devices with WORM
+        audit
+      tags:
+        - integrations
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearer: []
   /api/v1/integrations/devices/command-safety-check:
     post:
       operationId: IntegrationsController_checkCommandSafety
@@ -7268,6 +7663,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BiometricDeviceWithProfileResponseDto'
+        '400':
+          description: Malformed serialNumber parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: Authentication or active tenant context required
           content:
@@ -7301,6 +7702,7 @@ paths:
           in: path
           description: Biometric device UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -7315,6 +7717,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BiometricDeviceResponseDto'
+        '400':
+          description: Invalid device UUID or update payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: Authentication or active tenant context required
           content:
@@ -7349,6 +7757,7 @@ paths:
           in: path
           description: Biometric device UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -7364,7 +7773,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/BiometricDeviceResponseDto'
         '400':
-          description: Invalid CIDR or fingerprint payload
+          description: Invalid UUID, CIDR, or fingerprint payload
           content:
             application/json:
               schema:
@@ -7403,6 +7812,7 @@ paths:
           in: path
           description: Biometric device UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -7417,6 +7827,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BiometricDeviceResponseDto'
+        '400':
+          description: Invalid device UUID or quarantine reason
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
         '401':
           description: Authentication or active tenant context required
           content:
@@ -7442,6 +7858,107 @@ paths:
         - cookieAuth: []
           csrfHeader: []
         - bearer: []
+  /api/v1/integrations/devices/{id}/enrollments/import-template:
+    get:
+      operationId: IntegrationsController_downloadDeviceEnrollmentImportTemplate
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Biometric device UUID
+          schema:
+            format: uuid
+            type: string
+      responses:
+        '200':
+          description: UTF-8 BOM CSV import template
+          content:
+            text/csv:
+              schema:
+                type: string
+        '401':
+          description: Authentication or active tenant context required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient RBAC permission or policy violation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: Biometric device not found
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Download UTF-8 BOM CSV import template (employeeCode,deviceUserId,biometricMethod + 1 sample row) for biometric
+        device enrollments
+      tags:
+        - integrations
+      security:
+        - cookieAuth: []
+        - bearer: []
+  /api/v1/integrations/devices/{id}/enrollments/import:
+    post:
+      operationId: IntegrationsController_importDeviceEnrollmentsCsv
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Biometric device UUID
+          schema:
+            format: uuid
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportDeviceEnrollmentsCsvDto'
+      responses:
+        '200':
+          description: Dry-run preview or committed biometric enrollment import summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportDeviceEnrollmentsCsvResponseDto'
+        '400':
+          description: Invalid CSV payload, missing required headers, or row validation errors
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication or active tenant context required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient RBAC permission or policy violation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: Biometric device not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Import factory employee biometric device enrollments from UTF-8 CSV with dry-run preview, tenant employee
+        validation, idempotent upsert, and WORM audit
+      tags:
+        - integrations
+      security:
+        - cookieAuth: []
+          csrfHeader: []
+        - bearer: []
   /api/v1/integrations/devices/{id}/enrollments:
     post:
       operationId: IntegrationsController_createDeviceEnrollment
@@ -7451,6 +7968,7 @@ paths:
           in: path
           description: Biometric device UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -7484,7 +8002,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
         '404':
-          description: Biometric device not found
+          description: Biometric device or employee not found
           content:
             application/json:
               schema:
@@ -7505,6 +8023,7 @@ paths:
           in: path
           description: Biometric device UUID
           schema:
+            format: uuid
             type: string
       requestBody:
         required: true
@@ -7537,12 +8056,111 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProblemDetailsDto'
-      summary: Queue a whitelisted biometric sync command (enforces factory-wipe blocklist)
+      summary: Queue a whitelisted biometric sync command (enforces factory-wipe blocklist and ACTIVE device gate)
       tags:
         - integrations
       security:
         - cookieAuth: []
           csrfHeader: []
+        - bearer: []
+  /api/v1/integrations/devices/{id}/raw-logs/export:
+    get:
+      operationId: IntegrationsController_exportDeviceRawLogs
+      parameters:
+        - name: id
+          required: true
+          in: path
+          description: Biometric device UUID
+          schema:
+            format: uuid
+            type: string
+        - name: q
+          required: false
+          in: query
+          description: Search by serial number or enrollId.
+          schema:
+            type: string
+        - name: status
+          required: false
+          in: query
+          description: Filter raw logs by mapStatus.
+          schema:
+            type: string
+            enum:
+              - PENDING
+              - MAPPED
+              - UNMAPPED_ENROLL_ID
+              - POST_TERMINATION
+              - DUPLICATE
+        - name: dateFrom
+          required: false
+          in: query
+          description: Inclusive lower receivedAt date (ISO-8601).
+          schema:
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          description: Inclusive upper receivedAt date (ISO-8601).
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field.
+          schema:
+            type: string
+            enum:
+              - receivedAt
+              - deviceTime
+              - enrollId
+              - mapStatus
+              - deviceSn
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            default: desc
+            type: string
+            enum:
+              - asc
+              - desc
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of device raw biometric logs
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: Invalid device UUID, query parameters, or export limit exceeded
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication or active tenant context required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient RBAC permission or policy violation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: Biometric device not found
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: Export filtered raw biometric attendance logs for a device as UTF-8 BOM CWE-1236-safe CSV
+      tags:
+        - integrations
+      security:
+        - cookieAuth: []
         - bearer: []
   /api/v1/integrations/devices/{id}/raw-logs:
     get:
@@ -7553,6 +8171,7 @@ paths:
           in: path
           description: Biometric device UUID
           schema:
+            format: uuid
             type: string
         - name: q
           required: false
@@ -7726,6 +8345,95 @@ paths:
       security:
         - cookieAuth: []
           csrfHeader: []
+        - bearer: []
+  /api/v1/integrations/telegram/outbox/export:
+    get:
+      operationId: IntegrationsController_exportTelegramOutbox
+      parameters:
+        - name: q
+          required: false
+          in: query
+          description: Search by chatId, messageType, dedupeKey, or error.
+          schema:
+            type: string
+        - name: status
+          required: false
+          in: query
+          description: Filter outbox entries by delivery status.
+          schema:
+            type: string
+            enum:
+              - PENDING
+              - SENDING
+              - SENT
+              - FAILED
+              - DEAD_LETTER
+        - name: dateFrom
+          required: false
+          in: query
+          description: Inclusive lower createdAt date (ISO-8601).
+          schema:
+            type: string
+        - name: dateTo
+          required: false
+          in: query
+          description: Inclusive upper createdAt date (ISO-8601).
+          schema:
+            type: string
+        - name: sortBy
+          required: false
+          in: query
+          description: Allowlisted sort field.
+          schema:
+            type: string
+            enum:
+              - createdAt
+              - updatedAt
+              - status
+              - messageType
+              - chatId
+              - retryCount
+        - name: sortDir
+          required: false
+          in: query
+          schema:
+            default: desc
+            type: string
+            enum:
+              - asc
+              - desc
+      responses:
+        '200':
+          description: UTF-8 BOM CSV export of redacted Telegram outbox records
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: Invalid query parameters or export row limit exceeded
+          content:
+            text/csv:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '401':
+          description: Authentication or active tenant context required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient RBAC permission or policy violation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      summary: >-
+        Export filtered Telegram outbox delivery records as UTF-8 BOM CWE-1236-safe CSV (OTP and sensitive tokens
+        redacted)
+      tags:
+        - integrations
+      security:
+        - cookieAuth: []
         - bearer: []
   /api/v1/integrations/telegram/outbox:
     get:
@@ -16140,6 +16848,41 @@ components:
       required:
         - items
         - pageInfo
+    BulkStageCandidatesDto:
+      type: object
+      properties:
+        ids:
+          minItems: 1
+          maxItems: 200
+          uniqueItems: true
+          description: Target record UUIDs (1 to 200 unique identifiers).
+          example:
+            - 44444444-4444-4444-8444-444444444441
+          type: array
+          items:
+            type: string
+        targetStage:
+          type: string
+          enum:
+            - APPLIED
+            - SCREENING
+            - SCREENED
+            - SHORTLISTED
+            - INTERVIEW
+            - OFFER
+            - HIRED
+            - REJECTED
+            - WITHDRAWN
+          description: Target ATS pipeline stage applied to every valid candidate in ids.
+          example: SHORTLISTED
+        reason:
+          type: string
+          description: Optional reason recorded in per-candidate and batch WORM audit logs.
+          maxLength: 1000
+          example: Batch shortlist after rubric review
+      required:
+        - ids
+        - targetStage
     UploadCandidateBase64Dto:
       type: object
       properties:
@@ -16363,6 +17106,12 @@ components:
           type: number
         ageHints:
           type: number
+        genders:
+          type: number
+        addresses:
+          type: number
+        photos:
+          type: number
       required:
         - emails
         - phones
@@ -16568,6 +17317,63 @@ components:
           maxLength: 200
       required:
         - rawText
+    SemanticTextQueryDto:
+      type: object
+      properties:
+        textQuery:
+          type: string
+          example: Cambodia Labor Law NSSF ពន្ធលើប្រាក់បៀវត្ស
+          description: Bilingual EN/KM text query embedded server-side into 384 dimensions
+          maxLength: 10000
+        jobId:
+          type: string
+          format: uuid
+          description: Optional job requisition filter; searches across all tenant jobs when omitted
+        limit:
+          type: number
+          example: 10
+          minimum: 1
+          maximum: 100
+      required:
+        - textQuery
+    SemanticCandidateMatchResponseDto:
+      type: object
+      properties:
+        applicationId:
+          type: string
+          format: uuid
+        jobId:
+          type: string
+          format: uuid
+        sourceChannel:
+          type: string
+        stage:
+          type: string
+        rankTier:
+          type:
+            - string
+            - 'null'
+          enum:
+            - A
+            - B
+            - C
+            - D
+            - null
+        compositeScore:
+          type:
+            - number
+            - 'null'
+        cosineSimilarity:
+          type: number
+          example: 0.87
+      required:
+        - applicationId
+        - jobId
+        - sourceChannel
+        - stage
+        - rankTier
+        - compositeScore
+        - cosineSimilarity
     StageTransitionDto:
       type: object
       properties:
@@ -16734,7 +17540,7 @@ components:
             - 'null'
           format: date
           example: '2027-11-30'
-          description: Required when contractType is FDC (<= 24 months statutory cap)
+          description: Required when contractType is FDC (< 24 months statutory cap, Art. 67)
           maxLength: 32
         probationMonths:
           type: number
@@ -16822,63 +17628,6 @@ components:
         - headcount
         - jobStatus
         - jobAutoClosed
-    SemanticTextQueryDto:
-      type: object
-      properties:
-        textQuery:
-          type: string
-          example: Cambodia Labor Law NSSF ពន្ធលើប្រាក់បៀវត្ស
-          description: Bilingual EN/KM text query embedded server-side into 384 dimensions
-          maxLength: 10000
-        jobId:
-          type: string
-          format: uuid
-          description: Optional job requisition filter; searches across all tenant jobs when omitted
-        limit:
-          type: number
-          example: 10
-          minimum: 1
-          maximum: 100
-      required:
-        - textQuery
-    SemanticCandidateMatchResponseDto:
-      type: object
-      properties:
-        applicationId:
-          type: string
-          format: uuid
-        jobId:
-          type: string
-          format: uuid
-        sourceChannel:
-          type: string
-        stage:
-          type: string
-        rankTier:
-          type:
-            - string
-            - 'null'
-          enum:
-            - A
-            - B
-            - C
-            - D
-            - null
-        compositeScore:
-          type:
-            - number
-            - 'null'
-        cosineSimilarity:
-          type: number
-          example: 0.87
-      required:
-        - applicationId
-        - jobId
-        - sourceChannel
-        - stage
-        - rankTier
-        - compositeScore
-        - cosineSimilarity
     SemanticSearchDto:
       type: object
       properties:
@@ -17161,6 +17910,41 @@ components:
       required:
         - branchId
         - serialNumber
+    BulkDeviceActionTypeDtoEnum:
+      type: string
+      enum:
+        - APPROVE
+        - QUARANTINE
+        - SYNC_TIME
+      description: Bulk lifecycle/sync action to apply to each selected biometric device.
+    BulkDeviceActionDto:
+      type: object
+      properties:
+        ids:
+          minItems: 1
+          maxItems: 200
+          uniqueItems: true
+          description: Target record UUIDs (1 to 200 unique identifiers).
+          example:
+            - 44444444-4444-4444-8444-444444444441
+          type: array
+          items:
+            type: string
+        action:
+          description: Bulk lifecycle/sync action to apply to each selected biometric device.
+          example: APPROVE
+          allOf:
+            - $ref: '#/components/schemas/BulkDeviceActionTypeDtoEnum'
+        reason:
+          type:
+            - string
+            - 'null'
+          maxLength: 255
+          description: Optional audit reason for quarantine, approval, or time sync.
+          example: Factory batch onboarding
+      required:
+        - ids
+        - action
     CheckBiometricCommandDto:
       type: object
       properties:
@@ -17418,6 +18202,125 @@ components:
             - string
             - 'null'
           description: Optional security reason for quarantining the device
+    ImportDeviceEnrollmentsCsvDto:
+      type: object
+      properties:
+        csvText:
+          type: string
+          minLength: 1
+          maxLength: 1000000
+          description: 'UTF-8 CSV text with required headers: employeeCode,deviceUserId,biometricMethod'
+          example: |-
+            employeeCode,deviceUserId,biometricMethod
+            EMP-001,101,FACE
+        dryRun:
+          type: boolean
+          default: false
+          description: When true, validates and previews rows without modifying database state.
+      required:
+        - csvText
+    DeviceEnrollmentImportRowActionDtoEnum:
+      type: string
+      enum:
+        - CREATE
+        - UPDATE
+        - UNCHANGED
+        - INVALID
+    DeviceEnrollmentImportRowPreviewDto:
+      type: object
+      properties:
+        rowNumber:
+          type: number
+          example: 1
+        lineNumber:
+          type: number
+          example: 2
+        employeeCode:
+          type: string
+          example: EMP-001
+        resolvedEmployeeId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+        deviceUserId:
+          type:
+            - number
+            - 'null'
+          example: 101
+        biometricMethod:
+          type: string
+          example: FACE
+        action:
+          example: CREATE
+          allOf:
+            - $ref: '#/components/schemas/DeviceEnrollmentImportRowActionDtoEnum'
+        valid:
+          type: boolean
+          example: true
+        errors:
+          example: []
+          type: array
+          items:
+            type: string
+      required:
+        - rowNumber
+        - lineNumber
+        - employeeCode
+        - biometricMethod
+        - action
+        - valid
+        - errors
+    ImportDeviceEnrollmentsCsvResponseDto:
+      type: object
+      properties:
+        deviceId:
+          type: string
+          format: uuid
+        dryRun:
+          type: boolean
+          example: false
+        valid:
+          type: boolean
+          example: true
+        totalRows:
+          type: number
+          example: 25
+        validRows:
+          type: number
+          example: 25
+        invalidRows:
+          type: number
+          example: 0
+        createdCount:
+          type: number
+          example: 20
+        updatedCount:
+          type: number
+          example: 3
+        skippedCount:
+          type: number
+          example: 2
+        auditId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+        rows:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeviceEnrollmentImportRowPreviewDto'
+      required:
+        - deviceId
+        - dryRun
+        - valid
+        - totalRows
+        - validRows
+        - invalidRows
+        - createdCount
+        - updatedCount
+        - skippedCount
+        - rows
     CreateDeviceEnrollmentDto:
       type: object
       properties:
@@ -17427,7 +18330,7 @@ components:
           example: 33333333-3333-4333-8333-333333333333
         enrollId:
           type: number
-          description: Device-local positive integer enroll ID
+          description: Device-local positive integer enroll ID (1 to 999999999)
           example: 101
         syncSource:
           type: string

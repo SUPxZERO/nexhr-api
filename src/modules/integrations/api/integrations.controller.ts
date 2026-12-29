@@ -1,11 +1,16 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
+  Header,
+  HttpCode,
+  HttpStatus,
+  Injectable,
   NotFoundException,
   Param,
-  ParseUUIDPipe,
   Patch,
+  type PipeTransform,
   Post,
   Put,
   Query,
@@ -13,12 +18,14 @@ import {
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
+  ApiBody,
   ApiCreatedResponse,
   ApiForbiddenResponse,
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
   ApiParam,
+  ApiProduces,
   ApiQuery,
   ApiTags,
   ApiUnauthorizedResponse,
@@ -31,19 +38,30 @@ import {
 } from '../../../common/decorators';
 import { parseListQuery } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
+import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import { IntegrationsService } from '../services/integrations.service';
 import {
   ApproveBiometricDeviceDto,
   BiometricDeviceResponseDto,
   BiometricDeviceWithProfileResponseDto,
   BiometricRawLogListEnvelopeDto,
+  BulkActionResponseDto,
+  BulkDeviceActionDto,
   CheckBiometricCommandDto,
   CommandSafetyCheckResponseDto,
   CreateBiometricDeviceDto,
   CreateDeviceEnrollmentDto,
+  DEVICE_RAW_LOGS_EXPORT_CONTENT_DISPOSITION,
   DeviceCommandResponseDto,
+  DEVICES_EXPORT_CONTENT_DISPOSITION,
   EgressValidationResponseDto,
   EmployeeDeviceEnrollmentResponseDto,
+  ENROLLMENTS_IMPORT_TEMPLATE_CONTENT_DISPOSITION,
+  ExportDeviceRawLogsQueryDto,
+  ExportDevicesQueryDto,
+  ExportTelegramOutboxQueryDto,
+  ImportDeviceEnrollmentsCsvDto,
+  ImportDeviceEnrollmentsCsvResponseDto,
   IntegrationsModuleStatusResponseDto,
   ListDeviceRawLogsQueryDto,
   ListDevicesQueryDto,
@@ -53,6 +71,7 @@ import {
   QuarantineBiometricDeviceDto,
   QueueDeviceSyncCommandDto,
   SendTelegramTestMessageDto,
+  TELEGRAM_OUTBOX_EXPORT_CONTENT_DISPOSITION,
   TelegramGroupConfigResponseDto,
   TelegramOutboxListEnvelopeDto,
   TelegramTestDispatchResponseDto,
@@ -61,6 +80,48 @@ import {
   UpsertTelegramGroupConfigDto,
   ValidateWebhookTargetDto,
 } from './dto/integrations.dto';
+
+const STRICT_SERIAL_NUMBER_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+@Injectable()
+export class StrictSerialNumberPipe implements PipeTransform<unknown, string> {
+  transform(value: unknown): string {
+    if (
+      typeof value !== 'string' ||
+      value.length === 0 ||
+      value.length > 64 ||
+      hasControlChars(value) ||
+      value.includes('..') ||
+      !STRICT_SERIAL_NUMBER_REGEX.test(value)
+    ) {
+      throw new BadRequestException({
+        type: 'https://docs.nexhr.io/problems/invalid-parameter',
+        title: 'Bad Request',
+        detail:
+          'serialNumber must be 1-64 alphanumeric/._:- characters without control characters or traversal.',
+        errors: [
+          {
+            field: 'serialNumber',
+            code: 'INVALID_SERIAL_NUMBER',
+            message:
+              'serialNumber must be 1-64 alphanumeric/._:- characters without control characters or traversal.',
+          },
+        ],
+      });
+    }
+    return value;
+  }
+}
 
 function requireTenantId(tenantId: string | null): string {
   const trimmed = tenantId?.trim();
@@ -115,6 +176,37 @@ export class IntegrationsController {
     });
   }
 
+  @Get('devices/export')
+  @RequirePermission('integrations:devices:read', 'TENANT')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', DEVICES_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export filtered tenant biometric devices as UTF-8 BOM CWE-1236-safe CSV (excludes raw secrets and tokens)',
+  })
+  @ApiProduces('text/csv')
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV export of biometric devices',
+    schema: { type: 'string' },
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid query parameters or export row limit exceeded',
+    type: ProblemDetailsDto,
+  })
+  exportDevices(
+    @CurrentTenant() tenantId: string | null,
+    @Query() query?: ExportDevicesQueryDto,
+  ): Promise<string> {
+    return this.integrationsService.exportDevicesCsv(requireTenantId(tenantId), {
+      ...(query?.q !== undefined ? { q: query.q } : {}),
+      ...(query?.status !== undefined ? { status: query.status } : {}),
+      ...(query?.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
+      ...(query?.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+    });
+  }
+
   @Post('devices')
   @RequirePermission('integrations:devices:write', 'TENANT')
   @ApiOperation({ summary: 'Register a new biometric device for active tenant' })
@@ -128,20 +220,57 @@ export class IntegrationsController {
   })
   createDevice(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser('userId') actorUserId: string | undefined,
     @Body() dto: CreateBiometricDeviceDto,
   ) {
-    return this.integrationsService.createDevice(requireTenantId(tenantId), {
-      branchId: dto.branchId,
-      serialNumber: dto.serialNumber,
-      modelName: dto.modelName,
-      protocol: dto.protocol,
-      syncMode: dto.syncMode,
-      fieldMapProfile: dto.fieldMapProfile,
-      hwFingerprint: dto.hwFingerprint,
-      allowedCidrs: dto.allowedCidrs,
-      firmwareVersion: dto.firmwareVersion,
-      isActive: dto.isActive,
-    });
+    return this.integrationsService.createDevice(
+      requireTenantId(tenantId),
+      {
+        branchId: dto.branchId,
+        serialNumber: dto.serialNumber,
+        modelName: dto.modelName,
+        protocol: dto.protocol,
+        syncMode: dto.syncMode,
+        fieldMapProfile: dto.fieldMapProfile,
+        hwFingerprint: dto.hwFingerprint,
+        allowedCidrs: dto.allowedCidrs,
+        firmwareVersion: dto.firmwareVersion,
+        isActive: dto.isActive,
+      },
+      actorUserId,
+    );
+  }
+
+  @Post('devices/bulk-action')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('integrations:devices:approve', 'TENANT', 'Sensitive')
+  @ApiOperation({
+    summary:
+      'Execute bulk APPROVE, QUARANTINE, or SYNC_TIME action across up to 200 unique tenant biometric devices with WORM audit',
+  })
+  @ApiBody({ type: BulkDeviceActionDto })
+  @ApiOkResponse({
+    description: 'Canonical per-item bulk device action summary',
+    type: BulkActionResponseDto,
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid or duplicate device UUIDs or unsupported action',
+    type: ProblemDetailsDto,
+  })
+  bulkDeviceAction(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser('userId') actorUserId: string | undefined,
+    @Body() dto: BulkDeviceActionDto,
+  ): Promise<BulkActionResponseDto> {
+    return this.integrationsService.bulkDeviceAction(
+      requireTenantId(tenantId),
+      {
+        ids: dto.ids,
+        action: dto.action,
+        reason: dto.reason,
+      },
+      actorUserId,
+    );
   }
 
   @Post('devices/command-safety-check')
@@ -160,10 +289,14 @@ export class IntegrationsController {
   @Get('devices/by-serial/:serialNumber')
   @RequirePermission('integrations:devices:read', 'TENANT')
   @ApiOperation({ summary: 'Lookup biometric device by serial number' })
-  @ApiParam({ name: 'serialNumber', description: 'Device serial number' })
+  @ApiParam({ name: 'serialNumber', description: 'Device serial number', type: String })
   @ApiOkResponse({
     description: 'Biometric device and Timmy profile',
     type: BiometricDeviceWithProfileResponseDto,
+  })
+  @ApiBadRequestResponse({
+    description: 'Malformed serialNumber parameter',
+    type: ProblemDetailsDto,
   })
   @ApiNotFoundResponse({
     description: 'Biometric device not found',
@@ -171,7 +304,7 @@ export class IntegrationsController {
   })
   async getDeviceBySerial(
     @CurrentTenant() tenantId: string | null,
-    @Param('serialNumber') serialNumber: string,
+    @Param('serialNumber', new StrictSerialNumberPipe()) serialNumber: string,
   ) {
     const device = await this.integrationsService.findDeviceBySerial(
       serialNumber,
@@ -194,10 +327,19 @@ export class IntegrationsController {
   @Patch('devices/:id')
   @RequirePermission('integrations:devices:write', 'TENANT')
   @ApiOperation({ summary: 'Update a biometric device configuration' })
-  @ApiParam({ name: 'id', description: 'Biometric device UUID' })
+  @ApiParam({
+    name: 'id',
+    description: 'Biometric device UUID',
+    type: String,
+    format: 'uuid',
+  })
   @ApiOkResponse({
     description: 'Biometric device updated',
     type: BiometricDeviceResponseDto,
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid device UUID or update payload',
+    type: ProblemDetailsDto,
   })
   @ApiNotFoundResponse({
     description: 'Biometric device not found',
@@ -205,13 +347,15 @@ export class IntegrationsController {
   })
   updateDevice(
     @CurrentTenant() tenantId: string | null,
-    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser('userId') actorUserId: string | undefined,
+    @Param('id', new StrictUuidPipe('id')) id: string,
     @Body() dto: UpdateBiometricDeviceDto,
   ) {
     return this.integrationsService.updateDevice(
       requireTenantId(tenantId),
       id,
       dto,
+      actorUserId,
     );
   }
 
@@ -221,13 +365,18 @@ export class IntegrationsController {
     summary:
       'Approve and activate a pending/quarantined biometric device (optionally pinning hwFingerprint and allowedCidrs)',
   })
-  @ApiParam({ name: 'id', description: 'Biometric device UUID' })
+  @ApiParam({
+    name: 'id',
+    description: 'Biometric device UUID',
+    type: String,
+    format: 'uuid',
+  })
   @ApiOkResponse({
     description: 'Biometric device approved and activated',
     type: BiometricDeviceResponseDto,
   })
   @ApiBadRequestResponse({
-    description: 'Invalid CIDR or fingerprint payload',
+    description: 'Invalid UUID, CIDR, or fingerprint payload',
     type: ProblemDetailsDto,
   })
   @ApiNotFoundResponse({
@@ -237,7 +386,7 @@ export class IntegrationsController {
   approveDevice(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser('userId') actorUserId: string | undefined,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', new StrictUuidPipe('id')) id: string,
     @Body() dto?: ApproveBiometricDeviceDto,
   ) {
     return this.integrationsService.approveDevice(
@@ -254,10 +403,19 @@ export class IntegrationsController {
     summary:
       'Quarantine and deactivate a biometric device, blocking all WebSocket/TCP gateway handshakes',
   })
-  @ApiParam({ name: 'id', description: 'Biometric device UUID' })
+  @ApiParam({
+    name: 'id',
+    description: 'Biometric device UUID',
+    type: String,
+    format: 'uuid',
+  })
   @ApiOkResponse({
     description: 'Biometric device quarantined',
     type: BiometricDeviceResponseDto,
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid device UUID or quarantine reason',
+    type: ProblemDetailsDto,
   })
   @ApiNotFoundResponse({
     description: 'Biometric device not found',
@@ -266,7 +424,7 @@ export class IntegrationsController {
   quarantineDevice(
     @CurrentTenant() tenantId: string | null,
     @CurrentUser('userId') actorUserId: string | undefined,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', new StrictUuidPipe('id')) id: string,
     @Body() dto?: QuarantineBiometricDeviceDto,
   ) {
     return this.integrationsService.quarantineDevice(
@@ -277,12 +435,95 @@ export class IntegrationsController {
     );
   }
 
+  @Get('devices/:id/enrollments/import-template')
+  @RequirePermission('integrations:devices:write', 'TENANT')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', ENROLLMENTS_IMPORT_TEMPLATE_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Download UTF-8 BOM CSV import template (employeeCode,deviceUserId,biometricMethod + 1 sample row) for biometric device enrollments',
+  })
+  @ApiParam({
+    name: 'id',
+    description: 'Biometric device UUID',
+    type: String,
+    format: 'uuid',
+  })
+  @ApiProduces('text/csv')
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV import template',
+    schema: { type: 'string' },
+  })
+  @ApiNotFoundResponse({
+    description: 'Biometric device not found',
+    type: ProblemDetailsDto,
+  })
+  downloadDeviceEnrollmentImportTemplate(
+    @CurrentTenant() tenantId: string | null,
+    @Param('id', new StrictUuidPipe('id')) id: string,
+  ): Promise<string> {
+    return this.integrationsService.getDeviceEnrollmentImportTemplateCsv(
+      requireTenantId(tenantId),
+      id,
+    );
+  }
+
+  @Post('devices/:id/enrollments/import')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('integrations:devices:write', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Import factory employee biometric device enrollments from UTF-8 CSV with dry-run preview, tenant employee validation, idempotent upsert, and WORM audit',
+  })
+  @ApiParam({
+    name: 'id',
+    description: 'Biometric device UUID',
+    type: String,
+    format: 'uuid',
+  })
+  @ApiBody({ type: ImportDeviceEnrollmentsCsvDto })
+  @ApiOkResponse({
+    description: 'Dry-run preview or committed biometric enrollment import summary',
+    type: ImportDeviceEnrollmentsCsvResponseDto,
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid CSV payload, missing required headers, or row validation errors',
+    type: ProblemDetailsDto,
+  })
+  @ApiNotFoundResponse({
+    description: 'Biometric device not found',
+    type: ProblemDetailsDto,
+  })
+  importDeviceEnrollmentsCsv(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser('userId') actorUserId: string | undefined,
+    @Param('id', new StrictUuidPipe('id')) id: string,
+    @Body() dto: ImportDeviceEnrollmentsCsvDto,
+  ) {
+    return this.integrationsService.importDeviceEnrollmentsCsv(
+      requireTenantId(tenantId),
+      id,
+      {
+        csvText: dto.csvText,
+        dryRun: dto.dryRun,
+      },
+      actorUserId,
+    );
+  }
+
   @Post('devices/:id/enrollments')
   @RequirePermission('integrations:devices:write', 'TENANT')
   @ApiOperation({
     summary: 'Register an employee biometric device enrollment',
   })
-  @ApiParam({ name: 'id', description: 'Biometric device UUID' })
+  @ApiParam({
+    name: 'id',
+    description: 'Biometric device UUID',
+    type: String,
+    format: 'uuid',
+  })
   @ApiCreatedResponse({
     description: 'Employee device enrollment created',
     type: EmployeeDeviceEnrollmentResponseDto,
@@ -292,12 +533,13 @@ export class IntegrationsController {
     type: ProblemDetailsDto,
   })
   @ApiNotFoundResponse({
-    description: 'Biometric device not found',
+    description: 'Biometric device or employee not found',
     type: ProblemDetailsDto,
   })
   createDeviceEnrollment(
     @CurrentTenant() tenantId: string | null,
-    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser('userId') actorUserId: string | undefined,
+    @Param('id', new StrictUuidPipe('id')) id: string,
     @Body() dto: CreateDeviceEnrollmentDto,
   ) {
     return this.integrationsService.createDeviceEnrollment(
@@ -308,6 +550,7 @@ export class IntegrationsController {
         enrollId: dto.enrollId,
         syncSource: dto.syncSource,
       },
+      actorUserId,
     );
   }
 
@@ -315,9 +558,14 @@ export class IntegrationsController {
   @RequirePermission('integrations:devices:write', 'TENANT')
   @ApiOperation({
     summary:
-      'Queue a whitelisted biometric sync command (enforces factory-wipe blocklist)',
+      'Queue a whitelisted biometric sync command (enforces factory-wipe blocklist and ACTIVE device gate)',
   })
-  @ApiParam({ name: 'id', description: 'Biometric device UUID' })
+  @ApiParam({
+    name: 'id',
+    description: 'Biometric device UUID',
+    type: String,
+    format: 'uuid',
+  })
   @ApiCreatedResponse({
     description: 'Command queued',
     type: DeviceCommandResponseDto,
@@ -328,7 +576,8 @@ export class IntegrationsController {
   })
   queueSyncCommand(
     @CurrentTenant() tenantId: string | null,
-    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser('userId') actorUserId: string | undefined,
+    @Param('id', new StrictUuidPipe('id')) id: string,
     @Body() dto: QueueDeviceSyncCommandDto,
   ) {
     return this.integrationsService.queueDeviceSyncCommand(
@@ -339,13 +588,67 @@ export class IntegrationsController {
         payloadRefJson: dto.payloadRefJson ?? null,
         dedupeKey: dto.dedupeKey,
       },
+      actorUserId,
+    );
+  }
+
+  @Get('devices/:id/raw-logs/export')
+  @RequirePermission('integrations:devices:read', 'TENANT')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', DEVICE_RAW_LOGS_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export filtered raw biometric attendance logs for a device as UTF-8 BOM CWE-1236-safe CSV',
+  })
+  @ApiParam({
+    name: 'id',
+    description: 'Biometric device UUID',
+    type: String,
+    format: 'uuid',
+  })
+  @ApiProduces('text/csv')
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV export of device raw biometric logs',
+    schema: { type: 'string' },
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid device UUID, query parameters, or export limit exceeded',
+    type: ProblemDetailsDto,
+  })
+  @ApiNotFoundResponse({
+    description: 'Biometric device not found',
+    type: ProblemDetailsDto,
+  })
+  exportDeviceRawLogs(
+    @CurrentTenant() tenantId: string | null,
+    @Param('id', new StrictUuidPipe('id')) id: string,
+    @Query() query?: ExportDeviceRawLogsQueryDto,
+  ): Promise<string> {
+    return this.integrationsService.exportDeviceRawLogsCsv(
+      requireTenantId(tenantId),
+      id,
+      {
+        ...(query?.q !== undefined ? { q: query.q } : {}),
+        ...(query?.status !== undefined ? { status: query.status } : {}),
+        ...(query?.dateFrom !== undefined ? { dateFrom: query.dateFrom } : {}),
+        ...(query?.dateTo !== undefined ? { dateTo: query.dateTo } : {}),
+        ...(query?.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
+        ...(query?.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+      },
     );
   }
 
   @Get('devices/:id/raw-logs')
   @RequirePermission('integrations:devices:read', 'TENANT')
   @ApiOperation({ summary: 'List raw biometric logs for a device' })
-  @ApiParam({ name: 'id', description: 'Biometric device UUID' })
+  @ApiParam({
+    name: 'id',
+    description: 'Biometric device UUID',
+    type: String,
+    format: 'uuid',
+  })
   @ApiOkResponse({
     description: 'Paginated raw biometric logs envelope',
     type: BiometricRawLogListEnvelopeDto,
@@ -356,7 +659,7 @@ export class IntegrationsController {
   })
   listDeviceRawLogs(
     @CurrentTenant() tenantId: string | null,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', new StrictUuidPipe('id')) id: string,
     @Query() query?: ListDeviceRawLogsQueryDto,
   ) {
     const raw = (query ?? {}) as unknown as Record<string, unknown>;
@@ -406,15 +709,55 @@ export class IntegrationsController {
   })
   upsertTelegramConfig(
     @CurrentTenant() tenantId: string | null,
+    @CurrentUser('userId') actorUserId: string | undefined,
     @Body() dto: UpsertTelegramGroupConfigDto,
   ) {
-    return this.integrationsService.upsertTelegramGroupConfig({
-      tenantId: requireTenantId(tenantId),
-      botTokenEnc: dto.botToken ?? null,
-      botUsername: dto.botUsername,
-      hrGroupChatId: dto.hrGroupChatId ?? null,
-      isEnabled: dto.isEnabled ?? true,
-    });
+    return this.integrationsService.upsertTelegramGroupConfig(
+      {
+        tenantId: requireTenantId(tenantId),
+        botTokenEnc: dto.botToken ?? null,
+        botUsername: dto.botUsername,
+        hrGroupChatId: dto.hrGroupChatId ?? null,
+        isEnabled: dto.isEnabled ?? true,
+      },
+      actorUserId,
+    );
+  }
+
+  @Get('telegram/outbox/export')
+  @RequirePermission('integrations:telegram:read', 'TENANT')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  @Header('Content-Disposition', TELEGRAM_OUTBOX_EXPORT_CONTENT_DISPOSITION)
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    summary:
+      'Export filtered Telegram outbox delivery records as UTF-8 BOM CWE-1236-safe CSV (OTP and sensitive tokens redacted)',
+  })
+  @ApiProduces('text/csv')
+  @ApiOkResponse({
+    description: 'UTF-8 BOM CSV export of redacted Telegram outbox records',
+    schema: { type: 'string' },
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid query parameters or export row limit exceeded',
+    type: ProblemDetailsDto,
+  })
+  exportTelegramOutbox(
+    @CurrentTenant() tenantId: string | null,
+    @Query() query?: ExportTelegramOutboxQueryDto,
+  ): Promise<string> {
+    return this.integrationsService.exportTelegramOutboxCsv(
+      requireTenantId(tenantId),
+      {
+        ...(query?.q !== undefined ? { q: query.q } : {}),
+        ...(query?.status !== undefined ? { status: query.status } : {}),
+        ...(query?.dateFrom !== undefined ? { dateFrom: query.dateFrom } : {}),
+        ...(query?.dateTo !== undefined ? { dateTo: query.dateTo } : {}),
+        ...(query?.sortBy !== undefined ? { sortBy: query.sortBy } : {}),
+        ...(query?.sortDir !== undefined ? { sortDir: query.sortDir } : {}),
+      },
+    );
   }
 
   @Get('telegram/outbox')

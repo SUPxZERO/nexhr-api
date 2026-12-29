@@ -10,6 +10,13 @@ export interface DeviceGatewayConfig {
   allowedIps: ReadonlySet<string>;
   trustedProxyCidrs?: ReadonlySet<string>;
   trustProxy?: boolean;
+  maxPayloadBytes?: number;
+  maxMessagesPerConnWindow?: number;
+  maxMessagesPerIpWindow?: number;
+  healthRateMaxPerIp?: number;
+  quarantineOnFingerprintMismatch?: boolean;
+  quarantineAfterFingerprintFailures?: number;
+  shutdownDrainTimeoutMs?: number;
 }
 
 export interface ResolvedDeviceContext {
@@ -18,6 +25,7 @@ export interface ResolvedDeviceContext {
   serialNumber: string;
   fieldMapProfile: DeviceProtocolProfile;
   deviceStatus?: string | null;
+  isActive?: boolean | null;
   hwFingerprint?: string | null;
   allowedCidrs?: string[] | null;
 }
@@ -64,6 +72,23 @@ export interface AttendanceIngestEnqueuePayload {
 export interface DeviceGatewayHealthChecks {
   checkDatabase?: () => Promise<boolean>;
   checkRedis?: () => Promise<boolean>;
+}
+
+export interface DeviceQuarantineInput {
+  tenantId: string;
+  deviceId: string;
+  serialNumber: string;
+  reason: string;
+  remoteIp?: string;
+}
+
+export interface DeviceSecurityAuditInput {
+  tenantId: string;
+  deviceId?: string | null;
+  serialNumber: string;
+  action: string;
+  summaryEn: string;
+  details: Record<string, unknown>;
 }
 
 export interface IDeviceGatewayStore {
@@ -126,6 +151,16 @@ export interface IDeviceGatewayStore {
     modelName?: string;
     firmwareVersion?: string;
   }): Promise<void>;
+
+  /**
+   * Quarantines a compromised/tampered device and records WORM audit trail.
+   */
+  quarantineDevice?(input: DeviceQuarantineInput): Promise<void>;
+
+  /**
+   * Appends a tenant-scoped WORM security audit entry for gateway rejections/anomalies.
+   */
+  recordSecurityAudit?(input: DeviceSecurityAuditInput): Promise<void>;
 
   /**
    * Lightweight PostgreSQL readiness probe (`SELECT 1`).

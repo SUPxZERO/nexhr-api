@@ -180,6 +180,7 @@ export const PDF_OCR_FALLBACK_MIN_CHARS = 50;
 export const MAX_DOCX_ZIP_ENTRIES = 500;
 export const MAX_DOCX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024; // 50 MB
 export const MAX_DOCX_COMPRESSION_RATIO = 100;
+export const MAX_PDF_PAGES = 100;
 export const MAX_RASTER_PAGE_BYTES = 20 * 1024 * 1024; // 20 MB per rasterized page
 export const MAX_EXTRACTED_TEXT_CHARS = 500_000;
 
@@ -237,13 +238,14 @@ export function inspectDocxZipSafety(buffer: Buffer): void {
 
   const diskNumber = buffer.readUInt16LE(eocdOffset + 4);
   const cdDiskNumber = buffer.readUInt16LE(eocdOffset + 6);
+  const diskEntries = buffer.readUInt16LE(eocdOffset + 8);
   const totalEntries = buffer.readUInt16LE(eocdOffset + 10);
   const cdSize = buffer.readUInt32LE(eocdOffset + 12);
   const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
 
-  if (diskNumber !== 0 || cdDiskNumber !== 0) {
+  if (diskNumber !== 0 || cdDiskNumber !== 0 || diskEntries !== totalEntries) {
     throw new BadRequestException(
-      'Unsupported DOCX archive: multi-disk ZIP archives are rejected.',
+      'Unsupported DOCX archive: multi-disk or inconsistent ZIP archives are rejected.',
     );
   }
   if (totalEntries === 0 || totalEntries === 0xffff) {
@@ -366,9 +368,9 @@ export function inspectDocxZipSafety(buffer: Buffer): void {
     );
   }
 
-  if (!hasContentTypes && !hasWordDocument) {
+  if (!hasContentTypes || !hasWordDocument) {
     throw new BadRequestException(
-      'Invalid DOCX archive: missing required OOXML document entries.',
+      'Invalid DOCX archive: missing required OOXML document entries ([Content_Types].xml and word/document.xml).',
     );
   }
 }
@@ -782,6 +784,9 @@ export class ZeroCostParserOcrService implements OnModuleDestroy {
     fileBytes: Uint8Array,
     declaredMime?: string,
   ): SupportedCvMimeType {
+    if (fileName.includes('\0')) {
+      throw new BadRequestException('Invalid CV fileName: null byte detected.');
+    }
     const normalizedDeclared = declaredMime?.split(';')[0]?.trim().toLowerCase();
     if (
       normalizedDeclared &&
@@ -879,11 +884,20 @@ export class ZeroCostParserOcrService implements OnModuleDestroy {
         const result = await unpdf.extractText(new Uint8Array(buffer), {
           mergePages: true,
         });
+        const reportedPages = Math.max(1, result.totalPages || 1);
+        if (reportedPages > MAX_PDF_PAGES) {
+          throw new PayloadTooLargeException(
+            `Uploaded PDF exceeds maximum allowed page count (${MAX_PDF_PAGES} pages).`,
+          );
+        }
         extractedText = Array.isArray(result.text)
           ? result.text.join('\n')
           : result.text;
-        pageCount = Math.max(1, result.totalPages || 1);
+        pageCount = reportedPages;
       } catch (err) {
+        if (err instanceof PayloadTooLargeException) {
+          throw err;
+        }
         const msg = err instanceof Error ? err.message : 'unreadable PDF stream';
         throw new BadRequestException(`Failed to extract text from PDF file: ${msg}`);
       }

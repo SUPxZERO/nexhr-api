@@ -1,5 +1,16 @@
-import { Injectable, UnprocessableEntityException } from '@nestjs/common';
+import {
+  Injectable,
+  Optional,
+  ServiceUnavailableException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
+import Decimal from 'decimal.js';
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import {
+  FieldEncryptionService,
+  timingSafeEqualStrings,
+} from '../../../../core/crypto/field-encryption.service';
+import { validateSsrfHostnameOrIp } from './resilience-egress-firewall.service';
 
 export type OutboundMessageChannel = 'SMS' | 'EMAIL' | 'WEBHOOK' | 'WEB_PUSH';
 
@@ -21,8 +32,14 @@ export interface NbcRateResult {
 
 export const NBC_USD_KHR_MIN_PLAUSIBLE = 3000;
 export const NBC_USD_KHR_MAX_PLAUSIBLE = 6000;
+const NBC_MIN_DECIMAL = new Decimal(NBC_USD_KHR_MIN_PLAUSIBLE);
+const NBC_MAX_DECIMAL = new Decimal(NBC_USD_KHR_MAX_PLAUSIBLE);
+export const NBC_MIN_VALID_YEAR = 1990;
+export const NBC_MAX_VALID_YEAR = 2100;
 
 export const WEBHOOK_MAX_SIGNATURE_AGE_SEC = 300;
+export const WEBHOOK_MAX_SECRET_LENGTH = 512;
+export const WEBHOOK_MAX_SIGN_BODY_LENGTH = 1_000_000;
 export const MAX_EMAIL_SUBJECT_LENGTH = 255;
 export const MAX_RECIPIENT_LENGTH = 320;
 export const MAX_DISPATCH_BODY_LENGTH = 16_000;
@@ -46,7 +63,7 @@ export const SUPPORTED_EMAIL_PROVIDERS = Object.freeze([
 ] as const);
 
 const ISO_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const STRICT_POSITIVE_DECIMAL_RE = /^\d+(?:\.\d{1,6})?$/;
+const STRICT_POSITIVE_DECIMAL_RE = /^(?:0|[1-9]\d*)(?:\.\d{1,6})?$/;
 const CRLF_OR_NULL_RE = /[\r\n\0]/;
 const SIMPLE_EMAIL_RE = /^[^\s@<>,;:"'\\]+@[^\s@<>,;:"'\\]+\.[^\s@<>,;:"'\\]+$/;
 const SHA256_SIG_RE = /^sha256=([0-9a-f]{64})$/i;
@@ -63,8 +80,14 @@ function hasControlChars(value: string): boolean {
 
 @Injectable()
 export class SmsEmailWebhookAdapterService {
+  constructor(
+    @Optional()
+    private readonly fieldEncryption?: FieldEncryptionService,
+  ) {}
+
   /**
-   * Validates strict `YYYY-MM-DD` calendar date format (rejects malformed strings and overflow dates like `2026-02-30`).
+   * Validates strict `YYYY-MM-DD` calendar date format (rejects malformed strings,
+   * overflow dates like `2026-02-30`, and implausible outlier years outside [1990, 2100]).
    */
   validateEffectiveDate(rawDate: string): string {
     const trimmed = String(rawDate ?? '').trim();
@@ -77,6 +100,11 @@ export class SmsEmailWebhookAdapterService {
     const year = Number.parseInt(match[1], 10);
     const month = Number.parseInt(match[2], 10);
     const day = Number.parseInt(match[3], 10);
+    if (year < NBC_MIN_VALID_YEAR || year > NBC_MAX_VALID_YEAR) {
+      throw new UnprocessableEntityException(
+        `Invalid NBC FX effectiveDate "${trimmed}". Year must be between ${NBC_MIN_VALID_YEAR} and ${NBC_MAX_VALID_YEAR}.`,
+      );
+    }
     const utc = new Date(Date.UTC(year, month - 1, day));
     if (
       utc.getUTCFullYear() !== year ||
@@ -113,15 +141,31 @@ export class SmsEmailWebhookAdapterService {
     };
   }
 
+  /**
+   * Validates a positive finite decimal rate using exact `decimal.js` arithmetic.
+   * Rejects `<= 0`, `NaN`, `Infinity`, scientific/hex notation, leading zeros, and > 6 decimals.
+   */
   validatePositiveRate(rawRate: string | number): string {
+    if (typeof rawRate === 'number' && !Number.isFinite(rawRate)) {
+      throw new UnprocessableEntityException(
+        `Invalid NBC USD/KHR exchange rate "${String(rawRate)}". Rate must be a positive finite decimal number.`,
+      );
+    }
     const raw = String(rawRate ?? '').trim();
     if (!raw || !STRICT_POSITIVE_DECIMAL_RE.test(raw)) {
       throw new UnprocessableEntityException(
         `Invalid NBC USD/KHR exchange rate "${raw}". Rate must be a positive finite decimal number (up to 6 decimal places).`,
       );
     }
-    const numeric = Number(raw);
-    if (!Number.isFinite(numeric) || numeric <= 0) {
+    let dec: Decimal;
+    try {
+      dec = new Decimal(raw);
+    } catch {
+      throw new UnprocessableEntityException(
+        `Invalid NBC USD/KHR exchange rate "${raw}". Rate must be a positive finite decimal number.`,
+      );
+    }
+    if (!dec.isFinite() || dec.lte(0)) {
       throw new UnprocessableEntityException(
         `Invalid NBC USD/KHR exchange rate "${raw}". Rate must be a positive finite number.`,
       );
@@ -130,20 +174,111 @@ export class SmsEmailWebhookAdapterService {
   }
 
   /**
-   * Validates positive finite KHR/USD exchange rate AND enforces plausible statutory bounds `[3000, 6000]`.
+   * Validates positive finite KHR/USD exchange rate using exact `decimal.js`
+   * AND enforces plausible statutory bounds `[3000, 6000]`.
    */
   validatePlausibleNbcRate(rawRate: string | number): string {
     const raw = this.validatePositiveRate(rawRate);
-    const numeric = Number(raw);
-    if (
-      numeric < NBC_USD_KHR_MIN_PLAUSIBLE ||
-      numeric > NBC_USD_KHR_MAX_PLAUSIBLE
-    ) {
+    const dec = new Decimal(raw);
+    if (dec.lt(NBC_MIN_DECIMAL) || dec.gt(NBC_MAX_DECIMAL)) {
       throw new UnprocessableEntityException(
         `NBC USD/KHR exchange rate "${raw}" is outside plausible bounds [${NBC_USD_KHR_MIN_PLAUSIBLE}, ${NBC_USD_KHR_MAX_PLAUSIBLE}].`,
       );
     }
     return raw;
+  }
+
+  /**
+   * Encrypts an outbound webhook signing secret at rest with AES-256-GCM (`v2:` AAD).
+   * Fails closed if `FieldEncryptionService` is unavailable.
+   */
+  encryptWebhookSecret(tenantId: string, rawSecret: string): string {
+    const normalizedTenant = String(tenantId ?? '').trim();
+    const secret = String(rawSecret ?? '').trim();
+    if (!normalizedTenant || hasControlChars(normalizedTenant)) {
+      throw new UnprocessableEntityException(
+        'tenantId is required to encrypt webhook secret.',
+      );
+    }
+    if (
+      !secret ||
+      secret.length > WEBHOOK_MAX_SECRET_LENGTH ||
+      hasControlChars(secret)
+    ) {
+      throw new UnprocessableEntityException(
+        `Webhook signing secret must be 1-${WEBHOOK_MAX_SECRET_LENGTH} printable characters without control characters.`,
+      );
+    }
+    if (!this.fieldEncryption) {
+      throw new ServiceUnavailableException(
+        'FieldEncryptionService is not configured; refusing to store plaintext webhook secret.',
+      );
+    }
+    const aad = FieldEncryptionService.formatAad(
+      normalizedTenant,
+      'webhook_endpoints',
+      'secret_enc',
+    );
+    return this.fieldEncryption.encrypt(secret, aad);
+  }
+
+  /**
+   * Strictly decrypts an AAD-bound `v2:` webhook signing secret envelope.
+   * Rejects `v1:` downgrades, plaintext, and cross-tenant ciphertexts without leaking secrets.
+   */
+  decryptWebhookSecret(tenantId: string, encryptedEnvelope: string): string {
+    const normalizedTenant = String(tenantId ?? '').trim();
+    const envelope = String(encryptedEnvelope ?? '').trim();
+    if (!normalizedTenant || !envelope) {
+      throw new UnprocessableEntityException(
+        'tenantId and encrypted webhook secret envelope are required.',
+      );
+    }
+    if (!this.fieldEncryption) {
+      throw new ServiceUnavailableException(
+        'FieldEncryptionService is not configured; cannot decrypt webhook secret.',
+      );
+    }
+    if (!this.fieldEncryption.isV2Encrypted(envelope)) {
+      throw new UnprocessableEntityException(
+        'Refusing to use non-v2 or unencrypted webhook secret envelope.',
+      );
+    }
+    const aad = FieldEncryptionService.formatAad(
+      normalizedTenant,
+      'webhook_endpoints',
+      'secret_enc',
+    );
+    try {
+      return this.fieldEncryption.decryptStrict(envelope, aad);
+    } catch {
+      throw new UnprocessableEntityException(
+        'Failed to decrypt webhook secret envelope.',
+      );
+    }
+  }
+
+  /**
+   * Masks a webhook secret so raw secret bytes are never emitted in API responses or logs.
+   */
+  maskWebhookSecret(secret: string): string {
+    const trimmed = String(secret ?? '').trim();
+    if (!trimmed || trimmed.length <= 8) {
+      return '****';
+    }
+    return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+  }
+
+  /**
+   * Constant-time, length-leak-free secret comparison via SHA-256 + `timingSafeEqual`.
+   */
+  verifyWebhookSecretConstantTime(expected: string, provided: string): boolean {
+    const a = String(expected ?? '').trim();
+    const b = String(provided ?? '').trim();
+    if (!a || !b) {
+      return false;
+    }
+    return timingSafeEqualStrings(a, b);
   }
 
   /**
@@ -155,9 +290,21 @@ export class SmsEmailWebhookAdapterService {
     timestampSec: number = Math.floor(Date.now() / 1000),
   ): { signatureHeader: string; timestampHeader: string } {
     const trimmed = String(secret ?? '').trim();
-    if (!trimmed) {
+    if (
+      !trimmed ||
+      trimmed.length > WEBHOOK_MAX_SECRET_LENGTH ||
+      hasControlChars(trimmed)
+    ) {
       throw new UnprocessableEntityException(
-        'Webhook signing secret must not be empty.',
+        'Webhook signing secret must be non-empty, bounded, and contain no control characters.',
+      );
+    }
+    if (
+      typeof rawBody !== 'string' ||
+      rawBody.length > WEBHOOK_MAX_SIGN_BODY_LENGTH
+    ) {
+      throw new UnprocessableEntityException(
+        `Webhook payload body exceeds maximum length of ${WEBHOOK_MAX_SIGN_BODY_LENGTH} characters.`,
       );
     }
     if (!Number.isInteger(timestampSec) || timestampSec <= 0) {
@@ -185,7 +332,17 @@ export class SmsEmailWebhookAdapterService {
     options?: { nowSec?: number; maxAgeSeconds?: number },
   ): boolean {
     const trimmedSecret = String(secret ?? '').trim();
-    if (!trimmedSecret) {
+    if (
+      !trimmedSecret ||
+      trimmedSecret.length > WEBHOOK_MAX_SECRET_LENGTH ||
+      hasControlChars(trimmedSecret)
+    ) {
+      return false;
+    }
+    if (
+      typeof rawBody !== 'string' ||
+      rawBody.length > WEBHOOK_MAX_SIGN_BODY_LENGTH
+    ) {
       return false;
     }
     const tsRaw = String(timestampHeader ?? '').trim();
@@ -198,7 +355,10 @@ export class SmsEmailWebhookAdapterService {
     }
 
     const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1000);
-    const maxAgeSeconds = options?.maxAgeSeconds ?? WEBHOOK_MAX_SIGNATURE_AGE_SEC;
+    const rawMaxAge = options?.maxAgeSeconds ?? WEBHOOK_MAX_SIGNATURE_AGE_SEC;
+    const maxAgeSeconds = Number.isFinite(rawMaxAge)
+      ? Math.min(Math.max(Math.trunc(rawMaxAge), 1), 3600)
+      : WEBHOOK_MAX_SIGNATURE_AGE_SEC;
     if (Math.abs(nowSec - timestampSec) > maxAgeSeconds) {
       return false;
     }
@@ -294,6 +454,11 @@ export class SmsEmailWebhookAdapterService {
     }
 
     if (request.channel === 'WEBHOOK') {
+      if (hasControlChars(recipient)) {
+        throw new UnprocessableEntityException(
+          'Outbound WEBHOOK URL must not contain control characters.',
+        );
+      }
       let parsed: URL;
       try {
         parsed = new URL(recipient);
@@ -318,6 +483,13 @@ export class SmsEmailWebhookAdapterService {
       ) {
         throw new UnprocessableEntityException(
           'Outbound WEBHOOK URL must use HTTPS in production.',
+        );
+      }
+      const hostCheck = validateSsrfHostnameOrIp(parsed.hostname);
+      if (!hostCheck.allowed) {
+        throw new UnprocessableEntityException(
+          hostCheck.reason ??
+            'Outbound WEBHOOK URL targets a blocked private, loopback, or metadata host.',
         );
       }
     }

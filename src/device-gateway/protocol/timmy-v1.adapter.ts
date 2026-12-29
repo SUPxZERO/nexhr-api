@@ -1,18 +1,20 @@
+import { assertNoPrototypePollution } from '../../common/utils/prototype-pollution.util';
 import {
-  assertOutboundCommandAllowed,
+  encodeSafeStandardOutboundCommand,
   formatDeviceClock,
   isValidEnrollId,
   MAX_SENDLOG_PARSE_LIMIT,
+  normalizeAllowedCommandName,
   parseBooleanResult,
   parseIntOrUndefined,
+  parseNonNegativeIntOrUndefined,
   readStringCaseInsensitive,
+  sanitizeProtocolString,
   type AdapterCapabilities,
   type IDeviceProtocolAdapter,
   type NormalizedInboundFrame,
   type NormalizedPunchRecord,
-  type OutboundDeleteUserCommand,
   type OutboundDeviceCommand,
-  type OutboundSetUserInfoCommand,
 } from './device-protocol.interface';
 
 export class TimmyV1Adapter implements IDeviceProtocolAdapter {
@@ -29,24 +31,32 @@ export class TimmyV1Adapter implements IDeviceProtocolAdapter {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return { kind: 'unknown', raw: {} };
     }
+    assertNoPrototypePollution(payload, 'timmy_v1_frame');
+
     const cmd = readStringCaseInsensitive(payload, ['cmd'])?.toLowerCase();
     const ret = readStringCaseInsensitive(payload, ['ret'])?.toLowerCase();
     const sn = readStringCaseInsensitive(payload, ['sn']) ?? '';
 
     if (cmd === 'reg') {
       const devinfo =
-        payload.devinfo && typeof payload.devinfo === 'object'
+        payload.devinfo &&
+        typeof payload.devinfo === 'object' &&
+        !Array.isArray(payload.devinfo)
           ? (payload.devinfo as Record<string, unknown>)
           : undefined;
       return {
         kind: 'reg',
         serialNumber: sn,
-        modelName:
+        modelName: sanitizeProtocolString(
           (devinfo && readStringCaseInsensitive(devinfo, ['modelname'])) ??
-          readStringCaseInsensitive(payload, ['modelname']),
-        firmwareVersion:
+            readStringCaseInsensitive(payload, ['modelname']),
+          64,
+        ),
+        firmwareVersion: sanitizeProtocolString(
           (devinfo && readStringCaseInsensitive(devinfo, ['firmware'])) ??
-          readStringCaseInsensitive(payload, ['firmware']),
+            readStringCaseInsensitive(payload, ['firmware']),
+          64,
+        ),
         raw: payload,
       };
     }
@@ -74,30 +84,37 @@ export class TimmyV1Adapter implements IDeviceProtocolAdapter {
         records.push({
           enrollId,
           deviceTime,
-          verifyMode: parseIntOrUndefined(rec.mode),
-          inoutFlag: parseIntOrUndefined(rec.inout),
-          logIndex: parseIntOrUndefined(rec.event ?? payload.logindex),
+          verifyMode: parseNonNegativeIntOrUndefined(rec.mode),
+          inoutFlag: parseNonNegativeIntOrUndefined(rec.inout),
+          logIndex: parseNonNegativeIntOrUndefined(
+            rec.event ?? payload.logindex,
+          ),
           raw: rec,
         });
       }
       return {
         kind: 'sendlog',
         serialNumber: sn,
-        count: parseIntOrUndefined(payload.count) ?? records.length,
-        logIndex: parseIntOrUndefined(payload.logindex),
+        count: parseNonNegativeIntOrUndefined(payload.count) ?? records.length,
+        rawRecordCount: rawRecords.length,
+        logIndex: parseNonNegativeIntOrUndefined(payload.logindex),
         records,
         raw: payload,
       };
     }
 
-    if (ret === 'setuserinfo' || ret === 'deleteuser') {
+    const ackCmd = normalizeAllowedCommandName(ret);
+    if (ackCmd) {
       return {
         kind: 'command_ack',
-        cmd: ret,
+        cmd: ackCmd,
         serialNumber: sn || undefined,
         result: parseBooleanResult(payload.result),
         enrollId: parseIntOrUndefined(payload.enrollid),
-        reason: readStringCaseInsensitive(payload, ['reason']),
+        reason: sanitizeProtocolString(
+          readStringCaseInsensitive(payload, ['reason']),
+          500,
+        ),
         raw: payload,
       };
     }
@@ -105,7 +122,10 @@ export class TimmyV1Adapter implements IDeviceProtocolAdapter {
     return { kind: 'unknown', raw: payload };
   }
 
-  buildRegAck(_serialNumber: string, now: Date = new Date()): Record<string, unknown> {
+  buildRegAck(
+    _serialNumber: string,
+    now: Date = new Date(),
+  ): Record<string, unknown> {
     return {
       ret: 'reg',
       result: true,
@@ -128,30 +148,9 @@ export class TimmyV1Adapter implements IDeviceProtocolAdapter {
     };
   }
 
-  encodeOutboundCommand(command: OutboundDeviceCommand): Record<string, unknown> {
-    const safeCmd = assertOutboundCommandAllowed(command.cmd);
-    if (safeCmd === 'setuserinfo') {
-      const setCmd = command as OutboundSetUserInfoCommand;
-      return {
-        cmd: 'setuserinfo',
-        enrollid: setCmd.enrollId,
-        name: setCmd.name,
-        backupnum: setCmd.backupNum ?? 50,
-        admin: setCmd.admin ?? 0,
-        ...(setCmd.record !== undefined ? { record: setCmd.record } : {}),
-      };
-    }
-    if (safeCmd === 'deleteuser') {
-      const delCmd = command as OutboundDeleteUserCommand;
-      return {
-        cmd: 'deleteuser',
-        enrollid: delCmd.enrollId,
-        backupnum: delCmd.backupNum ?? 12,
-      };
-    }
-    return {
-      ...command,
-      cmd: safeCmd,
-    };
+  encodeOutboundCommand(
+    command: OutboundDeviceCommand,
+  ): Record<string, unknown> {
+    return encodeSafeStandardOutboundCommand(command, this.capabilities);
   }
 }

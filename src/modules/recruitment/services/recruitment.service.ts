@@ -7,7 +7,15 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import Decimal from 'decimal.js';
 import { randomUUID } from 'node:crypto';
+import {
+  BulkItemStatus,
+  MAX_BULK_ITEMS,
+  buildBulkActionResponse,
+  type BulkActionResponseDto,
+  type BulkItemResultDto,
+} from '../../../common/dto/bulk-action.dto';
 import {
   decodeCursor,
   encodeCursor,
@@ -19,6 +27,11 @@ import {
   normalizeBilingualQuery,
   resolveSortField,
 } from '../../../common/utils/bilingual-search.util';
+import {
+  DEFAULT_MAX_EXPORT_ROWS,
+  buildUtf8BomCsv,
+} from '../../../common/utils/csv-export.util';
+import { assertUuid, assertUuidArray } from '../../../common/utils/uuid.util';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import { CV_EVAL_QUEUE } from '../../../core/queues/queues.tokens';
 import type {
@@ -53,6 +66,7 @@ import {
 import {
   AtsStage,
   BlindScreenResult,
+  CandidatePiiFields,
   ChannelAnalyticsSummary,
   ChannelApplicationEntry,
   JobPipelineBlindScreeningService,
@@ -168,6 +182,7 @@ export interface CandidateShortlistItem {
 
 export interface ListCandidatesOptions {
   blindMode?: boolean;
+  hasPiiUnmask?: boolean;
   q?: string;
   stage?: AtsStage;
   rankTier?: RecruitmentRankTier;
@@ -178,6 +193,71 @@ export interface ListCandidatesOptions {
   limit?: number;
   includeFacets?: boolean;
 }
+
+export interface ExportCandidatesOptions {
+  blindMode?: boolean;
+  hasPiiUnmask?: boolean;
+  q?: string;
+  stage?: AtsStage;
+  rankTier?: RecruitmentRankTier;
+  channel?: string;
+  sortBy?: string;
+  sortDir?: SortDirection;
+}
+
+export interface BulkStageCandidatesCommand {
+  tenantId: string;
+  actorUserId: string;
+  jobId: string;
+  ids: string[];
+  targetStage: AtsStage;
+  reason?: string;
+}
+
+export const JOBS_EXPORT_CSV_HEADERS = [
+  'jobId',
+  'jobTitle',
+  'status',
+  'headcount',
+  'departmentId',
+  'snapshotId',
+  'requiredSkills',
+  'detWeight',
+  'bm25Weight',
+  'semanticWeight',
+  'knockoutSkills',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+export const CANDIDATES_EXPORT_CSV_HEADERS = [
+  'applicationId',
+  'anonymizedCode',
+  'blindMode',
+  'candidateName',
+  'email',
+  'phone',
+  'sourceChannel',
+  'stage',
+  'rankTier',
+  'compositeScore',
+  'detScore',
+  'bm25Score',
+  'semanticScore',
+  'knockoutPassed',
+  'convertedEmployeeId',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+export const CANDIDATE_APPLICATIONS_TABLE = 'candidate_applications';
+export const CANDIDATE_PII_ENC_COLUMN = 'candidate_pii_enc';
+export const EMPLOYEES_TABLE = 'employees';
+export const EMPLOYEE_NATIONAL_ID_ENC_COLUMN = 'national_id_enc';
+export const EMPLOYEE_PHONE_ENC_COLUMN = 'custom_fields_phone_enc';
+export const EMPLOYEE_EMAIL_ENC_COLUMN = 'custom_fields_email_enc';
+export const EMPLOYMENT_CONTRACTS_TABLE = 'employment_contracts';
+export const CONTRACT_BASE_SALARY_ENC_COLUMN = 'base_salary_enc';
 
 export interface ChannelAnalyticsResponse {
   channels: ChannelAnalyticsSummary[];
@@ -315,6 +395,72 @@ export interface ConvertCandidateToEmployeeCommand {
 export type ConvertCandidateToEmployeeResult = ConvertCandidateToEmployeeRepoResult;
 
 const FDC_STATUTORY_MAX_MONTHS = 24;
+const STRICT_ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const STRICT_SALARY_DECIMAL_REGEX = /^\d{1,12}(?:\.\d{1,4})?$/;
+const MAX_CONVERSION_SALARY = new Decimal('10000000');
+const SALARY_CURRENCY_REGEX = /^[A-Z]{3,8}$/;
+
+function addClampedUtcMonths(
+  year: number,
+  monthIndex: number,
+  day: number,
+  monthsToAdd: number,
+): number {
+  const totalMonths = year * 12 + monthIndex + monthsToAdd;
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonth = ((totalMonths % 12) + 12) % 12;
+  const daysInTargetMonth = new Date(
+    Date.UTC(targetYear, targetMonth + 1, 0),
+  ).getUTCDate();
+  const clampedDay = Math.min(day, daysInTargetMonth);
+  return Date.UTC(targetYear, targetMonth, clampedDay);
+}
+
+/**
+ * Computes exact inclusive calendar-month duration between `[validFrom, validTo]`
+ * under Cambodian Labor Law Art. 67 (1:1 parity with Core HR `computeFdcDurationMonths`).
+ * E.g. `2025-01-01..2026-12-31` => `24`, `2026-12-01..2027-11-30` => `12`.
+ */
+export function computeFdcDurationMonths(validFrom: Date, validTo: Date): number {
+  const sY = validFrom.getUTCFullYear();
+  const sM = validFrom.getUTCMonth();
+  const sD = validFrom.getUTCDate();
+  const startMs = Date.UTC(sY, sM, sD);
+  const endExclusiveDate = new Date(
+    Date.UTC(
+      validTo.getUTCFullYear(),
+      validTo.getUTCMonth(),
+      validTo.getUTCDate() + 1,
+    ),
+  );
+  const endExclusiveMs = endExclusiveDate.getTime();
+  if (endExclusiveMs <= startMs) {
+    return 0;
+  }
+
+  let wholeMonths =
+    (endExclusiveDate.getUTCFullYear() - sY) * 12 +
+    (endExclusiveDate.getUTCMonth() - sM);
+  if (addClampedUtcMonths(sY, sM, sD, wholeMonths) > endExclusiveMs) {
+    wholeMonths = Math.max(0, wholeMonths - 1);
+  }
+
+  const anchorMs = addClampedUtcMonths(sY, sM, sD, wholeMonths);
+  const nextAnchorMs = addClampedUtcMonths(sY, sM, sD, wholeMonths + 1);
+  const spanDays = Math.max(
+    1,
+    Math.round((nextAnchorMs - anchorMs) / 86_400_000),
+  );
+  const remainderDays = Math.max(
+    0,
+    Math.round((endExclusiveMs - anchorMs) / 86_400_000),
+  );
+
+  return new Decimal(wholeMonths)
+    .plus(new Decimal(remainderDays).div(spanDays))
+    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+    .toNumber();
+}
 
 function sanitizeFileName(raw: string): string {
   const base = raw.split(/[\\/]/).pop() ?? 'cv-upload.bin';
@@ -393,16 +539,27 @@ function assertJobIsOpen(job: JobWithRubricRecord): void {
   }
 }
 
-function parseIsoDateOrThrow(raw: string, fieldName: string): Date {
-  const trimmed = raw.trim();
-  if (!/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(trimmed)) {
+/**
+ * Parses a strict ISO `YYYY-MM-DD` calendar date into UTC midnight `Date`,
+ * rejecting nonexistent calendar dates (e.g. `2026-02-31`, `2026-02-29`).
+ */
+export function parseStrictIsoCalendarDate(raw: string, fieldName: string): Date {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!STRICT_ISO_DATE_REGEX.test(trimmed)) {
     throw new BadRequestException(
-      `Invalid ${fieldName} "${raw}": expected ISO date (YYYY-MM-DD).`,
+      `Invalid ${fieldName} "${raw}": expected ISO calendar date (YYYY-MM-DD).`,
     );
   }
-  const parsed = new Date(trimmed);
-  if (Number.isNaN(parsed.getTime())) {
-    throw new BadRequestException(`Invalid ${fieldName} "${raw}".`);
+  const [y, m, d] = trimmed.split('-').map(Number);
+  const parsed = new Date(Date.UTC(y, m - 1, d));
+  if (
+    parsed.getUTCFullYear() !== y ||
+    parsed.getUTCMonth() !== m - 1 ||
+    parsed.getUTCDate() !== d
+  ) {
+    throw new BadRequestException(
+      `Invalid ${fieldName} "${raw}": nonexistent calendar date.`,
+    );
   }
   return parsed;
 }
@@ -529,7 +686,15 @@ export class RecruitmentService {
         entityType: 'JobRequisition',
         entityId: created.jobId,
         summaryEn: `Created job requisition "${created.jobTitle}"`,
-        beforeAfterJson: { after: { jobId: created.jobId, status: created.status } },
+        summaryKh: `បានបង្កើតសំណើជ្រើសរើសបុគ្គលិក "${created.jobTitle}"`,
+        beforeAfterJson: {
+          after: {
+            jobId: created.jobId,
+            jobTitle: created.jobTitle,
+            status: created.status,
+            headcount: created.headcount,
+          },
+        },
       },
       tenantId,
     );
@@ -550,6 +715,10 @@ export class RecruitmentService {
     actorUserId: string,
     input: UpdateJobInput,
   ): Promise<JobWithRubricRecord> {
+    const existing = await this.recruitmentRepo.findJobWithRubric(jobId, tenantId);
+    if (!existing) {
+      throw new NotFoundException(`Job requisition ${jobId} not found.`);
+    }
     const normalizedPatch: UpdateJobInput = {
       ...input,
       ...(input.rubricWeights !== undefined
@@ -560,24 +729,94 @@ export class RecruitmentService {
     if (!updated) {
       throw new NotFoundException(`Job requisition ${jobId} not found.`);
     }
+    const isClosing = existing.status !== 'CLOSED' && updated.status === 'CLOSED';
     await this.recruitmentRepo.appendWormAuditLog(
       {
         tenantId,
         actorUserId,
         snapshotId: updated.snapshotId,
-        action: 'RECRUITMENT_JOB_UPDATED',
+        action: isClosing ? 'RECRUITMENT_JOB_CLOSED' : 'RECRUITMENT_JOB_UPDATED',
         entityType: 'JobRequisition',
         entityId: updated.jobId,
-        summaryEn: `Updated job requisition "${updated.jobTitle}"`,
-        beforeAfterJson: { patch: normalizedPatch },
+        summaryEn: isClosing
+          ? `Closed job requisition "${updated.jobTitle}"`
+          : `Updated job requisition "${updated.jobTitle}"`,
+        summaryKh: isClosing
+          ? `បានបិទសំណើជ្រើសរើសបុគ្គលិក "${updated.jobTitle}"`
+          : `បានកែប្រែសំណើជ្រើសរើសបុគ្គលិក "${updated.jobTitle}"`,
+        beforeAfterJson: {
+          before: {
+            jobTitle: existing.jobTitle,
+            status: existing.status,
+            headcount: existing.headcount,
+          },
+          after: {
+            jobTitle: updated.jobTitle,
+            status: updated.status,
+            headcount: updated.headcount,
+          },
+          patch: normalizedPatch,
+        },
       },
       tenantId,
     );
     return updated;
   }
 
-  private decryptCandidatePiiObject(candidatePiiEnc: string): UnmaskedCandidatePii {
-    const decrypted = this.fieldEncryptionService.decrypt(candidatePiiEnc);
+  /**
+   * Encrypts a sensitive recruitment/CoreHR field with AES-256-GCM `v2:` envelope
+   * bound to `FieldEncryptionService.formatAad(tenantId, table, column)`.
+   * Safely upgrades valid legacy `v1:` envelopes to `v2:` and never passes through
+   * cross-tenant or mismatched-AAD `v2:` ciphertexts.
+   */
+  private encryptFieldWithAad(
+    tenantId: string,
+    table: string,
+    column: string,
+    value: string | null | undefined,
+  ): string | null {
+    if (value === null || value === undefined) {
+      return null;
+    }
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return null;
+    }
+    const aad = FieldEncryptionService.formatAad(tenantId, table, column);
+
+    if (this.fieldEncryptionService.isEncrypted(trimmed)) {
+      if (trimmed.startsWith('v2:')) {
+        try {
+          this.fieldEncryptionService.decrypt(trimmed, aad, {
+            requireV2: true,
+            allowLegacyPlaintext: false,
+          });
+          return trimmed;
+        } catch {
+          return this.fieldEncryptionService.encrypt(trimmed, aad);
+        }
+      }
+      try {
+        const plaintext = this.fieldEncryptionService.decrypt(trimmed);
+        return this.fieldEncryptionService.encrypt(plaintext, aad);
+      } catch {
+        return this.fieldEncryptionService.encrypt(trimmed, aad);
+      }
+    }
+
+    return this.fieldEncryptionService.encrypt(trimmed, aad);
+  }
+
+  private decryptCandidatePiiObject(
+    candidatePiiEnc: string,
+    tenantId: string,
+  ): CandidatePiiFields {
+    const aad = FieldEncryptionService.formatAad(
+      tenantId,
+      CANDIDATE_APPLICATIONS_TABLE,
+      CANDIDATE_PII_ENC_COLUMN,
+    );
+    const decrypted = this.fieldEncryptionService.decrypt(candidatePiiEnc, aad);
     try {
       const parsed = JSON.parse(decrypted) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -591,6 +830,18 @@ export class RecruitmentService {
             : {}),
           ...(typeof record.phone === 'string' || record.phone === null
             ? { phone: record.phone as string | null }
+            : {}),
+          ...(typeof record.photo === 'string' || record.photo === null
+            ? { photo: record.photo as string | null }
+            : {}),
+          ...(typeof record.gender === 'string' || record.gender === null
+            ? { gender: record.gender as string | null }
+            : {}),
+          ...(typeof record.nationalId === 'string' || record.nationalId === null
+            ? { nationalId: record.nationalId as string | null }
+            : {}),
+          ...(typeof record.address === 'string' || record.address === null
+            ? { address: record.address as string | null }
             : {}),
           ...(typeof record.fileName === 'string' || record.fileName === null
             ? { fileName: record.fileName as string | null }
@@ -609,6 +860,329 @@ export class RecruitmentService {
     }
   }
 
+  async exportJobsCsv(
+    tenantId: string,
+    filter?: ListJobsFilter,
+  ): Promise<string> {
+    const jobs = await this.recruitmentRepo.listJobs(tenantId, {
+      ...(filter?.status !== undefined ? { status: filter.status } : {}),
+      ...(filter?.q !== undefined ? { q: filter.q } : {}),
+      ...(filter?.sortBy !== undefined ? { sortBy: filter.sortBy } : {}),
+      ...(filter?.sortDir !== undefined ? { sortDir: filter.sortDir } : {}),
+    });
+
+    const rows = jobs.map((job) => [
+      job.jobId,
+      job.jobTitle,
+      job.status,
+      job.headcount,
+      job.departmentId,
+      job.snapshotId,
+      (job.requiredSkills ?? []).join('; '),
+      job.rubricWeights?.detWeight ?? '',
+      job.rubricWeights?.bm25Weight ?? '',
+      job.rubricWeights?.semanticWeight ?? '',
+      (job.rubricWeights?.knockoutSkills ?? []).join('; '),
+      job.createdAt instanceof Date ? job.createdAt.toISOString() : String(job.createdAt),
+      job.updatedAt instanceof Date ? job.updatedAt.toISOString() : String(job.updatedAt),
+    ]);
+
+    return buildUtf8BomCsv(JOBS_EXPORT_CSV_HEADERS, rows, {
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
+  async exportCandidatesCsv(
+    jobId: string,
+    tenantId: string,
+    options: ExportCandidatesOptions = {},
+  ): Promise<string> {
+    const job = await this.getJobWithRubric(jobId, tenantId);
+    const requestedBlindMode = options.blindMode ?? true;
+    const hasPiiUnmask = options.hasPiiUnmask === true;
+    const jobForcesBlind =
+      (job as JobWithRubricRecord & { blindMode?: boolean }).blindMode === true;
+    const effectiveBlindMode =
+      jobForcesBlind || requestedBlindMode || !hasPiiUnmask;
+
+    const q = normalizeBilingualQuery(options.q)?.toLowerCase();
+    const sortBy = resolveSortField(
+      options.sortBy,
+      CANDIDATE_SORT_ALLOWLIST,
+      'compositeScore',
+    );
+    const sortDir: SortDirection =
+      options.sortDir === SortDirection.ASC
+        ? SortDirection.ASC
+        : SortDirection.DESC;
+    const dirMultiplier: 1 | -1 = sortDir === SortDirection.ASC ? 1 : -1;
+
+    const rows = await this.recruitmentRepo.listCandidatesByJob(jobId, tenantId);
+
+    const mapped = rows.map((row) => {
+      const anonymizedCode = `ANON-${row.applicationId.slice(0, 8).toUpperCase()}`;
+      const rawPii = effectiveBlindMode
+        ? null
+        : this.decryptCandidatePiiObject(row.candidatePiiEnc, tenantId);
+      const masked = this.pipelineService.applyBlindScreeningMask(
+        rawPii,
+        anonymizedCode,
+        {
+          blindMode: requestedBlindMode || jobForcesBlind,
+          hasPiiUnmask,
+        },
+      );
+
+      const item: CandidateShortlistItem = {
+        applicationId: row.applicationId,
+        jobId: row.jobId,
+        anonymizedCode,
+        blindMode: masked.effectiveBlindMode,
+        candidate: masked.candidate,
+        sourceChannel: row.sourceChannel,
+        stage: row.stage,
+        cvObjectKey: row.cvObjectKey,
+        detScore: row.detScore,
+        bm25Score: row.bm25Score,
+        semanticScore: row.semanticScore,
+        compositeScore: row.compositeScore,
+        totalScore: row.compositeScore,
+        rankTier: normalizeRankTierValue(row.rankTier),
+        tier: normalizeRankTierValue(row.rankTier),
+        knockoutPassed: Boolean(row.knockoutPassed),
+        convertedEmployeeId: row.convertedEmployeeId ?? null,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      };
+
+      return { item, exportIdentity: masked.exportIdentity };
+    });
+
+    const normalizedStageFilter = normalizeFacetKey(options.stage);
+    const normalizedRankTierFilter = normalizeRankTierValue(options.rankTier);
+    const normalizedChannelFilter = normalizeFacetKey(options.channel);
+
+    const filtered = mapped.filter(({ item }) => {
+      if (q) {
+        const haystackParts = [
+          item.applicationId,
+          item.anonymizedCode,
+          item.sourceChannel,
+          item.stage,
+          item.rankTier ?? '',
+        ];
+        if (!effectiveBlindMode && item.candidate) {
+          haystackParts.push(
+            item.candidate.name ?? '',
+            item.candidate.email ?? '',
+            item.candidate.phone ?? '',
+            item.candidate.fileName ?? '',
+          );
+        }
+        if (!haystackParts.join(' ').toLowerCase().includes(q)) {
+          return false;
+        }
+      }
+      if (
+        normalizedStageFilter &&
+        normalizeFacetKey(item.stage) !== normalizedStageFilter
+      ) {
+        return false;
+      }
+      if (
+        normalizedRankTierFilter &&
+        normalizeRankTierValue(item.rankTier) !== normalizedRankTierFilter
+      ) {
+        return false;
+      }
+      if (
+        normalizedChannelFilter &&
+        normalizeFacetKey(item.sourceChannel) !== normalizedChannelFilter
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    filtered.sort((a, b) => {
+      const cmp = compareNullablePrimitive(
+        getCandidateSortValue(a.item, sortBy),
+        getCandidateSortValue(b.item, sortBy),
+        dirMultiplier,
+      );
+      if (cmp !== 0) return cmp;
+      return a.item.applicationId.localeCompare(b.item.applicationId) * dirMultiplier;
+    });
+
+    const csvRows = filtered.map(({ item, exportIdentity }) => [
+      item.applicationId,
+      item.anonymizedCode,
+      item.blindMode,
+      exportIdentity.candidateName,
+      exportIdentity.email,
+      exportIdentity.phone,
+      item.sourceChannel,
+      item.stage,
+      item.rankTier ?? '',
+      item.compositeScore ?? '',
+      item.detScore ?? '',
+      item.bm25Score ?? '',
+      item.semanticScore ?? '',
+      item.knockoutPassed,
+      item.convertedEmployeeId ?? '',
+      item.createdAt instanceof Date ? item.createdAt.toISOString() : String(item.createdAt),
+      item.updatedAt instanceof Date ? item.updatedAt.toISOString() : String(item.updatedAt),
+    ]);
+
+    return buildUtf8BomCsv(CANDIDATES_EXPORT_CSV_HEADERS, csvRows, {
+      maxRows: DEFAULT_MAX_EXPORT_ROWS,
+    });
+  }
+
+  async bulkTransitionCandidateStages(
+    cmd: BulkStageCandidatesCommand,
+  ): Promise<BulkActionResponseDto> {
+    assertUuid(cmd.jobId, 'jobId');
+    const validatedIds = assertUuidArray(cmd.ids, 'ids', {
+      min: 1,
+      max: MAX_BULK_ITEMS,
+      unique: true,
+    });
+    const targetStage = parseStageStrict(cmd.targetStage);
+    const trimmedReason = cmd.reason?.trim() || null;
+
+    const job = await this.getJobWithRubric(cmd.jobId, cmd.tenantId);
+
+    const results: BulkItemResultDto[] = [];
+
+    for (const applicationId of validatedIds) {
+      const existing = await this.recruitmentRepo.findCandidateById(
+        applicationId,
+        cmd.tenantId,
+      );
+      if (!existing) {
+        results.push({
+          id: applicationId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'NOT_FOUND',
+          message: `Candidate application ${applicationId} not found.`,
+        });
+        continue;
+      }
+
+      if (existing.jobId !== cmd.jobId) {
+        results.push({
+          id: applicationId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'CROSS_JOB_MISMATCH',
+          message: `Candidate application ${applicationId} does not belong to job requisition ${cmd.jobId}.`,
+        });
+        continue;
+      }
+
+      let currentStage: AtsStage;
+      try {
+        currentStage = parseStageStrict(existing.stage);
+      } catch (err) {
+        results.push({
+          id: applicationId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'INVALID_CURRENT_STAGE',
+          message:
+            err instanceof Error ? err.message : 'Unrecognized persisted ATS stage.',
+        });
+        continue;
+      }
+
+      const check = this.pipelineService.validateStageTransition(
+        currentStage,
+        targetStage,
+      );
+      if (!check.allowed) {
+        results.push({
+          id: applicationId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'INVALID_STAGE_TRANSITION',
+          message: check.reason,
+        });
+        continue;
+      }
+
+      const atomicResult = await this.recruitmentRepo.transitionCandidateStageAtomic({
+        tenantId: cmd.tenantId,
+        applicationId,
+        expectedJobId: cmd.jobId,
+        expectedFromStage: currentStage,
+        toStage: targetStage,
+        actorUserId: cmd.actorUserId,
+        reason: trimmedReason,
+        snapshotId: job.snapshotId,
+      });
+
+      if (atomicResult.outcome === 'UPDATED') {
+        results.push({
+          id: applicationId,
+          status: BulkItemStatus.SUCCEEDED,
+          ok: true,
+          errorCode: null,
+          message: null,
+        });
+      } else if (atomicResult.outcome === 'NOT_FOUND') {
+        results.push({
+          id: applicationId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'NOT_FOUND',
+          message: `Candidate application ${applicationId} not found in job ${cmd.jobId}.`,
+        });
+      } else {
+        results.push({
+          id: applicationId,
+          status: BulkItemStatus.FAILED,
+          ok: false,
+          errorCode: 'STAGE_CONFLICT',
+          message: `Concurrent stage modification: expected "${currentStage}" but found "${atomicResult.currentStage}".`,
+        });
+      }
+    }
+
+    const response = buildBulkActionResponse(results);
+
+    await this.recruitmentRepo.appendWormAuditLog(
+      {
+        tenantId: cmd.tenantId,
+        actorUserId: cmd.actorUserId,
+        snapshotId: job.snapshotId,
+        action: 'CANDIDATES_BULK_STAGE_UPDATED',
+        entityType: 'JobRequisition',
+        entityId: cmd.jobId,
+        summaryEn: `Bulk stage transition to ${targetStage}: ${response.succeeded}/${response.total} succeeded, ${response.failed} failed`,
+        summaryKh: `ប្តូរដំណាក់កាលបេក្ខជនជាក្រុមទៅ ${targetStage}: ជោគជ័យ ${response.succeeded}/${response.total}`,
+        beforeAfterJson: {
+          after: {
+            jobId: cmd.jobId,
+            targetStage,
+            reason: trimmedReason,
+            total: response.total,
+            succeeded: response.succeeded,
+            failed: response.failed,
+            succeededIds: response.results.filter((r) => r.ok).map((r) => r.id),
+            failedItems: response.results
+              .filter((r) => !r.ok)
+              .map((r) => ({ id: r.id, errorCode: r.errorCode })),
+          },
+        },
+      },
+      cmd.tenantId,
+    );
+
+    return response;
+  }
+
   async listCandidatesForJob(
     jobId: string,
     tenantId: string,
@@ -618,7 +1192,11 @@ export class RecruitmentService {
       typeof optionsOrBlindMode === 'boolean'
         ? { blindMode: optionsOrBlindMode }
         : optionsOrBlindMode;
-    const blindMode = options.blindMode ?? true;
+    const requestedBlindMode = options.blindMode ?? true;
+    const hasPiiUnmask =
+      options.hasPiiUnmask !== undefined
+        ? options.hasPiiUnmask === true
+        : !requestedBlindMode;
     const q = normalizeBilingualQuery(options.q)?.toLowerCase();
     const sortBy = resolveSortField(
       options.sortBy,
@@ -634,20 +1212,34 @@ export class RecruitmentService {
     const includeFacets = Boolean(options.includeFacets);
 
     // Ensure job exists in tenant before listing candidates
-    await this.getJobWithRubric(jobId, tenantId);
+    const job = await this.getJobWithRubric(jobId, tenantId);
+    const jobForcesBlind =
+      (job as JobWithRubricRecord & { blindMode?: boolean }).blindMode === true;
+    const effectiveBlindMode =
+      jobForcesBlind || requestedBlindMode || !hasPiiUnmask;
+
     const rows = await this.recruitmentRepo.listCandidatesByJob(jobId, tenantId);
 
     const mapped: CandidateShortlistItem[] = rows.map((row) => {
-      const candidate: UnmaskedCandidatePii | null = blindMode
+      const anonymizedCode = `ANON-${row.applicationId.slice(0, 8).toUpperCase()}`;
+      const rawPii = effectiveBlindMode
         ? null
-        : this.decryptCandidatePiiObject(row.candidatePiiEnc);
+        : this.decryptCandidatePiiObject(row.candidatePiiEnc, tenantId);
+      const masked = this.pipelineService.applyBlindScreeningMask(
+        rawPii,
+        anonymizedCode,
+        {
+          blindMode: requestedBlindMode || jobForcesBlind,
+          hasPiiUnmask,
+        },
+      );
 
       return {
         applicationId: row.applicationId,
         jobId: row.jobId,
-        anonymizedCode: `ANON-${row.applicationId.slice(0, 8).toUpperCase()}`,
-        blindMode,
-        candidate,
+        anonymizedCode,
+        blindMode: masked.effectiveBlindMode,
+        candidate: masked.candidate,
         sourceChannel: row.sourceChannel,
         stage: row.stage,
         cvObjectKey: row.cvObjectKey,
@@ -678,7 +1270,7 @@ export class RecruitmentService {
             item.stage,
             item.rankTier ?? '',
           ];
-          if (!blindMode) {
+          if (!effectiveBlindMode) {
             haystackParts.push(item.cvObjectKey);
             if (item.candidate) {
               haystackParts.push(
@@ -828,7 +1420,14 @@ export class RecruitmentService {
       phone: cmd.candidatePhone ?? null,
       fileName: safeFileName,
     });
-    const candidatePiiEnc = this.fieldEncryptionService.encrypt(piiPayload);
+    const candidatePiiEnc = this.fieldEncryptionService.encrypt(
+      piiPayload,
+      FieldEncryptionService.formatAad(
+        cmd.tenantId,
+        CANDIDATE_APPLICATIONS_TABLE,
+        CANDIDATE_PII_ENC_COLUMN,
+      ),
+    );
 
     return this.scoreAndPersistCandidate({
       tenantId: cmd.tenantId,
@@ -859,17 +1458,28 @@ export class RecruitmentService {
       pageCount: cmd.pageCount,
     });
 
+    const rawPiiInput =
+      cmd.candidatePiiEnc ??
+      JSON.stringify({
+        name: cmd.candidateName ?? null,
+        email: cmd.candidateEmail ?? null,
+        phone: cmd.candidatePhone ?? null,
+      });
     const candidatePiiEnc =
-      cmd.candidatePiiEnc && this.fieldEncryptionService.isEncrypted(cmd.candidatePiiEnc)
-        ? cmd.candidatePiiEnc
-        : this.fieldEncryptionService.encrypt(
-            cmd.candidatePiiEnc ??
-              JSON.stringify({
-                name: cmd.candidateName ?? null,
-                email: cmd.candidateEmail ?? null,
-                phone: cmd.candidatePhone ?? null,
-              }),
-          );
+      this.encryptFieldWithAad(
+        cmd.tenantId,
+        CANDIDATE_APPLICATIONS_TABLE,
+        CANDIDATE_PII_ENC_COLUMN,
+        rawPiiInput,
+      ) ??
+      this.fieldEncryptionService.encrypt(
+        JSON.stringify({ name: null, email: null, phone: null }),
+        FieldEncryptionService.formatAad(
+          cmd.tenantId,
+          CANDIDATE_APPLICATIONS_TABLE,
+          CANDIDATE_PII_ENC_COLUMN,
+        ),
+      );
 
     return this.scoreAndPersistCandidate({
       tenantId: cmd.tenantId,
@@ -1192,7 +1802,7 @@ export class RecruitmentService {
       throw new BadRequestException('employeeCode is required.');
     }
 
-    const hireDate = parseIsoDateOrThrow(cmd.hireDate, 'hireDate');
+    const hireDate = parseStrictIsoCalendarDate(cmd.hireDate, 'hireDate');
 
     let validTo: Date | null = null;
     let cumulativeFdcMonths = 0;
@@ -1202,30 +1812,49 @@ export class RecruitmentService {
           'validTo date is required when contractType is "FDC".',
         );
       }
-      validTo = parseIsoDateOrThrow(cmd.validTo, 'validTo');
+      validTo = parseStrictIsoCalendarDate(cmd.validTo, 'validTo');
       if (validTo.getTime() <= hireDate.getTime()) {
         throw new BadRequestException('FDC validTo date must be after hireDate.');
       }
-      cumulativeFdcMonths = Number(
-        ((validTo.getTime() - hireDate.getTime()) / (1000 * 60 * 60 * 24 * 30.4375)).toFixed(
-          2,
-        ),
-      );
-      if (cumulativeFdcMonths > FDC_STATUTORY_MAX_MONTHS) {
+      cumulativeFdcMonths = computeFdcDurationMonths(hireDate, validTo);
+      if (cumulativeFdcMonths >= FDC_STATUTORY_MAX_MONTHS) {
         throw new BadRequestException(
-          `FDC contract duration (${cumulativeFdcMonths} months) exceeds the ${FDC_STATUTORY_MAX_MONTHS}-month statutory cap.`,
+          `FDC contract duration (${cumulativeFdcMonths} months) meets or exceeds the ${FDC_STATUTORY_MAX_MONTHS}-month statutory cap (Cambodian Labor Law Art. 67).`,
         );
       }
     } else if (cmd.validTo && cmd.validTo.trim()) {
-      validTo = parseIsoDateOrThrow(cmd.validTo, 'validTo');
+      validTo = parseStrictIsoCalendarDate(cmd.validTo, 'validTo');
       if (validTo.getTime() < hireDate.getTime()) {
         throw new BadRequestException('validTo date must be on or after hireDate.');
       }
     }
 
-    const numericSalary = Number(cmd.baseSalary);
-    if (!Number.isFinite(numericSalary) || numericSalary <= 0) {
-      throw new BadRequestException('baseSalary must be a positive number.');
+    const baseSalaryStr = String(cmd.baseSalary ?? '').trim();
+    let parsedSalary: Decimal;
+    try {
+      if (!STRICT_SALARY_DECIMAL_REGEX.test(baseSalaryStr)) {
+        throw new Error('Invalid decimal format');
+      }
+      parsedSalary = new Decimal(baseSalaryStr);
+    } catch {
+      throw new BadRequestException('baseSalary must be a positive decimal number.');
+    }
+    if (
+      !parsedSalary.isFinite() ||
+      parsedSalary.lte(0) ||
+      parsedSalary.gt(MAX_CONVERSION_SALARY)
+    ) {
+      throw new BadRequestException(
+        `baseSalary must be a positive number up to ${MAX_CONVERSION_SALARY.toFixed(0)}.`,
+      );
+    }
+
+    const normalizedCurrency =
+      (cmd.salaryCurrency ?? 'USD').trim().toUpperCase() || 'USD';
+    if (!SALARY_CURRENCY_REGEX.test(normalizedCurrency)) {
+      throw new BadRequestException(
+        'salaryCurrency must be a 3-8 letter currency code (e.g. USD, KHR).',
+      );
     }
 
     const existingCandidate = await this.recruitmentRepo.findCandidateById(
@@ -1249,7 +1878,10 @@ export class RecruitmentService {
     const job = await this.getJobWithRubric(existingCandidate.jobId, cmd.tenantId);
     const resolvedDepartmentId = cmd.departmentId ?? job.departmentId;
 
-    const storedPii = this.decryptCandidatePiiObject(existingCandidate.candidatePiiEnc);
+    const storedPii = this.decryptCandidatePiiObject(
+      existingCandidate.candidatePiiEnc,
+      cmd.tenantId,
+    );
     const fullNameEn =
       cmd.fullNameEn?.trim() || storedPii.name?.trim() || 'Converted Candidate';
     const fullNameKh =
@@ -1262,20 +1894,32 @@ export class RecruitmentService {
     const rawEmail = cmd.email?.trim() || storedPii.email?.trim() || null;
     const rawNationalId = cmd.nationalId?.trim() || cmd.nationalIdEnc?.trim() || null;
 
-    const encryptField = (val: string | null): string | null => {
-      if (!val) return null;
-      return this.fieldEncryptionService.isEncrypted(val)
-        ? val
-        : this.fieldEncryptionService.encrypt(val);
-    };
-
-    const phoneEnc = encryptField(rawPhone);
-    const emailEnc = encryptField(rawEmail);
-    const nationalIdEnc = encryptField(rawNationalId);
-    const baseSalaryStr = String(cmd.baseSalary).trim();
-    const baseSalaryEnc = this.fieldEncryptionService.isEncrypted(baseSalaryStr)
-      ? baseSalaryStr
-      : this.fieldEncryptionService.encrypt(baseSalaryStr);
+    const phoneEnc = this.encryptFieldWithAad(
+      cmd.tenantId,
+      EMPLOYEES_TABLE,
+      EMPLOYEE_PHONE_ENC_COLUMN,
+      rawPhone,
+    );
+    const emailEnc = this.encryptFieldWithAad(
+      cmd.tenantId,
+      EMPLOYEES_TABLE,
+      EMPLOYEE_EMAIL_ENC_COLUMN,
+      rawEmail,
+    );
+    const nationalIdEnc = this.encryptFieldWithAad(
+      cmd.tenantId,
+      EMPLOYEES_TABLE,
+      EMPLOYEE_NATIONAL_ID_ENC_COLUMN,
+      rawNationalId,
+    );
+    const baseSalaryEnc = this.fieldEncryptionService.encrypt(
+      baseSalaryStr,
+      FieldEncryptionService.formatAad(
+        cmd.tenantId,
+        EMPLOYMENT_CONTRACTS_TABLE,
+        CONTRACT_BASE_SALARY_ENC_COLUMN,
+      ),
+    );
 
     const handoff = this.pipelineService.buildConversionHandoff(
       cmd.applicationId,
@@ -1306,7 +1950,7 @@ export class RecruitmentService {
       contractType: cmd.contractType,
       payBasis: cmd.payBasis ?? 'MONTHLY_FIXED',
       baseSalaryEnc,
-      salaryCurrency: (cmd.salaryCurrency ?? 'USD').trim().toUpperCase() || 'USD',
+      salaryCurrency: normalizedCurrency,
       validTo,
       cumulativeFdcMonths,
       probationMonths: cmd.probationMonths ?? 3,

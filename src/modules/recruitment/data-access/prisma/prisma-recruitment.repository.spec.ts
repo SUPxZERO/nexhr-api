@@ -384,4 +384,67 @@ describe('PrismaRecruitmentRepository Transactional Hardening', () => {
       _max: { traceSeq: true },
     });
   });
+
+  it('fails closed when tenantId is omitted/mismatched and enforces expectedJobId ownership in transitionCandidateStageAtomic', async () => {
+    const executedSql: string[] = [];
+    const mockTx = {
+      jobRequisition: {
+        findFirst: vi.fn(async () => null),
+      },
+      candidateApplication: {
+        findFirst: vi.fn(async () => ({
+          applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+          tenantId: '22222222-2222-2222-2222-222222222222',
+          jobId: '99999999-9999-9999-9999-999999999999',
+          stage: 'SCREENING',
+        })),
+      },
+      $executeRaw: vi.fn(async (strings: TemplateStringsArray) => {
+        executedSql.push(strings.join('?'));
+        return 0;
+      }),
+    };
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async <T>(fn: (tx: unknown) => Promise<T>) => fn(mockTx),
+      ),
+    } as unknown as TenantPrismaService;
+
+    const repo = new PrismaRecruitmentRepository(tenantPrisma);
+
+    // Omitted or blank tenantId in findJobWithRubric MUST throw BadRequestException (never unscoped!)
+    await expect(
+      repo.findJobWithRubric('11111111-1111-1111-1111-111111111111'),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      repo.findJobWithRubric('11111111-1111-1111-1111-111111111111', '   '),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    // Cross-tenant mismatch between payload tenantId and parameter tenantId rejected
+    await expect(
+      repo.saveEvaluationTrace(
+        {
+          snapshotId: '44444444-4444-4444-4444-444444444444',
+          tenantId: '22222222-2222-2222-2222-222222222222',
+          targetRecordId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+          factsSummary: {},
+          filterVerdict: 'PASS',
+          explainJson: {},
+        },
+        '33333333-3333-3333-3333-333333333333',
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    // expectedJobId enforces job_id predicate in SQL and rejects cross-job candidate as NOT_FOUND
+    const crossJobOutcome = await repo.transitionCandidateStageAtomic({
+      tenantId: '22222222-2222-2222-2222-222222222222',
+      applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+      expectedJobId: '11111111-1111-1111-1111-111111111111',
+      expectedFromStage: 'SCREENING',
+      toStage: 'SHORTLISTED',
+      actorUserId: '77777777-7777-7777-7777-777777777777',
+    });
+    expect(crossJobOutcome).toEqual({ outcome: 'NOT_FOUND' });
+    expect(executedSql[0]).toContain('AND job_id =');
+  });
 });

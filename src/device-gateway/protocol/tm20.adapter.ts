@@ -1,5 +1,7 @@
+import { assertNoPrototypePollution } from '../../common/utils/prototype-pollution.util';
 import { TimmyV1Adapter } from './timmy-v1.adapter';
 import {
+  encodeSafeStandardOutboundCommand,
   isValidEnrollId,
   type AdapterCapabilities,
   type IDeviceProtocolAdapter,
@@ -8,7 +10,8 @@ import {
 } from './device-protocol.interface';
 
 /**
- * Extensible TM20 adapter sharing Timmy WS JSON framing with TM20 capability metadata.
+ * Extensible TM20 adapter sharing Timmy WS JSON framing with TM20 capability metadata
+ * (8-digit enrollId ceiling and face-push disabled).
  */
 export class Tm20Adapter implements IDeviceProtocolAdapter {
   private readonly delegate = new TimmyV1Adapter();
@@ -23,6 +26,11 @@ export class Tm20Adapter implements IDeviceProtocolAdapter {
   });
 
   parseInbound(payload: Record<string, unknown>): NormalizedInboundFrame {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { kind: 'unknown', raw: {} };
+    }
+    assertNoPrototypePollution(payload, 'tm20_frame');
+
     const parsed = this.delegate.parseInbound(payload);
     if (parsed.kind === 'sendlog') {
       return {
@@ -35,7 +43,10 @@ export class Tm20Adapter implements IDeviceProtocolAdapter {
     return parsed;
   }
 
-  buildRegAck(serialNumber: string, now: Date = new Date()): Record<string, unknown> {
+  buildRegAck(
+    serialNumber: string,
+    now: Date = new Date(),
+  ): Record<string, unknown> {
     return {
       ...this.delegate.buildRegAck(serialNumber, now),
       protocol: this.profile,
@@ -51,7 +62,9 @@ export class Tm20Adapter implements IDeviceProtocolAdapter {
     return this.delegate.buildSendLogAck(count, logIndex, now);
   }
 
-  encodeOutboundCommand(command: OutboundDeviceCommand): Record<string, unknown> {
-    return this.delegate.encodeOutboundCommand(command);
+  encodeOutboundCommand(
+    command: OutboundDeviceCommand,
+  ): Record<string, unknown> {
+    return encodeSafeStandardOutboundCommand(command, this.capabilities);
   }
 }

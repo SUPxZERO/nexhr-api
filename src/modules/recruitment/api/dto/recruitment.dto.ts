@@ -4,6 +4,7 @@ import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsEnum,
   IsIn,
   IsInt,
@@ -12,11 +13,13 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Matches,
   Max,
   MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
+import { BulkIdsRequestDto } from '../../../../common/dto/bulk-action.dto';
 import {
   createListEnvelopeDto,
   ListQueryDto,
@@ -50,6 +53,34 @@ export type EducationTierDto = (typeof EDUCATION_TIERS)[number];
 export const JOB_STATUSES = ['DRAFT', 'OPEN', 'CLOSED'] as const;
 
 export type JobStatusDto = (typeof JOB_STATUSES)[number];
+
+export const JOB_SORT_FIELDS = [
+  'createdAt',
+  'updatedAt',
+  'jobTitle',
+  'status',
+  'headcount',
+] as const;
+
+export type JobSortFieldDto = (typeof JOB_SORT_FIELDS)[number];
+
+export const CANDIDATE_SORT_FIELDS = [
+  'compositeScore',
+  'totalScore',
+  'detScore',
+  'bm25Score',
+  'semanticScore',
+  'createdAt',
+  'updatedAt',
+  'stage',
+  'rankTier',
+  'tier',
+  'sourceChannel',
+  'channel',
+  'applicationId',
+] as const;
+
+export type CandidateSortFieldDto = (typeof CANDIDATE_SORT_FIELDS)[number];
 
 export const RANK_TIERS = ['A', 'B', 'C', 'D'] as const;
 
@@ -176,11 +207,11 @@ export class RubricWeightsDto {
 
 export class CreateJobDto {
   @ApiProperty({ type: String, format: 'uuid' })
-  @IsUUID()
+  @IsUUID('all')
   departmentId!: string;
 
   @ApiProperty({ type: String, format: 'uuid' })
-  @IsUUID()
+  @IsUUID('all')
   snapshotId!: string;
 
   @ApiProperty({ type: String, example: 'HR & Payroll Officer', maxLength: 200 })
@@ -279,7 +310,34 @@ function normalizeRankTierInput(value: unknown): unknown {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-export class ListJobsQueryDto {
+function normalizeOptionalTrimmedString(value: unknown): unknown {
+  if (typeof value !== 'string') {
+    return value;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseStrictBooleanQuery(value: unknown): unknown {
+  if (value === undefined || value === null || value === '') {
+    return undefined;
+  }
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1') {
+      return true;
+    }
+    if (normalized === 'false' || normalized === '0') {
+      return false;
+    }
+  }
+  return value;
+}
+
+export class ExportJobsQueryDto {
   @ApiPropertyOptional({ type: String, enum: JOB_STATUSES })
   @Transform(({ value }) => normalizeUpperString(value))
   @IsOptional()
@@ -299,15 +357,15 @@ export class ListJobsQueryDto {
 
   @ApiPropertyOptional({
     type: String,
+    enum: JOB_SORT_FIELDS,
     description:
       'Allowlisted sort field (createdAt, updatedAt, jobTitle, status, headcount).',
     example: 'createdAt',
-    maxLength: 64,
   })
+  @Transform(({ value }) => normalizeOptionalTrimmedString(value))
   @IsOptional()
-  @IsString()
-  @MaxLength(64)
-  sortBy?: string;
+  @IsIn(JOB_SORT_FIELDS)
+  sortBy?: JobSortFieldDto;
 
   @ApiPropertyOptional({
     enum: SortDirection,
@@ -317,7 +375,9 @@ export class ListJobsQueryDto {
   @IsOptional()
   @IsEnum(SortDirection)
   sortDir?: SortDirection;
+}
 
+export class ListJobsQueryDto extends ExportJobsQueryDto {
   @ApiPropertyOptional({
     type: Number,
     minimum: 1,
@@ -332,14 +392,34 @@ export class ListJobsQueryDto {
   limit?: number;
 }
 
-export class ListCandidatesQueryDto extends ListQueryDto {
+export class ExportCandidatesQueryDto {
   @ApiPropertyOptional({
     type: Boolean,
-    description: 'When true (default), scrubs candidate PII from response (BR-22)',
+    description:
+      'When true (default) or caller lacks recruitment:pii:unmask (Sensitive), masks candidate PII to anonymized blind code (BR-22)',
     default: true,
   })
   @IsOptional()
-  blindMode?: string | boolean;
+  @Transform(({ obj, value }) => {
+    const raw =
+      obj && typeof obj === 'object' && 'blindMode' in obj
+        ? (obj as Record<string, unknown>).blindMode
+        : value;
+    return parseStrictBooleanQuery(raw);
+  })
+  @IsBoolean()
+  blindMode?: boolean;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Bilingual search query (never matches PII or cvObjectKey in blind mode).',
+    example: 'TELEGRAM',
+    maxLength: 200,
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  q?: string;
 
   @ApiPropertyOptional({
     type: String,
@@ -373,6 +453,111 @@ export class ListCandidatesQueryDto extends ListQueryDto {
   @IsString()
   @MaxLength(64)
   channel?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: CANDIDATE_SORT_FIELDS,
+    description: 'Allowlisted candidate sort field.',
+    example: 'compositeScore',
+  })
+  @Transform(({ value }) => normalizeOptionalTrimmedString(value))
+  @IsOptional()
+  @IsIn(CANDIDATE_SORT_FIELDS)
+  sortBy?: CandidateSortFieldDto;
+
+  @ApiPropertyOptional({
+    enum: SortDirection,
+    default: SortDirection.DESC,
+    description: 'Sort direction.',
+  })
+  @IsOptional()
+  @IsEnum(SortDirection)
+  sortDir?: SortDirection;
+}
+
+export class ListCandidatesQueryDto extends ListQueryDto {
+  @ApiPropertyOptional({
+    type: Boolean,
+    description: 'When true (default), scrubs candidate PII from response (BR-22)',
+    default: true,
+  })
+  @IsOptional()
+  @Transform(({ obj, value }) => {
+    const raw =
+      obj && typeof obj === 'object' && 'blindMode' in obj
+        ? (obj as Record<string, unknown>).blindMode
+        : value;
+    return parseStrictBooleanQuery(raw);
+  })
+  @IsBoolean()
+  blindMode?: boolean;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: CANDIDATE_SORT_FIELDS,
+    description: 'Allowlisted candidate sort field.',
+    example: 'compositeScore',
+  })
+  @Transform(({ value }) => normalizeOptionalTrimmedString(value))
+  @IsOptional()
+  @IsIn(CANDIDATE_SORT_FIELDS)
+  override sortBy?: CandidateSortFieldDto = undefined;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: ATS_STAGES,
+    description: 'Filter candidates by ATS pipeline stage.',
+  })
+  @Transform(({ value }) => normalizeUpperString(value))
+  @IsOptional()
+  @IsIn(ATS_STAGES)
+  stage?: AtsStageDto;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: RANK_TIERS,
+    description: 'Filter candidates by hybrid ranking tier (A, B, C, D).',
+  })
+  @Transform(({ value }) => normalizeRankTierInput(value))
+  @IsOptional()
+  @IsIn(RANK_TIERS)
+  rankTier?: RankTierDto;
+
+  @ApiPropertyOptional({
+    type: String,
+    description:
+      'Filter candidates by source channel (case-insensitive, e.g. TELEGRAM, LINKEDIN, DIRECT).',
+    example: 'TELEGRAM',
+    maxLength: 64,
+  })
+  @Transform(({ value }) => normalizeUpperString(value))
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  channel?: string;
+}
+
+export class BulkStageCandidatesDto extends BulkIdsRequestDto {
+  @ApiProperty({
+    type: String,
+    enum: ATS_STAGES,
+    description: 'Target ATS pipeline stage applied to every valid candidate in ids.',
+    example: 'SHORTLISTED',
+  })
+  @Transform(({ value }) => normalizeUpperString(value))
+  @IsIn(ATS_STAGES)
+  targetStage!: AtsStageDto;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional reason recorded in per-candidate and batch WORM audit logs.',
+    maxLength: 1000,
+    example: 'Batch shortlist after rubric review',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  reason?: string;
 }
 
 export class JobFacetsQueryDto {
@@ -505,7 +690,7 @@ export class UploadCandidateBase64Dto {
 
 export class EvaluateCandidateDto {
   @ApiProperty({ type: String, format: 'uuid' })
-  @IsUUID()
+  @IsUUID('all')
   jobId!: string;
 
   @ApiPropertyOptional({
@@ -702,7 +887,7 @@ export class SemanticTextQueryDto {
     description: 'Optional job requisition filter; searches across all tenant jobs when omitted',
   })
   @IsOptional()
-  @IsUUID()
+  @IsUUID('all')
   jobId?: string;
 
   @ApiPropertyOptional({ type: Number, example: 10, minimum: 1, maximum: 100 })
@@ -734,7 +919,7 @@ export class ConvertCandidateToEmployeeDto {
   fullNameKh!: string;
 
   @ApiProperty({ type: String, format: 'uuid' })
-  @IsUUID()
+  @IsUUID('all')
   branchId!: string;
 
   @ApiPropertyOptional({
@@ -743,12 +928,15 @@ export class ConvertCandidateToEmployeeDto {
     description: 'Defaults to the job requisition departmentId when omitted',
   })
   @IsOptional()
-  @IsUUID()
+  @IsUUID('all')
   departmentId?: string;
 
   @ApiProperty({ type: String, format: 'date', example: '2026-12-01', maxLength: 32 })
   @IsString()
   @IsNotEmpty()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, {
+    message: 'hireDate must be an ISO calendar date (YYYY-MM-DD).',
+  })
   @MaxLength(32)
   hireDate!: string;
 
@@ -821,6 +1009,9 @@ export class ConvertCandidateToEmployeeDto {
   @ApiPropertyOptional({ type: String, example: 'USD', default: 'USD', maxLength: 8 })
   @IsOptional()
   @IsString()
+  @Matches(/^[A-Za-z]{3,8}$/, {
+    message: 'salaryCurrency must be a 3-8 letter currency code (e.g. USD, KHR).',
+  })
   @MaxLength(8)
   salaryCurrency?: string;
 
@@ -829,11 +1020,14 @@ export class ConvertCandidateToEmployeeDto {
     format: 'date',
     nullable: true,
     example: '2027-11-30',
-    description: 'Required when contractType is FDC (<= 24 months statutory cap)',
+    description: 'Required when contractType is FDC (< 24 months statutory cap, Art. 67)',
     maxLength: 32,
   })
   @IsOptional()
   @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, {
+    message: 'validTo must be an ISO calendar date (YYYY-MM-DD).',
+  })
   @MaxLength(32)
   validTo?: string | null;
 
@@ -900,7 +1094,7 @@ export class ChannelAnalyticsQueryDto {
     description: 'Optional job requisition filter',
   })
   @IsOptional()
-  @IsUUID()
+  @IsUUID('all')
   jobId?: string;
 }
 
@@ -1169,6 +1363,15 @@ export class RedactedCountsDto {
 
   @ApiProperty({ type: Number })
   ageHints!: number;
+
+  @ApiPropertyOptional({ type: Number })
+  genders?: number;
+
+  @ApiPropertyOptional({ type: Number })
+  addresses?: number;
+
+  @ApiPropertyOptional({ type: Number })
+  photos?: number;
 }
 
 export class BlindScreenResultResponseDto {
