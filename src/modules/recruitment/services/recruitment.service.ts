@@ -1,10 +1,12 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleInit,
   Optional,
 } from '@nestjs/common';
 import Decimal from 'decimal.js';
@@ -38,12 +40,13 @@ import {
 import { assertUuid, assertUuidArray } from '../../../common/utils/uuid.util';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
 import { CV_EVAL_QUEUE } from '../../../core/queues/queues.tokens';
-import type {
-  FrozenRuleContext,
-  RulePipelineStrategies,
-} from '../../../core/rule-engine/rule-engine.interfaces';
 import { RulePipelineRunner } from '../../../core/rule-engine/rule-pipeline.runner';
 import { R2StorageService } from '../../../core/storage/r2-storage.service';
+import {
+  AUTH_RBAC_REPOSITORY,
+  type IAuthRbacRepository,
+} from '../../auth-iam/data-access/interfaces/auth-rbac.repository.interface';
+import { DynamicRbacEngineService } from '../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import {
   ConvertCandidateToEmployeeRepoResult,
   CreateJobInput,
@@ -80,6 +83,16 @@ import {
   ParsedCvDocument,
   ZeroCostParserOcrService,
 } from './sub-modules/zero-cost-parser-ocr.service';
+import { BilingualSkillGraphService } from './sub-modules/bilingual-skill-graph.service';
+import { CriteriaInterviewIntelService } from './sub-modules/criteria-interview-intel.service';
+import { CvAuthenticityExtractorService } from './sub-modules/cv-authenticity-extractor.service';
+import { LocalOnnxEmbeddingService } from './sub-modules/local-onnx-embedding.service';
+import {
+  RecruitmentApprovalExecutorsService,
+  RecruitmentEcosystemService,
+} from './sub-modules/recruitment-ecosystem.service';
+import { RecruitmentIntelligenceOrchestratorService } from './sub-modules/recruitment-intelligence-orchestrator.service';
+import { RubricSimulatorService } from './sub-modules/rubric-simulator.service';
 
 export { CV_EVAL_QUEUE, CV_EVAL_QUEUE as CV_EVAL_LOCAL_QUEUE };
 
@@ -170,6 +183,7 @@ export interface CandidateShortlistItem {
   candidate: UnmaskedCandidatePii | null;
   sourceChannel: string;
   stage: string;
+  evalStatus?: string;
   cvObjectKey: string;
   detScore: number | null;
   bm25Score: number | null;
@@ -179,6 +193,11 @@ export interface CandidateShortlistItem {
   rankTier: RecruitmentRankTier | null;
   tier: RecruitmentRankTier | null;
   knockoutPassed: boolean;
+  trustScore?: number | null;
+  authenticityRiskLevel?: string | null;
+  inferredYearsExperience?: number | null;
+  inferredEducationTier?: string | null;
+  embeddingEngine?: string | null;
   convertedEmployeeId: string | null;
   createdAt: Date;
   updatedAt: Date;
@@ -216,6 +235,7 @@ export interface BulkStageCandidatesCommand {
   ids: string[];
   targetStage: AtsStage;
   reason?: string;
+  reasonCode?: string;
 }
 
 export const JOBS_EXPORT_CSV_HEADERS = [
@@ -624,7 +644,7 @@ interface CandidatePipelineFacts {
 }
 
 @Injectable()
-export class RecruitmentService {
+export class RecruitmentService implements OnModuleInit {
   private readonly logger = new Logger(RecruitmentService.name);
   private readonly rulePipelineRunner: RulePipelineRunner<
     {
@@ -645,6 +665,7 @@ export class RecruitmentService {
       stageTimingsMs: Record<string, number>;
     }
   >;
+  private readonly resolvedOrchestrator: RecruitmentIntelligenceOrchestratorService;
 
   constructor(
     @Inject(RECRUITMENT_REPOSITORY)
@@ -658,9 +679,70 @@ export class RecruitmentService {
     @Optional()
     @Inject(CV_EVAL_QUEUE)
     private readonly cvEvalQueue?: CvEvalQueuePort,
+    @Optional()
+    private readonly dynamicRbac?: DynamicRbacEngineService,
+    @Optional()
+    @Inject(AUTH_RBAC_REPOSITORY)
+    private readonly authRbacRepo?: IAuthRbacRepository,
+    @Optional()
+    private readonly intelligenceOrchestrator?: RecruitmentIntelligenceOrchestratorService,
+    @Optional()
+    private readonly ecosystemService?: RecruitmentEcosystemService,
+    @Optional()
+    private readonly approvalExecutors?: RecruitmentApprovalExecutorsService,
   ) {
     this.rulePipelineRunner =
       (rulePipelineRunner as typeof this.rulePipelineRunner) ?? new RulePipelineRunner();
+    this.resolvedOrchestrator =
+      this.intelligenceOrchestrator ??
+      new RecruitmentIntelligenceOrchestratorService(
+        this.recruitmentRepo,
+        this.pipelineService,
+        this.parserOcrService,
+        this.hybridScoringService,
+        new CvAuthenticityExtractorService(),
+        new BilingualSkillGraphService(),
+        new LocalOnnxEmbeddingService(),
+        new CriteriaInterviewIntelService(),
+        new RubricSimulatorService(),
+        this.r2StorageService,
+        this.fieldEncryptionService,
+        undefined,
+        this.ecosystemService,
+        this.rulePipelineRunner as unknown as RulePipelineRunner,
+        this.cvEvalQueue,
+      );
+  }
+
+  onModuleInit(): void {
+    if (this.approvalExecutors) {
+      this.approvalExecutors.registerDelegate({
+        createJob: (tenantId, actorUserId, input) =>
+          this.createJob(tenantId, actorUserId, input),
+        updateJob: (jobId, tenantId, actorUserId, input) =>
+          this.updateJob(jobId, tenantId, actorUserId, input),
+        transitionCandidateStage: (
+          applicationId,
+          tenantId,
+          actorUserId,
+          toStage,
+          fromStageOverride,
+          reason,
+        ) =>
+          this.transitionCandidateStage(
+            applicationId,
+            tenantId,
+            actorUserId,
+            toStage,
+            fromStageOverride,
+            reason,
+          ),
+        convertCandidateToEmployee: (cmd) =>
+          this.convertCandidateToEmployee(
+            cmd as unknown as ConvertCandidateToEmployeeCommand,
+          ),
+      });
+    }
   }
 
   async listJobs(
@@ -716,16 +798,94 @@ export class RecruitmentService {
     };
   }
 
+  private async validateOptionalDefaultRoleId(
+    tenantId: string,
+    actorUserId: string,
+    defaultRoleId: string | null | undefined,
+  ): Promise<string | null | undefined> {
+    if (defaultRoleId === undefined) {
+      return undefined;
+    }
+    if (defaultRoleId === null) {
+      return null;
+    }
+    const validatedRoleId = assertUuid(defaultRoleId, 'defaultRoleId');
+
+    if (this.authRbacRepo) {
+      const targetRole = this.authRbacRepo.findRoleById
+        ? await this.authRbacRepo.findRoleById(tenantId, validatedRoleId)
+        : ((await this.authRbacRepo.listRoles(tenantId)).find(
+            (r) => r.roleId.toLowerCase() === validatedRoleId.toLowerCase(),
+          ) ?? null);
+      if (!targetRole) {
+        throw new BadRequestException(
+          `Default role "${validatedRoleId}" does not exist in active tenant.`,
+        );
+      }
+      if (
+        targetRole.isSystemDefault === true &&
+        targetRole.roleName.trim().toUpperCase() === 'OWNER'
+      ) {
+        throw new ForbiddenException(
+          'DEFAULT_ROLE_OWNER_FORBIDDEN: System-default OWNER role cannot be assigned as a job requisition default role.',
+        );
+      }
+      if (this.dynamicRbac) {
+        if (!actorUserId || !actorUserId.trim()) {
+          throw new ForbiddenException(
+            'PRM-13 violation: authenticated actor context is required to assign defaultRoleId.',
+          );
+        }
+        const targetGrants = await this.authRbacRepo.findRoleGrants(tenantId, [
+          targetRole.roleId,
+        ]);
+        await this.dynamicRbac.assertCallerCanAssignGrants(
+          tenantId,
+          actorUserId,
+          targetGrants.map((g) => ({
+            effect: g.effect,
+            permissionTarget: g.permissionTarget,
+            scopeTier: g.scopeTier,
+            conditionsJson: g.conditionsJson,
+          })),
+        );
+      }
+      return validatedRoleId;
+    }
+
+    if (typeof this.recruitmentRepo.roleExistsInTenant === 'function') {
+      const exists = await this.recruitmentRepo.roleExistsInTenant(
+        validatedRoleId,
+        tenantId,
+      );
+      if (!exists) {
+        throw new BadRequestException(
+          `Default role "${validatedRoleId}" does not exist in active tenant.`,
+        );
+      }
+    }
+    return validatedRoleId;
+  }
+
   async createJob(
     tenantId: string,
     actorUserId: string,
     input: CreateJobInput,
   ): Promise<JobWithRubricRecord> {
+    const validatedDefaultRoleId = await this.validateOptionalDefaultRoleId(
+      tenantId,
+      actorUserId,
+      input.defaultRoleId,
+    );
     const normalizedInput: CreateJobInput = {
       ...input,
+      ...(validatedDefaultRoleId !== undefined
+        ? { defaultRoleId: validatedDefaultRoleId }
+        : {}),
       rubricWeights: normalizeRubricConfig(input.rubricWeights),
     };
     const created = await this.recruitmentRepo.createJob(normalizedInput, tenantId);
+    await this.resolvedOrchestrator.computeAndPersistJobEmbedding(tenantId, created);
     await this.recruitmentRepo.appendWormAuditLog(
       {
         tenantId,
@@ -742,6 +902,7 @@ export class RecruitmentService {
             jobTitle: created.jobTitle,
             status: created.status,
             headcount: created.headcount,
+            defaultRoleId: created.defaultRoleId ?? null,
           },
         },
       },
@@ -768,8 +929,16 @@ export class RecruitmentService {
     if (!existing) {
       throw new NotFoundException(`Job requisition ${jobId} not found.`);
     }
+    const validatedDefaultRoleId = await this.validateOptionalDefaultRoleId(
+      tenantId,
+      actorUserId,
+      input.defaultRoleId,
+    );
     const normalizedPatch: UpdateJobInput = {
       ...input,
+      ...(validatedDefaultRoleId !== undefined
+        ? { defaultRoleId: validatedDefaultRoleId }
+        : {}),
       ...(input.rubricWeights !== undefined
         ? { rubricWeights: normalizeRubricConfig(input.rubricWeights) }
         : {}),
@@ -777,6 +946,13 @@ export class RecruitmentService {
     const updated = await this.recruitmentRepo.updateJob(jobId, normalizedPatch, tenantId);
     if (!updated) {
       throw new NotFoundException(`Job requisition ${jobId} not found.`);
+    }
+    if (
+      input.jobTitle !== undefined ||
+      input.jobDescription !== undefined ||
+      input.requiredSkills !== undefined
+    ) {
+      await this.resolvedOrchestrator.computeAndPersistJobEmbedding(tenantId, updated);
     }
     const isClosing = existing.status !== 'CLOSED' && updated.status === 'CLOSED';
     await this.recruitmentRepo.appendWormAuditLog(
@@ -798,11 +974,13 @@ export class RecruitmentService {
             jobTitle: existing.jobTitle,
             status: existing.status,
             headcount: existing.headcount,
+            defaultRoleId: existing.defaultRoleId ?? null,
           },
           after: {
             jobTitle: updated.jobTitle,
             status: updated.status,
             headcount: updated.headcount,
+            defaultRoleId: updated.defaultRoleId ?? null,
           },
           patch: normalizedPatch,
         },
@@ -1305,6 +1483,7 @@ export class RecruitmentService {
         toStage: targetStage,
         actorUserId: cmd.actorUserId,
         reason: trimmedReason,
+        reasonCode: cmd.reasonCode?.trim() || null,
         snapshotId: job.snapshotId,
       });
 
@@ -1403,6 +1582,92 @@ export class RecruitmentService {
     const effectiveBlindMode =
       jobForcesBlind || requestedBlindMode || !hasPiiUnmask;
 
+    // Push filtering/sorting/keyset pagination + facets down to SQL whenever safe
+    // (blindMode=true OR no search term `q` that requires decrypting AES-256-GCM PII).
+    if (
+      (effectiveBlindMode || !q) &&
+      typeof this.recruitmentRepo.listCandidatesForJob === 'function'
+    ) {
+      const sqlEnvelope = await this.recruitmentRepo.listCandidatesForJob(
+        tenantId,
+        jobId,
+        {
+          blindMode: effectiveBlindMode,
+          q,
+          stage: options.stage,
+          rankTier: options.rankTier,
+          channel: options.channel,
+          sortBy,
+          sortDir: sortDir === SortDirection.ASC ? 'asc' : 'desc',
+          cursor: options.cursor,
+          limit,
+          includeFacets,
+        },
+      );
+      const items: CandidateShortlistItem[] = sqlEnvelope.items.map((row) => {
+        const anonymizedCode = `ANON-${row.applicationId.slice(0, 8).toUpperCase()}`;
+        const rawPii = effectiveBlindMode
+          ? null
+          : this.decryptCandidatePiiObject(row.candidatePiiEnc, tenantId);
+        const masked = this.pipelineService.applyBlindScreeningMask(
+          rawPii,
+          anonymizedCode,
+          {
+            blindMode: requestedBlindMode || jobForcesBlind,
+            hasPiiUnmask,
+          },
+        );
+        const parsed = row.parsedCvJson ?? {};
+        return {
+          applicationId: row.applicationId,
+          jobId: row.jobId,
+          anonymizedCode,
+          blindMode: masked.effectiveBlindMode,
+          candidate: masked.candidate,
+          sourceChannel: row.sourceChannel,
+          stage: row.stage,
+          evalStatus: row.evalStatus ?? 'SCORED',
+          cvObjectKey: row.cvObjectKey,
+          detScore: row.detScore,
+          bm25Score: row.bm25Score,
+          semanticScore: row.semanticScore,
+          compositeScore: row.compositeScore,
+          totalScore: row.compositeScore,
+          rankTier: normalizeRankTierValue(row.rankTier),
+          tier: normalizeRankTierValue(row.rankTier),
+          knockoutPassed: Boolean(row.knockoutPassed),
+          trustScore:
+            typeof row.authenticityFlagsJson?.trustScore === 'number'
+              ? (row.authenticityFlagsJson.trustScore as number)
+              : null,
+          authenticityRiskLevel:
+            typeof row.authenticityFlagsJson?.riskLevel === 'string'
+              ? (row.authenticityFlagsJson.riskLevel as string)
+              : null,
+          inferredYearsExperience:
+            typeof parsed.inferredYearsExperience === 'number'
+              ? (parsed.inferredYearsExperience as number)
+              : null,
+          inferredEducationTier:
+            typeof parsed.inferredEducationTier === 'string'
+              ? (parsed.inferredEducationTier as string)
+              : null,
+          embeddingEngine:
+            typeof parsed.embeddingEngine === 'string'
+              ? (parsed.embeddingEngine as string)
+              : null,
+          convertedEmployeeId: row.convertedEmployeeId ?? null,
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
+        };
+      });
+      return {
+        items,
+        pageInfo: sqlEnvelope.pageInfo,
+        ...(sqlEnvelope.facets !== undefined ? { facets: sqlEnvelope.facets } : {}),
+      };
+    }
+
     const rows = await this.recruitmentRepo.listCandidatesByJob(jobId, tenantId);
 
     const mapped: CandidateShortlistItem[] = rows.map((row) => {
@@ -1427,6 +1692,7 @@ export class RecruitmentService {
         candidate: masked.candidate,
         sourceChannel: row.sourceChannel,
         stage: row.stage,
+        evalStatus: row.evalStatus ?? 'SCORED',
         cvObjectKey: row.cvObjectKey,
         detScore: row.detScore,
         bm25Score: row.bm25Score,
@@ -1436,6 +1702,26 @@ export class RecruitmentService {
         rankTier: normalizeRankTierValue(row.rankTier),
         tier: normalizeRankTierValue(row.rankTier),
         knockoutPassed: Boolean(row.knockoutPassed),
+        trustScore:
+          typeof row.authenticityFlagsJson?.trustScore === 'number'
+            ? (row.authenticityFlagsJson.trustScore as number)
+            : null,
+        authenticityRiskLevel:
+          typeof row.authenticityFlagsJson?.riskLevel === 'string'
+            ? (row.authenticityFlagsJson.riskLevel as string)
+            : null,
+        inferredYearsExperience:
+          typeof row.parsedCvJson?.inferredYearsExperience === 'number'
+            ? (row.parsedCvJson.inferredYearsExperience as number)
+            : null,
+        inferredEducationTier:
+          typeof row.parsedCvJson?.inferredEducationTier === 'string'
+            ? (row.parsedCvJson.inferredEducationTier as string)
+            : null,
+        embeddingEngine:
+          typeof row.parsedCvJson?.embeddingEngine === 'string'
+            ? (row.parsedCvJson.embeddingEngine as string)
+            : null,
         convertedEmployeeId: row.convertedEmployeeId ?? null,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
@@ -1620,6 +1906,9 @@ export class RecruitmentService {
       job,
       parsedCv,
       candidateName: cmd.candidateName,
+      candidateEmail: cmd.candidateEmail,
+      candidatePhone: cmd.candidatePhone,
+      safeFileName,
       candidatePiiEnc,
       sourceChannel: cmd.sourceChannel ?? 'DIRECT',
       cvObjectKey,
@@ -1688,6 +1977,9 @@ export class RecruitmentService {
     job: JobWithRubricRecord;
     parsedCv: ParsedCvDocument;
     candidateName?: string;
+    candidateEmail?: string;
+    candidatePhone?: string;
+    safeFileName?: string;
     candidatePiiEnc: string;
     sourceChannel: string;
     cvObjectKey: string;
@@ -1698,106 +1990,52 @@ export class RecruitmentService {
   }): Promise<EvaluateCandidateOutcome> {
     const { job, parsedCv } = params;
 
-    const blindScreen = this.pipelineService.scrubCandidatePii(
-      parsedCv.rawText,
-      params.candidateName,
-    );
-
-    const normalizedRubric = normalizeRubricConfig(job.rubricWeights);
-
-    const ruleCtx: FrozenRuleContext = {
-      snapshotId: job.snapshotId,
+    const bundle = await this.resolvedOrchestrator.runGlassBoxEvaluation({
       tenantId: params.tenantId,
-      moduleKey: 'RECRUITMENT',
-      frozenHash: `rec-${job.snapshotId}-${job.jobId}`,
-      validFrom: job.createdAt,
-      validTo: null,
-      rulesPayload: {
-        requiredSkills: job.requiredSkills,
-        rubricWeights: normalizedRubric,
-      },
-    };
+      actorUserId: params.actorUserId,
+      job,
+      parsedCv,
+      candidateName: params.candidateName,
+      candidateEmail: params.candidateEmail,
+      candidatePhone: params.candidatePhone,
+      jobDescriptionText: params.jobDescriptionText,
+      yearsSinceRelevantExperience: params.yearsSinceRelevantExperience,
+      educationTier: params.educationTier,
+    });
 
-    const strategies: RulePipelineStrategies<
-      {
-        cvText: string;
-        requiredSkills: string[];
-        jobDescriptionText: string;
-        rubric: unknown;
-        yearsSinceRelevantExperience?: number;
-        educationTier?: EducationTier;
-        usedOcr: boolean;
-      },
-      CandidatePipelineFacts,
-      HybridEvaluationResult,
-      HybridEvaluationResult,
-      {
-        lines: string[];
-        traceId: string;
-        stageTimingsMs: Record<string, number>;
-      }
-    > = {
-      factNormalizer: {
-        normalize: (input) => ({
-          scrubbedText: input.cvText,
-          requiredSkills: input.requiredSkills,
-          jobDescriptionText: input.jobDescriptionText,
-          rubric: normalizeRubricConfig(input.rubric),
-          yearsSinceRelevantExperience: input.yearsSinceRelevantExperience,
-          educationTier: input.educationTier,
-          usedOcr: input.usedOcr,
+    const blindScreen = bundle.blindScreen;
+    const evaluation = bundle.evaluation;
+
+    // Enrich candidatePiiEnc when upload omitted contact fields and parser auto-extracted them
+    let effectivePiiEnc = params.candidatePiiEnc;
+    if (
+      !params.candidateName &&
+      !params.candidateEmail &&
+      !params.candidatePhone &&
+      (bundle.resolvedCandidateName ||
+        bundle.resolvedCandidateEmail ||
+        bundle.resolvedCandidatePhone)
+    ) {
+      effectivePiiEnc = this.fieldEncryptionService.encrypt(
+        JSON.stringify({
+          name: bundle.resolvedCandidateName,
+          email: bundle.resolvedCandidateEmail,
+          phone: bundle.resolvedCandidatePhone,
+          ...(params.safeFileName ? { fileName: params.safeFileName } : {}),
         }),
-      },
-      ruleEvaluator: {
-        evaluate: (facts) => [
-          this.hybridScoringService.evaluateCandidate({
-            cvText: facts.scrubbedText,
-            requiredSkills: facts.requiredSkills,
-            jobDescriptionText: facts.jobDescriptionText,
-            rubric: facts.rubric,
-            yearsSinceRelevantExperience: facts.yearsSinceRelevantExperience,
-            educationTier: facts.educationTier,
-          }),
-        ],
-      },
-      filterStrategy: {
-        // Retain knockout-rejected records so they are persisted with real knockoutPassed=false and forced Tier D.
-        filter: (items) => items,
-      },
-      rankStrategy: {
-        rank: (items) => items[0],
-      },
-      explainBuilder: {
-        build: (_facts, ranked, _ctx, trace) => ({
-          lines: ranked.explainLines,
-          traceId: trace.traceId,
-          stageTimingsMs: { ...trace.stageTimingsMs },
-        }),
-      },
-    };
-
-    const pipelineResult = await this.rulePipelineRunner.execute(
-      {
-        cvText: blindScreen.scrubbedText,
-        requiredSkills: job.requiredSkills,
-        jobDescriptionText: params.jobDescriptionText ?? job.jobTitle,
-        rubric: normalizedRubric,
-        yearsSinceRelevantExperience: params.yearsSinceRelevantExperience,
-        educationTier: params.educationTier,
-        usedOcr: parsedCv.usedOcr,
-      },
-      ruleCtx,
-      strategies,
-      params.actorUserId,
-    );
-
-    const evaluation = pipelineResult.ranked;
+        FieldEncryptionService.formatAad(
+          params.tenantId,
+          CANDIDATE_APPLICATIONS_TABLE,
+          CANDIDATE_PII_ENC_COLUMN,
+        ),
+      );
+    }
 
     const savedCandidate = await this.recruitmentRepo.saveCandidateAndParsedCv(
       {
         tenantId: params.tenantId,
         jobId: job.jobId,
-        candidatePiiEnc: params.candidatePiiEnc,
+        candidatePiiEnc: effectivePiiEnc,
         sourceChannel: params.sourceChannel,
         cvObjectKey: params.cvObjectKey,
         detScore: evaluation.scores.detScore,
@@ -1807,6 +2045,13 @@ export class RecruitmentService {
         rankTier: evaluation.rankTier,
         knockoutPassed: evaluation.knockoutPassed,
         stage: 'SCREENING',
+        evalStatus: 'SCORED',
+        parsedCvJson: bundle.parsedCvJson,
+        scrubbedText: blindScreen.scrubbedText,
+        evidenceSpansJson: bundle.evidenceSpans,
+        authenticityFlagsJson:
+          bundle.authenticityReport as unknown as Record<string, unknown>,
+        criteriaVerdictsJson: bundle.criteriaMatrix.verdicts,
       },
       params.tenantId,
     );
@@ -1823,6 +2068,7 @@ export class RecruitmentService {
       rankTier: savedCandidate.rankTier,
       knockoutPassed: savedCandidate.knockoutPassed,
       stage: savedCandidate.stage,
+      evalStatus: savedCandidate.evalStatus ?? 'SCORED',
       convertedEmployeeId: savedCandidate.convertedEmployeeId,
       createdAt: savedCandidate.createdAt,
       updatedAt: savedCandidate.updatedAt,
@@ -1836,7 +2082,7 @@ export class RecruitmentService {
 
     const trace = await this.recruitmentRepo.saveEvaluationTrace(
       {
-        snapshotId: job.snapshotId,
+        snapshotId: bundle.snapshotId,
         tenantId: params.tenantId,
         targetRecordId: candidate.applicationId,
         factsSummary: {
@@ -1845,6 +2091,9 @@ export class RecruitmentService {
           requiredSkillsCount: job.requiredSkills.length,
           knockoutPassed: evaluation.knockoutPassed,
           usedOcr: parsedCv.usedOcr,
+          embeddingEngine: bundle.embeddingEngine,
+          trustScore: bundle.authenticityReport.trustScore,
+          snapshotSource: bundle.snapshotSource,
           marginalCostUsd: 0,
         },
         filterVerdict: evaluation.knockoutPassed ? 'PASS' : 'KNOCKOUT_REJECT',
@@ -1855,47 +2104,37 @@ export class RecruitmentService {
           scores: evaluation.scores,
           explainLines: evaluation.explainLines,
           missingKnockoutSkills: evaluation.missingKnockoutSkills,
-          pipelineTraceId: pipelineResult.trace.traceId,
-          stageTimingsMs: pipelineResult.trace.stageTimingsMs,
+          frozenHash: bundle.frozenHash,
+          pipelineTraceId: bundle.pipelineTraceId,
+          stageTimingsMs: bundle.stageTimingsMs,
         },
       },
       params.tenantId,
     );
 
-    if (this.cvEvalQueue) {
-      try {
-        await this.cvEvalQueue.add('cv-eval-local', {
-          tenantId: params.tenantId,
-          applicationId: candidate.applicationId,
-          jobId: job.jobId,
-          requiredSkills: job.requiredSkills,
-          cvText: blindScreen.scrubbedText,
-          rubricWeights: {
-            detWeight: normalizedRubric.detWeight,
-            bm25Weight: normalizedRubric.bm25Weight,
-            semanticWeight: normalizedRubric.semanticWeight,
-          },
-          precomputedEvaluation: {
-            detScore: evaluation.scores.detScore,
-            bm25Score: evaluation.scores.bm25Score,
-            semanticScore: evaluation.scores.semanticScore,
-            compositeScore: evaluation.scores.compositeScore,
-            rankTier: evaluation.rankTier,
-            knockoutPassed: evaluation.knockoutPassed,
-          },
-        });
-      } catch (err) {
-        this.logger.warn(
-          `BullMQ cv-eval-local enqueue skipped for ${candidate.applicationId}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
+    await this.recruitmentRepo.appendCandidateStageEvent?.(params.tenantId, {
+      applicationId: candidate.applicationId,
+      jobId: job.jobId,
+      fromStage: null,
+      toStage: 'SCREENING',
+      reasonCode: 'CV_EVALUATED',
+      reasonNote: `Evaluated -> Tier ${evaluation.rankTier} (${evaluation.scores.compositeScore})`,
+      actorUserId: params.actorUserId,
+    });
+
+    await this.resolvedOrchestrator.notifyTierAIfEligible({
+      tenantId: params.tenantId,
+      job,
+      candidate,
+      evaluation,
+      actorUserId: params.actorUserId,
+    });
 
     await this.recruitmentRepo.appendWormAuditLog(
       {
         tenantId: params.tenantId,
         actorUserId: params.actorUserId,
-        snapshotId: job.snapshotId,
+        snapshotId: bundle.snapshotId,
         action: params.auditAction,
         entityType: 'CandidateApplication',
         entityId: candidate.applicationId,
@@ -1905,6 +2144,8 @@ export class RecruitmentService {
           rankTier: evaluation.rankTier,
           knockoutPassed: evaluation.knockoutPassed,
           compositeScore: evaluation.scores.compositeScore,
+          embeddingEngine: bundle.embeddingEngine,
+          trustScore: bundle.authenticityReport.trustScore,
           marginalCostUsd: 0,
         },
       },
@@ -1935,6 +2176,7 @@ export class RecruitmentService {
     toStage: AtsStage,
     fromStageOverride?: AtsStage,
     reason?: string,
+    reasonCode?: string,
   ): Promise<PersistedStageTransitionResult> {
     const existing = await this.recruitmentRepo.findCandidateById(applicationId, tenantId);
     if (!existing) {
@@ -1960,6 +2202,7 @@ export class RecruitmentService {
       toStage,
       actorUserId,
       reason: reason ?? null,
+      reasonCode: reasonCode ?? null,
     });
 
     if (atomicResult.outcome === 'NOT_FOUND') {
@@ -2120,7 +2363,7 @@ export class RecruitmentService {
       ...(emailEnc ? { emailEnc } : {}),
     };
 
-    return this.recruitmentRepo.convertHiredCandidateToEmployeeAtomic({
+    const converted = await this.recruitmentRepo.convertHiredCandidateToEmployeeAtomic({
       tenantId: cmd.tenantId,
       applicationId: cmd.applicationId,
       actorUserId: cmd.actorUserId,
@@ -2139,8 +2382,63 @@ export class RecruitmentService {
       validTo,
       cumulativeFdcMonths,
       probationMonths: cmd.probationMonths ?? 3,
-      handoffMetadata: { ...handoff },
+      handoffMetadata: {
+        ...handoff,
+        defaultRoleId: job.defaultRoleId ?? null,
+      },
     });
+
+    if (this.ecosystemService) {
+      try {
+        this.ecosystemService.emitCandidateConvertedEvent({
+          tenantId: cmd.tenantId,
+          applicationId: cmd.applicationId,
+          jobId: job.jobId,
+          employeeId: converted.employeeId,
+          employeeCode: converted.employeeCode,
+          fullNameEn,
+          fullNameKh,
+          branchId: converted.branchId,
+          departmentId: converted.departmentId,
+          contractId: converted.contractId,
+          contractType: cmd.contractType,
+          defaultRoleId: converted.defaultRoleId ?? job.defaultRoleId ?? null,
+          actorUserId: cmd.actorUserId,
+        });
+      } catch (err) {
+        this.logger.warn(
+          `Non-fatal candidate converted event emission skipped for ${converted.employeeId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      try {
+        await this.ecosystemService.compileAndStoreEmploymentContractPdf({
+          tenantId: cmd.tenantId,
+          employeeId: converted.employeeId,
+          employeeCode: converted.employeeCode,
+          contractId: converted.contractId,
+          branchId: converted.branchId,
+          fullNameEn,
+          fullNameKh,
+          positionTitle: job.jobTitle,
+          contractType: cmd.contractType,
+          baseSalaryUsd: baseSalaryStr,
+          salaryCurrency: normalizedCurrency,
+          validFrom: hireDate.toISOString().slice(0, 10),
+          validTo: validTo ? validTo.toISOString().slice(0, 10) : null,
+          hireDate: hireDate.toISOString().slice(0, 10),
+        });
+      } catch (err) {
+        this.logger.warn(
+          `Non-fatal contract PDF compilation skipped for employee ${converted.employeeId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    return {
+      ...converted,
+      defaultRoleId: converted.defaultRoleId ?? job.defaultRoleId ?? null,
+    };
   }
 
   async findSemanticTopK(
@@ -2182,7 +2480,11 @@ export class RecruitmentService {
       await this.getJobWithRubric(jobId, tenantId);
     }
     const boundedLimit = clampBoundedLimit(limit, 10, 100);
-    const queryEmbedding = this.hybridScoringService.computeLocalHashEmbedding384(trimmed);
+    const embedded = await this.resolvedOrchestrator
+      .runQueryEmbedding(trimmed)
+      .catch(() => null);
+    const queryEmbedding =
+      embedded ?? this.hybridScoringService.computeLocalHashEmbedding384(trimmed);
     return this.recruitmentRepo.querySemanticTopK(
       jobId,
       queryEmbedding,

@@ -1,5 +1,7 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
+import type { IAuthRbacRepository } from '../../../auth-iam/data-access/interfaces/auth-rbac.repository.interface';
+import { DynamicRbacEngineService } from '../../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import type {
   BranchRecord,
   DepartmentRecord,
@@ -63,6 +65,9 @@ function makeDepartment(
     parentDeptId: null,
     deptName: 'Operations',
     costCenterCode: 'CC-OPS',
+    defaultRoleId: null,
+    defaultApproverRef: null,
+    version: 1,
     createdAt: now,
     updatedAt: now,
     ...overrides,
@@ -87,6 +92,7 @@ function buildService() {
     upsertBranch: vi.fn().mockResolvedValue(makeBranch()),
     listDepartments: vi.fn().mockResolvedValue([]),
     findDepartmentById: vi.fn().mockResolvedValue(makeDepartment()),
+    roleExistsInTenant: vi.fn().mockResolvedValue(true),
     createDepartment: vi.fn().mockResolvedValue(makeDepartment()),
     updateDepartment: vi.fn().mockResolvedValue(makeDepartment({ deptName: 'Operations QA' })),
     writeAuditLog: vi.fn().mockResolvedValue('audit-org-1'),
@@ -248,5 +254,254 @@ describe('TenantOrgHierarchyService — Wave 3 geofence, hierarchy & WORM audit 
       'DEPARTMENT_CREATED',
       'DEPARTMENT_UPDATED',
     ]);
+  });
+
+  it('validates department defaultRoleId against active tenant and sanitizes defaultApproverRef on create & update', async () => {
+    const ROLE_VALID = '88888888-8888-4888-8888-888888888881';
+    const ROLE_FOREIGN = '88888888-8888-4888-8888-888888888899';
+    const { service, repository } = buildService();
+
+    vi.mocked(repository.roleExistsInTenant!).mockImplementation(
+      async (_t, roleId) => roleId === ROLE_VALID,
+    );
+    vi.mocked(repository.createDepartment).mockResolvedValue(
+      makeDepartment({
+        defaultRoleId: ROLE_VALID,
+        defaultApproverRef: 'ROLE:DEPT_HEAD',
+      }),
+    );
+    vi.mocked(repository.updateDepartment).mockResolvedValue(
+      makeDepartment({
+        defaultRoleId: null,
+        defaultApproverRef: 'USER:55555555-5555-4555-8555-555555555555',
+        version: 2,
+      }),
+    );
+
+    // Foreign/non-existent role rejected on create & update
+    await expect(
+      service.createDepartment({
+        tenantId: TENANT_ID,
+        branchId: BRANCH_1,
+        deptName: 'Finance',
+        defaultRoleId: ROLE_FOREIGN,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.updateDepartment(TENANT_ID, DEPT_ROOT, {
+        defaultRoleId: ROLE_FOREIGN,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // Control characters or >128 chars in defaultApproverRef rejected
+    await expect(
+      service.createDepartment({
+        tenantId: TENANT_ID,
+        branchId: BRANCH_1,
+        deptName: 'Finance',
+        defaultApproverRef: 'ROLE:HEAD\u0000INJECT',
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.updateDepartment(TENANT_ID, DEPT_ROOT, {
+        defaultApproverRef: 'A'.repeat(129),
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // Valid defaultRoleId + trimmed defaultApproverRef succeed and appear in WORM audit
+    const created = await service.createDepartment({
+      tenantId: TENANT_ID,
+      branchId: BRANCH_1,
+      deptName: 'Finance',
+      defaultRoleId: ROLE_VALID,
+      defaultApproverRef: '  ROLE:DEPT_HEAD  ',
+      actorUserId: ACTOR_ID,
+    });
+    expect(created.defaultRoleId).toBe(ROLE_VALID);
+    expect(repository.createDepartment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        defaultRoleId: ROLE_VALID,
+        defaultApproverRef: 'ROLE:DEPT_HEAD',
+      }),
+    );
+
+    await service.updateDepartment(TENANT_ID, DEPT_ROOT, {
+      defaultRoleId: null,
+      defaultApproverRef: 'USER:55555555-5555-4555-8555-555555555555',
+      actorUserId: ACTOR_ID,
+    });
+    expect(repository.updateDepartment).toHaveBeenCalledWith(
+      TENANT_ID,
+      DEPT_ROOT,
+      expect.objectContaining({
+        defaultRoleId: null,
+        defaultApproverRef: 'USER:55555555-5555-4555-8555-555555555555',
+      }),
+    );
+    const auditCalls = vi.mocked(repository.writeAuditLog!).mock.calls;
+    expect(auditCalls[0][0].beforeAfterJson).toMatchObject({
+      after: expect.objectContaining({
+        defaultRoleId: ROLE_VALID,
+        defaultApproverRef: 'ROLE:DEPT_HEAD',
+      }),
+    });
+  });
+
+  it('rejects system-default OWNER role and enforces PRM-13 grant ceiling when assigning Department.defaultRoleId', async () => {
+    const OWNER_ROLE_ID = '88888888-8888-4888-8888-888888888801';
+    const HIGH_PRIV_ROLE_ID = '88888888-8888-4888-8888-888888888802';
+    const STAFF_ROLE_ID = '88888888-8888-4888-8888-888888888803';
+    const OWNER_ACTOR_ID = '55555555-5555-4555-8555-555555555501';
+    const HR_ACTOR_ID = '55555555-5555-4555-8555-555555555502';
+
+    const { repository } = buildService();
+    const authRbacRepo = {
+      findRoleById: vi.fn(async (_t: string, roleId: string) => {
+        if (roleId === OWNER_ROLE_ID) {
+          return {
+            roleId: OWNER_ROLE_ID,
+            tenantId: TENANT_ID,
+            roleName: 'OWNER',
+            isSystemDefault: true,
+          };
+        }
+        if (roleId === HIGH_PRIV_ROLE_ID) {
+          return {
+            roleId: HIGH_PRIV_ROLE_ID,
+            tenantId: TENANT_ID,
+            roleName: 'FINANCE_APPROVER',
+            isSystemDefault: false,
+          };
+        }
+        if (roleId === STAFF_ROLE_ID) {
+          return {
+            roleId: STAFF_ROLE_ID,
+            tenantId: TENANT_ID,
+            roleName: 'EMPLOYEE',
+            isSystemDefault: true,
+          };
+        }
+        return null;
+      }),
+      findActiveUserRoles: vi.fn(async (_t: string, userId: string) => {
+        if (userId === OWNER_ACTOR_ID) {
+          return [
+            {
+              roleId: OWNER_ROLE_ID,
+              roleName: 'OWNER',
+              isSystemDefault: true,
+            },
+          ];
+        }
+        return [
+          {
+            roleId: 'role-hr-ops',
+            roleName: 'HR_OPS',
+            isSystemDefault: false,
+          },
+        ];
+      }),
+      findRoleGrants: vi.fn(async (_t: string, roleIds: string[]) => {
+        if (roleIds.includes(HIGH_PRIV_ROLE_ID)) {
+          return [
+            {
+              grantId: 'g-pay',
+              roleId: HIGH_PRIV_ROLE_ID,
+              effect: 'ALLOW' as const,
+              permissionTarget: 'payroll:cycles:approve',
+              scopeTier: 'TENANT' as const,
+              conditionsJson: null,
+            },
+          ];
+        }
+        if (roleIds.includes(STAFF_ROLE_ID)) {
+          return [
+            {
+              grantId: 'g-self',
+              roleId: STAFF_ROLE_ID,
+              effect: 'ALLOW' as const,
+              permissionTarget: 'attendance:punches:read',
+              scopeTier: 'SELF' as const,
+              conditionsJson: null,
+            },
+          ];
+        }
+        // HR_OPS caller grants (does NOT hold payroll:cycles:approve)
+        return [
+          {
+            grantId: 'g-hr-att',
+            roleId: 'role-hr-ops',
+            effect: 'ALLOW' as const,
+            permissionTarget: 'attendance:punches:read',
+            scopeTier: 'BRANCH' as const,
+            conditionsJson: null,
+          },
+        ];
+      }),
+      logSecurityEvent: vi.fn().mockResolvedValue(undefined),
+    } as unknown as IAuthRbacRepository;
+
+    const dynamicRbac = new DynamicRbacEngineService(authRbacRepo);
+    const service = new TenantOrgHierarchyService(
+      repository,
+      dynamicRbac,
+      authRbacRepo,
+    );
+
+    // 1) System-default OWNER role MUST be rejected (403) even for an OWNER caller
+    await expect(
+      service.createDepartment({
+        tenantId: TENANT_ID,
+        branchId: BRANCH_1,
+        deptName: 'Executive',
+        defaultRoleId: OWNER_ROLE_ID,
+        actorUserId: OWNER_ACTOR_ID,
+      }),
+    ).rejects.toThrow(/DEFAULT_ROLE_OWNER_FORBIDDEN/);
+
+    await expect(
+      service.updateDepartment(TENANT_ID, DEPT_ROOT, {
+        defaultRoleId: OWNER_ROLE_ID,
+        actorUserId: OWNER_ACTOR_ID,
+      }),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 2) Non-OWNER caller cannot bind a role with grants exceeding their own permissions (PRM-13)
+    await expect(
+      service.createDepartment({
+        tenantId: TENANT_ID,
+        branchId: BRANCH_1,
+        deptName: 'Payroll',
+        defaultRoleId: HIGH_PRIV_ROLE_ID,
+        actorUserId: HR_ACTOR_ID,
+      }),
+    ).rejects.toThrow(ForbiddenException);
+    expect(authRbacRepo.logSecurityEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'RBAC_PRIVILEGE_ESCALATION_BLOCKED',
+        actorUserId: HR_ACTOR_ID,
+      }),
+    );
+
+    // 3) Non-OWNER caller CAN bind a role within their own grant ceiling
+    await expect(
+      service.createDepartment({
+        tenantId: TENANT_ID,
+        branchId: BRANCH_1,
+        deptName: 'Warehouse',
+        defaultRoleId: STAFF_ROLE_ID,
+        actorUserId: HR_ACTOR_ID,
+      }),
+    ).resolves.toBeDefined();
+
+    // 4) System-default OWNER caller CAN bind any non-OWNER role regardless of grant ceiling
+    await expect(
+      service.updateDepartment(TENANT_ID, DEPT_ROOT, {
+        defaultRoleId: HIGH_PRIV_ROLE_ID,
+        actorUserId: OWNER_ACTOR_ID,
+      }),
+    ).resolves.toBeDefined();
   });
 });

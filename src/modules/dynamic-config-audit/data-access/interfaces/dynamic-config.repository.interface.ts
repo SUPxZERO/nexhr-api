@@ -1,3 +1,5 @@
+import type { UnitOfWork } from '../../../../common/types/unit-of-work';
+
 export const DYNAMIC_CONFIG_REPOSITORY = Symbol('DYNAMIC_CONFIG_REPOSITORY');
 
 export type SensitivityTier = 'Basic' | 'Personal' | 'Sensitive';
@@ -44,7 +46,13 @@ export type ApprovalDecisionValue =
   | 'INVALIDATED'
   | 'EDITED_AND_APPROVED';
 
-export type ReportScopeTier = 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT';
+export type ReportScopeTier =
+  | 'SELF'
+  | 'TEAM'
+  | 'DEPARTMENT'
+  | 'GROUP'
+  | 'BRANCH'
+  | 'TENANT';
 
 export interface ReportScopeContext {
   effectiveScope: ReportScopeTier;
@@ -123,6 +131,7 @@ export interface UpsertWorkflowPolicyInput {
   validFrom?: Date;
   validTo?: Date | null;
   stages: ApprovalStageInput[];
+  actorUserId?: string;
 }
 
 export interface ApprovalStageRecord {
@@ -175,7 +184,13 @@ export interface ApprovalWorkflowInstanceRecord {
   tenantId: string;
   snapshotId: string | null;
   changeRequestId: string | null;
+  actionKey?: string | null;
+  policyId?: string | null;
+  policyVersion?: number | null;
   requesterId: string;
+  subjectUserId?: string | null;
+  branchId?: string | null;
+  departmentId?: string | null;
   approverId: string | null;
   delegatedFromId: string | null;
   targetEntityType: string;
@@ -184,6 +199,8 @@ export interface ApprovalWorkflowInstanceRecord {
   payloadHash: string;
   currentStage: number;
   totalStages: number;
+  revisionTargetStage?: number | null;
+  soloOwnerOverride?: boolean;
   stepsSnapshot: Record<string, unknown> | null;
   decision: ApprovalDecisionValue;
   dueAt: Date | null;
@@ -198,12 +215,19 @@ export interface CreateWorkflowInstanceInput {
   tenantId: string;
   snapshotId?: string | null;
   changeRequestId?: string | null;
+  actionKey?: string | null;
+  policyId?: string | null;
+  policyVersion?: number | null;
   requesterId: string;
+  subjectUserId?: string | null;
+  branchId?: string | null;
+  departmentId?: string | null;
   targetEntityType: string;
   targetEntityId: string;
   targetVersion: number;
   payloadHash: string;
   totalStages: number;
+  revisionTargetStage?: number | null;
   stepsSnapshot?: Record<string, unknown> | null;
   dueAt?: Date | null;
   escalateAt?: Date | null;
@@ -235,6 +259,7 @@ export interface RecordWorkflowDecisionInput {
   channel?: string;
   comment?: string | null;
   wormAuditId?: string | null;
+  soloOwnerOverride?: boolean;
 }
 
 export interface RecordWorkflowDecisionResult {
@@ -245,6 +270,7 @@ export interface RecordWorkflowDecisionResult {
 export interface ActorApprovalRoles {
   roleNames: string[];
   roleIds: string[];
+  hasSystemDefaultOwner?: boolean;
 }
 
 export interface UserOrgScopeRecord {
@@ -260,11 +286,19 @@ export interface StageVoteSummary {
   votedOnBehalfOfIds: string[];
 }
 
+export interface ActorStepUpMfaState {
+  mfaEnabled: boolean;
+  totpSecretEnc: string | null;
+}
+
 export interface LockedApprovalDecisionPort {
   readonly instance: ApprovalWorkflowInstanceRecord | null;
   readonly actorRoles: ActorApprovalRoles;
   getStageVoteSummary(stageOrder: number): Promise<StageVoteSummary>;
   findWorkflowDag(actionKey: string): Promise<WorkflowDagRecord | null>;
+  findActiveDelegations?(actionKey: string): Promise<ApprovalDelegationRecord[]>;
+  countActiveOwners?(): Promise<number>;
+  getActorMfaState?(): Promise<ActorStepUpMfaState | null>;
   getUserRoles(userId: string): Promise<ActorApprovalRoles>;
   getRequesterOrgScope?(requesterId: string): Promise<UserOrgScopeRecord | null>;
   persistDecisionAndWorm(params: {
@@ -508,6 +542,35 @@ export interface UpsertFeatureFlagInput {
   actorUserId: string;
 }
 
+export interface FreezeSnapshotInUowInput {
+  tenantId: string;
+  snapshotId: string;
+  actorUserId: string;
+  workflowId: string;
+  changeRequestId?: string | null;
+}
+
+export interface FreezeSnapshotInUowResult {
+  snapshotId: string;
+  moduleKey: string;
+  versionTag: string;
+  version: number;
+  status: string;
+  frozenHash: string;
+  alreadyPublished: boolean;
+  supersededSnapshotIds: string[];
+  cappedSnapshotIds: string[];
+}
+
+export interface RejectSnapshotInUowInput {
+  tenantId: string;
+  snapshotId: string;
+  actorUserId: string;
+  workflowId: string;
+  changeRequestId?: string | null;
+  comment?: string | null;
+}
+
 export type LayoutSurface = 'sidebar' | 'dashboard';
 
 export interface RoleLayoutPreferenceRecord {
@@ -517,6 +580,7 @@ export interface RoleLayoutPreferenceRecord {
   userId: string | null;
   surface: LayoutSurface;
   layoutJson: Record<string, unknown>;
+  isLocked?: boolean;
   updatedAt: Date;
 }
 
@@ -526,6 +590,14 @@ export interface UpsertRoleLayoutPreferenceInput {
   roleId?: string | null;
   userId?: string | null;
   layoutJson: Record<string, unknown>;
+  isLocked?: boolean;
+}
+
+export interface DeleteRoleLayoutPreferenceInput {
+  tenantId: string;
+  surface: LayoutSurface;
+  roleId?: string | null;
+  userId?: string | null;
 }
 
 export type AllowedReportEntity =
@@ -536,7 +608,9 @@ export type AllowedReportEntity =
   | 'payroll_cycles'
   | 'worm_audit_logs'
   | 'change_requests'
-  | 'custom_field_definitions';
+  | 'custom_field_definitions'
+  | 'job_requisitions'
+  | 'candidate_applications';
 
 export interface ReadOnlyReportQueryInput {
   tenantId: string;
@@ -582,6 +656,13 @@ export interface IDynamicConfigRepository {
     tenantId?: string,
   ): Promise<WorkflowDagRecord | null>;
 
+  findActiveDelegations?(
+    tenantId: string,
+    actionKey: string,
+  ): Promise<ApprovalDelegationRecord[]>;
+
+  countActiveOwners?(tenantId: string): Promise<number>;
+
   upsertWorkflowPolicy(
     input: UpsertWorkflowPolicyInput,
   ): Promise<WorkflowDagRecord>;
@@ -622,6 +703,11 @@ export interface IDynamicConfigRepository {
     tenantId: string,
     userId: string,
   ): Promise<ActorApprovalRoles>;
+
+  getUserMfaState?(
+    tenantId: string,
+    userId: string,
+  ): Promise<ActorStepUpMfaState | null>;
 
   executeLockedApprovalDecision?<T>(
     tenantId: string,
@@ -719,4 +805,63 @@ export interface IDynamicConfigRepository {
   upsertRoleLayoutPreference?(
     input: UpsertRoleLayoutPreferenceInput,
   ): Promise<RoleLayoutPreferenceRecord>;
+
+  deleteRoleLayoutPreference?(
+    input: DeleteRoleLayoutPreferenceInput,
+  ): Promise<{ deleted: boolean }>;
+
+  findSnapshotByIdInUow?(
+    uow: UnitOfWork,
+    tenantId: string,
+    snapshotId: string,
+  ): Promise<RuleSnapshotRecord | null>;
+
+  freezeSnapshotInUow?(
+    uow: UnitOfWork,
+    input: FreezeSnapshotInUowInput,
+  ): Promise<FreezeSnapshotInUowResult>;
+
+  rejectSnapshotInUow?(
+    uow: UnitOfWork,
+    input: RejectSnapshotInUowInput,
+  ): Promise<void>;
+
+  findCustomFieldDefinitionByIdInUow?(
+    uow: UnitOfWork,
+    tenantId: string,
+    fieldDefId: string,
+  ): Promise<CustomFieldDefinitionRecord | null>;
+
+  saveCustomFieldDefinitionInUow?(
+    uow: UnitOfWork,
+    input: SaveCustomFieldDefinitionInput & {
+      actorUserId?: string;
+      workflowId?: string | null;
+      changeRequestId?: string | null;
+    },
+  ): Promise<CustomFieldDefinitionRecord>;
+
+  updateCustomFieldDefinitionInUow?(
+    uow: UnitOfWork,
+    input: UpdateCustomFieldDefinitionInput & {
+      actorUserId?: string;
+      workflowId?: string | null;
+      changeRequestId?: string | null;
+    },
+  ): Promise<CustomFieldDefinitionRecord>;
+
+  findFeatureFlagInUow?(
+    uow: UnitOfWork,
+    tenantId: string,
+    flagIdOrKey: string,
+    branchId?: string | null,
+  ): Promise<FeatureFlagRecord | null>;
+
+  upsertFeatureFlagWithAuditInUow?(
+    uow: UnitOfWork,
+    input: UpsertFeatureFlagInput & {
+      workflowId?: string | null;
+      changeRequestId?: string | null;
+    },
+  ): Promise<FeatureFlagRecord>;
 }

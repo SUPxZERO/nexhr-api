@@ -1,4 +1,7 @@
+import type { UnitOfWork } from '../../../../common/types/unit-of-work';
+
 export const CORE_HR_REPOSITORY = Symbol('CORE_HR_REPOSITORY');
+export const LAST_OWNER_AUDIT_RECORDED = Symbol('LAST_OWNER_AUDIT_RECORDED');
 
 export const CONTRACT_TYPES = ['UDC', 'FDC'] as const;
 export type ContractTypeValue = (typeof CONTRACT_TYPES)[number];
@@ -165,6 +168,15 @@ export interface TenantSummaryRecord {
   recentAuditEntries: AuditEntrySummary[];
 }
 
+export interface TenantOverrideSprawlRecord {
+  totalBranches: number;
+  branchesWithOverrides: number;
+  totalDepartments: number;
+  departmentsWithOverrides: number;
+  policyOverrideCount: number;
+  branchHolidayOverrideCount: number;
+}
+
 export interface BranchRecord {
   branchId: string;
   tenantId: string;
@@ -172,6 +184,7 @@ export interface BranchRecord {
   isPilot: boolean;
   radiusMeters: number;
   deviceIps: string[];
+  configJson?: Record<string, unknown> | null;
   latitude: number | null;
   longitude: number | null;
   geofencePolygon: Record<string, unknown> | null;
@@ -221,6 +234,9 @@ export interface DepartmentRecord {
   parentDeptId: string | null;
   deptName: string;
   costCenterCode: string | null;
+  defaultRoleId?: string | null;
+  defaultApproverRef?: string | null;
+  version?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -231,6 +247,8 @@ export interface CreateDepartmentInput {
   parentDeptId?: string | null;
   deptName: string;
   costCenterCode?: string | null;
+  defaultRoleId?: string | null;
+  defaultApproverRef?: string | null;
   actorUserId?: string;
 }
 
@@ -239,6 +257,8 @@ export interface UpdateDepartmentInput {
   parentDeptId?: string | null;
   deptName?: string;
   costCenterCode?: string | null;
+  defaultRoleId?: string | null;
+  defaultApproverRef?: string | null;
   actorUserId?: string;
 }
 
@@ -277,7 +297,11 @@ export interface EmployeeRecord {
 
 export interface ListEmployeesQuery {
   branchId?: string;
+  branchIds?: string[];
   departmentId?: string;
+  departmentIds?: string[];
+  includeSubDepts?: boolean;
+  teamManagerEmployeeId?: string;
   employeeId?: string;
   employeeIds?: string[];
   userId?: string;
@@ -505,23 +529,39 @@ export interface OffboardingBundleResult {
 }
 
 export interface ICoreHrRepository {
-  findTenantById(tenantId: string): Promise<TenantRecord | null>;
+  findTenantById(
+    tenantId: string,
+    uow?: UnitOfWork,
+  ): Promise<TenantRecord | null>;
   updateTenant(
     tenantId: string,
     input: UpdateTenantInput,
+    uow?: UnitOfWork,
   ): Promise<TenantRecord>;
   getTenantSummary(tenantId: string): Promise<TenantSummaryRecord>;
+  getTenantOverrideSprawl?(tenantId: string): Promise<TenantOverrideSprawlRecord>;
 
   listBranches(tenantId: string): Promise<BranchRecord[]>;
   findBranchById(
     tenantId: string,
     branchId: string,
+    uow?: UnitOfWork,
   ): Promise<BranchRecord | null>;
-  createBranch(input: CreateBranchInput): Promise<BranchRecord>;
+  createBranch(
+    input: CreateBranchInput,
+    uow?: UnitOfWork,
+  ): Promise<BranchRecord>;
   updateBranch(
     tenantId: string,
     branchId: string,
     input: UpdateBranchInput,
+    uow?: UnitOfWork,
+  ): Promise<BranchRecord>;
+  updateBranchConfig?(
+    tenantId: string,
+    branchId: string,
+    configJson: Record<string, unknown> | null,
+    uow?: UnitOfWork,
   ): Promise<BranchRecord>;
   upsertBranch(input: UpsertBranchInput): Promise<BranchRecord>;
 
@@ -529,13 +569,19 @@ export interface ICoreHrRepository {
   findDepartmentById(
     tenantId: string,
     departmentId: string,
+    uow?: UnitOfWork,
   ): Promise<DepartmentRecord | null>;
-  createDepartment(input: CreateDepartmentInput): Promise<DepartmentRecord>;
+  createDepartment(
+    input: CreateDepartmentInput,
+    uow?: UnitOfWork,
+  ): Promise<DepartmentRecord>;
   updateDepartment(
     tenantId: string,
     departmentId: string,
     input: UpdateDepartmentInput,
+    uow?: UnitOfWork,
   ): Promise<DepartmentRecord>;
+  roleExistsInTenant?(tenantId: string, roleId: string): Promise<boolean>;
 
   listCustomFieldDefinitions(
     tenantId: string,
@@ -553,12 +599,16 @@ export interface ICoreHrRepository {
   findEmployeeById(
     tenantId: string,
     employeeId: string,
+    uow?: UnitOfWork,
   ): Promise<EmployeeRecord | null>;
   findEmployeeByCode(
     tenantId: string,
     employeeCode: string,
   ): Promise<EmployeeRecord | null>;
-  createEmployee(input: UpsertEmployeeInput): Promise<EmployeeRecord>;
+  createEmployee(
+    input: UpsertEmployeeInput,
+    uow?: UnitOfWork,
+  ): Promise<EmployeeRecord>;
   createEmployeeWithContractAtomic(
     input: CreateEmployeeWithContractAtomicInput,
   ): Promise<CreateEmployeeWithContractAtomicResult>;
@@ -571,6 +621,7 @@ export interface ICoreHrRepository {
     tenantId: string,
     employeeId: string,
     input: UpdateEmployeeInput,
+    uow?: UnitOfWork,
   ): Promise<EmployeeRecord>;
   upsertEmployee(input: UpsertEmployeeInput): Promise<EmployeeRecord>;
 
@@ -588,15 +639,23 @@ export interface ICoreHrRepository {
     tenantId: string,
     employeeId: string,
     contractId: string,
+    uow?: UnitOfWork,
+  ): Promise<ContractWithPriorTenureRecord | null>;
+  findContractByIdOnly?(
+    tenantId: string,
+    contractId: string,
+    uow?: UnitOfWork,
   ): Promise<ContractWithPriorTenureRecord | null>;
   createContract(
     input: CreateContractInput,
+    uow?: UnitOfWork,
   ): Promise<ContractWithPriorTenureRecord>;
   updateContract(
     tenantId: string,
     employeeId: string,
     contractId: string,
     input: UpdateContractInput,
+    uow?: UnitOfWork,
   ): Promise<ContractWithPriorTenureRecord>;
 
   saveOpeningBalances(input: SaveOpeningBalancesInput): Promise<EmployeeRecord>;
@@ -607,6 +666,10 @@ export interface ICoreHrRepository {
   ): Promise<ImportOpeningBalancesAtomicResult>;
   executeOffboardingBundle(
     input: OffboardingBundleInput,
+    uow?: UnitOfWork,
   ): Promise<OffboardingBundleResult>;
-  writeAuditLog?(entry: WriteCoreHrAuditLogInput): Promise<string>;
+  writeAuditLog?(
+    entry: WriteCoreHrAuditLogInput,
+    uow?: UnitOfWork,
+  ): Promise<string>;
 }

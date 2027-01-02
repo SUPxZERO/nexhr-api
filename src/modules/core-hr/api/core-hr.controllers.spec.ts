@@ -30,6 +30,7 @@ import {
   requireTenant,
   requireActorUser,
 } from './core-hr-context.util';
+import { DepartmentsController } from './departments.controller';
 import * as CoreHrDtos from './dto/core-hr.dto';
 import { EmployeesController } from './employees.controller';
 
@@ -174,7 +175,11 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
           sortBy: 'fullNameEn',
           limit: 25,
         }),
-        { includeSensitive: false },
+        {
+          includeSensitive: false,
+          hasIdentityBankingPii: false,
+          hasCompensationPayrollPii: false,
+        },
       );
 
       // Querying another department explicitly under GROUP scope throws 403
@@ -515,7 +520,11 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
           q: 'សុខ',
           status: 'ACTIVE',
         }),
-        { includeSensitive: false },
+        {
+          includeSensitive: false,
+          hasIdentityBankingPii: false,
+          hasCompensationPayrollPii: false,
+        },
       );
 
       // ?format=csv fallback -> UTF-8 BOM CSV
@@ -546,7 +555,11 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
           q: 'សុខ',
           status: 'ACTIVE',
         }),
-        { includeSensitive: false },
+        {
+          includeSensitive: false,
+          hasIdentityBankingPii: false,
+          hasCompensationPayrollPii: false,
+        },
       );
 
       // BRANCH actor attempting to export BRANCH_B fails closed (403)
@@ -960,6 +973,260 @@ describe('CoreHR Controllers — GROUP Scope Fail-Closed, Minimum Scope SELF & Z
       );
       expect(saved.nationalIdMasked).toBe('******6789');
       expect(saved.bankAccountMasked).toBe('******4321');
+    });
+
+    it('forwards 3-Pack PII clearance flags on GET /employees, GET /employees/:id, and GET /employees/export', async () => {
+      const listEmployeesPage = vi.fn().mockResolvedValue({
+        items: [],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 25, total: 0 },
+      });
+      const getEmployeeById = vi.fn().mockResolvedValue({
+        employeeId: EMP_A,
+        userId: USER_A,
+        branchId: BRANCH_A,
+        departmentId: DEPT_A,
+      });
+      const exportEmployeesCsv = vi.fn().mockResolvedValue(`${UTF8_BOM}h\r\n`);
+      const controller = new EmployeesController({
+        listEmployeesPage,
+        getEmployeeById,
+        exportEmployeesCsv,
+      } as unknown as CoreHrService);
+
+      const identityOnlyReq = {
+        rbacContext: {
+          effectiveScope: 'TENANT' as const,
+          actorUserId: USER_A,
+          hasIdentityBankingPii: true,
+          hasCompensationPayrollPii: false,
+        },
+      };
+
+      await controller.listEmployees(TENANT_ID, mockUser, identityOnlyReq, {});
+      expect(listEmployeesPage).toHaveBeenLastCalledWith(
+        TENANT_ID,
+        expect.any(Object),
+        {
+          includeSensitive: false,
+          hasIdentityBankingPii: true,
+          hasCompensationPayrollPii: false,
+        },
+      );
+
+      await controller.getEmployeeById(
+        TENANT_ID,
+        mockUser,
+        identityOnlyReq,
+        EMP_A,
+      );
+      expect(getEmployeeById).toHaveBeenLastCalledWith(TENANT_ID, EMP_A, {
+        includeSensitive: false,
+        hasIdentityBankingPii: true,
+        hasCompensationPayrollPii: false,
+      });
+
+      await controller.exportEmployees(
+        TENANT_ID,
+        mockUser,
+        {
+          rbacContext: {
+            effectiveScope: 'TENANT' as const,
+            actorUserId: USER_A,
+            hasIdentityBankingPii: false,
+            hasCompensationPayrollPii: true,
+          },
+        },
+        { format: 'csv' },
+        createMockSpreadsheetResponse().res,
+      );
+      expect(exportEmployeesCsv).toHaveBeenLastCalledWith(
+        TENANT_ID,
+        expect.any(Object),
+        {
+          includeSensitive: false,
+          hasIdentityBankingPii: false,
+          hasCompensationPayrollPii: true,
+        },
+      );
+    });
+
+    it('validates and forwards defaultRoleId & defaultApproverRef on POST/PATCH /departments', async () => {
+      const ROLE_ID = '77777777-7777-4777-8777-777777777771';
+      const createDepartment = vi.fn().mockResolvedValue({
+        departmentId: DEPT_A,
+        tenantId: TENANT_ID,
+        branchId: BRANCH_A,
+        parentDeptId: null,
+        deptName: 'Engineering',
+        costCenterCode: 'CC-ENG',
+        defaultRoleId: ROLE_ID,
+        defaultApproverRef: 'ROLE:DEPT_HEAD',
+        version: 1,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      const updateDepartment = vi.fn().mockResolvedValue({
+        departmentId: DEPT_A,
+        tenantId: TENANT_ID,
+        branchId: BRANCH_A,
+        parentDeptId: null,
+        deptName: 'Engineering',
+        costCenterCode: 'CC-ENG',
+        defaultRoleId: null,
+        defaultApproverRef: null,
+        version: 2,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const deptController = new DepartmentsController({
+        createDepartment,
+        updateDepartment,
+      } as unknown as CoreHrService);
+
+      await deptController.createDepartment(TENANT_ID, mockUser, {
+        branchId: BRANCH_A,
+        deptName: 'Engineering',
+        costCenterCode: 'CC-ENG',
+        defaultRoleId: ROLE_ID,
+        defaultApproverRef: 'ROLE:DEPT_HEAD',
+      });
+      expect(createDepartment).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: TENANT_ID,
+          defaultRoleId: ROLE_ID,
+          defaultApproverRef: 'ROLE:DEPT_HEAD',
+          actorUserId: USER_A,
+        }),
+      );
+
+      await deptController.updateDepartment(TENANT_ID, mockUser, DEPT_A, {
+        defaultRoleId: null,
+        defaultApproverRef: null,
+      });
+      expect(updateDepartment).toHaveBeenCalledWith(
+        TENANT_ID,
+        DEPT_A,
+        expect.objectContaining({
+          defaultRoleId: null,
+          defaultApproverRef: null,
+          actorUserId: USER_A,
+        }),
+      );
+
+      // Invalid UUID for defaultRoleId or >128 chars for defaultApproverRef rejected with 400
+      expect(() =>
+        deptController.createDepartment(TENANT_ID, mockUser, {
+          deptName: 'Invalid Role Dept',
+          defaultRoleId: 'not-a-uuid',
+        }),
+      ).toThrow(BadRequestException);
+
+      expect(() =>
+        deptController.updateDepartment(TENANT_ID, mockUser, DEPT_A, {
+          defaultApproverRef: 'X'.repeat(129),
+        }),
+      ).toThrow(BadRequestException);
+    });
+
+    it('honors multi-branch, multi-department (with includeSubDepts), and TEAM scopeBindings on GET /employees and GET /employees/export', async () => {
+      const BRANCH_C = '22222222-2222-4222-8222-222222222223';
+      const DEPT_C = '33333333-3333-4333-8333-333333333333';
+      const listEmployeesPage = vi.fn().mockResolvedValue({
+        items: [],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 25, total: 0 },
+      });
+      const exportEmployeesCsv = vi.fn().mockResolvedValue(`${UTF8_BOM}h\r\n`);
+      const controller = new EmployeesController({
+        listEmployeesPage,
+        exportEmployeesCsv,
+      } as unknown as CoreHrService);
+
+      // 1) Multi-branch scopeBindings: omits branchId -> passes branchIds array; allows bound BRANCH_B; blocks BRANCH_C
+      const multiBranchReq = {
+        rbacContext: {
+          effectiveScope: 'BRANCH' as const,
+          actorUserId: USER_A,
+          actorBranchId: BRANCH_A,
+          scopeBindings: { branchIds: [BRANCH_A, BRANCH_B] },
+        },
+      };
+      await controller.listEmployees(TENANT_ID, mockUser, multiBranchReq, {});
+      expect(listEmployeesPage).toHaveBeenLastCalledWith(
+        TENANT_ID,
+        expect.objectContaining({
+          branchIds: [BRANCH_A, BRANCH_B],
+        }),
+        expect.any(Object),
+      );
+      await controller.exportEmployees(
+        TENANT_ID,
+        mockUser,
+        multiBranchReq,
+        { branchId: BRANCH_B, format: 'csv' },
+        createMockSpreadsheetResponse().res,
+      );
+      expect(exportEmployeesCsv).toHaveBeenLastCalledWith(
+        TENANT_ID,
+        expect.objectContaining({ branchId: BRANCH_B }),
+        expect.any(Object),
+      );
+      expect(() =>
+        controller.listEmployees(TENANT_ID, mockUser, multiBranchReq, {
+          branchId: BRANCH_C,
+        }),
+      ).toThrow(ForbiddenException);
+
+      // 2) Multi-department scopeBindings with includeSubDepts: forwards departmentIds + includeSubDepts; blocks DEPT_C
+      const multiDeptReq = {
+        rbacContext: {
+          effectiveScope: 'DEPARTMENT' as const,
+          actorUserId: USER_A,
+          actorDepartmentId: DEPT_A,
+          scopeBindings: {
+            departmentIds: [DEPT_A, DEPT_B],
+            includeSubDepts: true,
+          },
+        },
+      };
+      await controller.listEmployees(TENANT_ID, mockUser, multiDeptReq, {});
+      expect(listEmployeesPage).toHaveBeenLastCalledWith(
+        TENANT_ID,
+        expect.objectContaining({
+          departmentIds: [DEPT_A, DEPT_B],
+          includeSubDepts: true,
+        }),
+        expect.any(Object),
+      );
+      await expect(
+        controller.exportEmployees(
+          TENANT_ID,
+          mockUser,
+          multiDeptReq,
+          { departmentId: DEPT_C, format: 'csv' },
+          createMockSpreadsheetResponse().res,
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      // 3) TEAM scope: forwards teamManagerEmployeeId
+      const teamReq = {
+        rbacContext: {
+          effectiveScope: 'TEAM' as const,
+          actorUserId: USER_A,
+          actorEmployeeId: EMP_A,
+          actorBranchId: BRANCH_A,
+          actorDepartmentId: DEPT_A,
+        },
+      };
+      await controller.listEmployees(TENANT_ID, mockUser, teamReq, {});
+      expect(listEmployeesPage).toHaveBeenLastCalledWith(
+        TENANT_ID,
+        expect.objectContaining({
+          teamManagerEmployeeId: EMP_A,
+          branchId: BRANCH_A,
+        }),
+        expect.any(Object),
+      );
     });
   });
 });

@@ -32,6 +32,7 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { Action } from '../../../common/decorators/action.decorator';
 import { BulkActionResponseDto } from '../../../common/dto/bulk-action.dto';
 import {
   parseListQuery,
@@ -385,9 +386,11 @@ export class LeaveController {
   @Get('holidays')
   @RequirePermission('holidays:read', 'SELF')
   @ApiOperation({
-    summary: 'Get tenant holiday calendar for a given year',
+    summary:
+      'Get tenant holiday calendar for a given year (optionally merged with per-branch overrides via ?branchId=)',
   })
   @ApiQuery({ name: 'year', required: false, type: Number })
+  @ApiQuery({ name: 'branchId', required: false, type: String, format: 'uuid' })
   @ApiQuery({ name: 'q', required: false, type: String })
   @ApiQuery({ name: 'sortBy', required: false, type: String })
   @ApiQuery({ name: 'sortDir', required: false, enum: SortDirection })
@@ -405,13 +408,16 @@ export class LeaveController {
     @Query('sortBy') sortBy?: string,
     @Query('sortDir') sortDir?: string,
     @Query('limit') limit?: string,
+    @Query('branchId') branchId?: string,
   ) {
     const resolvedTenantId = requireTenant(tenantId);
     const resolvedYear = parseOptionalYear(year) ?? new Date().getUTCFullYear();
+    const validatedBranchId = parseOptionalUuid(branchId, 'branchId');
     return this.attendanceService.getHolidayCalendar(
       resolvedTenantId,
       resolvedYear,
       {
+        ...(validatedBranchId ? { branchId: validatedBranchId } : {}),
         q: parseOptionalBoundedString(q, 'q', 200),
         sortBy: parseStrictSortBy(sortBy, HOLIDAY_SORT_FIELDS),
         sortDir: parseStrictSortDir(sortDir),
@@ -564,6 +570,7 @@ export class LeaveController {
   }
 
   @Post('holidays')
+  @Action('holidays.calendar.write')
   @RequirePermission('holidays:write', 'TENANT')
   @ApiOperation({
     summary:
@@ -583,6 +590,7 @@ export class LeaveController {
     const dto = parseAttendanceDto(createHolidaySchema, rawDto);
     return this.attendanceService.createHoliday({
       tenantId: resolvedTenantId,
+      branchId: dto.branchId ?? null,
       officialKhDate: new Date(dto.officialKhDate),
       holidayNameKh: dto.holidayNameKh,
       holidayNameEn: dto.holidayNameEn,
@@ -710,7 +718,9 @@ export class LeaveController {
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
       branchId: scoped.branchId,
+      ...(scoped.branchIds ? { branchIds: scoped.branchIds } : {}),
       departmentId: scoped.departmentId,
+      ...(scoped.departmentIds ? { departmentIds: scoped.departmentIds } : {}),
       managerEmployeeId: scoped.managerEmployeeId,
       leaveTypeId: validatedLeaveTypeId,
       year: validatedYear,
@@ -792,7 +802,9 @@ export class LeaveController {
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
       branchId: scoped.branchId,
+      ...(scoped.branchIds ? { branchIds: scoped.branchIds } : {}),
       departmentId: scoped.departmentId,
+      ...(scoped.departmentIds ? { departmentIds: scoped.departmentIds } : {}),
       managerEmployeeId: scoped.managerEmployeeId,
       leaveTypeId: validatedLeaveTypeId,
       year: validatedYear,
@@ -872,7 +884,9 @@ export class LeaveController {
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
       branchId: scoped.branchId,
+      ...(scoped.branchIds ? { branchIds: scoped.branchIds } : {}),
       departmentId: scoped.departmentId,
+      ...(scoped.departmentIds ? { departmentIds: scoped.departmentIds } : {}),
       managerEmployeeId: scoped.managerEmployeeId,
       status: filters.status,
       leaveType: filters.leaveType,
@@ -949,7 +963,9 @@ export class LeaveController {
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
       branchId: scoped.branchId,
+      ...(scoped.branchIds ? { branchIds: scoped.branchIds } : {}),
       departmentId: scoped.departmentId,
+      ...(scoped.departmentIds ? { departmentIds: scoped.departmentIds } : {}),
       managerEmployeeId: scoped.managerEmployeeId,
       status: filters.status,
       leaveType: filters.leaveType,

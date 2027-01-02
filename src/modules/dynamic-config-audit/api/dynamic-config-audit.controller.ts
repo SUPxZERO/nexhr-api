@@ -14,6 +14,7 @@ import {
   Query,
   Req,
   Res,
+  SetMetadata,
   UnauthorizedException,
 } from '@nestjs/common';
 import {
@@ -24,6 +25,7 @@ import {
   ApiCookieAuth,
   ApiCreatedResponse,
   ApiForbiddenResponse,
+  ApiHeader,
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
@@ -41,6 +43,10 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import {
+  ACTION_KEY_META,
+  Action,
+} from '../../../common/decorators/action.decorator';
 import { BulkActionResponseDto } from '../../../common/dto/bulk-action.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
@@ -71,6 +77,7 @@ import {
   CustomFieldValidationResponseDto,
   DecideApprovalDto,
   DecideApprovalResponseDto,
+  DeleteRoleLayoutPreferenceResponseDto,
   DeleteSavedFilterViewResponseDto,
   EvaluateWorkflowDto,
   EvaluateWorkflowResponseDto,
@@ -119,7 +126,62 @@ import {
 } from './dto/dynamic-config-audit.dto';
 
 interface RbacRequestEnvelope {
-  rbacContext?: RbacContext;
+  rbacContext?: RbacContext & { stepUpVerified?: boolean };
+  stepUpVerified?: boolean;
+  idempotencyKey?: string;
+  headers?: Record<string, string | string[] | undefined>;
+}
+
+const STEP_UP_MAX_AGE_MS = 10 * 60 * 1000;
+
+function extractStepUpVerified(
+  req: RbacRequestEnvelope | undefined,
+  user: AuthenticatedUser | undefined,
+): boolean {
+  if (req?.stepUpVerified === true || req?.rbacContext?.stepUpVerified === true) {
+    return true;
+  }
+  const extendedUser = user as
+    | (AuthenticatedUser & {
+        stepUpVerified?: boolean;
+        mfaVerifiedAt?: number | string | Date;
+      })
+    | undefined;
+  if (extendedUser?.stepUpVerified === true) {
+    return true;
+  }
+  if (extendedUser?.mfaVerifiedAt !== undefined && extendedUser.mfaVerifiedAt !== null) {
+    const raw = extendedUser.mfaVerifiedAt;
+    const verifiedMs =
+      raw instanceof Date
+        ? raw.getTime()
+        : typeof raw === 'number'
+          ? raw < 1e12
+            ? raw * 1000
+            : raw
+          : Date.parse(String(raw));
+    const nowMs = Date.now();
+    if (
+      Number.isFinite(verifiedMs) &&
+      nowMs - verifiedMs <= STEP_UP_MAX_AGE_MS &&
+      verifiedMs <= nowMs + 60_000
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractIdempotencyKey(
+  req: RbacRequestEnvelope | undefined,
+): string | undefined {
+  if (typeof req?.idempotencyKey === 'string' && req.idempotencyKey.trim()) {
+    return req.idempotencyKey.trim();
+  }
+  const raw = req?.headers?.['idempotency-key'];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  return trimmed || undefined;
 }
 
 function parseOrThrow<T>(schema: ZodType<T>, input: unknown): T {
@@ -300,7 +362,7 @@ export class DynamicConfigAuditController {
   }
 
   @Post('custom-fields')
-  @RequirePermission('config:custom-fields:write')
+  @Action('config.custom-fields.write')
   @ApiOperation({
     summary: 'Register or update a dynamic JSONB custom field definition',
   })
@@ -345,7 +407,7 @@ export class DynamicConfigAuditController {
   }
 
   @Patch('custom-fields/:id')
-  @RequirePermission('config:custom-fields:write')
+  @Action('config.custom-fields.write')
   @ApiOperation({
     summary: 'Update an existing dynamic JSONB custom field definition',
   })
@@ -455,7 +517,8 @@ export class DynamicConfigAuditController {
   @Put('workflows/:actionKey')
   @RequirePermission('config:write')
   @ApiOperation({
-    summary: 'Create or replace an approval workflow policy and its stages',
+    summary:
+      'Create or version an approval workflow policy and its stages immutably with WORM audit',
   })
   @ApiParam({ name: 'actionKey', example: 'LEAVE_APPROVAL' })
   @ApiBody({ type: UpsertWorkflowPolicyDto })
@@ -467,12 +530,14 @@ export class DynamicConfigAuditController {
     @CurrentTenant() tenantId: string | null,
     @Param('actionKey') actionKey: string,
     @Body() body: UpsertWorkflowPolicyDto,
+    @CurrentUser() user?: AuthenticatedUser,
   ) {
     const dto = parseOrThrow(upsertWorkflowPolicySchema, body);
     return this.service.upsertWorkflowPolicy({
       ...dto,
       tenantId: requireTenant(tenantId),
       actionKey,
+      ...(user?.userId ? { actorUserId: user.userId } : {}),
     });
   }
 
@@ -515,7 +580,13 @@ export class DynamicConfigAuditController {
   @RequirePermission('approvals:decide', 'BRANCH')
   @ApiOperation({
     summary:
-      'Bulk approve or reject up to 200 unique pending approval workflows with per-item RBAC scope, Four-Eyes SoD, and WORM audit',
+      'Bulk approve or reject up to 200 unique pending approval workflows with per-item optimistic targetVersion locking, RBAC scope, Four-Eyes SoD, Idempotency-Key support, and WORM audit',
+  })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: false,
+    description:
+      'Optional idempotency key (<= 128 chars) preventing duplicate bulk approval decisions on retry.',
   })
   @ApiBody({ type: BulkDecideApprovalsDto })
   @ApiOkResponse({
@@ -530,13 +601,17 @@ export class DynamicConfigAuditController {
   ): Promise<BulkActionResponseDto> {
     const dto = parseOrThrow(bulkDecideApprovalsSchema, body);
     const scopeContext = extractScopeContext(req, user);
+    const idempotencyKey = extractIdempotencyKey(req);
     return this.service.bulkDecideApprovals({
       tenantId: requireTenant(tenantId),
       actorUserId: requireUserId(user),
       ids: dto.ids,
+      items: dto.items,
+      expectedTargetVersions: dto.expectedTargetVersions,
       decision: dto.decision,
       comment: dto.comment ?? null,
       channel: dto.channel ?? 'WEB',
+      ...(idempotencyKey ? { idempotencyKey } : {}),
       scopeContext,
     });
   }
@@ -546,7 +621,13 @@ export class DynamicConfigAuditController {
   @RequirePermission('approvals:decide', 'BRANCH')
   @ApiOperation({
     summary:
-      'Record a persisted approval decision enforcing RBAC scope, Four-Eyes SoD, role eligibility, distinct quorum, and targetVersion checks',
+      'Record a persisted approval decision enforcing RBAC scope, Four-Eyes SoD (including proxy subjectUserId & solo-owner override), role eligibility, distinct quorum, Idempotency-Key, and targetVersion checks',
+  })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: false,
+    description:
+      'Optional idempotency key (<= 128 chars) preventing duplicate approval decisions on retry.',
   })
   @ApiParam({
     name: 'id',
@@ -564,7 +645,7 @@ export class DynamicConfigAuditController {
   })
   @ApiConflictResponse({
     type: ProblemDetailsDto,
-    description: 'Duplicate stage vote rejected',
+    description: 'Duplicate stage vote or idempotency conflict rejected',
   })
   decideApproval(
     @CurrentTenant() tenantId: string | null,
@@ -576,6 +657,8 @@ export class DynamicConfigAuditController {
     const validatedId = assertUuid(id, 'id');
     const dto = parseOrThrow(decideApprovalSchema, body);
     const scopeContext = extractScopeContext(req, user);
+    const idempotencyKey = extractIdempotencyKey(req);
+    const stepUpVerified = extractStepUpVerified(req, user);
     return this.service.decideApproval({
       tenantId: requireTenant(tenantId),
       workflowId: validatedId,
@@ -584,6 +667,15 @@ export class DynamicConfigAuditController {
       actualTargetVersion: dto.actualTargetVersion,
       comment: dto.comment,
       channel: dto.channel,
+      ...(dto.soloOwnerOverride !== undefined
+        ? { soloOwnerOverride: dto.soloOwnerOverride }
+        : {}),
+      ...(dto.overrideReason !== undefined
+        ? { overrideReason: dto.overrideReason }
+        : {}),
+      ...(dto.stepUpMfaCode ? { stepUpMfaCode: dto.stepUpMfaCode } : {}),
+      ...(stepUpVerified ? { stepUpVerified: true } : {}),
+      ...(idempotencyKey ? { idempotencyKey } : {}),
       scopeContext,
     });
   }
@@ -756,7 +848,7 @@ export class DynamicConfigAuditController {
   }
 
   @Post('snapshots/:id/freeze')
-  @RequirePermission('config:snapshots:freeze', 'TENANT', 'Sensitive')
+  @Action('config.snapshots.freeze')
   @ApiOperation({
     summary:
       'Promote a SANDBOXED snapshot to PUBLISHED enforcing Four-Eyes SoD and superseding prior active snapshots',
@@ -999,6 +1091,7 @@ export class DynamicConfigAuditController {
 
   @Put('feature-flags/:flagKey')
   @RequirePermission('config:write')
+  @SetMetadata(ACTION_KEY_META, 'config.feature-flags.update')
   @ApiOperation({
     summary:
       'Upsert a tenant or branch-override feature flag and write a WORM audit entry',
@@ -1056,7 +1149,7 @@ export class DynamicConfigAuditController {
   @AllowAuthenticated()
   @ApiOperation({
     summary:
-      'Save own user layout preference, or a role layout template (requires config:write)',
+      'Save own user layout preference (blocked when role template isLocked=true), or save/lock a role layout template (requires config:write)',
   })
   @ApiParam({
     name: 'surface',
@@ -1083,6 +1176,39 @@ export class DynamicConfigAuditController {
       actorRoleKeys: user?.roleKeys ?? [],
       roleId: dto.roleId ?? null,
       layoutJson: dto.layoutJson,
+      ...(dto.isLocked !== undefined ? { isLocked: dto.isLocked } : {}),
+    });
+  }
+
+  @Delete('layouts/:surface')
+  @AllowAuthenticated()
+  @ApiOperation({
+    summary:
+      'Reset own personal layout override (or a role layout override with ?roleId= requiring config:write) back to inherited default',
+  })
+  @ApiParam({
+    name: 'surface',
+    enum: ['sidebar', 'dashboard'],
+    example: 'sidebar',
+  })
+  @ApiQuery({ name: 'roleId', required: false, type: String, format: 'uuid' })
+  @ApiOkResponse({
+    type: DeleteRoleLayoutPreferenceResponseDto,
+    description: 'Layout override reset to inherited default',
+  })
+  deleteLayoutPreference(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('surface') surface: string,
+    @Query('roleId', new OptionalUuidPipe('roleId')) roleId?: string,
+  ) {
+    const parsedSurface = parseOrThrow(layoutSurfaceSchema, surface);
+    const validatedRoleId = parseOptionalUuid(roleId, 'roleId');
+    return this.service.deleteLayoutPreference({
+      tenantId: requireTenant(tenantId),
+      surface: parsedSurface,
+      actorUserId: requireUserId(user),
+      roleId: validatedRoleId ?? null,
     });
   }
 }

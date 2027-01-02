@@ -9,6 +9,11 @@ import {
   type ListEnvelope,
 } from '../../../../common/dto/list-query.dto';
 import {
+  createUnitOfWork,
+  unwrapUnitOfWork,
+  type UnitOfWork,
+} from '../../../../common/types/unit-of-work';
+import {
   buildFacetBuckets,
   normalizeBilingualQuery,
   resolveSortField,
@@ -17,11 +22,15 @@ import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.servi
 import type {
   AppendPunchInput,
   AppendPunchResult,
+  ApproveLeaveInUowInput,
+  ApproveLeaveInUowResult,
   ApproveLeaveRequestInput,
   ApproveLeaveRequestResult,
   AttendanceExceptionRecord,
+  AttendanceExceptionReviewSnapshotRecord,
   AttendanceExceptionScopeTargetRecord,
   AttendancePunchRecord,
+  AttendanceWormAuditInput,
   BranchGeofencePostgisQuery,
   BranchGeofencePostgisResult,
   CancelLeaveRequestInput,
@@ -50,6 +59,7 @@ import type {
   LeaveRequestListQuery,
   LeaveRequestRecord,
   LeaveRequestScopeTargetRecord,
+  LeaveReviewSnapshotRecord,
   LeaveSodViolationAuditInput,
   LeaveTypeListQuery,
   LeaveTypeRecord,
@@ -60,12 +70,15 @@ import type {
   RejectLeaveRequestInput,
   ResolveAttendanceExceptionInput,
   ResolveAttendanceExceptionResult,
+  ResolveExceptionInUowInput,
+  ResolveExceptionInUowResult,
   RuleModuleScopeKey,
   SavedDailyScheduleInput,
   SavedDailyScheduleRecord,
   ShiftScheduleTemplateRecord,
   ShiftTemplateListQuery,
   SummaryListQuery,
+  TransitionLeaveStatusInUowInput,
   UpsertDailyAttendanceSummaryInput,
   UserEmployeeScopeRecord,
 } from '../interfaces/attendance.repository.interface';
@@ -155,6 +168,21 @@ interface TxLike {
   employee: {
     findFirst(args: unknown): Promise<Record<string, unknown> | null>;
     findMany?(args: unknown): Promise<Array<Record<string, unknown>>>;
+  };
+  branch?: {
+    findFirst?(args: unknown): Promise<Record<string, unknown> | null>;
+  };
+  department?: {
+    findFirst?(args: unknown): Promise<Record<string, unknown> | null>;
+  };
+  userAccount?: {
+    findFirst?(args: unknown): Promise<Record<string, unknown> | null>;
+  };
+  payrollAdjustment?: {
+    create(args: unknown): Promise<Record<string, unknown>>;
+  };
+  payrollCycle?: {
+    findFirst(args: unknown): Promise<Record<string, unknown> | null>;
   };
   wormAuditLog: {
     create(args: unknown): Promise<Record<string, unknown>>;
@@ -273,6 +301,38 @@ export class PrismaAttendanceRepository
     @Optional() redisOverride?: RedisNxClientLike,
   ) {
     this.injectedRedis = redisOverride ?? null;
+  }
+
+  private runWithTx<T>(
+    tenantId: string,
+    uow: UnitOfWork | undefined,
+    work: (tx: TxLike) => Promise<T>,
+  ): Promise<T> {
+    if (uow) {
+      return work(unwrapUnitOfWork<TxLike>(uow, tenantId));
+    }
+    return this.tenantPrisma.runInTenantTransaction(
+      (rawTx) => work(rawTx as TxLike),
+      tenantId,
+    );
+  }
+
+  private async findNextOpenPayrollCycleId(
+    tx: TxLike,
+    tenantId: string,
+    excludeCycleId?: string | null,
+  ): Promise<string | null> {
+    if (typeof tx.payrollCycle?.findFirst !== 'function') return null;
+    const row = await tx.payrollCycle.findFirst({
+      where: {
+        tenantId,
+        cycleStatus: { in: ['DRAFT', 'CALCULATED'] },
+        ...(excludeCycleId ? { cycleId: { not: excludeCycleId } } : {}),
+      },
+      orderBy: [{ serviceStartDate: 'asc' }],
+      select: { cycleId: true },
+    });
+    return row?.cycleId ? String(row.cycleId) : null;
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -547,7 +607,9 @@ export class PrismaAttendanceRepository
         where.employeeId = query.employeeId;
       } else if (
         query.branchId ||
+        (query.branchIds && query.branchIds.length > 0) ||
         query.departmentId ||
+        (query.departmentIds && query.departmentIds.length > 0) ||
         query.managerEmployeeId
       ) {
         scopedIds = await this.resolveScopedEmployeeIds(tx, query);
@@ -622,6 +684,15 @@ export class PrismaAttendanceRepository
         } else {
           where.branchId = branchId;
         }
+      } else if (options?.branchIds && options.branchIds.length > 0) {
+        if (options?.includeTenantDefaults) {
+          where.OR = [
+            { branchId: { in: options.branchIds } },
+            { branchId: null },
+          ];
+        } else {
+          where.branchId = { in: options.branchIds };
+        }
       }
       const q = normalizeBilingualQuery(options?.q);
       if (q) {
@@ -661,9 +732,9 @@ export class PrismaAttendanceRepository
   async findShiftTemplateById(
     tenantId: string,
     shiftId: string,
+    uow?: UnitOfWork,
   ): Promise<ShiftScheduleTemplateRecord | null> {
-    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as TxLike;
+    return this.runWithTx(tenantId, uow, async (tx) => {
       const row =
         typeof tx.shiftSchedule.findFirst === 'function'
           ? await tx.shiftSchedule.findFirst({
@@ -676,14 +747,14 @@ export class PrismaAttendanceRepository
               })
             )[0] ?? null;
       return row ? this.mapShiftTemplateRow(row) : null;
-    }, tenantId);
+    });
   }
 
   async createShiftTemplate(
     input: CreateShiftScheduleTemplateInput,
+    uow?: UnitOfWork,
   ): Promise<ShiftScheduleTemplateRecord> {
-    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as TxLike;
+    return this.runWithTx(input.tenantId, uow, async (tx) => {
       const row = await tx.shiftSchedule.create({
         data: {
           tenantId: input.tenantId,
@@ -703,7 +774,7 @@ export class PrismaAttendanceRepository
         },
       });
       return this.mapShiftTemplateRow(row);
-    }, input.tenantId);
+    });
   }
 
   async findPunchByIdempotencyKey(
@@ -998,11 +1069,19 @@ export class PrismaAttendanceRepository
       const baseWhere: Record<string, unknown> = { tenantId: query.tenantId };
       if (query.employeeId) {
         baseWhere.employeeId = query.employeeId;
-      } else if (query.departmentId || query.managerEmployeeId) {
+      } else if (
+        query.departmentId ||
+        (query.departmentIds && query.departmentIds.length > 0) ||
+        query.managerEmployeeId
+      ) {
         const scopedIds = await this.resolveScopedEmployeeIds(tx, query);
         if (scopedIds) baseWhere.employeeId = { in: scopedIds };
       }
-      if (query.branchId) baseWhere.branchId = query.branchId;
+      if (query.branchId) {
+        baseWhere.branchId = query.branchId;
+      } else if (query.branchIds && query.branchIds.length > 0) {
+        baseWhere.branchId = { in: query.branchIds };
+      }
       if (query.source) baseWhere.source = query.source;
       const fromBound = query.dateFrom ?? query.fromDate;
       const toBound = query.dateTo ?? query.toDate;
@@ -1301,218 +1380,326 @@ export class PrismaAttendanceRepository
 
   /**
    * Atomically resolves an OPEN attendance exception (`APPROVE` | `REJECT`),
-   * un-quarantining or excluding the associated punch, recomputing `DailyAttendanceSummary`,
-   * and appending an immutable `WormAuditLog` entry (S5-14).
+   * un-quarantining or excluding the associated punch, recomputing `DailyAttendanceSummary`
+   * ONLY if `lockedByCycleId === null` (else creating a forward-only `PayrollAdjustment`
+   * tagged `LATE_ATTENDANCE_POST_CUTOFF` per D6/D19), and appending an immutable `WormAuditLog` entry.
    */
   async resolveAttendanceExceptionAtomic(
     input: ResolveAttendanceExceptionInput,
   ): Promise<ResolveAttendanceExceptionResult> {
-    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as TxLike;
-      const existing =
-        typeof tx.attendanceException.findFirst === 'function'
-          ? await tx.attendanceException.findFirst({
+    const res = await this.tenantPrisma.runInTenantTransaction(
+      (rawTx) => this.resolveAttendanceExceptionWithTx(rawTx as TxLike, input),
+      input.tenantId,
+    );
+    return {
+      exception: res.exception,
+      summary: res.summary,
+      auditAction: res.auditAction,
+    };
+  }
+
+  async resolveAttendanceExceptionInUow(
+    uow: UnitOfWork,
+    input: ResolveExceptionInUowInput,
+  ): Promise<ResolveExceptionInUowResult> {
+    const tx = unwrapUnitOfWork<TxLike>(uow, input.tenantId);
+    return this.resolveAttendanceExceptionWithTx(tx, input);
+  }
+
+  private async resolveAttendanceExceptionWithTx(
+    tx: TxLike,
+    input: ResolveExceptionInUowInput,
+  ): Promise<ResolveExceptionInUowResult> {
+    const existing =
+      typeof tx.attendanceException.findFirst === 'function'
+        ? await tx.attendanceException.findFirst({
+            where: {
+              tenantId: input.tenantId,
+              exceptionId: input.exceptionId,
+            },
+          })
+        : (
+            await tx.attendanceException.findMany({
               where: {
                 tenantId: input.tenantId,
                 exceptionId: input.exceptionId,
               },
+              take: 1,
             })
-          : (
-              await tx.attendanceException.findMany({
-                where: {
-                  tenantId: input.tenantId,
-                  exceptionId: input.exceptionId,
-                },
-                take: 1,
-              })
-            )[0] ?? null;
+          )[0] ?? null;
 
-      if (!existing) {
-        throw new Error(`EXCEPTION_NOT_FOUND:${input.exceptionId}`);
-      }
-      if (String(existing.status) !== 'OPEN') {
-        throw new Error(`EXCEPTION_INVALID_STATUS:${String(existing.status)}`);
-      }
+    if (!existing) {
+      throw new Error(`EXCEPTION_NOT_FOUND:${input.exceptionId}`);
+    }
+    if (String(existing.status) !== 'OPEN') {
+      throw new Error(`EXCEPTION_INVALID_STATUS:${String(existing.status)}`);
+    }
 
-      const employeeId = (existing.employeeId as string | null) ?? null;
-      const emp = employeeId
-        ? await tx.employee.findFirst({
-            where: { tenantId: input.tenantId, employeeId },
-            select: {
-              userId: true,
-              employeeCode: true,
-              fullNameEn: true,
-              fullNameKh: true,
-            },
-          })
-        : null;
+    const employeeId = (existing.employeeId as string | null) ?? null;
+    const emp = employeeId
+      ? await tx.employee.findFirst({
+          where: { tenantId: input.tenantId, employeeId },
+          select: {
+            userId: true,
+            employeeCode: true,
+            fullNameEn: true,
+            fullNameKh: true,
+          },
+        })
+      : null;
 
-      if (uuidsEqualCaseInsensitive(emp?.userId, input.actorUserId)) {
-        throw new Error(
-          'FOUR_EYES_VIOLATION:Employees cannot resolve their own attendance exceptions.',
-        );
-      }
+    if (
+      !input.soloOwnerOverride &&
+      uuidsEqualCaseInsensitive(emp?.userId, input.actorUserId)
+    ) {
+      throw new Error(
+        'FOUR_EYES_VIOLATION:Employees cannot resolve their own attendance exceptions.',
+      );
+    }
 
-      const nextStatus = input.action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
-      const resolvedAtIso = new Date().toISOString();
-      const prevDetails =
-        (existing.detailsJson as Record<string, unknown>) ?? {};
-      const updatedDetails: Record<string, unknown> = {
-        ...prevDetails,
-        resolution: {
-          action: input.action,
-          resolutionNote: input.resolutionNote,
-          resolvedByUserId: input.actorUserId,
-          resolvedAt: resolvedAtIso,
+    const nextStatus = input.action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
+    const resolvedAtIso = new Date().toISOString();
+    const prevDetails =
+      (existing.detailsJson as Record<string, unknown>) ?? {};
+    const updatedDetails: Record<string, unknown> = {
+      ...prevDetails,
+      resolution: {
+        action: input.action,
+        resolutionNote: input.resolutionNote,
+        resolvedByUserId: input.actorUserId,
+        resolvedAt: resolvedAtIso,
+        ...(input.workflowId ? { workflowId: input.workflowId } : {}),
+      },
+    };
+
+    if (typeof tx.attendanceException.updateMany === 'function') {
+      const claimed = await tx.attendanceException.updateMany({
+        where: {
+          tenantId: input.tenantId,
+          exceptionId: input.exceptionId,
+          status: 'OPEN',
         },
-      };
+        data: {
+          status: nextStatus,
+          detailsJson: updatedDetails,
+          ...(input.workflowId ? { approvalWorkflowId: input.workflowId } : {}),
+        },
+      });
+      if (claimed.count === 0) {
+        throw new Error('EXCEPTION_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
+      }
+    } else if (typeof tx.attendanceException.update === 'function') {
+      await tx.attendanceException.update({
+        where: {
+          tenantId: input.tenantId,
+          exceptionId: input.exceptionId,
+        },
+        data: {
+          status: nextStatus,
+          detailsJson: updatedDetails,
+          ...(input.workflowId ? { approvalWorkflowId: input.workflowId } : {}),
+        },
+      });
+    }
 
-      if (typeof tx.attendanceException.updateMany === 'function') {
-        const claimed = await tx.attendanceException.updateMany({
-          where: {
-            tenantId: input.tenantId,
-            exceptionId: input.exceptionId,
-            status: 'OPEN',
-          },
-          data: {
-            status: nextStatus,
-            detailsJson: updatedDetails,
-          },
-        });
-        if (claimed.count === 0) {
-          throw new Error('EXCEPTION_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
+    const punchId =
+      typeof prevDetails.punchId === 'string' ? prevDetails.punchId : null;
+    const suggestedFsmState =
+      typeof prevDetails.nextFsmState === 'string'
+        ? (prevDetails.nextFsmState as FsmStateKey)
+        : 'CHECKED_IN';
+
+    if (
+      punchId &&
+      input.action === 'APPROVE' &&
+      typeof tx.attendancePunch.update === 'function'
+    ) {
+      await tx.attendancePunch.update({
+        where: { tenantId: input.tenantId, punchId },
+        data: {
+          fsmState: suggestedFsmState,
+        },
+      });
+    }
+
+    let updatedSummary: DailyAttendanceSummaryRecord | null = null;
+    let postCutoffAdjustmentCreated = false;
+    let adjustmentId: string | null = null;
+    let lockedByCycleId: string | null = null;
+    const workDate = toUtcDayDate(new Date(existing.workDate as string | Date));
+
+    if (employeeId) {
+      const startOfDay = workDate;
+      const endOfDay = new Date(startOfDay.getTime() + 86400000 - 1);
+
+      const dayPunchRows = await tx.attendancePunch.findMany({
+        where: {
+          tenantId: input.tenantId,
+          employeeId,
+          punchedAt: { gte: startOfDay, lte: endOfDay },
+        },
+        orderBy: [{ punchedAt: 'asc' }],
+      });
+
+      const dayExceptionRows = await tx.attendanceException.findMany({
+        where: {
+          tenantId: input.tenantId,
+          employeeId,
+          workDate,
+        },
+      });
+
+      const blockedPunchIds = new Set<string>();
+      const approvedPunchIds = new Set<string>();
+      for (const exRow of dayExceptionRows) {
+        const exId = String(exRow.exceptionId);
+        const exStatus =
+          exId === input.exceptionId ? nextStatus : String(exRow.status);
+        const exType = String(exRow.exceptionType);
+        const exDetails =
+          (exRow.detailsJson as Record<string, unknown>) ?? {};
+        const exPunchId =
+          typeof exDetails.punchId === 'string' ? exDetails.punchId : null;
+        if (!exPunchId) continue;
+
+        if (exStatus === 'REJECTED') {
+          blockedPunchIds.add(exPunchId);
+        } else if (
+          exStatus === 'OPEN' &&
+          (Boolean(exDetails.quarantined) ||
+            QUARANTINE_EXCEPTION_TYPES.has(exType))
+        ) {
+          blockedPunchIds.add(exPunchId);
+        } else if (exStatus === 'APPROVED') {
+          approvedPunchIds.add(exPunchId);
         }
-      } else if (typeof tx.attendanceException.update === 'function') {
-        await tx.attendanceException.update({
-          where: {
-            tenantId: input.tenantId,
-            exceptionId: input.exceptionId,
-          },
-          data: {
-            status: nextStatus,
-            detailsJson: updatedDetails,
-          },
-        });
       }
 
-      const punchId =
-        typeof prevDetails.punchId === 'string' ? prevDetails.punchId : null;
-      const suggestedFsmState =
-        typeof prevDetails.nextFsmState === 'string'
-          ? (prevDetails.nextFsmState as FsmStateKey)
-          : 'CHECKED_IN';
-
-      if (
-        punchId &&
-        input.action === 'APPROVE' &&
-        typeof tx.attendancePunch.update === 'function'
-      ) {
-        await tx.attendancePunch.update({
-          where: { tenantId: input.tenantId, punchId },
-          data: {
-            fsmState: suggestedFsmState,
-          },
-        });
-      }
-
-      let updatedSummary: DailyAttendanceSummaryRecord | null = null;
-      const workDate = toUtcDayDate(new Date(existing.workDate as string | Date));
-
-      if (employeeId) {
-        const startOfDay = workDate;
-        const endOfDay = new Date(startOfDay.getTime() + 86400000 - 1);
-
-        const dayPunchRows = await tx.attendancePunch.findMany({
-          where: {
-            tenantId: input.tenantId,
-            employeeId,
-            punchedAt: { gte: startOfDay, lte: endOfDay },
-          },
-          orderBy: [{ punchedAt: 'asc' }],
+      const eligiblePunches = dayPunchRows
+        .map((r) => this.mapPunchRow(r))
+        .filter((p) => {
+          if (blockedPunchIds.has(p.punchId)) return false;
+          if (approvedPunchIds.has(p.punchId)) return true;
+          return !(p.riskScore >= 40 && p.fsmState === null);
         });
 
-        const dayExceptionRows = await tx.attendanceException.findMany({
-          where: {
+      const schedRow = await tx.savedDailySchedule.findUnique({
+        where: {
+          tenantId_employeeId_workDate: {
             tenantId: input.tenantId,
             employeeId,
             workDate,
           },
-        });
+        },
+      });
+      const attendanceMode =
+        (schedRow?.attendanceMode as DailyAttendanceSummaryRecord['attendanceMode']) ??
+        'FIXED_SHIFT';
 
-        // Build quarantine / approval sets by punchId across all exceptions on that workDate
-        const blockedPunchIds = new Set<string>();
-        const approvedPunchIds = new Set<string>();
-        for (const exRow of dayExceptionRows) {
-          const exId = String(exRow.exceptionId);
-          const exStatus =
-            exId === input.exceptionId ? nextStatus : String(exRow.status);
-          const exType = String(exRow.exceptionType);
-          const exDetails =
-            (exRow.detailsJson as Record<string, unknown>) ?? {};
-          const exPunchId =
-            typeof exDetails.punchId === 'string' ? exDetails.punchId : null;
-          if (!exPunchId) continue;
-
-          if (exStatus === 'REJECTED') {
-            blockedPunchIds.add(exPunchId);
-          } else if (
-            exStatus === 'OPEN' &&
-            (Boolean(exDetails.quarantined) ||
-              QUARANTINE_EXCEPTION_TYPES.has(exType))
-          ) {
-            blockedPunchIds.add(exPunchId);
-          } else if (exStatus === 'APPROVED') {
-            approvedPunchIds.add(exPunchId);
-          }
-        }
-
-        const eligiblePunches = dayPunchRows
-          .map((r) => this.mapPunchRow(r))
-          .filter((p) => {
-            if (blockedPunchIds.has(p.punchId)) return false;
-            if (approvedPunchIds.has(p.punchId)) return true;
-            return !(p.riskScore >= 40 && p.fsmState === null);
-          });
-
-        const schedRow = await tx.savedDailySchedule.findUnique({
-          where: {
-            tenantId_employeeId_workDate: {
-              tenantId: input.tenantId,
-              employeeId,
-              workDate,
-            },
-          },
-        });
-        const attendanceMode =
-          (schedRow?.attendanceMode as DailyAttendanceSummaryRecord['attendanceMode']) ??
-          'FIXED_SHIFT';
-
-        const scanCount = eligiblePunches.length;
-        let presentFractionNum = 0;
-        let workedMinutes = 0;
-        if (attendanceMode === 'SINGLE_SCAN_PRESENCE') {
-          presentFractionNum = scanCount >= 1 ? 1 : 0;
-          workedMinutes = scanCount >= 1 ? 480 : 0;
-        } else if (attendanceMode === 'EXEMPT_AUTO_PRESENT') {
+      const scanCount = eligiblePunches.length;
+      let presentFractionNum = 0;
+      let workedMinutes = 0;
+      if (attendanceMode === 'SINGLE_SCAN_PRESENCE') {
+        presentFractionNum = scanCount >= 1 ? 1 : 0;
+        workedMinutes = scanCount >= 1 ? 480 : 0;
+      } else if (attendanceMode === 'EXEMPT_AUTO_PRESENT') {
+        presentFractionNum = 1;
+        workedMinutes = 480;
+      } else {
+        if (scanCount === 1) {
+          presentFractionNum = 0.5;
+          workedMinutes = 0;
+        } else if (scanCount >= 2) {
           presentFractionNum = 1;
-          workedMinutes = 480;
-        } else {
-          if (scanCount === 1) {
-            presentFractionNum = 0.5;
-            workedMinutes = 0;
-          } else if (scanCount >= 2) {
-            presentFractionNum = 1;
-            workedMinutes = Math.max(
-              0,
-              Math.round(
-                (eligiblePunches[scanCount - 1].punchedAt.getTime() -
-                  eligiblePunches[0].punchedAt.getTime()) /
-                  60000,
-              ),
-            );
-          }
+          workedMinutes = Math.max(
+            0,
+            Math.round(
+              (eligiblePunches[scanCount - 1].punchedAt.getTime() -
+                eligiblePunches[0].punchedAt.getTime()) /
+                60000,
+            ),
+          );
         }
+      }
 
+      // D6/D19 Payroll Cutoff Guard: NEVER mutate a locked DailyAttendanceSummary!
+      const existingSummaries =
+        typeof tx.dailyAttendanceSummary.findMany === 'function'
+          ? await tx.dailyAttendanceSummary.findMany({
+              where: {
+                tenantId: input.tenantId,
+                employeeId,
+                workDate,
+              },
+            })
+          : [];
+      const lockedSummary = existingSummaries.find(
+        (s) =>
+          s.lockedByCycleId !== null &&
+          s.lockedByCycleId !== undefined &&
+          String(s.lockedByCycleId).trim().length > 0,
+      );
+
+      if (lockedSummary) {
+        lockedByCycleId = String(lockedSummary.lockedByCycleId);
+        if (input.action === 'APPROVE') {
+          const targetCycleId = await this.findNextOpenPayrollCycleId(
+            tx,
+            input.tenantId,
+            lockedByCycleId,
+          );
+          if (tx.payrollAdjustment) {
+            const adj = await tx.payrollAdjustment.create({
+              data: {
+                tenantId: input.tenantId,
+                employeeId,
+                originCycleId: lockedByCycleId,
+                targetCycleId,
+                componentCode: 'LATE_ATTENDANCE_POST_CUTOFF',
+                deltaAmountKhr: '0',
+                sourceType: 'LATE_ATTENDANCE_POST_CUTOFF',
+                status: 'PENDING',
+                approvalWorkflowId: input.workflowId ?? null,
+                diffJson: {
+                  exceptionId: input.exceptionId,
+                  exceptionType: String(existing.exceptionType),
+                  workDate: workDate.toISOString().slice(0, 10),
+                  punchId,
+                  computedScanCount: scanCount,
+                  computedPresentDayFraction: presentFractionNum.toFixed(2),
+                  computedWorkedMinutes: workedMinutes,
+                  resolvedByUserId: input.actorUserId,
+                  note: 'Attendance exception approved after payroll cutoff — forward-only adjustment (D6/D19).',
+                },
+              },
+            });
+            adjustmentId = adj?.adjustmentId ? String(adj.adjustmentId) : null;
+          }
+          postCutoffAdjustmentCreated = true;
+
+          await tx.wormAuditLog.create({
+            data: {
+              tenantId: input.tenantId,
+              actorUserId: input.actorUserId,
+              actorKind: 'HUMAN',
+              workflowId: input.workflowId ?? null,
+              action: 'ATTENDANCE_POST_CUTOFF_ADJUSTMENT_CREATED',
+              entityType: 'PayrollAdjustment',
+              entityId: adjustmentId ?? input.exceptionId,
+              isStatutoryOverride: false,
+              summaryEn: `Created forward-only LATE_ATTENDANCE_POST_CUTOFF payroll adjustment for locked cycle ${lockedByCycleId}.`,
+              summaryKh: `បានបង្កើតការកែតម្រូវប្រាក់ខែក្រោយកាលកំណត់ LATE_ATTENDANCE_POST_CUTOFF សម្រាប់វដ្តប្រាក់ខែដែលបានចាក់សោ។`,
+              beforeAfterJson: {
+                exceptionId: input.exceptionId,
+                originCycleId: lockedByCycleId,
+                targetCycleId,
+                adjustmentId,
+                workDate: workDate.toISOString().slice(0, 10),
+              },
+            },
+          });
+        }
+      } else {
         const summaryStatus =
           scanCount > 0
             ? 'DRAFT'
@@ -1574,57 +1761,64 @@ export class PrismaAttendanceRepository
           : undefined;
         updatedSummary = this.mapSummaryRow(summaryRow, empNames);
       }
+    }
 
-      const auditAction =
-        input.action === 'APPROVE'
-          ? 'ATTENDANCE_EXCEPTION_APPROVED'
-          : 'ATTENDANCE_EXCEPTION_REJECTED';
+    const auditAction =
+      input.action === 'APPROVE'
+        ? 'ATTENDANCE_EXCEPTION_APPROVED'
+        : 'ATTENDANCE_EXCEPTION_REJECTED';
 
-      await tx.wormAuditLog.create({
-        data: {
-          tenantId: input.tenantId,
-          actorUserId: input.actorUserId,
-          actorKind: 'HUMAN',
-          action: auditAction,
-          entityType: 'AttendanceException',
-          entityId: input.exceptionId,
-          isStatutoryOverride: false,
-          summaryEn: `${input.action === 'APPROVE' ? 'Approved' : 'Rejected'} attendance exception ${input.exceptionId} (${String(existing.exceptionType)}).`,
-          summaryKh: `បានដោះស្រាយករណីលើកលែងវត្តមាន ${input.exceptionId} (${nextStatus})។`,
-          beforeAfterJson: {
-            before: { status: 'OPEN' },
-            after: {
-              status: nextStatus,
-              action: input.action,
-              resolutionNote: input.resolutionNote,
-              punchId,
-              presentDayFraction: updatedSummary?.presentDayFraction ?? null,
-            },
+    await tx.wormAuditLog.create({
+      data: {
+        tenantId: input.tenantId,
+        actorUserId: input.actorUserId,
+        actorKind: 'HUMAN',
+        workflowId: input.workflowId ?? null,
+        action: auditAction,
+        entityType: 'AttendanceException',
+        entityId: input.exceptionId,
+        isStatutoryOverride: false,
+        summaryEn: `${input.action === 'APPROVE' ? 'Approved' : 'Rejected'} attendance exception ${input.exceptionId} (${String(existing.exceptionType)}).`,
+        summaryKh: `បានដោះស្រាយករណីលើកលែងវត្តមាន ${input.exceptionId} (${nextStatus})។`,
+        beforeAfterJson: {
+          before: { status: 'OPEN' },
+          after: {
+            status: nextStatus,
+            action: input.action,
+            resolutionNote: input.resolutionNote,
+            punchId,
+            presentDayFraction: updatedSummary?.presentDayFraction ?? null,
+            postCutoffAdjustmentCreated,
+            adjustmentId,
+            lockedByCycleId,
           },
         },
-      });
+      },
+    });
 
-      const empNames: EmployeeNameFields | undefined = emp
-        ? {
-            employeeCode: emp.employeeCode ? String(emp.employeeCode) : null,
-            fullNameEn: emp.fullNameEn ? String(emp.fullNameEn) : null,
-            fullNameKh: emp.fullNameKh ? String(emp.fullNameKh) : null,
-          }
-        : undefined;
+    const empNames: EmployeeNameFields | undefined = emp
+      ? {
+          employeeCode: emp.employeeCode ? String(emp.employeeCode) : null,
+          fullNameEn: emp.fullNameEn ? String(emp.fullNameEn) : null,
+          fullNameKh: emp.fullNameKh ? String(emp.fullNameKh) : null,
+        }
+      : undefined;
 
-      return {
-        exception: this.mapExceptionRow(
-          {
-            ...existing,
-            status: nextStatus,
-            detailsJson: updatedDetails,
-          },
-          empNames,
-        ),
-        summary: updatedSummary,
-        auditAction,
-      };
-    }, input.tenantId);
+    return {
+      exception: this.mapExceptionRow(
+        {
+          ...existing,
+          status: nextStatus,
+          detailsJson: updatedDetails,
+        },
+        empNames,
+      ),
+      summary: updatedSummary,
+      auditAction,
+      postCutoffAdjustmentCreated,
+      adjustmentId,
+      lockedByCycleId,
+    };
   }
 
   async listSummaries(
@@ -1637,7 +1831,9 @@ export class PrismaAttendanceRepository
         baseWhere.employeeId = query.employeeId;
       } else if (
         query.branchId ||
+        (query.branchIds && query.branchIds.length > 0) ||
         query.departmentId ||
+        (query.departmentIds && query.departmentIds.length > 0) ||
         query.managerEmployeeId
       ) {
         const scopedIds = await this.resolveScopedEmployeeIds(tx, query);
@@ -1791,7 +1987,9 @@ export class PrismaAttendanceRepository
         baseWhere.employeeId = query.employeeId;
       } else if (
         query.branchId ||
+        (query.branchIds && query.branchIds.length > 0) ||
         query.departmentId ||
+        (query.departmentIds && query.departmentIds.length > 0) ||
         query.managerEmployeeId
       ) {
         const scopedIds = await this.resolveScopedEmployeeIds(tx, query);
@@ -2087,7 +2285,9 @@ export class PrismaAttendanceRepository
         where.employeeId = query.employeeId;
       } else if (
         query.branchId ||
+        (query.branchIds && query.branchIds.length > 0) ||
         query.departmentId ||
+        (query.departmentIds && query.departmentIds.length > 0) ||
         query.managerEmployeeId
       ) {
         where.employee = this.buildEmployeeScopeRelationFilter(query);
@@ -2203,7 +2403,9 @@ export class PrismaAttendanceRepository
         baseWhere.employeeId = query.employeeId;
       } else if (
         query.branchId ||
+        (query.branchIds && query.branchIds.length > 0) ||
         query.departmentId ||
+        (query.departmentIds && query.departmentIds.length > 0) ||
         query.managerEmployeeId
       ) {
         baseWhere.employee = this.buildEmployeeScopeRelationFilter(query);
@@ -2380,51 +2582,69 @@ export class PrismaAttendanceRepository
         throw err;
       }
 
-      if (tx.approvalWorkflowInstance) {
+      if (tx.approvalWorkflowInstance || typeof input.startWorkflow === 'function') {
         const leaveId = String(created.leaveId);
         const emp = await tx.employee.findFirst({
           where: { tenantId: input.tenantId, employeeId: input.employeeId },
-          select: { userId: true },
+          select: { userId: true, branchId: true, departmentId: true },
         });
+        const subjectUserId =
+          emp?.userId && String(emp.userId).trim().length > 0
+            ? String(emp.userId).trim()
+            : null;
+        const branchId = emp?.branchId ? String(emp.branchId) : null;
+        const departmentId = emp?.departmentId ? String(emp.departmentId) : null;
         // W1-DB-04: Never write employeeId into approval_workflow_instances.requester_id;
         // only persist a verified UserAccount.userId.
         const resolvedRequesterUserId =
           (typeof input.actorUserId === 'string' &&
           input.actorUserId.trim().length > 0
             ? input.actorUserId.trim()
-            : null) ??
-          (emp?.userId && String(emp.userId).trim().length > 0
-            ? String(emp.userId).trim()
-            : null);
+            : null) ?? subjectUserId;
 
         if (resolvedRequesterUserId) {
-          const payloadHash = createHash('sha256')
-            .update(
-              JSON.stringify({
-                leaveId,
-                employeeId: input.employeeId,
-                leaveType: input.leaveType,
-                startDate: input.startDate.toISOString(),
-                endDate: input.endDate.toISOString(),
-                totalDays: input.totalDays,
-                sickMonthTier: input.sickMonthTier ?? null,
-              }),
-            )
-            .digest('hex');
+          if (typeof input.startWorkflow === 'function') {
+            await input.startWorkflow(createUnitOfWork(input.tenantId, tx), {
+              leaveId,
+              targetVersion: Number(created.version ?? 1),
+              requesterUserId: resolvedRequesterUserId,
+              subjectUserId,
+              branchId,
+              departmentId,
+            });
+          } else if (tx.approvalWorkflowInstance) {
+            const payloadHash = createHash('sha256')
+              .update(
+                JSON.stringify({
+                  leaveId,
+                  employeeId: input.employeeId,
+                  leaveType: input.leaveType,
+                  startDate: input.startDate.toISOString(),
+                  endDate: input.endDate.toISOString(),
+                  totalDays: input.totalDays,
+                  sickMonthTier: input.sickMonthTier ?? null,
+                }),
+              )
+              .digest('hex');
 
-          await tx.approvalWorkflowInstance.create({
-            data: {
-              tenantId: input.tenantId,
-              requesterId: resolvedRequesterUserId,
-              targetEntityType: 'LeaveRequest',
-              targetEntityId: leaveId,
-              targetVersion: 1,
-              payloadHash,
-              currentStage: 1,
-              totalStages: 1,
-              decision: 'PENDING',
-            },
-          });
+            await tx.approvalWorkflowInstance.create({
+              data: {
+                tenantId: input.tenantId,
+                actionKey: 'leave.requests.create',
+                requesterId: resolvedRequesterUserId,
+                subjectUserId,
+                branchId,
+                departmentId,
+                targetEntityType: 'LeaveRequest',
+                targetEntityId: leaveId,
+                targetVersion: Number(created.version ?? 1),
+                payloadHash,
+                currentStage: 1,
+                totalStages: 1,
+                decision: 'PENDING',
+              },
+            });
+          }
         }
       }
 
@@ -3312,12 +3532,23 @@ export class PrismaAttendanceRepository
       const tx = rawTx as TxLike;
       if (!tx.holidayCalendar) return [];
       const where: Record<string, unknown> = { tenantId, year };
+      const andClauses: Array<Record<string, unknown>> = [];
+      if (options?.branchId) {
+        andClauses.push({
+          OR: [{ branchId: null }, { branchId: options.branchId }],
+        });
+      }
       const q = normalizeBilingualQuery(options?.q);
       if (q) {
-        where.OR = [
-          { holidayNameEn: { contains: q, mode: 'insensitive' } },
-          { holidayNameKh: { contains: q, mode: 'insensitive' } },
-        ];
+        andClauses.push({
+          OR: [
+            { holidayNameEn: { contains: q, mode: 'insensitive' } },
+            { holidayNameKh: { contains: q, mode: 'insensitive' } },
+          ],
+        });
+      }
+      if (andClauses.length > 0) {
+        where.AND = andClauses;
       }
       const sortField = resolveSortField(
         options?.sortBy,
@@ -3351,14 +3582,39 @@ export class PrismaAttendanceRepository
     }, tenantId);
   }
 
+  async findHolidayById(
+    tenantId: string,
+    holidayId: string,
+    uow?: UnitOfWork,
+  ): Promise<HolidayCalendarRecord | null> {
+    return this.runWithTx(tenantId, uow, async (tx) => {
+      if (!tx.holidayCalendar) return null;
+      const row =
+        typeof tx.holidayCalendar.findFirst === 'function'
+          ? await tx.holidayCalendar.findFirst({
+              where: { tenantId, holidayId },
+            })
+          : (
+              await tx.holidayCalendar.findMany({
+                where: { tenantId, holidayId },
+                take: 1,
+              })
+            )[0] ?? null;
+      return row ? this.mapHolidayRow(row) : null;
+    });
+  }
+
   async createHolidayCalendar(
     input: CreateHolidayCalendarInput,
+    uow?: UnitOfWork,
   ): Promise<HolidayCalendarRecord> {
-    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
-      const tx = rawTx as TxLike;
+    return this.runWithTx(input.tenantId, uow, async (tx) => {
       const row = await tx.holidayCalendar!.create({
         data: {
           tenantId: input.tenantId,
+          ...(input.branchId !== undefined
+            ? { branchId: input.branchId }
+            : {}),
           officialKhDate: toUtcDayDate(input.officialKhDate),
           observedDate: toUtcDayDate(input.observedDate),
           holidayNameKh: input.holidayNameKh,
@@ -3369,7 +3625,24 @@ export class PrismaAttendanceRepository
         },
       });
       return this.mapHolidayRow(row);
-    }, input.tenantId);
+    });
+  }
+
+  async branchExistsInTenant(
+    tenantId: string,
+    branchId: string,
+  ): Promise<boolean> {
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as TxLike;
+      if (typeof tx.branch?.findFirst !== 'function') {
+        return false;
+      }
+      const found = await tx.branch.findFirst({
+        where: { tenantId, branchId },
+        select: { branchId: true },
+      });
+      return Boolean(found?.branchId);
+    }, tenantId);
   }
 
   /**
@@ -3595,7 +3868,9 @@ export class PrismaAttendanceRepository
   private buildEmployeeScopeRelationFilter(query: {
     tenantId?: string;
     branchId?: string;
+    branchIds?: string[];
     departmentId?: string;
+    departmentIds?: string[];
     managerEmployeeId?: string;
   }): Record<string, unknown> {
     const filter: Record<string, unknown> = {};
@@ -3604,15 +3879,22 @@ export class PrismaAttendanceRepository
     }
     if (query.branchId) {
       filter.branchId = query.branchId;
+    } else if (query.branchIds && query.branchIds.length > 0) {
+      filter.branchId = { in: query.branchIds };
     }
-    if (query.departmentId && query.managerEmployeeId) {
+    const departmentFilter = query.departmentId
+      ? { departmentId: query.departmentId }
+      : query.departmentIds && query.departmentIds.length > 0
+        ? { departmentId: { in: query.departmentIds } }
+        : null;
+    if (departmentFilter && query.managerEmployeeId) {
       filter.OR = [
-        { departmentId: query.departmentId },
+        departmentFilter,
         { managerId: query.managerEmployeeId },
         { employeeId: query.managerEmployeeId },
       ];
-    } else if (query.departmentId) {
-      filter.departmentId = query.departmentId;
+    } else if (departmentFilter) {
+      Object.assign(filter, departmentFilter);
     } else if (query.managerEmployeeId) {
       filter.OR = [
         { managerId: query.managerEmployeeId },
@@ -3627,7 +3909,9 @@ export class PrismaAttendanceRepository
     query: {
       tenantId: string;
       branchId?: string;
+      branchIds?: string[];
       departmentId?: string;
+      departmentIds?: string[];
       managerEmployeeId?: string;
     },
   ): Promise<string[] | null> {
@@ -3702,9 +3986,15 @@ export class PrismaAttendanceRepository
   }
 
   private mapHolidayRow(row: Record<string, unknown>): HolidayCalendarRecord {
+    const branchId =
+      typeof row.branchId === 'string' && row.branchId.trim().length > 0
+        ? row.branchId
+        : null;
     return {
       holidayId: String(row.holidayId),
       tenantId: String(row.tenantId),
+      branchId,
+      source: branchId ? 'BRANCH' : 'COMPANY',
       officialKhDate: new Date(row.officialKhDate as string | Date),
       observedDate: new Date(row.observedDate as string | Date),
       holidayNameKh: String(row.holidayNameKh),
@@ -3844,6 +4134,767 @@ export class PrismaAttendanceRepository
       weeklyPatternJson:
         (row.weeklyPatternJson as Record<string, unknown>) ?? {},
     };
+  }
+
+  async loadLeaveReviewSnapshotInUow(
+    uow: UnitOfWork,
+    tenantId: string,
+    leaveId: string,
+  ): Promise<LeaveReviewSnapshotRecord | null> {
+    const tx = unwrapUnitOfWork<TxLike>(uow, tenantId);
+    const leave = await tx.leaveRequest.findFirst({
+      where: { tenantId, leaveId },
+    });
+    if (!leave) return null;
+
+    const employeeId = String(leave.employeeId);
+    const startDate = new Date(leave.startDate as string | Date);
+    const endDate = new Date(leave.endDate as string | Date);
+    const totalDaysStr = String(leave.totalDays ?? '0');
+
+    const emp = await tx.employee.findFirst({
+      where: { tenantId, employeeId },
+      select: {
+        employeeCode: true,
+        fullNameEn: true,
+        fullNameKh: true,
+        branchId: true,
+        departmentId: true,
+        userId: true,
+      },
+    });
+    const branchId = emp?.branchId ? String(emp.branchId) : null;
+    const departmentId = emp?.departmentId ? String(emp.departmentId) : null;
+    const subjectUserId = emp?.userId ? String(emp.userId) : null;
+
+    const branchRow =
+      branchId && typeof tx.branch?.findFirst === 'function'
+        ? await tx.branch.findFirst({
+            where: { tenantId, branchId },
+            select: { branchName: true },
+          })
+        : null;
+    const deptRow =
+      departmentId && typeof tx.department?.findFirst === 'function'
+        ? await tx.department.findFirst({
+            where: { tenantId, departmentId },
+            select: { deptName: true },
+          })
+        : null;
+
+    const wfRow =
+      typeof tx.approvalWorkflowInstance?.findFirst === 'function'
+        ? await tx.approvalWorkflowInstance.findFirst({
+            where: {
+              tenantId,
+              targetEntityType: 'LeaveRequest',
+              targetEntityId: leaveId,
+            },
+            orderBy: [{ createdAt: 'desc' }],
+          })
+        : null;
+    const requesterUserId = wfRow?.requesterId
+      ? String(wfRow.requesterId)
+      : subjectUserId;
+    let requesterName: string | null = emp?.fullNameEn
+      ? String(emp.fullNameEn)
+      : null;
+    if (
+      requesterUserId &&
+      !uuidsEqualCaseInsensitive(requesterUserId, subjectUserId)
+    ) {
+      const reqEmp = await tx.employee.findFirst({
+        where: { tenantId, userId: requesterUserId },
+        select: { fullNameEn: true },
+      });
+      if (reqEmp?.fullNameEn) {
+        requesterName = String(reqEmp.fullNameEn);
+      } else if (typeof tx.userAccount?.findFirst === 'function') {
+        const ua = await tx.userAccount.findFirst({
+          where: { userId: requesterUserId },
+          select: { fullName: true, email: true },
+        });
+        requesterName = ua?.fullName
+          ? String(ua.fullName)
+          : ua?.email
+            ? String(ua.email)
+            : requesterName;
+      }
+    }
+
+    let leaveTypeId = (leave.leaveTypeId as string | null) ?? null;
+    let leaveTypeRow: Record<string, unknown> | null = null;
+    if (leaveTypeId && typeof tx.leaveType?.findFirst === 'function') {
+      leaveTypeRow = await tx.leaveType.findFirst({
+        where: { tenantId, leaveTypeId },
+      });
+    } else if (typeof tx.leaveType?.findFirst === 'function') {
+      const code = normalizeLeaveCode(String(leave.leaveType ?? ''));
+      leaveTypeRow = await tx.leaveType.findFirst({
+        where: {
+          tenantId,
+          code: { in: [code, String(leave.leaveType ?? '').trim().toUpperCase()] },
+        },
+      });
+      if (leaveTypeRow?.leaveTypeId) {
+        leaveTypeId = String(leaveTypeRow.leaveTypeId);
+      }
+    }
+
+    let balanceRemainingBefore: string | null = null;
+    let balanceRemainingAfter: string | null = null;
+    if (leaveTypeId) {
+      const balRows = await tx.leaveBalance.findMany({
+        where: {
+          tenantId,
+          employeeId,
+          leaveTypeId,
+          year: startDate.getUTCFullYear(),
+        },
+        take: 1,
+      });
+      if (balRows.length > 0) {
+        const b = balRows[0];
+        const before = new Decimal(String(b.openingDays ?? '0'))
+          .plus(String(b.accruedDays ?? '0'))
+          .plus(String(b.carriedDays ?? '0'))
+          .minus(String(b.usedDays ?? '0'));
+        const after = before.minus(new Decimal(totalDaysStr || '0'));
+        balanceRemainingBefore = before.toFixed(2);
+        balanceRemainingAfter = after.toFixed(2);
+      }
+    }
+
+    let overlappingDeptLeaveCount = 0;
+    let overlappingBranchLeaveCount = 0;
+    if (branchId || departmentId) {
+      const peers = await tx.leaveRequest.findMany({
+        where: {
+          tenantId,
+          status: { in: ['PENDING', 'APPROVED'] },
+          leaveId: { not: leaveId },
+          employeeId: { not: employeeId },
+          startDate: { lte: endDate },
+          endDate: { gte: startDate },
+        },
+        select: { employeeId: true },
+      });
+      if (peers.length > 0 && typeof tx.employee.findMany === 'function') {
+        const peerEmpIds = Array.from(
+          new Set(peers.map((p) => String(p.employeeId))),
+        );
+        const peerEmps = await tx.employee.findMany({
+          where: { tenantId, employeeId: { in: peerEmpIds } },
+          select: { employeeId: true, branchId: true, departmentId: true },
+        });
+        const peerMeta = new Map(
+          peerEmps.map((pe) => [
+            String(pe.employeeId),
+            {
+              branchId: pe.branchId ? String(pe.branchId) : null,
+              departmentId: pe.departmentId ? String(pe.departmentId) : null,
+            },
+          ]),
+        );
+        for (const p of peers) {
+          const m = peerMeta.get(String(p.employeeId));
+          if (!m) continue;
+          if (branchId && m.branchId === branchId) {
+            overlappingBranchLeaveCount += 1;
+          }
+          if (departmentId && m.departmentId === departmentId) {
+            overlappingDeptLeaveCount += 1;
+          }
+        }
+      }
+    }
+
+    const lockedSummaries =
+      typeof tx.dailyAttendanceSummary.findMany === 'function'
+        ? await tx.dailyAttendanceSummary.findMany({
+            where: {
+              tenantId,
+              employeeId,
+              workDate: {
+                gte: toUtcDayDate(startDate),
+                lte: toUtcDayDate(endDate),
+              },
+              lockedByCycleId: { not: null },
+            },
+          })
+        : [];
+    const lockedCycleIds = Array.from(
+      new Set(
+        lockedSummaries
+          .map((s) => (s.lockedByCycleId ? String(s.lockedByCycleId) : null))
+          .filter((v): v is string => Boolean(v)),
+      ),
+    );
+    const lockedWorkDates = lockedSummaries
+      .filter((s) => Boolean(s.lockedByCycleId))
+      .map((s) =>
+        new Date(s.workDate as string | Date).toISOString().slice(0, 10),
+      );
+
+    return {
+      leaveId: String(leave.leaveId),
+      tenantId,
+      employeeId,
+      employeeCode: emp?.employeeCode ? String(emp.employeeCode) : null,
+      employeeNameEn: emp?.fullNameEn ? String(emp.fullNameEn) : null,
+      employeeNameKh: emp?.fullNameKh ? String(emp.fullNameKh) : null,
+      branchId,
+      branchName: branchRow?.branchName ? String(branchRow.branchName) : null,
+      departmentId,
+      departmentName: deptRow?.deptName ? String(deptRow.deptName) : null,
+      requesterUserId,
+      requesterName,
+      subjectUserId,
+      leaveTypeId,
+      leaveTypeCode: leaveTypeRow?.code
+        ? String(leaveTypeRow.code)
+        : String(leave.leaveType),
+      leaveTypeNameEn: leaveTypeRow?.nameEn
+        ? String(leaveTypeRow.nameEn)
+        : null,
+      leaveTypeNameKh: leaveTypeRow?.nameKh
+        ? String(leaveTypeRow.nameKh)
+        : null,
+      isPaid: leaveTypeRow?.isPaid !== false,
+      startDate,
+      endDate,
+      totalDays: totalDaysStr,
+      sickMonthTier:
+        leave.sickMonthTier === null || leave.sickMonthTier === undefined
+          ? null
+          : Number(leave.sickMonthTier),
+      status: leave.status as LeaveReviewSnapshotRecord['status'],
+      reason: (leave.reason as string | null) ?? null,
+      version: Number(leave.version ?? 1),
+      balanceRemainingBefore,
+      balanceRemainingAfter,
+      overlappingDeptLeaveCount,
+      overlappingBranchLeaveCount,
+      lockedCycleIds,
+      lockedWorkDates,
+    };
+  }
+
+  async approveLeaveRequestInUow(
+    uow: UnitOfWork,
+    input: ApproveLeaveInUowInput,
+  ): Promise<ApproveLeaveInUowResult> {
+    const tx = unwrapUnitOfWork<TxLike>(uow, input.tenantId);
+    const existing = await tx.leaveRequest.findFirst({
+      where: { tenantId: input.tenantId, leaveId: input.leaveId },
+    });
+    if (!existing) {
+      throw new Error(`LEAVE_NOT_FOUND:${input.leaveId}`);
+    }
+    if (String(existing.status) !== 'PENDING') {
+      throw new Error(`LEAVE_INVALID_STATUS:${String(existing.status)}`);
+    }
+
+    const employeeId = String(existing.employeeId);
+    const emp = await tx.employee.findFirst({
+      where: { tenantId: input.tenantId, employeeId },
+      select: { userId: true },
+    });
+
+    if (
+      !input.soloOwnerOverride &&
+      uuidsEqualCaseInsensitive(emp?.userId, input.approverUserId)
+    ) {
+      throw new Error(
+        'FOUR_EYES_VIOLATION:Subject employee cannot approve their own leave request.',
+      );
+    }
+
+    const startDate = new Date(existing.startDate as string | Date);
+    const endDate = new Date(existing.endDate as string | Date);
+    const overlaps = await tx.$queryRaw<Array<Record<string, unknown>>>`
+      SELECT leave_id
+      FROM leave_requests
+      WHERE tenant_id = ${input.tenantId}::uuid
+        AND employee_id = ${employeeId}::uuid
+        AND status IN ('PENDING', 'APPROVED')
+        AND leave_range && tstzrange(${startDate}::timestamptz, ${endDate}::timestamptz, '[]')
+        AND leave_id <> ${input.leaveId}::uuid
+      LIMIT 1
+    `;
+    if (overlaps.length > 0) {
+      throw new Error(
+        `LEAVE_OVERLAP_CONFLICT:${String(overlaps[0].leave_id)}`,
+      );
+    }
+
+    const rawTotalDays = String(existing.totalDays ?? '0');
+    const deductibleDaysStr = await this.resolveTxHolidayAdjustedDays(
+      tx,
+      input.tenantId,
+      startDate,
+      endDate,
+      rawTotalDays,
+    );
+
+    let leaveTypeId = (existing.leaveTypeId as string | null) ?? null;
+    if (!leaveTypeId && typeof tx.leaveType?.findFirst === 'function') {
+      const normalizedCode = normalizeLeaveCode(
+        String(existing.leaveType ?? ''),
+      );
+      const foundLt = await tx.leaveType.findFirst({
+        where: {
+          tenantId: input.tenantId,
+          code: {
+            in: [
+              normalizedCode,
+              String(existing.leaveType ?? '').trim().toUpperCase(),
+            ],
+          },
+        },
+        select: { leaveTypeId: true },
+      });
+      if (foundLt?.leaveTypeId) {
+        leaveTypeId = String(foundLt.leaveTypeId);
+      }
+    }
+
+    const nextStoredTotalDays =
+      Number(deductibleDaysStr) > 0 ? deductibleDaysStr : rawTotalDays;
+    if (typeof tx.leaveRequest.updateMany === 'function') {
+      const claimed = await tx.leaveRequest.updateMany({
+        where: {
+          tenantId: input.tenantId,
+          leaveId: input.leaveId,
+          status: 'PENDING',
+        },
+        data: {
+          status: 'APPROVED',
+          ...(leaveTypeId ? { leaveTypeId } : {}),
+          totalDays: nextStoredTotalDays,
+        },
+      });
+      if (claimed.count === 0) {
+        throw new Error('LEAVE_INVALID_STATUS:CONCURRENT_CLAIM_FAILED');
+      }
+    } else {
+      await tx.leaveRequest.update({
+        where: { tenantId: input.tenantId, leaveId: input.leaveId },
+        data: {
+          status: 'APPROVED',
+          ...(leaveTypeId ? { leaveTypeId } : {}),
+          totalDays: nextStoredTotalDays,
+        },
+      });
+    }
+
+    let deductedRemainingDays: string | null = null;
+    if (leaveTypeId && Number(deductibleDaysStr) > 0) {
+      const leaveType =
+        typeof tx.leaveType?.findFirst === 'function'
+          ? await tx.leaveType.findFirst({
+              where: { tenantId: input.tenantId, leaveTypeId },
+              select: { isPaid: true },
+            })
+          : await tx.leaveType.findUnique({
+              where: {
+                tenantId_leaveTypeId: {
+                  tenantId: input.tenantId,
+                  leaveTypeId,
+                },
+              },
+              select: { isPaid: true },
+            });
+      if (leaveType?.isPaid !== false) {
+        const year = startDate.getUTCFullYear();
+        const balanceRows = await tx.$queryRaw<Array<Record<string, unknown>>>`
+          UPDATE leave_balances
+          SET
+            used_days = used_days + ${deductibleDaysStr}::numeric,
+            updated_at = NOW()
+          WHERE tenant_id = ${input.tenantId}::uuid
+            AND employee_id = ${employeeId}::uuid
+            AND leave_type_id = ${leaveTypeId}::uuid
+            AND year = ${year}::int
+            AND (opening_days + accrued_days + carried_days - used_days) >= ${deductibleDaysStr}::numeric
+          RETURNING (opening_days + accrued_days + carried_days - used_days) AS remaining_days
+        `;
+        if (balanceRows.length === 0) {
+          throw new Error(
+            `INSUFFICIENT_LEAVE_BALANCE:${employeeId}:${leaveTypeId}:${year}`,
+          );
+        }
+        deductedRemainingDays = String(balanceRows[0].remaining_days);
+      }
+    }
+
+    // D6/D19 Payroll Cutoff Check: NEVER mutate locked DailyAttendanceSummary rows;
+    // emit forward-only PayrollAdjustment rows tagged LATE_LEAVE_POST_CUTOFF instead!
+    const lockedSummaries =
+      typeof tx.dailyAttendanceSummary.findMany === 'function'
+        ? await tx.dailyAttendanceSummary.findMany({
+            where: {
+              tenantId: input.tenantId,
+              employeeId,
+              workDate: {
+                gte: toUtcDayDate(startDate),
+                lte: toUtcDayDate(endDate),
+              },
+              lockedByCycleId: { not: null },
+            },
+          })
+        : [];
+    const datesByCycle = new Map<string, string[]>();
+    for (const s of lockedSummaries) {
+      if (!s.lockedByCycleId) continue;
+      const cid = String(s.lockedByCycleId);
+      const dayStr = new Date(s.workDate as string | Date)
+        .toISOString()
+        .slice(0, 10);
+      const list = datesByCycle.get(cid) ?? [];
+      list.push(dayStr);
+      datesByCycle.set(cid, list);
+    }
+
+    const lockedCycleIds = Array.from(datesByCycle.keys());
+    const adjustmentIds: string[] = [];
+    let postCutoffAdjustmentCreated = false;
+
+    for (const originCycleId of lockedCycleIds) {
+      const targetCycleId = await this.findNextOpenPayrollCycleId(
+        tx,
+        input.tenantId,
+        originCycleId,
+      );
+      const lockedDates = datesByCycle.get(originCycleId) ?? [];
+      let adjId: string | null = null;
+      if (tx.payrollAdjustment) {
+        const adj = await tx.payrollAdjustment.create({
+          data: {
+            tenantId: input.tenantId,
+            employeeId,
+            originCycleId,
+            targetCycleId,
+            componentCode: 'LATE_LEAVE_POST_CUTOFF',
+            deltaAmountKhr: '0',
+            sourceType: 'LATE_LEAVE_POST_CUTOFF',
+            status: 'PENDING',
+            approvalWorkflowId: input.workflowId ?? null,
+            diffJson: {
+              leaveId: input.leaveId,
+              leaveType: String(existing.leaveType),
+              startDate: startDate.toISOString().slice(0, 10),
+              endDate: endDate.toISOString().slice(0, 10),
+              deductedDays: deductibleDaysStr,
+              lockedWorkDates: lockedDates,
+              approvedByUserId: input.approverUserId,
+              note: 'Leave approved after payroll attendance cutoff — forward-only adjustment (D6/D19).',
+            },
+          },
+        });
+        adjId = adj?.adjustmentId ? String(adj.adjustmentId) : null;
+        if (adjId) adjustmentIds.push(adjId);
+      }
+      postCutoffAdjustmentCreated = true;
+
+      await tx.wormAuditLog.create({
+        data: {
+          tenantId: input.tenantId,
+          actorUserId: input.approverUserId,
+          actorKind: 'HUMAN',
+          workflowId: input.workflowId ?? null,
+          action: 'LEAVE_POST_CUTOFF_ADJUSTMENT_CREATED',
+          entityType: 'PayrollAdjustment',
+          entityId: adjId ?? input.leaveId,
+          isStatutoryOverride: false,
+          summaryEn: `Created forward-only LATE_LEAVE_POST_CUTOFF adjustment for locked cycle ${originCycleId}.`,
+          summaryKh: `បានបង្កើតការកែតម្រូវប្រាក់ខែក្រោយកាលកំណត់ LATE_LEAVE_POST_CUTOFF សម្រាប់វដ្តប្រាក់ខែដែលបានចាក់សោ។`,
+          beforeAfterJson: {
+            leaveId: input.leaveId,
+            originCycleId,
+            targetCycleId,
+            adjustmentId: adjId,
+            lockedWorkDates: lockedDates,
+          },
+        },
+      });
+    }
+
+    const updated =
+      (await tx.leaveRequest.findFirst({
+        where: { tenantId: input.tenantId, leaveId: input.leaveId },
+      })) ?? {
+        ...existing,
+        status: 'APPROVED',
+        leaveTypeId,
+        totalDays: nextStoredTotalDays,
+      };
+
+    const auditAction = 'LEAVE_REQUEST_APPROVED';
+    await tx.wormAuditLog.create({
+      data: {
+        tenantId: input.tenantId,
+        actorUserId: input.approverUserId,
+        actorKind: 'HUMAN',
+        workflowId: input.workflowId ?? null,
+        action: auditAction,
+        entityType: 'LeaveRequest',
+        entityId: input.leaveId,
+        isStatutoryOverride: false,
+        summaryEn: `Approved leave request ${input.leaveId} (${deductibleDaysStr}d).`,
+        summaryKh: `បានអនុម័តសំណើសុំច្បាប់ ${input.leaveId}។`,
+        beforeAfterJson: {
+          before: { status: 'PENDING', totalDays: rawTotalDays },
+          after: {
+            status: 'APPROVED',
+            deductedDays: deductibleDaysStr,
+            remainingDays: deductedRemainingDays,
+            postCutoffAdjustmentCreated,
+            adjustmentIds,
+            lockedCycleIds,
+            comment: input.comment ?? null,
+          },
+        },
+      },
+    });
+
+    return {
+      leave: this.mapLeaveRequestRow(updated),
+      deductedRemainingDays,
+      auditAction,
+      postCutoffAdjustmentCreated,
+      adjustmentIds,
+      lockedCycleIds,
+    };
+  }
+
+  async transitionLeaveRequestStatusInUow(
+    uow: UnitOfWork,
+    input: TransitionLeaveStatusInUowInput,
+  ): Promise<{ leave: LeaveRequestRecord; refundedRemainingDays: string | null }> {
+    const tx = unwrapUnitOfWork<TxLike>(uow, input.tenantId);
+    const existing = await tx.leaveRequest.findFirst({
+      where: { tenantId: input.tenantId, leaveId: input.leaveId },
+    });
+    if (!existing) {
+      throw new Error(`LEAVE_NOT_FOUND:${input.leaveId}`);
+    }
+    const prevStatus = String(existing.status);
+    let refundedRemainingDays: string | null = null;
+
+    if (prevStatus !== input.nextStatus) {
+      await tx.leaveRequest.update({
+        where: { tenantId: input.tenantId, leaveId: input.leaveId },
+        data: { status: input.nextStatus },
+      });
+    }
+
+    if (
+      prevStatus === 'APPROVED' &&
+      input.nextStatus === 'CANCELLED' &&
+      input.refundIfApproved &&
+      existing.leaveTypeId &&
+      Number(existing.totalDays ?? '0') > 0
+    ) {
+      const startDate = new Date(existing.startDate as string | Date);
+      const rows = await tx.$queryRaw<Array<Record<string, unknown>>>`
+        UPDATE leave_balances
+        SET
+          used_days = GREATEST(0, used_days - ${String(existing.totalDays)}::numeric),
+          updated_at = NOW()
+        WHERE tenant_id = ${input.tenantId}::uuid
+          AND employee_id = ${String(existing.employeeId)}::uuid
+          AND leave_type_id = ${String(existing.leaveTypeId)}::uuid
+          AND year = ${startDate.getUTCFullYear()}::int
+        RETURNING (opening_days + accrued_days + carried_days - used_days) AS remaining_days
+      `;
+      if (rows.length > 0) {
+        refundedRemainingDays = String(rows[0].remaining_days);
+      }
+    }
+
+    await tx.wormAuditLog.create({
+      data: {
+        tenantId: input.tenantId,
+        actorUserId: input.actorUserId,
+        actorKind: 'HUMAN',
+        workflowId: input.workflowId ?? null,
+        action: input.auditAction,
+        entityType: 'LeaveRequest',
+        entityId: input.leaveId,
+        isStatutoryOverride: false,
+        summaryEn: `Leave request ${input.leaveId}: ${prevStatus} -> ${input.nextStatus}.`,
+        summaryKh: `សំណើសុំច្បាប់ ${input.leaveId}: ${prevStatus} -> ${input.nextStatus}។`,
+        beforeAfterJson: {
+          before: { status: prevStatus },
+          after: {
+            status: input.nextStatus,
+            note: input.note ?? null,
+            refundedRemainingDays,
+          },
+        },
+      },
+    });
+
+    return {
+      leave: this.mapLeaveRequestRow({ ...existing, status: input.nextStatus }),
+      refundedRemainingDays,
+    };
+  }
+
+  async loadAttendanceExceptionReviewSnapshotInUow(
+    uow: UnitOfWork,
+    tenantId: string,
+    exceptionId: string,
+  ): Promise<AttendanceExceptionReviewSnapshotRecord | null> {
+    const tx = unwrapUnitOfWork<TxLike>(uow, tenantId);
+    const existing =
+      typeof tx.attendanceException.findFirst === 'function'
+        ? await tx.attendanceException.findFirst({
+            where: { tenantId, exceptionId },
+          })
+        : (
+            await tx.attendanceException.findMany({
+              where: { tenantId, exceptionId },
+              take: 1,
+            })
+          )[0] ?? null;
+    if (!existing) return null;
+
+    const employeeId = (existing.employeeId as string | null) ?? null;
+    const workDate = toUtcDayDate(new Date(existing.workDate as string | Date));
+    const detailsJson = (existing.detailsJson as Record<string, unknown>) ?? {};
+
+    const emp = employeeId
+      ? await tx.employee.findFirst({
+          where: { tenantId, employeeId },
+          select: {
+            employeeCode: true,
+            fullNameEn: true,
+            fullNameKh: true,
+            branchId: true,
+            departmentId: true,
+          },
+        })
+      : null;
+    const branchId = emp?.branchId ? String(emp.branchId) : null;
+    const departmentId = emp?.departmentId ? String(emp.departmentId) : null;
+
+    const branchRow =
+      branchId && typeof tx.branch?.findFirst === 'function'
+        ? await tx.branch.findFirst({
+            where: { tenantId, branchId },
+            select: { branchName: true },
+          })
+        : null;
+    const deptRow =
+      departmentId && typeof tx.department?.findFirst === 'function'
+        ? await tx.department.findFirst({
+            where: { tenantId, departmentId },
+            select: { deptName: true },
+          })
+        : null;
+
+    let scheduledShift: AttendanceExceptionReviewSnapshotRecord['scheduledShift'] =
+      null;
+    let actualPunch: AttendanceExceptionReviewSnapshotRecord['actualPunch'] =
+      null;
+    let lockedByCycleId: string | null = null;
+
+    if (employeeId) {
+      const sched = await tx.savedDailySchedule.findUnique({
+        where: {
+          tenantId_employeeId_workDate: { tenantId, employeeId, workDate },
+        },
+      });
+      if (sched) {
+        const snap = (sched.resolvedShiftSnap as Record<string, unknown>) ?? {};
+        scheduledShift = {
+          shiftName: typeof snap.shiftName === 'string' ? snap.shiftName : null,
+          startTime: typeof snap.startTime === 'string' ? snap.startTime : null,
+          endTime: typeof snap.endTime === 'string' ? snap.endTime : null,
+          attendanceMode: String(sched.attendanceMode ?? 'FIXED_SHIFT'),
+        };
+      }
+
+      const punchId =
+        typeof detailsJson.punchId === 'string' ? detailsJson.punchId : null;
+      const punchRow = punchId
+        ? await tx.attendancePunch.findFirst({
+            where: { tenantId, punchId },
+          })
+        : await tx.attendancePunch.findFirst({
+            where: {
+              tenantId,
+              employeeId,
+              punchedAt: {
+                gte: workDate,
+                lte: new Date(workDate.getTime() + 86400000 - 1),
+              },
+            },
+            orderBy: [{ punchedAt: 'asc' }],
+          });
+      if (punchRow) {
+        actualPunch = {
+          punchId: String(punchRow.punchId),
+          punchedAt: new Date(punchRow.punchedAt as string | Date),
+          source: String(punchRow.source),
+          geofenceValid: Boolean(punchRow.geofenceValid),
+          riskScore: Number(punchRow.riskScore ?? 0),
+        };
+      }
+
+      const summaries = await tx.dailyAttendanceSummary.findMany({
+        where: { tenantId, employeeId, workDate },
+      });
+      const locked = summaries.find((s) => Boolean(s.lockedByCycleId));
+      if (locked?.lockedByCycleId) {
+        lockedByCycleId = String(locked.lockedByCycleId);
+      }
+    }
+
+    return {
+      exceptionId: String(existing.exceptionId),
+      tenantId,
+      employeeId,
+      employeeCode: emp?.employeeCode ? String(emp.employeeCode) : null,
+      employeeNameEn: emp?.fullNameEn ? String(emp.fullNameEn) : null,
+      employeeNameKh: emp?.fullNameKh ? String(emp.fullNameKh) : null,
+      branchId,
+      branchName: branchRow?.branchName ? String(branchRow.branchName) : null,
+      departmentId,
+      departmentName: deptRow?.deptName ? String(deptRow.deptName) : null,
+      workDate,
+      exceptionType: String(existing.exceptionType),
+      status: String(existing.status),
+      detailsJson,
+      scheduledShift,
+      actualPunch,
+      lockedByCycleId,
+    };
+  }
+
+  async writeAuditLogInUow(
+    uow: UnitOfWork,
+    input: AttendanceWormAuditInput,
+  ): Promise<string | null> {
+    const tx = unwrapUnitOfWork<TxLike>(uow, input.tenantId);
+    const row = await tx.wormAuditLog.create({
+      data: {
+        tenantId: input.tenantId,
+        actorUserId: input.actorUserId,
+        actorKind: 'HUMAN',
+        workflowId: input.workflowId ?? null,
+        action: input.action,
+        entityType: input.entityType,
+        entityId: input.entityId,
+        isStatutoryOverride: false,
+        summaryEn: input.summaryEn,
+        summaryKh: input.summaryKh,
+        beforeAfterJson: input.beforeAfterJson,
+      },
+    });
+    return row?.auditId ? String(row.auditId) : null;
   }
 
   private mapLeaveRequestRow(row: Record<string, unknown>): LeaveRequestRecord {

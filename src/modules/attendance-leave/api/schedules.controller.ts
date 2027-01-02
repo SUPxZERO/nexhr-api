@@ -32,6 +32,7 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { Action } from '../../../common/decorators/action.decorator';
 import {
   BulkActionResponseDto,
   BulkItemStatus,
@@ -231,19 +232,23 @@ export class SchedulesController {
     const parsedLimit = parseOptionalLimit(limit, MAX_SCHEDULE_LIST_LIMIT);
 
     // ATT-02: Always enforce actor branch scope even when branchId query param is omitted.
-    const { branchId: scopedBranchId, effectiveScope } =
-      await enforceBranchReadScope(
-        this.attendanceService,
-        resolvedTenantId,
-        user,
-        validatedBranchId,
-        req,
-      );
+    const {
+      branchId: scopedBranchId,
+      branchIds: scopedBranchIds,
+      effectiveScope,
+    } = await enforceBranchReadScope(
+      this.attendanceService,
+      resolvedTenantId,
+      user,
+      validatedBranchId,
+      req,
+    );
 
     return this.attendanceService.listShiftTemplates(
       resolvedTenantId,
       scopedBranchId,
       {
+        ...(scopedBranchIds ? { branchIds: scopedBranchIds } : {}),
         q: boundedQ,
         sortBy: boundedSortBy,
         sortDir: parsedSortDir,
@@ -306,19 +311,23 @@ export class SchedulesController {
     const boundedSortBy = parseBoundedQueryString(sortBy, 'sortBy', 64);
     const parsedSortDir = parseOptionalSortDir(sortDir);
 
-    const { branchId: scopedBranchId, effectiveScope } =
-      await enforceBranchReadScope(
-        this.attendanceService,
-        resolvedTenantId,
-        user,
-        validatedBranchId,
-        req,
-      );
+    const {
+      branchId: scopedBranchId,
+      branchIds: scopedBranchIds,
+      effectiveScope,
+    } = await enforceBranchReadScope(
+      this.attendanceService,
+      resolvedTenantId,
+      user,
+      validatedBranchId,
+      req,
+    );
 
     const templates = await this.attendanceService.listShiftTemplates(
       resolvedTenantId,
       scopedBranchId,
       {
+        ...(scopedBranchIds ? { branchIds: scopedBranchIds } : {}),
         q: boundedQ,
         sortBy: boundedSortBy,
         sortDir: parsedSortDir,
@@ -357,6 +366,7 @@ export class SchedulesController {
   }
 
   @Post('templates')
+  @Action('schedules.templates.write')
   @RequirePermission('schedules:templates:write', 'BRANCH')
   @ApiOperation({
     summary: 'Create a shift schedule template for the active tenant',
@@ -461,12 +471,14 @@ export class SchedulesController {
       req,
     );
 
-    // ATT-01: Forward enforced branchId / departmentId / managerEmployeeId scope filters.
+    // ATT-01: Forward enforced branchId / branchIds / departmentId / departmentIds / managerEmployeeId scope filters.
     return this.attendanceService.listDailySchedules({
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
       branchId: scoped.branchId,
+      ...(scoped.branchIds ? { branchIds: scoped.branchIds } : {}),
       departmentId: scoped.departmentId,
+      ...(scoped.departmentIds ? { departmentIds: scoped.departmentIds } : {}),
       managerEmployeeId: scoped.managerEmployeeId,
       fromDate: parsedFromDate,
       toDate: parsedToDate,
@@ -551,7 +563,9 @@ export class SchedulesController {
       tenantId: resolvedTenantId,
       employeeId: scoped.employeeId,
       branchId: scoped.branchId,
+      ...(scoped.branchIds ? { branchIds: scoped.branchIds } : {}),
       departmentId: scoped.departmentId,
+      ...(scoped.departmentIds ? { departmentIds: scoped.departmentIds } : {}),
       managerEmployeeId: scoped.managerEmployeeId,
       fromDate: parsedFromDate,
       toDate: parsedToDate,

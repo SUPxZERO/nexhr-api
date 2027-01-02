@@ -13,6 +13,7 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 import { REQUIRE_PERMISSION_KEY } from '../../../common/decorators';
+import { ACTION_KEY_META } from '../../../common/decorators/action.decorator';
 import { BulkItemStatus } from '../../../common/dto/bulk-action.dto';
 import {
   CSV_MIME_TYPE,
@@ -22,6 +23,8 @@ import {
 import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import type { DynamicRbacEngineService } from '../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import type { RecruitmentService } from '../services/recruitment.service';
+import type { RecruitmentIntelligenceOrchestratorService } from '../services/sub-modules/recruitment-intelligence-orchestrator.service';
+import * as RecruitmentIntelligenceDtos from './dto/recruitment-intelligence.dto';
 import * as RecruitmentDtos from './dto/recruitment.dto';
 import { RecruitmentController } from './recruitment.controller';
 
@@ -170,7 +173,11 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
     expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.createJob)).toEqual({
       target: 'recruitment:jobs:write',
       scope: 'TENANT',
+      sensitivity: 'Basic',
     });
+    expect(Reflect.getMetadata(ACTION_KEY_META, proto.createJob)).toBe(
+      'recruitment.jobs.write',
+    );
     expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.getJobWithRubric)).toEqual({
       target: 'recruitment:jobs:read',
       scope: 'TENANT',
@@ -178,7 +185,11 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
     expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.updateJob)).toEqual({
       target: 'recruitment:jobs:write',
       scope: 'TENANT',
+      sensitivity: 'Basic',
     });
+    expect(Reflect.getMetadata(ACTION_KEY_META, proto.updateJob)).toBe(
+      'recruitment.jobs.write',
+    );
     expect(
       Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.listCandidatesForJob),
     ).toEqual({
@@ -196,16 +207,26 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
       sensitivity: 'Sensitive',
     });
     expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.transitionStage)).toEqual({
-      target: 'recruitment:candidates:write',
+      target: 'recruitment:candidates:stage',
       scope: 'TENANT',
+      sensitivity: 'Personal',
     });
+    expect(Reflect.getMetadata(ACTION_KEY_META, proto.transitionStage)).toBe(
+      'recruitment.candidates.stage-update',
+    );
     expect(
       Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.convertCandidateToEmployee),
     ).toEqual({
-      target: 'recruitment:candidates:write',
+      target: 'recruitment:candidates:convert',
       scope: 'TENANT',
       sensitivity: 'Sensitive',
     });
+    expect(
+      Reflect.getMetadata(ACTION_KEY_META, proto.convertCandidateToEmployee),
+    ).toBe('recruitment.candidates.convert-to-employee');
+    expect(Reflect.getMetadata(ACTION_KEY_META, proto.batchUploadCandidates)).toBe(
+      'recruitment.candidates.upload',
+    );
     expect(Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.semanticQuery)).toEqual({
       target: 'recruitment:candidates:read',
       scope: 'TENANT',
@@ -224,28 +245,30 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
     expect('ProblemDetailsDto' in RecruitmentDtos).toBe(false);
     expect('ProblemDetailsErrorDto' in RecruitmentDtos).toBe(false);
 
-    for (const [exportName, exportedVal] of Object.entries(RecruitmentDtos)) {
-      if (typeof exportedVal !== 'function' || !exportedVal.prototype) continue;
-      const fields: string[] =
-        Reflect.getMetadata(
-          'swagger/apiModelPropertiesArray',
-          exportedVal.prototype,
-        ) ?? [];
-      for (const rawField of fields) {
-        const propName = rawField.replace(/^:/, '');
-        const meta = Reflect.getMetadata(
-          'swagger/apiModelProperties',
-          exportedVal.prototype,
-          propName,
-        ) as { type?: unknown } | undefined;
-        expect(
-          meta?.type,
-          `${exportName}.${propName} must declare an explicit non-Object Swagger type`,
-        ).toBeDefined();
-        expect(
-          meta?.type,
-          `${exportName}.${propName} must not use bare Object in @ApiProperty`,
-        ).not.toBe(Object);
+    for (const dtoModule of [RecruitmentDtos, RecruitmentIntelligenceDtos]) {
+      for (const [exportName, exportedVal] of Object.entries(dtoModule)) {
+        if (typeof exportedVal !== 'function' || !exportedVal.prototype) continue;
+        const fields: string[] =
+          Reflect.getMetadata(
+            'swagger/apiModelPropertiesArray',
+            exportedVal.prototype,
+          ) ?? [];
+        for (const rawField of fields) {
+          const propName = rawField.replace(/^:/, '');
+          const meta = Reflect.getMetadata(
+            'swagger/apiModelProperties',
+            exportedVal.prototype,
+            propName,
+          ) as { type?: unknown } | undefined;
+          expect(
+            meta?.type,
+            `${exportName}.${propName} must declare an explicit non-Object Swagger type`,
+          ).toBeDefined();
+          expect(
+            meta?.type,
+            `${exportName}.${propName} must not use bare Object in @ApiProperty`,
+          ).not.toBe(Object);
+        }
       }
     }
   });
@@ -814,5 +837,163 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
         { fileName: 'cv.txt', fileBase64: '!!!not-base64!!!' },
       ),
     ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('wires all 20 flagship intelligence endpoints with StrictUuidPipe, static-before-parameterized order, fail-closed BR-22 blind gates, and orchestrator delegation', async () => {
+    const proto = RecruitmentController.prototype;
+    const methodOrder = Object.getOwnPropertyNames(proto).filter(
+      (name) => name !== 'constructor',
+    );
+    expect(methodOrder.indexOf('naturalLanguageSearch')).toBeLessThan(
+      methodOrder.indexOf('getCandidateDossier'),
+    );
+    expect(methodOrder.indexOf('semanticQuery')).toBeLessThan(
+      methodOrder.indexOf('getCandidateDossier'),
+    );
+
+    const flagshipUuidRoutes: Array<{
+      method: keyof RecruitmentController;
+      paramName: string;
+    }> = [
+      { method: 'batchUploadCandidates', paramName: 'jobId' },
+      { method: 'compareCandidates', paramName: 'jobId' },
+      { method: 'simulateRubric', paramName: 'jobId' },
+      { method: 'rescoreJob', paramName: 'jobId' },
+      { method: 'rediscoverTalent', paramName: 'jobId' },
+      { method: 'getTelegramApplyLink', paramName: 'jobId' },
+      { method: 'getCandidateDossier', paramName: 'applicationId' },
+      { method: 'getCandidateTraces', paramName: 'applicationId' },
+      { method: 'getCandidateCvPreview', paramName: 'applicationId' },
+      { method: 'overrideCandidateCriterion', paramName: 'applicationId' },
+      { method: 'getCandidateInterviewGuide', paramName: 'applicationId' },
+      { method: 'listCandidateScorecards', paramName: 'applicationId' },
+      { method: 'upsertCandidateScorecard', paramName: 'applicationId' },
+      { method: 'generateOfferLetterPdf', paramName: 'applicationId' },
+      { method: 'requestBlindUnmask', paramName: 'applicationId' },
+      { method: 'deleteSkillGraphEdge', paramName: 'edgeId' },
+    ];
+
+    for (const { method, paramName } of flagshipUuidRoutes) {
+      const routeArgs = Reflect.getMetadata(
+        ROUTE_ARGS_METADATA,
+        RecruitmentController,
+        method,
+      ) as Record<string, { data?: string; pipes?: unknown[] }> | undefined;
+      const paramEntry = Object.values(routeArgs ?? {}).find(
+        (entry) => entry.data === paramName,
+      );
+      expect(paramEntry, `${String(method)} must bind :${paramName}`).toBeDefined();
+      const strictPipe = (paramEntry?.pipes ?? []).find(
+        (p): p is StrictUuidPipe => p instanceof StrictUuidPipe,
+      );
+      expect(
+        strictPipe,
+        `${String(method)} must bind StrictUuidPipe on :${paramName}`,
+      ).toBeInstanceOf(StrictUuidPipe);
+    }
+
+    const orchestrator = {
+      batchUploadCandidates: vi.fn(async () => ({
+        jobId: '11111111-1111-1111-1111-111111111111',
+        totalFiles: 1,
+        succeeded: 1,
+        failed: 0,
+        asyncMode: false,
+        results: [],
+      })),
+      getCandidateDossier: vi.fn(async () => ({
+        applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+        blindMode: true,
+      })),
+      getCandidateTraces: vi.fn(async () => ({
+        applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+        traces: [],
+      })),
+      getCandidateCvPreview: vi.fn(async () => ({
+        applicationId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+        presignedDownloadUrl: null,
+      })),
+      overrideCandidateCriterion: vi.fn(async () => ({ verdicts: [] })),
+      getCandidateInterviewGuide: vi.fn(async () => ({ guide: { cards: [] } })),
+      listCandidateScorecards: vi.fn(async () => ({ blindCalibrationActive: true })),
+      upsertCandidateScorecard: vi.fn(async () => ({ blindCalibrationActive: false })),
+      compareJobCandidates: vi.fn(async () => ({ candidates: [] })),
+      simulateJobRubric: vi.fn(async () => ({ processingMs: 2 })),
+      rescoreJobCandidates: vi.fn(async () => ({ mode: 'SYNC_SAFE', rescoredCount: 2 })),
+      rediscoverTalentForJob: vi.fn(async () => ({ candidates: [] })),
+      naturalLanguageSearch: vi.fn(async () => ({ totalMatches: 0, candidates: [] })),
+      simulateOfferCost: vi.fn(async () => ({ grossUsd: '850.00' })),
+      generateOfferLetterPdf: vi.fn(async () => ({ sha256: 'abc' })),
+      requestBlindUnmaskLease: vi.fn(async () => ({ grantedScope: 'recruitment:pii:unmask' })),
+      getTelegramApplyLink: vi.fn(async () => ({ deepLinkUrl: 'https://t.me/nexhr_bot?start=apply_123' })),
+      listSkillGraph: vi.fn(async () => ({ curatedCount: 159, curatedSkills: [], customEdges: [] })),
+      upsertSkillGraphEdge: vi.fn(async () => ({ edgeId: 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee' })),
+      deleteSkillGraphEdge: vi.fn(async () => ({ deleted: true, edgeId: 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee' })),
+    } as unknown as RecruitmentIntelligenceOrchestratorService;
+
+    const controller = new RecruitmentController(
+      {} as RecruitmentService,
+      undefined,
+      orchestrator,
+    );
+    const tenantId = '22222222-2222-2222-2222-222222222222';
+    const jobId = '11111111-1111-1111-1111-111111111111';
+    const appId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+    const edgeId = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee';
+    const user = { userId: 'u-hr-1', tenantId } as never;
+
+    // Fail-closed BR-22 blind gates on dossier, cv preview, compare, rediscover, nl-search
+    for (const call of [
+      () => controller.getCandidateDossier(tenantId, user, appId, { blindMode: false }, { rbacContext: { hasPiiUnmask: false } }),
+      () => controller.getCandidateCvPreview(tenantId, user, appId, { blindMode: false }, { rbacContext: { hasPiiUnmask: false } }),
+      () => controller.compareCandidates(tenantId, user, jobId, { applicationIds: [appId, edgeId], blindMode: false }, { rbacContext: { hasPiiUnmask: false } }),
+      () => controller.rediscoverTalent(tenantId, user, jobId, { blindMode: false }, { rbacContext: { hasPiiUnmask: false } }),
+      () => controller.naturalLanguageSearch(tenantId, user, { query: 'HR', blindMode: false }, { rbacContext: { hasPiiUnmask: false } }),
+    ]) {
+      await expect(call()).rejects.toBeInstanceOf(ForbiddenException);
+    }
+
+    // Happy-path delegations across all flagship routes
+    await controller.batchUploadCandidates(tenantId, user, jobId, [], {});
+    await controller.getCandidateDossier(tenantId, user, appId, {}, { rbacContext: { hasPiiUnmask: false } });
+    await controller.getCandidateTraces(tenantId, appId);
+    await controller.getCandidateCvPreview(tenantId, user, appId, { blindMode: false }, { rbacContext: { hasPiiUnmask: true } });
+    await controller.overrideCandidateCriterion(tenantId, user, appId, 'skill:nssf', { verdict: 'MEETS', reason: 'Verified' });
+    await controller.getCandidateInterviewGuide(tenantId, appId, {});
+    await controller.listCandidateScorecards(tenantId, user, appId);
+    await controller.upsertCandidateScorecard(tenantId, user, appId, { criteriaRatingsJson: { tech: 4.5 }, overallRating: 4.5, recommendation: 'HIRE' });
+    await controller.compareCandidates(tenantId, user, jobId, { applicationIds: [appId, edgeId] });
+    await controller.simulateRubric(tenantId, jobId, { detWeight: 0.5, bm25Weight: 0.3, semanticWeight: 0.2 });
+    await controller.rescoreJob(tenantId, user, jobId, { asyncMode: false });
+    await controller.rediscoverTalent(tenantId, user, jobId, { topK: 5 });
+    await controller.naturalLanguageSearch(tenantId, user, { query: 'Workshop supervisor 3+ years' });
+    await controller.simulateOfferCost(tenantId, { baseSalary: 850, contractType: 'UDC' });
+    await controller.generateOfferLetterPdf(tenantId, user, appId, { contractType: 'UDC', baseSalaryUsd: 850, startDate: '2026-07-01' });
+    await controller.requestBlindUnmask(tenantId, user, appId, { reason: 'Panel interview' });
+    await controller.getTelegramApplyLink(tenantId, jobId, {});
+    await controller.listSkillGraph(tenantId, {});
+    await controller.upsertSkillGraphEdge(tenantId, user, { sourceSkill: 'nestjs', targetSkill: 'typescript', relationType: 'IMPLIES' });
+    await controller.deleteSkillGraphEdge(tenantId, user, edgeId);
+
+    expect(orchestrator.batchUploadCandidates).toHaveBeenCalledTimes(1);
+    expect(orchestrator.getCandidateDossier).toHaveBeenCalledTimes(1);
+    expect(orchestrator.getCandidateTraces).toHaveBeenCalledTimes(1);
+    expect(orchestrator.getCandidateCvPreview).toHaveBeenCalledWith(tenantId, appId, { blindMode: false, hasPiiUnmask: true });
+    expect(orchestrator.overrideCandidateCriterion).toHaveBeenCalledTimes(1);
+    expect(orchestrator.getCandidateInterviewGuide).toHaveBeenCalledTimes(1);
+    expect(orchestrator.listCandidateScorecards).toHaveBeenCalledTimes(1);
+    expect(orchestrator.upsertCandidateScorecard).toHaveBeenCalledTimes(1);
+    expect(orchestrator.compareJobCandidates).toHaveBeenCalledTimes(1);
+    expect(orchestrator.simulateJobRubric).toHaveBeenCalledTimes(1);
+    expect(orchestrator.rescoreJobCandidates).toHaveBeenCalledTimes(1);
+    expect(orchestrator.rediscoverTalentForJob).toHaveBeenCalledTimes(1);
+    expect(orchestrator.naturalLanguageSearch).toHaveBeenCalledTimes(1);
+    expect(orchestrator.simulateOfferCost).toHaveBeenCalledTimes(1);
+    expect(orchestrator.generateOfferLetterPdf).toHaveBeenCalledTimes(1);
+    expect(orchestrator.requestBlindUnmaskLease).toHaveBeenCalledTimes(1);
+    expect(orchestrator.getTelegramApplyLink).toHaveBeenCalledTimes(1);
+    expect(orchestrator.listSkillGraph).toHaveBeenCalledTimes(1);
+    expect(orchestrator.upsertSkillGraphEdge).toHaveBeenCalledTimes(1);
+    expect(orchestrator.deleteSkillGraphEdge).toHaveBeenCalledWith(tenantId, 'u-hr-1', edgeId);
   });
 });

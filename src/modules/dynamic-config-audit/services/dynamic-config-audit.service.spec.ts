@@ -64,6 +64,8 @@ function createMockRepository(
     saveCustomFieldDefinition: vi.fn(),
     updateCustomFieldDefinition: vi.fn(),
     findWorkflowDag: vi.fn(),
+    findActiveDelegations: vi.fn().mockResolvedValue([]),
+    countActiveOwners: vi.fn().mockResolvedValue(2),
     upsertWorkflowPolicy: vi.fn(),
     listPendingApprovals: vi.fn(),
     getUserOrgScope: vi.fn().mockResolvedValue({
@@ -84,6 +86,7 @@ function createMockRepository(
       roleNames: ['HR_DIRECTOR'],
       roleIds: [],
     }),
+    getUserMfaState: vi.fn().mockResolvedValue(null),
     executeLockedApprovalDecision: vi.fn(),
     recordWorkflowDecision: vi.fn(),
     listSnapshots: vi.fn(),
@@ -105,6 +108,15 @@ function createMockRepository(
     upsertFeatureFlagWithAudit: vi.fn(),
     findRoleLayoutPreferences: vi.fn(),
     upsertRoleLayoutPreference: vi.fn(),
+    deleteRoleLayoutPreference: vi.fn(),
+    findSnapshotByIdInUow: vi.fn(),
+    freezeSnapshotInUow: vi.fn(),
+    rejectSnapshotInUow: vi.fn(),
+    findCustomFieldDefinitionByIdInUow: vi.fn(),
+    saveCustomFieldDefinitionInUow: vi.fn(),
+    updateCustomFieldDefinitionInUow: vi.fn(),
+    findFeatureFlagInUow: vi.fn(),
+    upsertFeatureFlagWithAuditInUow: vi.fn(),
   };
 
   mock.executeLockedApprovalDecision.mockImplementation(
@@ -636,12 +648,13 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
       ).rejects.toThrow(ForbiddenException);
     });
 
-    it('bulkDecideApprovals isolates per-item RBAC scope, Four-Eyes SoD (+ WORM audit), NOT_FOUND, and ALREADY_DECIDED errors', async () => {
+    it('bulkDecideApprovals isolates per-item RBAC scope, Four-Eyes SoD (+ WORM audit), APPROVAL_TARGET_STALE, NOT_FOUND, and ALREADY_DECIDED errors', async () => {
       const wfOk = '55555555-5555-4555-8555-555555555501';
       const wfSod = '55555555-5555-4555-8555-555555555502';
       const wfCrossBranch = '55555555-5555-4555-8555-555555555503';
       const wfMissing = '55555555-5555-4555-8555-555555555504';
       const wfAlreadyApproved = '55555555-5555-4555-8555-555555555505';
+      const wfStale = '55555555-5555-4555-8555-555555555506';
       const otherBranchRequester = '99999999-1111-4111-8111-111111111111';
 
       repo.findWorkflowDag.mockResolvedValue(makeWorkflowDag());
@@ -666,6 +679,12 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
             return makeWorkflowInstance({
               workflowId: wfAlreadyApproved,
               decision: 'APPROVED',
+            });
+          }
+          if (id === wfStale) {
+            return makeWorkflowInstance({
+              workflowId: wfStale,
+              targetVersion: 5,
             });
           }
           return null;
@@ -712,7 +731,14 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
       const res = await service.bulkDecideApprovals({
         tenantId: TENANT_ID,
         actorUserId: APPROVER_ID,
-        ids: [wfOk, wfSod, wfCrossBranch, wfMissing, wfAlreadyApproved],
+        items: [
+          { id: wfOk, expectedTargetVersion: 4 },
+          { id: wfSod, expectedTargetVersion: 2 },
+          { id: wfCrossBranch, expectedTargetVersion: 2 },
+          { id: wfMissing, expectedTargetVersion: 1 },
+          { id: wfAlreadyApproved, expectedTargetVersion: 2 },
+          { id: wfStale, expectedTargetVersion: 3 },
+        ],
         decision: 'APPROVE',
         comment: 'Batch decision',
         scopeContext: {
@@ -724,9 +750,9 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
         },
       });
 
-      expect(res.total).toBe(5);
+      expect(res.total).toBe(6);
       expect(res.succeeded).toBe(1);
-      expect(res.failed).toBe(4);
+      expect(res.failed).toBe(5);
       expect(res.results[0]).toMatchObject({
         id: wfOk,
         status: BulkItemStatus.SUCCEEDED,
@@ -755,6 +781,12 @@ describe('DynamicConfigAuditService (Layer 3 Business Logic Hardening)', () => {
         status: BulkItemStatus.FAILED,
         ok: false,
         errorCode: 'ALREADY_DECIDED',
+      });
+      expect(res.results[5]).toMatchObject({
+        id: wfStale,
+        status: BulkItemStatus.FAILED,
+        ok: false,
+        errorCode: 'APPROVAL_TARGET_STALE',
       });
       expect(repo.appendWormAuditEntry).toHaveBeenCalledWith(
         expect.objectContaining({

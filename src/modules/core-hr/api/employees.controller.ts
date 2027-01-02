@@ -34,6 +34,7 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { Action } from '../../../common/decorators/action.decorator';
 import { BulkActionResponseDto } from '../../../common/dto/bulk-action.dto';
 import {
   type ListEnvelope,
@@ -49,6 +50,7 @@ import {
   sendSpreadsheetResponse,
   type SpreadsheetHttpResponseLike,
 } from '../../../common/utils/excel-workbook.util';
+import { resolveEffectiveOrgFilter } from '../../../common/utils/org-scope-resolver';
 import { StrictUuidPipe, assertUuid } from '../../../common/utils/uuid.util';
 import { CoreHrService } from '../services/core-hr.service';
 import type {
@@ -61,12 +63,13 @@ import type { ExtendedModuleCapability } from '../services/sub-modules/extended-
 import type { ImportOpeningBalancesResult } from '../services/sub-modules/migration-opening-balances.service';
 import {
   assertEmployeeInRbacScope,
-  canViewSensitiveSalary,
   parseBody,
   parseBoundedQueryString,
   requireActorUser,
   requireTenant,
+  resolveEmployeePiiClearance,
   resolveRbacContext,
+  type CoreHrRbacContext,
   type CoreHrRequestLike,
 } from './core-hr-context.util';
 import {
@@ -113,6 +116,161 @@ const OPENING_BALANCES_TEMPLATE_FILENAME_BASE =
 @Controller('employees')
 export class EmployeesController {
   constructor(private readonly coreHrService: CoreHrService) {}
+
+  private buildOrgScopedEmployeeFilters(
+    req: CoreHrRequestLike,
+    rbac: CoreHrRbacContext,
+    query: { branchId?: string; departmentId?: string },
+  ): {
+    branchId?: string;
+    branchIds?: string[];
+    departmentId?: string;
+    departmentIds?: string[];
+    includeSubDepts?: boolean;
+    teamManagerEmployeeId?: string;
+    employeeId?: string;
+    userId?: string;
+  } {
+    const orgFilter = resolveEffectiveOrgFilter({
+      effectiveScope: req.rbacContext?.effectiveScope ?? rbac.effectiveScope,
+      actorUserId: rbac.actorUserId,
+      actorEmployeeId: rbac.actorEmployeeId,
+      actorBranchId: rbac.actorBranchId,
+      actorDepartmentId: rbac.actorDepartmentId,
+      scopeBindings: rbac.scopeBindings ?? null,
+    });
+
+    const inAllowed = (
+      allowed: readonly string[] | undefined,
+      target: string,
+    ): boolean =>
+      Boolean(
+        allowed &&
+          allowed.some((id) => id.toLowerCase() === target.toLowerCase()),
+      );
+
+    if (orgFilter.unrestricted || orgFilter.scope === 'TENANT') {
+      return {
+        ...(query.branchId ? { branchId: query.branchId } : {}),
+        ...(query.departmentId ? { departmentId: query.departmentId } : {}),
+      };
+    }
+
+    if (orgFilter.scope === 'BRANCH') {
+      const allowedBranches = orgFilter.branchIds ?? [];
+      if (allowedBranches.length === 0) {
+        throw new ForbiddenException('Access denied outside BRANCH scope.');
+      }
+      if (query.branchId && !inAllowed(allowedBranches, query.branchId)) {
+        throw new ForbiddenException('Access denied outside BRANCH scope.');
+      }
+      if (
+        orgFilter.departmentIds &&
+        orgFilter.departmentIds.length > 0 &&
+        query.departmentId &&
+        !inAllowed(orgFilter.departmentIds, query.departmentId)
+      ) {
+        throw new ForbiddenException('Access denied outside BRANCH scope.');
+      }
+      return {
+        ...(query.branchId
+          ? { branchId: query.branchId }
+          : allowedBranches.length === 1
+            ? { branchId: allowedBranches[0] }
+            : { branchIds: allowedBranches }),
+        ...(query.departmentId
+          ? { departmentId: query.departmentId }
+          : orgFilter.departmentIds && orgFilter.departmentIds.length === 1
+            ? { departmentId: orgFilter.departmentIds[0] }
+            : orgFilter.departmentIds && orgFilter.departmentIds.length > 1
+              ? { departmentIds: orgFilter.departmentIds }
+              : {}),
+        ...(orgFilter.includeSubDepts ? { includeSubDepts: true } : {}),
+      };
+    }
+
+    if (orgFilter.scope === 'DEPARTMENT') {
+      const allowedDepts = orgFilter.departmentIds ?? [];
+      if (allowedDepts.length === 0) {
+        throw new ForbiddenException('Access denied outside GROUP scope.');
+      }
+      if (query.departmentId && !inAllowed(allowedDepts, query.departmentId)) {
+        throw new ForbiddenException('Access denied outside GROUP scope.');
+      }
+      if (
+        orgFilter.branchIds &&
+        orgFilter.branchIds.length > 0 &&
+        query.branchId &&
+        !inAllowed(orgFilter.branchIds, query.branchId)
+      ) {
+        throw new ForbiddenException('Access denied outside BRANCH scope.');
+      }
+      return {
+        ...(query.branchId
+          ? { branchId: query.branchId }
+          : orgFilter.branchIds && orgFilter.branchIds.length === 1
+            ? { branchId: orgFilter.branchIds[0] }
+            : orgFilter.branchIds && orgFilter.branchIds.length > 1
+              ? { branchIds: orgFilter.branchIds }
+              : {}),
+        ...(query.departmentId
+          ? { departmentId: query.departmentId }
+          : allowedDepts.length === 1
+            ? { departmentId: allowedDepts[0] }
+            : { departmentIds: allowedDepts }),
+        ...(orgFilter.includeSubDepts ? { includeSubDepts: true } : {}),
+      };
+    }
+
+    if (orgFilter.scope === 'TEAM') {
+      if (
+        orgFilter.branchIds &&
+        orgFilter.branchIds.length > 0 &&
+        query.branchId &&
+        !inAllowed(orgFilter.branchIds, query.branchId)
+      ) {
+        throw new ForbiddenException('Access denied outside BRANCH scope.');
+      }
+      if (
+        orgFilter.departmentIds &&
+        orgFilter.departmentIds.length > 0 &&
+        query.departmentId &&
+        !inAllowed(orgFilter.departmentIds, query.departmentId)
+      ) {
+        throw new ForbiddenException('Access denied outside TEAM scope.');
+      }
+      if (orgFilter.managerEmployeeId) {
+        return {
+          teamManagerEmployeeId: orgFilter.managerEmployeeId,
+          ...(query.branchId
+            ? { branchId: query.branchId }
+            : orgFilter.branchIds && orgFilter.branchIds.length === 1
+              ? { branchId: orgFilter.branchIds[0] }
+              : orgFilter.branchIds && orgFilter.branchIds.length > 1
+                ? { branchIds: orgFilter.branchIds }
+                : {}),
+          ...(query.departmentId ? { departmentId: query.departmentId } : {}),
+        };
+      }
+      const allowedDepts = orgFilter.departmentIds ?? [];
+      if (allowedDepts.length === 0) {
+        throw new ForbiddenException('Access denied outside TEAM scope.');
+      }
+      return {
+        ...(query.departmentId
+          ? { departmentId: query.departmentId }
+          : allowedDepts.length === 1
+            ? { departmentId: allowedDepts[0] }
+            : { departmentIds: allowedDepts }),
+        ...(orgFilter.includeSubDepts ? { includeSubDepts: true } : {}),
+      };
+    }
+
+    // SELF scope
+    return orgFilter.employeeId
+      ? { employeeId: orgFilter.employeeId }
+      : { userId: orgFilter.userId };
+  }
 
   private runOpeningBalancesBatchImport(
     tenantId: string | null,
@@ -223,30 +381,15 @@ export class EmployeesController {
     const rbac = resolveRbacContext(req, user);
     const query = parseBody(listEmployeesQuerySchema, rawQuery);
     const parsedList = parseListQuery(rawQuery);
-    const includeSensitive = canViewSensitiveSalary(rbac, user);
-
-    if (
-      rbac.effectiveScope === 'BRANCH' &&
-      query.branchId &&
-      query.branchId !== rbac.actorBranchId
-    ) {
-      throw new ForbiddenException('Access denied outside BRANCH scope.');
-    }
-    if (
-      rbac.effectiveScope === 'GROUP' &&
-      query.departmentId &&
-      query.departmentId !== rbac.actorDepartmentId
-    ) {
-      throw new ForbiddenException('Access denied outside GROUP scope.');
-    }
+    const piiClearance = resolveEmployeePiiClearance(rbac);
+    const orgScoped = this.buildOrgScopedEmployeeFilters(req, rbac, query);
 
     const hasExplicitSortDir =
       typeof rawQuery.sortDir === 'string' &&
       rawQuery.sortDir.trim().length > 0;
 
     const scopedQuery = {
-      ...(query.branchId ? { branchId: query.branchId } : {}),
-      ...(query.departmentId ? { departmentId: query.departmentId } : {}),
+      ...orgScoped,
       ...(query.status ? { status: query.status } : {}),
       ...(query.contractType ? { contractType: query.contractType } : {}),
       ...(query.fdcAlert ? { fdcAlert: query.fdcAlert } : {}),
@@ -256,22 +399,13 @@ export class EmployeesController {
       ...(parsedList.cursor ? { cursor: parsedList.cursor } : {}),
       limit: parsedList.limit,
       includeFacets: parsedList.includeFacets,
-      ...(rbac.effectiveScope === 'SELF'
-        ? rbac.actorEmployeeId
-          ? { employeeId: rbac.actorEmployeeId }
-          : { userId: rbac.actorUserId }
-        : {}),
-      ...(rbac.effectiveScope === 'BRANCH'
-        ? { branchId: rbac.actorBranchId! }
-        : {}),
-      ...(rbac.effectiveScope === 'GROUP'
-        ? { departmentId: rbac.actorDepartmentId! }
-        : {}),
     };
 
-    return this.coreHrService.listEmployeesPage(resolvedTenantId, scopedQuery, {
-      includeSensitive,
-    });
+    return this.coreHrService.listEmployeesPage(
+      resolvedTenantId,
+      scopedQuery,
+      piiClearance,
+    );
   }
 
   @Get('org-tree')
@@ -387,51 +521,25 @@ export class EmployeesController {
     const rbac = resolveRbacContext(req, user);
     const query = parseBody(exportEmployeesQuerySchema, rawQuery);
     const resolvedFormat = parseSpreadsheetFormat(query.format, 'xlsx');
-    const includeSensitive = canViewSensitiveSalary(rbac, user);
-
-    if (
-      rbac.effectiveScope === 'BRANCH' &&
-      query.branchId &&
-      query.branchId !== rbac.actorBranchId
-    ) {
-      throw new ForbiddenException('Access denied outside BRANCH scope.');
-    }
-    if (
-      rbac.effectiveScope === 'GROUP' &&
-      query.departmentId &&
-      query.departmentId !== rbac.actorDepartmentId
-    ) {
-      throw new ForbiddenException('Access denied outside GROUP scope.');
-    }
+    const piiClearance = resolveEmployeePiiClearance(rbac);
+    const orgScoped = this.buildOrgScopedEmployeeFilters(req, rbac, query);
 
     const qTerm = normalizeBilingualQuery(query.q ?? query.search);
     const scopedQuery = {
-      ...(query.branchId ? { branchId: query.branchId } : {}),
-      ...(query.departmentId ? { departmentId: query.departmentId } : {}),
+      ...orgScoped,
       ...(query.status ? { status: query.status } : {}),
       ...(query.contractType ? { contractType: query.contractType } : {}),
       ...(query.fdcAlert ? { fdcAlert: query.fdcAlert } : {}),
       ...(qTerm ? { q: qTerm } : {}),
       ...(query.sortBy ? { sortBy: query.sortBy } : {}),
       sortDir: query.sortDir ?? ('asc' as const),
-      ...(rbac.effectiveScope === 'SELF'
-        ? rbac.actorEmployeeId
-          ? { employeeId: rbac.actorEmployeeId }
-          : { userId: rbac.actorUserId }
-        : {}),
-      ...(rbac.effectiveScope === 'BRANCH'
-        ? { branchId: rbac.actorBranchId! }
-        : {}),
-      ...(rbac.effectiveScope === 'GROUP'
-        ? { departmentId: rbac.actorDepartmentId! }
-        : {}),
     };
 
     if (resolvedFormat === 'csv') {
       const csvText = await this.coreHrService.exportEmployeesCsv(
         resolvedTenantId,
         scopedQuery,
-        { includeSensitive },
+        piiClearance,
       );
       sendSpreadsheetResponse(res, {
         format: 'csv',
@@ -444,7 +552,7 @@ export class EmployeesController {
     const xlsxBuffer = await this.coreHrService.exportEmployeesXlsx(
       resolvedTenantId,
       scopedQuery,
-      { includeSensitive },
+      piiClearance,
     );
     sendSpreadsheetResponse(res, {
       format: 'xlsx',
@@ -657,11 +765,11 @@ export class EmployeesController {
     const resolvedTenantId = requireTenant(tenantId);
     const validatedId = assertUuid(id, 'id');
     const rbac = resolveRbacContext(req, user);
-    const includeSensitive = canViewSensitiveSalary(rbac, user);
+    const piiClearance = resolveEmployeePiiClearance(rbac);
     const detail = await this.coreHrService.getEmployeeById(
       resolvedTenantId,
       validatedId,
-      { includeSensitive },
+      piiClearance,
     );
     assertEmployeeInRbacScope(rbac, detail);
     return detail;
@@ -736,7 +844,7 @@ export class EmployeesController {
   }
 
   @Patch(':id')
-  @RequirePermission('core-hr:employees:write', 'TENANT', 'Sensitive')
+  @Action('core-hr.employees.update')
   @ApiOperation({
     summary: 'Update an employee canonical profile (PII encrypted server-side)',
   })
@@ -870,7 +978,7 @@ export class EmployeesController {
 
   @Post(':id/offboard')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('core-hr:employees:offboard', 'TENANT', 'Sensitive')
+  @Action('core-hr.employees.offboard')
   @ApiOperation({
     summary:
       'Execute single-action atomic offboarding kill switch with WORM audit log (EMP-20)',

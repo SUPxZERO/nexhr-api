@@ -194,4 +194,53 @@ describe('TenantPrismaService startup RLS & cookie domain guards', () => {
       await service.onModuleDestroy();
     }
   });
+
+  it('retries transient PostgreSQL startup errors in onModuleInit and succeeds once DB is ready', async () => {
+    const service = new TenantPrismaService({} as ClsService);
+    const assertSpy = vi
+      .spyOn(service, 'assertLeastPrivilegeRole')
+      .mockRejectedValueOnce(
+        Object.assign(
+          new Error("Can't reach database server at `127.0.0.1:5432`"),
+          { code: 'P1001' },
+        ),
+      )
+      .mockRejectedValueOnce(
+        new Error('FATAL: the database system is starting up'),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    try {
+      process.env.NODE_ENV = 'development';
+      delete process.env.SKIP_RLS_ROLE_CHECK;
+      delete process.env.RAILWAY_ENVIRONMENT;
+      process.env.PRISMA_STARTUP_RETRY_DELAY_MS = '1';
+
+      await expect(service.onModuleInit()).resolves.toBeUndefined();
+      expect(assertSpy).toHaveBeenCalledTimes(3);
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
+
+  it('never retries FATAL RLS GUARD role violations in onModuleInit', async () => {
+    const service = new TenantPrismaService({} as ClsService);
+    const assertSpy = vi
+      .spyOn(service, 'assertLeastPrivilegeRole')
+      .mockRejectedValue(
+        new Error('FATAL RLS GUARD: Refusing to boot with privileged DB role "postgres"'),
+      );
+
+    try {
+      process.env.NODE_ENV = 'development';
+      delete process.env.SKIP_RLS_ROLE_CHECK;
+      delete process.env.RAILWAY_ENVIRONMENT;
+      process.env.PRISMA_STARTUP_RETRY_DELAY_MS = '1';
+
+      await expect(service.onModuleInit()).rejects.toThrow(/FATAL RLS GUARD/);
+      expect(assertSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
 });

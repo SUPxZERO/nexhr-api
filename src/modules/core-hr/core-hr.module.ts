@@ -8,9 +8,11 @@ import { CORE_HR_REPOSITORY } from './data-access/interfaces/core-hr.repository.
 import { PrismaCoreHrRepository } from './data-access/prisma/prisma-core-hr.repository';
 import { CoreHrService } from './services/core-hr.service';
 import { BiTemporalContractFdcService } from './services/sub-modules/bitemporal-contract-fdc.service';
+import { CoreHrMutationExecutorsService } from './services/sub-modules/core-hr-mutation-executors.service';
 import { EmployeeLifecycleService } from './services/sub-modules/employee-lifecycle.service';
 import { ExtendedEmployeeAssetsService } from './services/sub-modules/extended-employee-assets.service';
 import { MigrationOpeningBalancesService } from './services/sub-modules/migration-opening-balances.service';
+import { TenantBrandingConfigService } from './services/sub-modules/tenant-branding-config.service';
 import { TenantOrgHierarchyService } from './services/sub-modules/tenant-org-hierarchy.service';
 
 @Module({
@@ -24,8 +26,10 @@ import { TenantOrgHierarchyService } from './services/sub-modules/tenant-org-hie
   providers: [
     CoreHrService,
     TenantOrgHierarchyService,
+    TenantBrandingConfigService,
     EmployeeLifecycleService,
     BiTemporalContractFdcService,
+    CoreHrMutationExecutorsService,
     MigrationOpeningBalancesService,
     ExtendedEmployeeAssetsService,
     {
@@ -37,8 +41,10 @@ import { TenantOrgHierarchyService } from './services/sub-modules/tenant-org-hie
     CoreHrService,
     CORE_HR_REPOSITORY,
     TenantOrgHierarchyService,
+    TenantBrandingConfigService,
     EmployeeLifecycleService,
     BiTemporalContractFdcService,
+    CoreHrMutationExecutorsService,
     MigrationOpeningBalancesService,
     ExtendedEmployeeAssetsService,
   ],

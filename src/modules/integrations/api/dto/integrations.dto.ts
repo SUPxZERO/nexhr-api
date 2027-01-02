@@ -674,6 +674,40 @@ export class ApproveBiometricDeviceDto {
   @IsString({ each: true })
   @MaxLength(64, { each: true })
   allowedCidrs?: string[];
+
+  @ApiPropertyOptional({
+    type: Boolean,
+    default: false,
+    description:
+      'Solo-Owner Four-Eyes override flag — ONLY permitted for sole active system-default OWNER tenants with verified Step-Up MFA and non-empty overrideReason.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  soloOwnerOverride?: boolean;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    maxLength: 500,
+    description: 'Mandatory audit justification when soloOwnerOverride is true.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  @NoControlChars()
+  overrideReason?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    example: '123456',
+    description: '6-digit TOTP Step-Up MFA code required when soloOwnerOverride is true.',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{6}$/, {
+    message: 'stepUpMfaCode must be a 6-digit TOTP code',
+  })
+  stepUpMfaCode?: string;
 }
 
 export class QuarantineBiometricDeviceDto {
@@ -1692,4 +1726,322 @@ export class BulkDeviceActionDto extends BulkIdsRequestDto {
   @MaxLength(255)
   @NoControlChars()
   reason?: string | null;
+
+  @ApiPropertyOptional({
+    type: Boolean,
+    default: false,
+    description:
+      'Solo-Owner Four-Eyes override flag for bulk APPROVE — ONLY permitted for sole active system-default OWNER tenants with verified Step-Up MFA and non-empty overrideReason.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  soloOwnerOverride?: boolean;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    maxLength: 500,
+    description: 'Mandatory audit justification when soloOwnerOverride is true.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  @NoControlChars()
+  overrideReason?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    example: '123456',
+    description: '6-digit TOTP Step-Up MFA code required when soloOwnerOverride is true.',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{6}$/, {
+    message: 'stepUpMfaCode must be a 6-digit TOTP code',
+  })
+  stepUpMfaCode?: string;
+}
+
+export class TelegramLinkTokenResponseDto {
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description:
+      'HyperPOS-style deep link URL for QR code scanning (null if tenant Telegram bot is not configured/enabled).',
+    example: 'https://t.me/nexhr_approvals_bot?start=u_AbCdEf1234567890',
+  })
+  deepLinkUrl!: string | null;
+
+  @ApiProperty({
+    type: String,
+    format: 'date-time',
+    description: 'UTC ISO timestamp when the single-use QR link token expires (10 minutes TTL).',
+    example: '2026-12-30T03:00:00.000Z',
+  })
+  expiresAt!: string;
+
+  @ApiProperty({
+    type: Boolean,
+    description: 'Whether the active tenant has an enabled Telegram bot configured.',
+    example: true,
+  })
+  botConfigured!: boolean;
+}
+
+export class TelegramLinkStatusResponseDto {
+  @ApiProperty({
+    type: Boolean,
+    description: 'Whether the authenticated user has linked their personal Telegram chat.',
+    example: true,
+  })
+  linked!: boolean;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description: 'Linked Telegram @username (without leading @) when available.',
+    example: 'sokha_hr',
+  })
+  telegramUsername!: string | null;
+
+  @ApiProperty({
+    type: Boolean,
+    description: 'Whether the active tenant has an enabled Telegram bot configured.',
+    example: true,
+  })
+  botConfigured!: boolean;
+}
+
+export class TelegramUnlinkResponseDto {
+  @ApiProperty({ type: Boolean, example: false })
+  linked!: boolean;
+
+  @ApiProperty({
+    type: Boolean,
+    description: 'True if an existing Telegram link was cleared.',
+    example: true,
+  })
+  unlinked!: boolean;
+}
+
+export class TelegramWebhookActorDto {
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Telegram user/chat numeric ID (coerced safely from number or string).',
+    example: '123456789',
+  })
+  @IsOptional()
+  id?: string | number;
+
+  @ApiPropertyOptional({ type: String, maxLength: 64 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  username?: string;
+
+  @ApiPropertyOptional({ type: String, maxLength: 64 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  first_name?: string;
+
+  @ApiPropertyOptional({ type: String, maxLength: 64 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  last_name?: string;
+}
+
+export class TelegramWebhookDocumentDto {
+  @ApiPropertyOptional({ type: String, maxLength: 256 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(256)
+  file_id?: string;
+
+  @ApiPropertyOptional({ type: String, maxLength: 128 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  file_unique_id?: string;
+
+  @ApiPropertyOptional({ type: String, maxLength: 255 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  file_name?: string;
+
+  @ApiPropertyOptional({ type: String, maxLength: 128 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  mime_type?: string;
+
+  @ApiPropertyOptional({ type: Number })
+  @IsOptional()
+  @IsInt()
+  file_size?: number;
+}
+
+export class TelegramWebhookPhotoSizeDto {
+  @ApiPropertyOptional({ type: String, maxLength: 256 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(256)
+  file_id?: string;
+
+  @ApiPropertyOptional({ type: String, maxLength: 128 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  file_unique_id?: string;
+
+  @ApiPropertyOptional({ type: Number })
+  @IsOptional()
+  @IsInt()
+  width?: number;
+
+  @ApiPropertyOptional({ type: Number })
+  @IsOptional()
+  @IsInt()
+  height?: number;
+
+  @ApiPropertyOptional({ type: Number })
+  @IsOptional()
+  @IsInt()
+  file_size?: number;
+}
+
+export class TelegramWebhookMessageDto {
+  @ApiPropertyOptional({ type: String, maxLength: 4096 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(4096)
+  text?: string;
+
+  @ApiPropertyOptional({ type: String, maxLength: 1024 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(1024)
+  caption?: string;
+
+  @ApiPropertyOptional({ type: TelegramWebhookActorDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => TelegramWebhookActorDto)
+  chat?: TelegramWebhookActorDto;
+
+  @ApiPropertyOptional({ type: TelegramWebhookActorDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => TelegramWebhookActorDto)
+  from?: TelegramWebhookActorDto;
+
+  @ApiPropertyOptional({ type: TelegramWebhookDocumentDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => TelegramWebhookDocumentDto)
+  document?: TelegramWebhookDocumentDto;
+
+  @ApiPropertyOptional({ type: [TelegramWebhookPhotoSizeDto] })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => TelegramWebhookPhotoSizeDto)
+  photo?: TelegramWebhookPhotoSizeDto[];
+}
+
+export class TelegramWebhookCallbackQueryDto {
+  @ApiPropertyOptional({ type: String, maxLength: 128 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  id?: string;
+
+  @ApiPropertyOptional({ type: String, maxLength: 512 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  data?: string;
+
+  @ApiPropertyOptional({ type: TelegramWebhookActorDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => TelegramWebhookActorDto)
+  from?: TelegramWebhookActorDto;
+
+  @ApiPropertyOptional({ type: TelegramWebhookMessageDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => TelegramWebhookMessageDto)
+  message?: TelegramWebhookMessageDto;
+}
+
+export class TelegramWebhookUpdateDto {
+  @ApiPropertyOptional({ type: Number })
+  @IsOptional()
+  @IsInt()
+  update_id?: number;
+
+  @ApiPropertyOptional({ type: TelegramWebhookMessageDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => TelegramWebhookMessageDto)
+  message?: TelegramWebhookMessageDto;
+
+  @ApiPropertyOptional({ type: TelegramWebhookCallbackQueryDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => TelegramWebhookCallbackQueryDto)
+  callback_query?: TelegramWebhookCallbackQueryDto;
+}
+
+export class TelegramWebhookResponseDto {
+  @ApiProperty({ type: Boolean, example: true })
+  ok!: boolean;
+
+  @ApiProperty({
+    type: String,
+    enum: [
+      'START_LINK',
+      'JOB_APPLY_START',
+      'CV_ATTACHMENT_RECEIVED',
+      'APPROVAL_CALLBACK',
+      'IGNORED',
+    ],
+    example: 'START_LINK',
+  })
+  handled!:
+    | 'START_LINK'
+    | 'JOB_APPLY_START'
+    | 'CV_ATTACHMENT_RECEIVED'
+    | 'APPROVAL_CALLBACK'
+    | 'IGNORED';
+
+  @ApiPropertyOptional({ type: String })
+  jobCode?: string | null;
+
+  @ApiPropertyOptional({ type: String })
+  fileId?: string;
+
+  @ApiPropertyOptional({ type: Boolean })
+  linked?: boolean;
+
+  @ApiPropertyOptional({ type: Boolean })
+  approved?: boolean;
+
+  @ApiPropertyOptional({ type: String })
+  workflowId?: string;
+
+  @ApiPropertyOptional({ type: String })
+  decision?: string;
+
+  @ApiPropertyOptional({ type: String })
+  code?: string;
+
+  @ApiPropertyOptional({ type: String })
+  replyText?: string;
+
+  @ApiPropertyOptional({ type: String })
+  callbackAnswer?: string;
 }

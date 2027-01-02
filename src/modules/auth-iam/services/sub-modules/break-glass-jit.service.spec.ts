@@ -412,4 +412,102 @@ describe('BreakGlassJitService (Wave 2 Hardening)', () => {
     );
     expect(cancelled.status).toBe('REVOKED');
   });
+
+  it('enforces PRM-13 ceiling on approveEmergencyLease: blocks non-OWNER approver lacking scopes and allows system OWNER', async () => {
+    const pending: BreakGlassLeaseRecord = {
+      leaseId,
+      tenantId,
+      requesterUserId: requesterId,
+      approverUserId: null,
+      reason: 'Emergency payroll tax adjustment prior to cutoff',
+      ttlMinutes: 60,
+      grantedScopes: ['payroll:cycles:approve'],
+      status: 'PENDING_APPROVAL',
+      expiresAt: new Date(Date.now() + 30 * 60_000),
+      createdAt: new Date(),
+    };
+
+    // 1. Non-OWNER approver without payroll:cycles:approve is blocked by PRM-13
+    const weakRepo = makeRepo(pending);
+    (weakRepo.findActiveUserRoles as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        userRoleId: 'ur-weak',
+        tenantId,
+        membershipId: 'm-weak',
+        roleId: 'r-weak',
+        roleName: 'HR_ADMIN',
+        roleVersion: 1,
+        isSystemDefault: true,
+        permissionStrings: ['rbac:break-glass:approve'],
+        assignedAt: new Date(),
+      },
+    ]);
+    (weakRepo.findRoleGrants as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        grantId: 'g-1',
+        tenantId,
+        roleId: 'r-weak',
+        effect: 'ALLOW',
+        permissionTarget: 'rbac:break-glass:approve',
+        scopeTier: 'TENANT',
+        conditionsJson: null,
+        version: 1,
+      },
+    ]);
+
+    await expect(
+      new BreakGlassJitService(weakRepo).approveEmergencyLease(
+        tenantId,
+        leaseId,
+        approverId,
+      ),
+    ).rejects.toThrow(/PRM-13/);
+    expect(weakRepo.approveBreakGlassLease).not.toHaveBeenCalled();
+
+    // 2. Spoofed custom role named 'OWNER' with isSystemDefault=false is also blocked!
+    const spoofedRepo = makeRepo(pending);
+    (spoofedRepo.findActiveUserRoles as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        userRoleId: 'ur-spoof',
+        tenantId,
+        membershipId: 'm-spoof',
+        roleId: 'r-spoof',
+        roleName: 'OWNER',
+        roleVersion: 1,
+        isSystemDefault: false,
+        permissionStrings: [],
+        assignedAt: new Date(),
+      },
+    ]);
+    await expect(
+      new BreakGlassJitService(spoofedRepo).approveEmergencyLease(
+        tenantId,
+        leaseId,
+        approverId,
+      ),
+    ).rejects.toThrow(/PRM-13/);
+
+    // 3. System default OWNER approves cleanly
+    const ownerRepo = makeRepo(pending);
+    (ownerRepo.findActiveUserRoles as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        userRoleId: 'ur-owner',
+        tenantId,
+        membershipId: 'm-owner',
+        roleId: 'r-owner',
+        roleName: 'OWNER',
+        roleVersion: 1,
+        isSystemDefault: true,
+        permissionStrings: ['*:*'],
+        assignedAt: new Date(),
+      },
+    ]);
+    const approved = await new BreakGlassJitService(ownerRepo).approveEmergencyLease(
+      tenantId,
+      leaseId,
+      approverId,
+    );
+    expect(approved.status).toBe('APPROVED');
+    expect(approved.approverUserId).toBe(approverId);
+  });
 });

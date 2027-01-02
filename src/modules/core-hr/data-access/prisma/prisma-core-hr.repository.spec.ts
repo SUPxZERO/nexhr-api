@@ -639,4 +639,245 @@ describe('PrismaCoreHrRepository', () => {
       ),
     ).rejects.toThrow(BadRequestException);
   });
+
+  it('blocks offboarding the sole active OWNER with LAST_OWNER_LOCKOUT, zero mutations, and WORM security log', async () => {
+    const ownerUserId = '55555555-5555-4555-8555-555555555501';
+    const hrActorUserId = '55555555-5555-4555-8555-555555555502';
+    const employeeUpdate = vi.fn();
+    const contractUpdateMany = vi.fn();
+    const membershipUpdateMany = vi.fn();
+    const auditCreate = vi.fn(async () => ({
+      auditId: '99999999-9999-4999-8999-999999999901',
+    }));
+
+    const repo = buildRepoWithMockTx({
+      employee: {
+        findFirst: vi.fn(async () => ({
+          employeeId: EMP_ID,
+          employeeCode: 'JL-OWNER-1',
+          userId: ownerUserId,
+          status: 'ACTIVE',
+        })),
+        update: employeeUpdate,
+      },
+      $queryRaw: vi.fn(async () => [{ userId: ownerUserId }]),
+      employmentContract: { updateMany: contractUpdateMany },
+      tenantMembership: { updateMany: membershipUpdateMany },
+      wormAuditLog: { create: auditCreate },
+    });
+
+    await expect(
+      repo.executeOffboardingBundle({
+        tenantId: TENANT_ID,
+        employeeId: EMP_ID,
+        terminationDate: new Date('2026-12-31T00:00:00.000Z'),
+        departureReason: 'RESIGNATION',
+        actorUserId: hrActorUserId,
+      }),
+    ).rejects.toThrow(/LAST_OWNER_LOCKOUT/);
+
+    expect(employeeUpdate).not.toHaveBeenCalled();
+    expect(contractUpdateMany).not.toHaveBeenCalled();
+    expect(membershipUpdateMany).not.toHaveBeenCalled();
+    expect(auditCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          tenantId: TENANT_ID,
+          actorUserId: hrActorUserId,
+          action: 'EMPLOYEE_OFFBOARD_LAST_OWNER_DENIED',
+          entityType: 'Employee',
+          entityId: EMP_ID,
+        }),
+      }),
+    );
+  });
+
+  it('allows offboarding an OWNER when at least one other active OWNER remains in tenant', async () => {
+    const owner1UserId = '55555555-5555-4555-8555-555555555501';
+    const owner2UserId = '55555555-5555-4555-8555-555555555502';
+    const hrActorUserId = '55555555-5555-4555-8555-555555555503';
+
+    const repo = buildRepoWithMockTx({
+        employee: {
+          findFirst: vi.fn(async () => ({
+            employeeId: EMP_ID,
+            employeeCode: 'JL-OWNER-1',
+            userId: owner1UserId,
+            status: 'ACTIVE',
+          })),
+          update: vi.fn(async () => ({
+            employeeId: EMP_ID,
+            userId: owner1UserId,
+            devicePin: null,
+            status: 'TERMINATED',
+          })),
+          updateMany: vi.fn(async () => ({ count: 0 })),
+        },
+        $queryRaw: vi.fn(async () => [
+          { userId: owner1UserId },
+          { userId: owner2UserId },
+        ]),
+        employmentContract: {
+          updateMany: vi.fn(async () => ({ count: 1 })),
+        },
+        employeeDeviceEnrollment: {
+          updateMany: vi.fn(async () => ({ count: 0 })),
+        },
+        tenantMembership: {
+          updateMany: vi.fn(async () => ({ count: 1 })),
+          count: vi.fn(async () => 0),
+        },
+        userSession: {
+          updateMany: vi.fn(async () => ({ count: 1 })),
+        },
+        userAccount: {
+          update: vi.fn(async () => ({ userId: owner1UserId })),
+        },
+        wormAuditLog: {
+          create: vi.fn(async () => ({
+            auditId: '99999999-9999-4999-8999-999999999902',
+          })),
+        },
+      });
+
+      const result = await repo.executeOffboardingBundle({
+        tenantId: TENANT_ID,
+        employeeId: EMP_ID,
+        terminationDate: new Date('2026-12-31T00:00:00.000Z'),
+        departureReason: 'RESIGNATION',
+        actorUserId: hrActorUserId,
+      });
+
+      expect(result.status).toBe('TERMINATED');
+      expect(result.userAccountDeactivated).toBe(true);
+      expect(result.contractsClosedCount).toBe(1);
+      expect(result.auditId).toBe('99999999-9999-4999-8999-999999999902');
+  });
+
+  it('persists defaultRoleId, defaultApproverRef, version on Department and checks roleExistsInTenant', async () => {
+    const now = new Date('2026-01-01T00:00:00.000Z');
+    const roleId = '88888888-8888-4888-8888-888888888881';
+    const deptId = '33333333-3333-4333-8333-333333333333';
+    const deptCreate = vi.fn(async () => ({
+      departmentId: deptId,
+      tenantId: TENANT_ID,
+      branchId: null,
+      parentDeptId: null,
+      deptName: 'Payroll',
+      costCenterCode: 'CC-PAY',
+      defaultRoleId: roleId,
+      defaultApproverRef: 'ROLE:PAYROLL_LEAD',
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+    }));
+    const deptUpdate = vi.fn(async () => ({
+      departmentId: deptId,
+      tenantId: TENANT_ID,
+      branchId: null,
+      parentDeptId: null,
+      deptName: 'Payroll',
+      costCenterCode: 'CC-PAY',
+      defaultRoleId: null,
+      defaultApproverRef: null,
+      version: 2,
+      createdAt: now,
+      updatedAt: now,
+    }));
+    const roleFindFirst = vi
+      .fn()
+      .mockResolvedValueOnce({ roleId })
+      .mockResolvedValueOnce(null);
+
+    const repo = buildRepoWithMockTx({
+      department: { create: deptCreate, update: deptUpdate },
+      role: { findFirst: roleFindFirst },
+    });
+
+    const created = await repo.createDepartment({
+      tenantId: TENANT_ID,
+      deptName: 'Payroll',
+      costCenterCode: 'CC-PAY',
+      defaultRoleId: roleId,
+      defaultApproverRef: 'ROLE:PAYROLL_LEAD',
+    });
+    expect(created.defaultRoleId).toBe(roleId);
+    expect(created.defaultApproverRef).toBe('ROLE:PAYROLL_LEAD');
+    expect(created.version).toBe(1);
+
+    const updated = await repo.updateDepartment(TENANT_ID, deptId, {
+      defaultRoleId: null,
+      defaultApproverRef: null,
+    });
+    expect(updated.defaultRoleId).toBeNull();
+    expect(updated.defaultApproverRef).toBeNull();
+    expect(updated.version).toBe(2);
+    expect(deptUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          defaultRoleId: null,
+          defaultApproverRef: null,
+          version: { increment: 1 },
+        }),
+      }),
+    );
+
+    expect(await repo.roleExistsInTenant(TENANT_ID, roleId)).toBe(true);
+    expect(await repo.roleExistsInTenant(TENANT_ID, 'missing-role')).toBe(
+      false,
+    );
+  });
+
+  it('applies multi-branch, multi-department (with includeSubDepts expansion), empty-array fail-closed, and teamManagerEmployeeId filters in listEmployees', async () => {
+    const BRANCH_1 = '22222222-2222-4222-8222-222222222221';
+    const BRANCH_2 = '22222222-2222-4222-8222-222222222222';
+    const DEPT_ROOT = '33333333-3333-4333-8333-333333333331';
+    const DEPT_CHILD = '33333333-3333-4333-8333-333333333332';
+    const DEPT_GRANDCHILD = '33333333-3333-4333-8333-333333333333';
+
+    const empFindMany = vi.fn().mockResolvedValue([]);
+    const deptFindMany = vi.fn().mockResolvedValue([
+      { departmentId: DEPT_ROOT, parentDeptId: null },
+      { departmentId: DEPT_CHILD, parentDeptId: DEPT_ROOT },
+      { departmentId: DEPT_GRANDCHILD, parentDeptId: DEPT_CHILD },
+    ]);
+    const repo = buildRepoWithMockTx({
+      employee: { findMany: empFindMany },
+      department: { findMany: deptFindMany },
+    });
+
+    await repo.listEmployees(TENANT_ID, {
+      branchIds: [BRANCH_1, BRANCH_2],
+      departmentIds: [DEPT_ROOT],
+      includeSubDepts: true,
+      teamManagerEmployeeId: EMP_ID,
+      q: 'Sok',
+    });
+
+    expect(empFindMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          tenantId: TENANT_ID,
+          branchId: { in: [BRANCH_1, BRANCH_2] },
+          departmentId: { in: [DEPT_ROOT, DEPT_CHILD, DEPT_GRANDCHILD] },
+          AND: [
+            {
+              OR: [{ managerId: EMP_ID }, { employeeId: EMP_ID }],
+            },
+          ],
+          OR: expect.any(Array),
+        }),
+      }),
+    );
+
+    // Empty scopeBindings array fails closed with `{ in: [] }`
+    await repo.listEmployees(TENANT_ID, { branchIds: [] });
+    expect(empFindMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          branchId: { in: [] },
+        }),
+      }),
+    );
+  });
 });

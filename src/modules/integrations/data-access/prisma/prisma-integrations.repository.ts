@@ -1,4 +1,4 @@
-import { ConflictException, Injectable } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import {
   BiometricProtocol,
   DeviceCommandType,
@@ -16,6 +16,10 @@ import {
   type ListEnvelope,
 } from '../../../../common/dto/list-query.dto';
 import {
+  unwrapUnitOfWork,
+  type UnitOfWork,
+} from '../../../../common/types/unit-of-work';
+import {
   buildFacetBuckets,
   normalizeBilingualQuery,
   resolveSortField,
@@ -26,15 +30,20 @@ import {
 } from '../../../../common/utils/csv-export.util';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import type {
+  ActivateDeviceInUowInput,
   ActiveEmployeeDeviceEnrollmentRecord,
   BiometricDeviceRecord,
+  BiometricDeviceReviewDetailsRecord,
   BiometricRawLogRecord,
   CachedNbcRateRecord,
+  ConsumeTelegramLinkTokenInput,
+  ConsumeTelegramLinkTokenResult,
   CreateBiometricDeviceInput,
   CreateEmployeeDeviceEnrollmentInput,
   DeliveryAttemptRecord,
   DeviceActiveEnrollmentRecord,
   DeviceCommandRecord,
+  DeviceSoloOwnerOverrideEligibilityRecord,
   EmployeeDeviceEnrollmentRecord,
   ExportDeviceRawLogsQuery,
   ExportDevicesQuery,
@@ -45,13 +54,17 @@ import type {
   ListTelegramOutboxQuery,
   LogDeliveryAttemptInput,
   PersistTelegramGroupConfigInput,
+  QuarantineDeviceInUowInput,
   QueueDeviceCommandInput,
+  TelegramCallbackWorkflowLookup,
   TelegramGroupConfigWithSecretRecord,
+  TelegramLinkedUserRecord,
   TelegramOutboxRecord,
   TenantEmployeeLookupRecord,
   UpdateBiometricDeviceInput,
   UpsertDeviceEnrollmentItemInput,
   UpsertDeviceEnrollmentsBatchResult,
+  UserTelegramLinkStatusRecord,
 } from '../interfaces/integrations.repository.interface';
 
 const DEVICE_SORT_ALLOWLIST: Record<
@@ -330,6 +343,138 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
         where: { tenantId, deviceId },
       });
       return device ? mapDevice(device) : null;
+    }, tenantId);
+  }
+
+  async findDeviceCreatorUserId(
+    tenantId: string,
+    deviceId: string,
+  ): Promise<string | null> {
+    const SYSTEM_ZERO_UUID = '00000000-0000-0000-0000-000000000000';
+    return this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = asPrismaTx(rawTx);
+
+      const creationAudit = await tx.wormAuditLog.findFirst({
+        where: {
+          tenantId,
+          entityId: deviceId,
+          actorKind: 'HUMAN',
+          action: {
+            in: ['BIOMETRIC_DEVICE_CREATED', 'BIOMETRIC_DEVICE_REGISTERED'],
+          },
+        },
+        orderBy: { createdAt: 'asc' },
+        select: { actorUserId: true },
+      });
+      if (
+        creationAudit?.actorUserId &&
+        creationAudit.actorUserId !== SYSTEM_ZERO_UUID
+      ) {
+        return creationAudit.actorUserId;
+      }
+
+      const earliestHumanAudit = await tx.wormAuditLog.findFirst({
+        where: {
+          tenantId,
+          entityId: deviceId,
+          actorKind: 'HUMAN',
+        },
+        orderBy: { createdAt: 'asc' },
+        select: { actorUserId: true },
+      });
+      if (
+        earliestHumanAudit?.actorUserId &&
+        earliestHumanAudit.actorUserId !== SYSTEM_ZERO_UUID
+      ) {
+        return earliestHumanAudit.actorUserId;
+      }
+
+      const workflow = await tx.approvalWorkflowInstance.findFirst({
+        where: {
+          tenantId,
+          targetEntityId: deviceId,
+          targetEntityType: {
+            in: ['BiometricDevice', 'integrations.devices.approve'],
+          },
+        },
+        orderBy: { createdAt: 'asc' },
+        select: { requesterId: true },
+      });
+      if (workflow?.requesterId && workflow.requesterId !== SYSTEM_ZERO_UUID) {
+        return workflow.requesterId;
+      }
+
+      return null;
+    }, tenantId);
+  }
+
+  async getSoloOwnerOverrideEligibility(
+    tenantId: string,
+    userId: string,
+  ): Promise<DeviceSoloOwnerOverrideEligibilityRecord | null> {
+    return this.prisma.runInTenantTransaction(async (rawTx) => {
+      const tx = asPrismaTx(rawTx);
+      const rows = await tx.$queryRaw<
+        Array<{
+          is_active_system_default_owner: boolean;
+          active_owner_count: number | bigint | string;
+          mfa_enabled: boolean;
+          totp_secret_enc: string | null;
+        }>
+      >`
+        SELECT
+          EXISTS (
+            SELECT 1
+              FROM tenant_memberships tm
+              JOIN user_roles ur
+                ON ur.tenant_id = tm.tenant_id
+               AND ur.membership_id = tm.membership_id
+              JOIN roles r
+                ON r.tenant_id = ur.tenant_id
+               AND r.role_id = ur.role_id
+              JOIN user_accounts ua
+                ON ua.user_id = tm.user_id
+             WHERE tm.tenant_id = ${tenantId}::uuid
+               AND tm.user_id = ${userId}::uuid
+               AND tm.status = 'ACTIVE'
+               AND ua.status = 'ACTIVE'
+               AND r.is_system_default = true
+               AND UPPER(BTRIM(r.role_name)) = 'OWNER'
+          ) AS is_active_system_default_owner,
+          (
+            SELECT COUNT(DISTINCT tm2.user_id)::int
+              FROM tenant_memberships tm2
+              JOIN user_roles ur2
+                ON ur2.tenant_id = tm2.tenant_id
+               AND ur2.membership_id = tm2.membership_id
+              JOIN roles r2
+                ON r2.tenant_id = ur2.tenant_id
+               AND r2.role_id = ur2.role_id
+              JOIN user_accounts ua2
+                ON ua2.user_id = tm2.user_id
+             WHERE tm2.tenant_id = ${tenantId}::uuid
+               AND tm2.status = 'ACTIVE'
+               AND ua2.status = 'ACTIVE'
+               AND UPPER(BTRIM(r2.role_name)) = 'OWNER'
+          ) AS active_owner_count,
+          COALESCE(
+            (SELECT ua3.mfa_enabled FROM user_accounts ua3 WHERE ua3.user_id = ${userId}::uuid AND ua3.status = 'ACTIVE'),
+            false
+          ) AS mfa_enabled,
+          (
+            SELECT ua4.totp_secret_enc FROM user_accounts ua4 WHERE ua4.user_id = ${userId}::uuid AND ua4.status = 'ACTIVE'
+          ) AS totp_secret_enc
+      `;
+      const row = rows[0];
+      if (!row) {
+        return null;
+      }
+      return {
+        isActiveSystemDefaultOwner: Boolean(row.is_active_system_default_owner),
+        activeOwnerCount: Number(row.active_owner_count ?? 0),
+        mfaEnabled: Boolean(row.mfa_enabled),
+        totpSecretEnc: row.totp_secret_enc ? String(row.totp_secret_enc) : null,
+      };
     }, tenantId);
   }
 
@@ -1443,5 +1588,385 @@ export class PrismaIntegrationsRepository implements IIntegrationsRepository {
         fetchedAt: created.createdAt,
       };
     }, tenantId);
+  }
+
+  async findDeviceReviewDetailsInUow(
+    uow: UnitOfWork,
+    tenantId: string,
+    deviceId: string,
+  ): Promise<BiometricDeviceReviewDetailsRecord | null> {
+    const tx = unwrapUnitOfWork<Prisma.TransactionClient>(uow, tenantId);
+    const device = await tx.biometricDevice.findFirst({
+      where: { tenantId, deviceId },
+      include: {
+        branch: { select: { branchName: true } },
+      },
+    });
+    if (!device) {
+      return null;
+    }
+    return {
+      ...mapDevice(device),
+      branchName: device.branch?.branchName ?? null,
+    };
+  }
+
+  async activateDeviceInUow(
+    uow: UnitOfWork,
+    input: ActivateDeviceInUowInput,
+  ): Promise<BiometricDeviceRecord> {
+    const tx = unwrapUnitOfWork<Prisma.TransactionClient>(uow, input.tenantId);
+    const existing = await tx.biometricDevice.findFirst({
+      where: { tenantId: input.tenantId, deviceId: input.deviceId },
+    });
+    if (!existing) {
+      throw new NotFoundException(
+        `Biometric device "${input.deviceId}" not found.`,
+      );
+    }
+
+    const updated = await tx.biometricDevice.update({
+      where: {
+        tenantId_deviceId: {
+          tenantId: input.tenantId,
+          deviceId: input.deviceId,
+        },
+      },
+      data: {
+        deviceStatus: DeviceStatus.ACTIVE,
+        isActive: true,
+      },
+    });
+
+    await tx.wormAuditLog.create({
+      data: {
+        tenantId: input.tenantId,
+        actorUserId: input.actorUserId,
+        actorKind: 'HUMAN',
+        workflowId: input.workflowId,
+        action: 'BIOMETRIC_DEVICE_APPROVED',
+        entityType: 'BiometricDevice',
+        entityId: input.deviceId,
+        isStatutoryOverride: false,
+        summaryEn: `Biometric device ${updated.serialNumber} approved and activated via workflow ${input.workflowId}.`,
+        beforeAfterJson: {
+          before: {
+            deviceStatus: String(existing.deviceStatus),
+            isActive: existing.isActive,
+          },
+          after: {
+            deviceStatus: String(updated.deviceStatus),
+            isActive: updated.isActive,
+            soloOwnerOverride: input.soloOwnerOverride === true,
+            comment: input.comment ?? null,
+          },
+        } as Prisma.InputJsonValue,
+      },
+    });
+
+    return mapDevice(updated);
+  }
+
+  async quarantineDeviceInUow(
+    uow: UnitOfWork,
+    input: QuarantineDeviceInUowInput,
+  ): Promise<BiometricDeviceRecord> {
+    const tx = unwrapUnitOfWork<Prisma.TransactionClient>(uow, input.tenantId);
+    const existing = await tx.biometricDevice.findFirst({
+      where: { tenantId: input.tenantId, deviceId: input.deviceId },
+    });
+    if (!existing) {
+      throw new NotFoundException(
+        `Biometric device "${input.deviceId}" not found.`,
+      );
+    }
+
+    const updated = await tx.biometricDevice.update({
+      where: {
+        tenantId_deviceId: {
+          tenantId: input.tenantId,
+          deviceId: input.deviceId,
+        },
+      },
+      data: {
+        deviceStatus: DeviceStatus.QUARANTINED,
+        isActive: false,
+      },
+    });
+
+    await tx.wormAuditLog.create({
+      data: {
+        tenantId: input.tenantId,
+        actorUserId: input.actorUserId,
+        actorKind: 'HUMAN',
+        workflowId: input.workflowId,
+        action: 'BIOMETRIC_DEVICE_QUARANTINED',
+        entityType: 'BiometricDevice',
+        entityId: input.deviceId,
+        isStatutoryOverride: false,
+        summaryEn: `Biometric device ${updated.serialNumber} quarantined via approval rejection (${input.reason ?? 'no reason provided'}).`,
+        beforeAfterJson: {
+          before: {
+            deviceStatus: String(existing.deviceStatus),
+            isActive: existing.isActive,
+          },
+          after: {
+            deviceStatus: String(updated.deviceStatus),
+            isActive: updated.isActive,
+            reason: input.reason ?? null,
+          },
+        } as Prisma.InputJsonValue,
+      },
+    });
+
+    return mapDevice(updated);
+  }
+
+  async saveUserTelegramLinkToken(
+    userId: string,
+    tokenHash: string,
+    expiresAt: Date,
+  ): Promise<void> {
+    await this.prisma.userAccount.update({
+      where: { userId },
+      data: {
+        telegramLinkTokenHash: tokenHash,
+        telegramLinkExpiresAt: expiresAt,
+      },
+    });
+  }
+
+  async getUserTelegramLinkStatus(
+    userId: string,
+  ): Promise<UserTelegramLinkStatusRecord | null> {
+    const row = await this.prisma.userAccount.findUnique({
+      where: { userId },
+      select: {
+        userId: true,
+        telegramChatId: true,
+        telegramUsername: true,
+        status: true,
+      },
+    });
+    if (!row) {
+      return null;
+    }
+    return {
+      userId: row.userId,
+      telegramChatId: row.telegramChatId,
+      telegramUsername: row.telegramUsername,
+      status: row.status,
+    };
+  }
+
+  async unlinkUserTelegram(
+    userId: string,
+    tenantId: string,
+  ): Promise<{ unlinked: boolean; previousChatId: string | null }> {
+    const existing = await this.prisma.userAccount.findUnique({
+      where: { userId },
+      select: { telegramChatId: true, telegramUsername: true },
+    });
+    const hadLink = Boolean(existing?.telegramChatId);
+
+    await this.prisma.userAccount.update({
+      where: { userId },
+      data: {
+        telegramChatId: null,
+        telegramUsername: null,
+        telegramLinkTokenHash: null,
+        telegramLinkExpiresAt: null,
+      },
+    });
+
+    if (hadLink) {
+      await this.prisma.runInTenantTransaction(async (rawTx) => {
+        const tx = asPrismaTx(rawTx);
+        await tx.wormAuditLog.create({
+          data: {
+            tenantId,
+            actorUserId: userId,
+            actorKind: 'HUMAN',
+            action: 'TELEGRAM_SELF_UNLINKED',
+            entityType: 'UserAccount',
+            entityId: userId,
+            isStatutoryOverride: false,
+            summaryEn: 'User unlinked their personal Telegram account from NEXHR.',
+            beforeAfterJson: {
+              before: { linked: true, telegramUsername: existing?.telegramUsername ?? null },
+              after: { linked: false, telegramUsername: null },
+            } as Prisma.InputJsonValue,
+          },
+        });
+      }, tenantId);
+    }
+
+    return {
+      unlinked: hadLink,
+      previousChatId: existing?.telegramChatId ?? null,
+    };
+  }
+
+  async consumeUserTelegramLinkToken(
+    input: ConsumeTelegramLinkTokenInput,
+  ): Promise<ConsumeTelegramLinkTokenResult> {
+    const candidate = await this.prisma.userAccount.findFirst({
+      where: {
+        telegramLinkTokenHash: input.tokenHash,
+        telegramLinkExpiresAt: { gt: input.now },
+        status: 'ACTIVE',
+      },
+      select: {
+        userId: true,
+        memberships: {
+          where: { status: 'ACTIVE' },
+          select: { tenantId: true },
+          take: 1,
+        },
+      },
+    });
+
+    if (!candidate) {
+      return { status: 'INVALID_OR_EXPIRED' };
+    }
+
+    const existingOwner = await this.prisma.userAccount.findUnique({
+      where: { telegramChatId: input.chatId },
+      select: { userId: true },
+    });
+    if (existingOwner && existingOwner.userId !== candidate.userId) {
+      return { status: 'CHAT_ALREADY_LINKED' };
+    }
+
+    const updated = await this.prisma.userAccount.updateMany({
+      where: {
+        userId: candidate.userId,
+        telegramLinkTokenHash: input.tokenHash,
+        telegramLinkExpiresAt: { gt: input.now },
+      },
+      data: {
+        telegramChatId: input.chatId,
+        telegramUsername: input.username,
+        telegramLinkTokenHash: null,
+        telegramLinkExpiresAt: null,
+      },
+    });
+
+    if (updated.count === 0) {
+      return { status: 'INVALID_OR_EXPIRED' };
+    }
+
+    const primaryTenantId = candidate.memberships[0]?.tenantId;
+    if (primaryTenantId) {
+      try {
+        await this.prisma.runInTenantTransaction(async (rawTx) => {
+          const tx = asPrismaTx(rawTx);
+          await tx.wormAuditLog.create({
+            data: {
+              tenantId: primaryTenantId,
+              actorUserId: candidate.userId,
+              actorKind: 'HUMAN',
+              action: 'TELEGRAM_SELF_LINKED',
+              entityType: 'UserAccount',
+              entityId: candidate.userId,
+              isStatutoryOverride: false,
+              summaryEn: 'User linked their personal Telegram account via QR deep link.',
+              beforeAfterJson: {
+                linked: true,
+                telegramUsername: input.username,
+              } as Prisma.InputJsonValue,
+            },
+          });
+        }, primaryTenantId);
+      } catch {
+        // Non-blocking audit fallback if tenant context is unavailable
+      }
+    }
+
+    return {
+      status: 'LINKED',
+      userId: candidate.userId,
+      telegramUsername: input.username,
+    };
+  }
+
+  async findUserByTelegramChatId(
+    chatId: string,
+  ): Promise<TelegramLinkedUserRecord | null> {
+    const row = await this.prisma.userAccount.findUnique({
+      where: { telegramChatId: chatId },
+      select: {
+        userId: true,
+        status: true,
+        telegramChatId: true,
+        telegramUsername: true,
+        memberships: {
+          where: { status: 'ACTIVE' },
+          select: { tenantId: true },
+        },
+      },
+    });
+    if (!row || !row.telegramChatId) {
+      return null;
+    }
+    return {
+      userId: row.userId,
+      status: row.status,
+      telegramChatId: row.telegramChatId,
+      telegramUsername: row.telegramUsername,
+      activeTenantIds: row.memberships.map((m) => m.tenantId),
+    };
+  }
+
+  async findWorkflowTenantForTelegramCallback(
+    workflowId: string,
+    candidateTenantIds: string[],
+  ): Promise<TelegramCallbackWorkflowLookup | null> {
+    const uniqueTenants = Array.from(
+      new Set(candidateTenantIds.map((t) => t.trim()).filter(Boolean)),
+    );
+    for (const tenantId of uniqueTenants) {
+      const found = await this.prisma.runInTenantTransaction(async (rawTx) => {
+        const tx = asPrismaTx(rawTx);
+        const wf = await tx.approvalWorkflowInstance.findFirst({
+          where: { tenantId, workflowId },
+          select: {
+            tenantId: true,
+            workflowId: true,
+            actionKey: true,
+            targetEntityType: true,
+            targetEntityId: true,
+            targetVersion: true,
+            decision: true,
+            approvalPolicy: {
+              select: {
+                actionKey: true,
+                allowTelegramTap: true,
+                requireStepUpMfa: true,
+              },
+            },
+          },
+        });
+        if (!wf) {
+          return null;
+        }
+        return {
+          tenantId: wf.tenantId,
+          workflowId: wf.workflowId,
+          actionKey: wf.actionKey ?? wf.approvalPolicy?.actionKey ?? null,
+          targetEntityType: wf.targetEntityType,
+          targetEntityId: wf.targetEntityId,
+          targetVersion: wf.targetVersion,
+          decision: String(wf.decision),
+          allowTelegramTap: wf.approvalPolicy?.allowTelegramTap === true,
+          requireStepUpMfa: wf.approvalPolicy?.requireStepUpMfa === true,
+        };
+      }, tenantId);
+
+      if (found) {
+        return found;
+      }
+    }
+    return null;
   }
 }

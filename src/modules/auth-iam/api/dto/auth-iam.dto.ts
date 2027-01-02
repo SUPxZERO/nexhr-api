@@ -27,6 +27,12 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { z } from 'zod';
+import {
+  TenantBrandingHydrationDto,
+  UserPreferencesResponseDto,
+} from './user-preferences.dto';
+
+export * from './user-preferences.dto';
 
 export const WEBAUTHN_CREDENTIAL_ID_REGEX = /^[A-Za-z0-9_-]{1,512}$/;
 
@@ -400,7 +406,7 @@ export const replaceRoleGrantsSchema = z
             effect: z.enum(['ALLOW', 'DENY']),
             permissionTarget: safePermissionStringSchema,
             scopeTier: z
-              .enum(['SELF', 'GROUP', 'BRANCH', 'TENANT'])
+              .enum(['SELF', 'TEAM', 'DEPARTMENT', 'GROUP', 'BRANCH', 'TENANT'])
               .default('SELF'),
             conditionsJson: boundedRecordSchema.nullable().optional(),
           })
@@ -415,7 +421,7 @@ export const rbacEvaluateSchema = z
     userId: z.string().uuid().optional(),
     permissionTarget: safePermissionStringSchema,
     requestedScope: z
-      .enum(['SELF', 'GROUP', 'BRANCH', 'TENANT'])
+      .enum(['SELF', 'TEAM', 'DEPARTMENT', 'GROUP', 'BRANCH', 'TENANT'])
       .default('TENANT'),
     fieldSensitivity: z.enum(['Basic', 'Personal', 'Sensitive']).optional(),
   })
@@ -1015,6 +1021,25 @@ export class AuthUserDto {
   status!: string;
 }
 
+export class AuthScopeBindingsDto {
+  @ApiPropertyOptional({ type: [String], format: 'uuid' })
+  branchIds?: string[];
+
+  @ApiPropertyOptional({ type: [String], format: 'uuid' })
+  departmentIds?: string[];
+
+  @ApiPropertyOptional({ example: false })
+  includeSubDepts?: boolean;
+}
+
+export class AuthPiiTiersDto {
+  @ApiProperty({ example: false })
+  identityBanking!: boolean;
+
+  @ApiProperty({ example: false })
+  compensationPayroll!: boolean;
+}
+
 export class AuthSessionResponseDto {
   @ApiProperty({ type: () => AuthUserDto })
   user!: AuthUserDto;
@@ -1034,6 +1059,26 @@ export class AuthSessionResponseDto {
 
   @ApiProperty({ type: [String], example: ['*:*', 'core-hr:employees:read'] })
   permissions!: string[];
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    description:
+      'Map of permissionTarget to effective scope tier (SELF | TEAM | DEPARTMENT | GROUP | BRANCH | TENANT)',
+  })
+  scopeByTarget?: Record<string, string>;
+
+  @ApiPropertyOptional({
+    type: () => AuthScopeBindingsDto,
+    nullable: true,
+  })
+  scopeBindings?: AuthScopeBindingsDto | null;
+
+  @ApiPropertyOptional({ type: () => AuthPiiTiersDto })
+  piiTiers?: AuthPiiTiersDto;
+
+  @ApiPropertyOptional({ example: 1 })
+  rbacVersion?: number;
 
   @ApiProperty({
     type: String,
@@ -1063,6 +1108,26 @@ export class AuthMeUserResponseDto {
   @ApiProperty({ type: [String], example: ['*:*', 'core-hr:employees:read'] })
   permissions!: string[];
 
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    description:
+      'Map of permissionTarget to effective scope tier (SELF | TEAM | DEPARTMENT | GROUP | BRANCH | TENANT)',
+  })
+  scopeByTarget?: Record<string, string>;
+
+  @ApiPropertyOptional({
+    type: () => AuthScopeBindingsDto,
+    nullable: true,
+  })
+  scopeBindings?: AuthScopeBindingsDto | null;
+
+  @ApiPropertyOptional({ type: () => AuthPiiTiersDto })
+  piiTiers?: AuthPiiTiersDto;
+
+  @ApiPropertyOptional({ example: 1 })
+  rbacVersion?: number;
+
   @ApiProperty({
     type: String,
     nullable: true,
@@ -1072,6 +1137,20 @@ export class AuthMeUserResponseDto {
 
   @ApiProperty({ type: () => [MembershipSummaryDto] })
   memberships!: MembershipSummaryDto[];
+
+  @ApiPropertyOptional({
+    type: () => UserPreferencesResponseDto,
+    description: 'L4 global personal preferences synced across devices & tenants',
+  })
+  preferences?: UserPreferencesResponseDto;
+
+  @ApiPropertyOptional({
+    type: () => TenantBrandingHydrationDto,
+    nullable: true,
+    description:
+      'Active tenant L1 branding, theme lock policy, asset URLs, and WCAG AA token bundle',
+  })
+  tenantBranding?: TenantBrandingHydrationDto | null;
 }
 
 export class AuthStatusResponseDto {
@@ -1133,11 +1212,11 @@ export class RoleGrantItemDto {
   permissionTarget!: string;
 
   @ApiProperty({
-    enum: ['SELF', 'GROUP', 'BRANCH', 'TENANT'],
+    enum: ['SELF', 'TEAM', 'DEPARTMENT', 'GROUP', 'BRANCH', 'TENANT'],
     example: 'BRANCH',
   })
-  @IsIn(['SELF', 'GROUP', 'BRANCH', 'TENANT'])
-  scopeTier!: 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT';
+  @IsIn(['SELF', 'TEAM', 'DEPARTMENT', 'GROUP', 'BRANCH', 'TENANT'])
+  scopeTier!: 'SELF' | 'TEAM' | 'DEPARTMENT' | 'GROUP' | 'BRANCH' | 'TENANT';
 
   @ApiPropertyOptional({
     type: 'object',
@@ -1183,6 +1262,21 @@ export class RoleResponseDto {
   @ApiProperty({ example: 'HR_ADMIN' })
   roleName!: string;
 
+  @ApiPropertyOptional({ type: String, nullable: true, example: 'អ្នកគ្រប់គ្រងធនធានមនុស្ស' })
+  displayNameKh?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  descriptionEn?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  descriptionKh?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, example: '/employees' })
+  landingRoute?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, example: 'HR_ADMIN' })
+  presetKey?: string | null;
+
   @ApiProperty({ type: [String], example: ['core-hr:employees:read'] })
   permissionStrings!: string[];
 
@@ -1192,8 +1286,14 @@ export class RoleResponseDto {
   @ApiProperty({ example: 1 })
   roleVersion!: number;
 
+  @ApiPropertyOptional({ example: 1 })
+  version?: number;
+
   @ApiProperty({ example: false })
   isSystemDefault!: boolean;
+
+  @ApiPropertyOptional({ example: 3 })
+  assignedUserCount?: number;
 }
 
 export class RbacEvaluateRequestDto {
@@ -1212,12 +1312,12 @@ export class RbacEvaluateRequestDto {
   permissionTarget!: string;
 
   @ApiPropertyOptional({
-    enum: ['SELF', 'GROUP', 'BRANCH', 'TENANT'],
+    enum: ['SELF', 'TEAM', 'DEPARTMENT', 'GROUP', 'BRANCH', 'TENANT'],
     example: 'TENANT',
   })
   @IsOptional()
-  @IsIn(['SELF', 'GROUP', 'BRANCH', 'TENANT'])
-  requestedScope?: 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT';
+  @IsIn(['SELF', 'TEAM', 'DEPARTMENT', 'GROUP', 'BRANCH', 'TENANT'])
+  requestedScope?: 'SELF' | 'TEAM' | 'DEPARTMENT' | 'GROUP' | 'BRANCH' | 'TENANT';
 
   @ApiPropertyOptional({
     enum: ['Basic', 'Personal', 'Sensitive'],
@@ -1235,9 +1335,16 @@ export class RbacEvaluateResponseDto {
   @ApiPropertyOptional({
     type: String,
     nullable: true,
-    enum: ['SELF', 'GROUP', 'BRANCH', 'TENANT'],
+    enum: ['SELF', 'TEAM', 'DEPARTMENT', 'GROUP', 'BRANCH', 'TENANT'],
   })
-  effectiveScope!: 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT' | null;
+  effectiveScope!:
+    | 'SELF'
+    | 'TEAM'
+    | 'DEPARTMENT'
+    | 'GROUP'
+    | 'BRANCH'
+    | 'TENANT'
+    | null;
 
   @ApiProperty({ example: 1 })
   roleVersion!: number;

@@ -1,4 +1,8 @@
+import { ConflictException, type ExecutionContext } from '@nestjs/common';
+import type { ClsService } from 'nestjs-cls';
+import { firstValueFrom, of } from 'rxjs';
 import { describe, expect, it, vi } from 'vitest';
+import { IdempotencyInterceptor } from '../../../../common/interceptors/idempotency.interceptor';
 import type { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import type { KnowledgePrepService } from '../../../../core/knowledge-prep/knowledge-prep.service';
 import { ApprovalWorkflowDagService } from '../../services/sub-modules/approval-workflow-dag.service';
@@ -644,5 +648,385 @@ describe('PrismaDynamicConfigRepository (Layer 4 Data Access Hardening)', () => 
     });
     expect(exported.items).toHaveLength(1);
     expect(exported.chainHeadHash).toBe('b'.repeat(64));
+  });
+
+  it('versions ApprovalPolicy immutably in upsertWorkflowPolicy without deleting prior stages and appends a WORM audit entry', async () => {
+    const oldPolicyId = '99999999-9999-4999-8999-999999999901';
+    const newPolicyId = '99999999-9999-4999-8999-999999999902';
+    const newValidFrom = new Date('2026-06-01T00:00:00Z');
+
+    const txClient = {
+      approvalPolicy: {
+        findFirst: vi.fn().mockResolvedValueOnce({
+          policyId: oldPolicyId,
+          tenantId: TENANT_ID,
+          actionKey: 'LEAVE_APPROVAL',
+          priority: 10,
+          validFrom: new Date('2026-01-01T00:00:00Z'),
+          validTo: null,
+          version: 1,
+        }),
+        update: vi.fn().mockResolvedValue({
+          policyId: oldPolicyId,
+          validTo: newValidFrom,
+        }),
+        create: vi.fn().mockImplementation(async ({ data }: { data: object }) => ({
+          policyId: newPolicyId,
+          ...data,
+        })),
+      },
+      approvalStage: {
+        deleteMany: vi.fn(),
+        create: vi.fn().mockImplementation(async ({ data }: { data: object }) => ({
+          stageId: 'st-new-1',
+          ...data,
+        })),
+      },
+      wormAuditLog: {
+        create: vi.fn().mockResolvedValue({ auditId: 'worm-pol-2' }),
+      },
+    };
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async (fn: (tx: unknown) => Promise<unknown>) => fn(txClient),
+      ),
+    } as unknown as TenantPrismaService;
+
+    const prismaRepo = new PrismaDynamicConfigRepository(tenantPrisma);
+    const saved = await prismaRepo.upsertWorkflowPolicy({
+      tenantId: TENANT_ID,
+      actionKey: 'LEAVE_APPROVAL',
+      requireApproval: true,
+      conditionsJson: { days: { gte: 3 } },
+      validFrom: newValidFrom,
+      actorUserId: APPROVER_ID,
+      stages: [
+        {
+          stageOrder: 1,
+          mode: 'SEQ',
+          quorum: 1,
+          approverType: 'ROLE',
+          approverRef: 'HR_DIRECTOR',
+        },
+      ],
+    });
+
+    // Must NEVER destroy prior stages referenced by pending workflow instances
+    expect(txClient.approvalStage.deleteMany).not.toHaveBeenCalled();
+    expect(txClient.approvalPolicy.update).toHaveBeenCalledWith({
+      where: { policyId: oldPolicyId, tenantId: TENANT_ID },
+      data: { validTo: newValidFrom },
+    });
+    expect(txClient.approvalPolicy.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          actionKey: 'LEAVE_APPROVAL',
+          version: 2,
+          validFrom: newValidFrom,
+        }),
+      }),
+    );
+    expect(saved.policy.policyId).toBe(newPolicyId);
+    expect(saved.policy.version).toBe(2);
+    expect(txClient.wormAuditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          tenantId: TENANT_ID,
+          actorUserId: APPROVER_ID,
+          action: 'APPROVAL_POLICY_UPDATED',
+          entityType: 'APPROVAL_ROUTING',
+          entityId: newPolicyId,
+        }),
+      }),
+    );
+  });
+
+  it('computes hasSystemDefaultOwner, queries active OWNER count, and persists soloOwnerOverride=true inside locked decision tx', async () => {
+    const selfOwnerInstance = {
+      ...makeInstance(),
+      requesterId: REQUESTER_ID,
+      actionKey: 'PAYROLL_RULE_CHANGE',
+      stepsSnapshot: {
+        actionKey: 'PAYROLL_RULE_CHANGE',
+        stages: makeDag().stages,
+      },
+    };
+    const txClient = {
+      $queryRaw: vi
+        .fn()
+        .mockResolvedValueOnce([{ workflow_id: WORKFLOW_ID }])
+        .mockResolvedValueOnce([{ active_owner_count: 1 }]),
+      approvalWorkflowInstance: {
+        findFirst: vi.fn().mockResolvedValue(selfOwnerInstance),
+        update: vi
+          .fn()
+          .mockImplementation(async ({ data }: { data: object }) => ({
+            ...selfOwnerInstance,
+            ...data,
+          })),
+      },
+      tenantMembership: {
+        findFirst: vi.fn().mockResolvedValue({
+          userRoles: [
+            {
+              roleId: 'r-owner',
+              role: { roleName: 'OWNER', isSystemDefault: true },
+            },
+          ],
+        }),
+      },
+      approvalActionLog: {
+        findMany: vi.fn().mockResolvedValue([]),
+        create: vi
+          .fn()
+          .mockImplementation(async ({ data }: { data: object }) => ({
+            actionLogId: 'al-solo',
+            decidedAt: new Date(),
+            ...data,
+          })),
+      },
+      approvalDelegation: {
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+      approvalPolicy: {
+        findFirst: vi.fn(),
+      },
+      wormAuditLog: {
+        create: vi.fn().mockResolvedValue({ auditId: 'worm-solo-1' }),
+      },
+    };
+
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async (fn: (tx: unknown) => Promise<unknown>) => fn(txClient),
+      ),
+    } as unknown as TenantPrismaService;
+
+    const prismaRepo = new PrismaDynamicConfigRepository(tenantPrisma);
+    const dagSvc = new ApprovalWorkflowDagService(
+      prismaRepo,
+      {} as unknown as KnowledgePrepService,
+    );
+
+    const decided = await dagSvc.decideApproval({
+      tenantId: TENANT_ID,
+      workflowId: WORKFLOW_ID,
+      actorUserId: REQUESTER_ID,
+      decision: 'APPROVE',
+      actualTargetVersion: 2,
+      soloOwnerOverride: true,
+      overrideReason: 'Sole SME owner approving emergency cycle',
+      stepUpVerified: true,
+    });
+
+    expect(decided.persisted.instance.decision).toBe('APPROVED');
+    expect(decided.persisted.instance.soloOwnerOverride).toBe(true);
+    // Frozen stepsSnapshot used -> live approvalPolicy.findFirst was never called
+    expect(txClient.approvalPolicy.findFirst).not.toHaveBeenCalled();
+    expect(txClient.approvalWorkflowInstance.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          approverId: REQUESTER_ID,
+          soloOwnerOverride: true,
+          decision: 'APPROVED',
+        }),
+      }),
+    );
+    expect(txClient.wormAuditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          action: 'SOLO_OWNER_OVERRIDE',
+          workflowId: WORKFLOW_ID,
+        }),
+      }),
+    );
+  });
+
+  it('honors Idempotency-Key replay and 409 payload conflict protection for decideApproval & bulkDecideApprovals', async () => {
+    const store = new Map<string, Record<string, unknown>>();
+    const tx = {
+      idempotencyRecord: {
+        create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+          const k = `${data.tenantId}:${data.idempotencyKey}`;
+          if (store.has(k)) {
+            throw Object.assign(new Error('Unique'), { code: 'P2002' });
+          }
+          store.set(k, { ...data });
+          return data;
+        }),
+        findUnique: vi.fn(
+          async ({
+            where,
+          }: {
+            where: {
+              tenantId_idempotencyKey: {
+                tenantId: string;
+                idempotencyKey: string;
+              };
+            };
+          }) => {
+            const { tenantId, idempotencyKey } = where.tenantId_idempotencyKey;
+            return store.get(`${tenantId}:${idempotencyKey}`) ?? null;
+          },
+        ),
+        updateMany: vi.fn(
+          async ({
+            where,
+            data,
+          }: {
+            where: { tenantId: string; idempotencyKey: string };
+            data: Record<string, unknown>;
+          }) => {
+            const k = `${where.tenantId}:${where.idempotencyKey}`;
+            const cur = store.get(k);
+            if (!cur) return { count: 0 };
+            store.set(k, { ...cur, ...data });
+            return { count: 1 };
+          },
+        ),
+        deleteMany: vi.fn(async () => ({ count: 1 })),
+      },
+    };
+
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async (fn: (client: unknown) => Promise<unknown>) => fn(tx),
+      ),
+    } as unknown as TenantPrismaService;
+    const cls = {
+      get: vi.fn((key: string) =>
+        key === 'userId' ? APPROVER_ID : TENANT_ID,
+      ),
+    } as unknown as ClsService;
+
+    const interceptor = new IdempotencyInterceptor(tenantPrisma, cls);
+    const makeCtx = (url: string, body: unknown, key: string) => {
+      const headers: Record<string, string> = {};
+      const req = {
+        method: 'POST',
+        originalUrl: url,
+        body,
+        query: {},
+        params: {},
+        user: { tenantId: TENANT_ID, userId: APPROVER_ID },
+        header: (name: string) =>
+          name.toLowerCase() === 'idempotency-key' ? key : undefined,
+      };
+      const res = {
+        statusCode: 200,
+        status: vi.fn(),
+        setHeader: vi.fn((k: string, v: string) => {
+          headers[k] = v;
+        }),
+      };
+      const ctx = {
+        getType: () => 'http',
+        switchToHttp: () => ({
+          getRequest: () => req,
+          getResponse: () => res,
+        }),
+      } as unknown as ExecutionContext;
+      return { ctx, headers };
+    };
+
+    const decideHandler = vi.fn(() => of({ ok: true, decision: 'APPROVED' }));
+    const decideUrl = `/api/v1/config/approvals/${WORKFLOW_ID}/decide`;
+
+    // First call executes decideApproval
+    const first = makeCtx(
+      decideUrl,
+      { decision: 'APPROVE', actualTargetVersion: 2 },
+      'idem-decide-001',
+    );
+    expect(
+      await firstValueFrom(
+        interceptor.intercept(first.ctx, { handle: decideHandler }),
+      ),
+    ).toEqual({ ok: true, decision: 'APPROVED' });
+    expect(decideHandler).toHaveBeenCalledTimes(1);
+
+    // Retry replays response without duplicate execution
+    const retry = makeCtx(
+      decideUrl,
+      { decision: 'APPROVE', actualTargetVersion: 2 },
+      'idem-decide-001',
+    );
+    expect(
+      await firstValueFrom(
+        interceptor.intercept(retry.ctx, { handle: decideHandler }),
+      ),
+    ).toEqual({ ok: true, decision: 'APPROVED' });
+    expect(retry.headers['Idempotency-Replayed']).toBe('true');
+    expect(decideHandler).toHaveBeenCalledTimes(1);
+
+    // Same key with mismatched payload fails with 409 Conflict
+    const conflict = makeCtx(
+      decideUrl,
+      { decision: 'REJECT', actualTargetVersion: 2 },
+      'idem-decide-001',
+    );
+    await expect(
+      firstValueFrom(
+        interceptor.intercept(conflict.ctx, { handle: decideHandler }),
+      ),
+    ).rejects.toThrow(ConflictException);
+
+    // Bulk decide replay check
+    const bulkHandler = vi.fn(() => of({ total: 1, succeeded: 1, failed: 0 }));
+    const bulkUrl = '/api/v1/config/approvals/bulk-decide';
+    const bulkBody = {
+      items: [{ id: WORKFLOW_ID, expectedTargetVersion: 2 }],
+      decision: 'APPROVE',
+    };
+    const b1 = makeCtx(bulkUrl, bulkBody, 'idem-bulk-001');
+    await firstValueFrom(interceptor.intercept(b1.ctx, { handle: bulkHandler }));
+    const b2 = makeCtx(bulkUrl, bulkBody, 'idem-bulk-001');
+    await firstValueFrom(interceptor.intercept(b2.ctx, { handle: bulkHandler }));
+    expect(bulkHandler).toHaveBeenCalledTimes(1);
+    expect(b2.headers['Idempotency-Replayed']).toBe('true');
+  });
+
+  it('reads actor MFA state via getUserMfaState and exposes getActorMfaState on LockedApprovalDecisionPort', async () => {
+    const queryRaw = vi
+      .fn()
+      .mockResolvedValueOnce([
+        { mfaEnabled: true, totpSecretEnc: 'v2:iv:tag:ct' },
+      ])
+      .mockResolvedValueOnce([{ workflow_id: WORKFLOW_ID }])
+      .mockResolvedValueOnce([
+        { mfaEnabled: true, totpSecretEnc: 'v2:iv:tag:ct-locked' },
+      ]);
+    const txClient = {
+      $queryRaw: queryRaw,
+      approvalWorkflowInstance: {
+        findFirst: vi.fn().mockResolvedValue(makeInstance()),
+      },
+      tenantMembership: {
+        findFirst: vi.fn().mockResolvedValue({ userRoles: [] }),
+      },
+    };
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async (fn: (tx: unknown) => Promise<unknown>) => fn(txClient),
+      ),
+    } as unknown as TenantPrismaService;
+    const prismaRepo = new PrismaDynamicConfigRepository(tenantPrisma);
+
+    const mfa = await prismaRepo.getUserMfaState(TENANT_ID, REQUESTER_ID);
+    expect(mfa).toEqual({
+      mfaEnabled: true,
+      totpSecretEnc: 'v2:iv:tag:ct',
+    });
+
+    const lockedMfa = await prismaRepo.executeLockedApprovalDecision(
+      TENANT_ID,
+      WORKFLOW_ID,
+      REQUESTER_ID,
+      async (port) => port.getActorMfaState?.() ?? null,
+    );
+    expect(lockedMfa).toEqual({
+      mfaEnabled: true,
+      totpSecretEnc: 'v2:iv:tag:ct-locked',
+    });
   });
 });

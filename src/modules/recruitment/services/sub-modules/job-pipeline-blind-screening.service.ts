@@ -27,9 +27,10 @@ export interface BlindScreenResult {
     names: number;
     honorifics: number;
     ageHints: number;
-    genders?: number;
-    addresses?: number;
-    photos?: number;
+    genders: number;
+    addresses: number;
+    photos: number;
+    socialHandles?: number;
   };
   policyTag: 'BR-22';
 }
@@ -104,21 +105,101 @@ const VALID_STAGE_TRANSITIONS: Record<AtsStage, readonly AtsStage[]> = {
 };
 
 const EMAIL_PATTERN = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
-const PHONE_PATTERN = /(?:\+855|\+?\d{1,3})?[\s.-]?\(?\d{2,3}\)?[\s.-]?\d{3}[\s.-]?\d{3,4}/g;
+
+/**
+ * Hardened phone matcher:
+ * - Cambodian international `+855` (ASCII or Khmer digits `០-៩`, optional `(0)` trunk)
+ * - Cambodian local `0[1-9]\d` (9–10 digits, formatted or contiguous) & Khmer `០[១-៩][០-៩]`
+ * - Structured international phones starting with `+CC` and separator formatting
+ * - Explicitly labeled `Tel:/Phone:/Mobile:/HP:` formatted numbers
+ * Avoids false-matching 8–10 digit ISO dates, years, or serial/certificate IDs.
+ */
+const PHONE_PATTERN =
+  /(?:(?<![\w/-])\+855(?:[\s.-]?\(0\))?(?:[\s.-]?\d){7,9}(?!\d)|(?<![\w/-])\+៨៥៥(?:[\s.-]?\(០\))?(?:[\s.-]?[០-៩]){7,9}(?![០-៩])|(?<![\w/-])\+[1-9]\d{0,2}[\s.-]\(?\d{1,4}\)?[\s.-]\d{2,4}[\s.-]\d{3,4}(?!\d)|(?<![\w/-])(?:\(0[1-9]\d\)|0[1-9]\d)(?:[\s.-]\d{3}[\s.-]\d{3,4}|[\s.-]\d{6,7}|\d{6,7})(?!\d)|(?<![\w/-])០[១-៩][០-៩](?:[\s.-][០-៩]{3}[\s.-][០-៩]{3,4}|[\s.-][០-៩]{6,7}|[០-៩]{6,7})(?![០-៩])|(?<=\b(?:tel|phone|mobile|cell|hp)\s*[:#-]\s*)\(?\d{2,4}\)?[\s.-]\d{3,4}[\s.-]\d{3,4}(?!\d))/gi;
+
 const NATIONAL_ID_PATTERN =
   /\b(?:NATIONAL\s+ID|NID|PASSPORT|ID(?:\s+NO\.?)?)\s*[:#-]?\s*[A-Z0-9-]{6,18}\b|អត្តសញ្ញាណប័ណ្ណ\s*[:៖-]?\s*[A-Z0-9-]{6,18}/gi;
+
 const HONORIFIC_PATTERN = /(?:\b(?:Mr|Mrs|Ms|Miss|Dr|Prof)\.?|(?:លោកស្រី|លោក|កញ្ញា))/gi;
+
 const AGE_HINT_PATTERN =
   /\b(?:age|dob|date of birth|born)\s*[:#-]?\s*(?:\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|[\d/\-.]{2,12})\b|ថ្ងៃខែឆ្នាំកំណើត\s*[:៖-]?\s*[^\n\r,]{2,30}/gi;
+
 const GENDER_PATTERN =
   /\b(?:gender|sex)\s*[:#-]?\s*(?:male|female|non-binary|other|m|f)\b|ភេទ\s*[:៖-]?\s*(?:ប្រុស|ស្រី)/gi;
+
+/**
+ * Matches both explicitly labeled EN/KM addresses AND unlabeled Cambodian administrative
+ * addresses (Sangkat / Khan / Phum / Khum / Street+# + Phnom Penh / provincial hubs).
+ */
 const ADDRESS_PATTERN =
-  /\b(?:(?:home|residential)\s+)?(?:address|addr)\s*[:#-]?\s*[^\n\r]{4,120}|អាសយដ្ឋាន\s*[:៖-]?\s*[^\n\r]{4,120}/gi;
+  /(?:\b(?:(?:home|residential)\s+)?(?:address|addr)\s*[:#-]\s*[^\n\r]{4,140}|អាសយដ្ឋាន\s*[:៖-]\s*[^\n\r]{4,140}|(?:#\s*\d+[A-Za-z]?(?:\s*,?\s*(?:St\.?|Street)\s*\d+[A-Za-z]?)?[\s,]+)?\b(?:Sangkat|Khan|Phum|Khum|Srok)\s+[A-Za-z0-9'. -]{2,60}(?:,\s*(?:Sangkat|Khan|Phum|Khum|Srok|Phnom Penh|Siem Reap|Battambang|Sihanoukville|Kandal|Takhmau|Kampong Cham|Kampot|Takeo|Cambodia)[A-Za-z0-9'. -]{0,40})*|\b(?:#\s*\d+[A-Za-z]?,?\s*)?(?:St\.?|Street)\s+\d+[A-Za-z]?(?:,\s*[^\n\r,]{2,40}){0,2},\s*(?:Phnom Penh|Siem Reap|Battambang|Sihanoukville|Kandal|Takhmau)\b|(?:ផ្ទះលេខ|ផ្លូវលេខ|ភូមិ|ឃុំ|សង្កាត់|ខណ្ឌ)\s*[\u1780-\u17FF0-9០-៩A-Za-z./-]{2,40}(?:[\s,]+(?:ផ្ទះលេខ|ផ្លូវលេខ|ភូមិ|ឃុំ|សង្កាត់|ខណ្ឌ|ស្រុក|ខេត្ត|រាជធានីភ្នំពេញ|ភ្នំពេញ|សៀមរាប|បាត់ដំបង|កណ្តាល|ព្រះសីហនុ)[\u1780-\u17FF0-9០-៩A-Za-z./-]{0,40})*)/gi;
+
 const PHOTO_PATTERN =
   /(?:data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+|\b(?:photo|avatar|headshot|portrait|picture|profile[_ -]?photo|avatar[_ -]?url)\s*[:#=-]?\s*(?:https?:\/\/\S+|[^\s,\n]+\.(?:png|jpe?g|webp|gif))\b)/gi;
 
+/**
+ * Matches LinkedIn profile URLs, GitHub profile URLs, Telegram links (`t.me/...`),
+ * and standalone `@handle` handles (excluding scoped packages like `@nestjs/common`).
+ */
+const SOCIAL_HANDLE_PATTERN =
+  /(?:(?:https?:\/\/)?(?:www\.)?(?:linkedin\.com\/in\/[A-Za-z0-9._%-]+\/?|github\.com\/[A-Za-z0-9._-]+\/?|(?:t\.me|telegram\.me)\/[A-Za-z0-9_]+\/?)|\b(?:telegram|tg|linkedin|github)\s*[:#-]\s*@?[A-Za-z][A-Za-z0-9._-]{2,40}\b(?!\/)|(?<![A-Za-z0-9._%+-])@[A-Za-z][A-Za-z0-9_]{3,31}\b(?!\/))/gi;
+
+const LABELED_NAME_PATTERN =
+  /((?:^|\n)\s*(?:(?:full\s+)?name|applicant(?:\s+name)?)\s*[:#-]\s*)([^\n\r,;]{2,60})|((?:^|\n)\s*ឈ្មោះ(?:ពេញ)?\s*[:៖-]\s*)([^\n\r,;]{2,60})/gi;
+
+const HEADER_NON_NAME_KEYWORDS =
+  /\b(?:curriculum\s+vitae|resume|cv|summary|profile|objective|experience|education|skills|languages|contact|references|officer|manager|engineer|developer|supervisor|specialist|assistant|accountant|coordinator|director|analyst|intern|consultant|payroll|human\s+resources|hr|software|workshop|sales|marketing|admin|administrator|operations|finance|senior|junior|lead|head|staff|technician|clerk)\b|ប្រវត្តិរូប|សង្ខេប|បទពិសោធន៍|ការអប់រំ|ជំនាញ|ភាសា|ទំនាក់ទំនង|មន្ត្រី|ប្រធាន|វិស្វករ|បុគ្គលិក/i;
+
+const KHMER_SCRIPT_RE = /[\u1780-\u17FF]/;
+
 function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function detectHeuristicHeaderName(text: string): string | null {
+  const lines = text
+    .normalize('NFC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 4);
+
+  for (const line of lines) {
+    if (
+      line.length < 3 ||
+      line.length > 60 ||
+      /[0-9០-៩@/:|\\,]/.test(line) ||
+      line.includes('[REDACTED_') ||
+      HEADER_NON_NAME_KEYWORDS.test(line)
+    ) {
+      continue;
+    }
+
+    const words = line.split(/\s+/).filter(Boolean);
+    if (words.length >= 2 && words.length <= 4) {
+      const allLatinNames = words.every(
+        (w) => /^[A-Z][a-z'-]{1,24}$/.test(w) || /^[A-Z]{2,20}$/.test(w),
+      );
+      if (allLatinNames) {
+        return line;
+      }
+    }
+
+    if (
+      KHMER_SCRIPT_RE.test(line) &&
+      words.length >= 1 &&
+      words.length <= 4 &&
+      line.length >= 4 &&
+      line.length <= 35 &&
+      words.every((w) => /^[\u1780-\u17FF]+$/.test(w))
+    ) {
+      return line;
+    }
+  }
+
+  return null;
 }
 
 @Injectable()
@@ -150,6 +231,9 @@ export class JobPipelineBlindScreeningService {
     const emailMatches = scrubbed.match(EMAIL_PATTERN) ?? [];
     scrubbed = scrubbed.replace(EMAIL_PATTERN, '[REDACTED_EMAIL]');
 
+    const socialMatches = scrubbed.match(SOCIAL_HANDLE_PATTERN) ?? [];
+    scrubbed = scrubbed.replace(SOCIAL_HANDLE_PATTERN, '[REDACTED_SOCIAL]');
+
     const nidMatches = scrubbed.match(NATIONAL_ID_PATTERN) ?? [];
     scrubbed = scrubbed.replace(NATIONAL_ID_PATTERN, '[REDACTED_ID]');
 
@@ -169,20 +253,63 @@ export class JobPipelineBlindScreeningService {
     scrubbed = scrubbed.replace(ADDRESS_PATTERN, '[REDACTED_ADDRESS]');
 
     let nameCount = 0;
+
+    // 1. Redact explicitly labeled Name:/ឈ្មោះ៖ lines
+    const detectedNameTokens = new Set<string>();
+    scrubbed = scrubbed.replace(
+      LABELED_NAME_PATTERN,
+      (fullMatch, enPrefix, enName, kmPrefix, kmName) => {
+        const prefix = (enPrefix ?? kmPrefix ?? '') as string;
+        const val = ((enName ?? kmName ?? '') as string).trim();
+        if (!val || val.includes('[REDACTED_')) {
+          return fullMatch;
+        }
+        nameCount += 1;
+        for (const tok of val.split(/\s+/).filter((t) => t.length > 1)) {
+          detectedNameTokens.add(tok);
+        }
+        return `${prefix}[REDACTED_NAME]`;
+      },
+    );
+
+    // 2. Redact caller-supplied candidateName tokens
     if (candidateName && candidateName.trim().length > 1) {
       const tokens = candidateName
         .trim()
         .split(/\s+/)
         .filter((t) => t.length > 1);
       for (const token of tokens) {
-        const isAsciiWord = /^[a-zA-Z0-9_]+$/.test(token);
-        const re = isAsciiWord
-          ? new RegExp(`\\b${escapeRegExp(token)}\\b`, 'gi')
-          : new RegExp(escapeRegExp(token), 'gi');
-        const hits = scrubbed.match(re) ?? [];
-        nameCount += hits.length;
-        scrubbed = scrubbed.replace(re, '[REDACTED_NAME]');
+        detectedNameTokens.add(token);
       }
+    } else {
+      // 3. Heuristic top-header name detection when candidateName wasn't manually provided
+      const heuristicName = detectHeuristicHeaderName(scrubbed);
+      if (heuristicName) {
+        const fullLineRe = new RegExp(
+          `(^|\\n)\\s*${escapeRegExp(heuristicName)}\\s*(?=\\n|$)`,
+          'g',
+        );
+        const lineHits = scrubbed.match(fullLineRe) ?? [];
+        if (lineHits.length > 0) {
+          nameCount += lineHits.length;
+          scrubbed = scrubbed.replace(fullLineRe, '$1[REDACTED_NAME]');
+        }
+        for (const tok of heuristicName
+          .split(/\s+/)
+          .filter((t) => (KHMER_SCRIPT_RE.test(t) ? t.length >= 2 : t.length >= 3))) {
+          detectedNameTokens.add(tok);
+        }
+      }
+    }
+
+    for (const token of detectedNameTokens) {
+      const isAsciiWord = /^[a-zA-Z0-9_]+$/.test(token);
+      const re = isAsciiWord
+        ? new RegExp(`\\b${escapeRegExp(token)}\\b`, 'gi')
+        : new RegExp(escapeRegExp(token), 'gi');
+      const hits = scrubbed.match(re) ?? [];
+      nameCount += hits.length;
+      scrubbed = scrubbed.replace(re, '[REDACTED_NAME]');
     }
 
     return {
@@ -194,9 +321,10 @@ export class JobPipelineBlindScreeningService {
         names: nameCount,
         honorifics: honorificMatches.length,
         ageHints: ageMatches.length,
-        ...(genderMatches.length > 0 ? { genders: genderMatches.length } : {}),
-        ...(addressMatches.length > 0 ? { addresses: addressMatches.length } : {}),
-        ...(photoMatches.length > 0 ? { photos: photoMatches.length } : {}),
+        genders: genderMatches.length,
+        addresses: addressMatches.length,
+        photos: photoMatches.length,
+        ...(socialMatches.length > 0 ? { socialHandles: socialMatches.length } : {}),
       },
       policyTag: 'BR-22',
     };

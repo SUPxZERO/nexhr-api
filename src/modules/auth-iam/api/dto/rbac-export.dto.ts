@@ -56,7 +56,8 @@ export interface RoleGrantExportSource extends RoleGrantRecord {
   createdAt?: Date | string | null;
 }
 
-export interface RoleExportSource extends Omit<RoleWithGrantsView, 'grants'> {
+export interface RoleExportSource
+  extends Omit<RoleWithGrantsView, 'grants' | 'updatedAt'> {
   grants: RoleGrantExportSource[];
   updatedAt?: Date | string | null;
   createdAt?: Date | string | null;

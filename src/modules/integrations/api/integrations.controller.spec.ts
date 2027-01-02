@@ -8,6 +8,8 @@ import {
 } from '@nestjs/common/constants';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  ALLOW_AUTHENTICATED_KEY,
+  IS_PUBLIC_KEY,
   REQUIRE_PERMISSION_KEY,
   type PermissionRequirement,
 } from '../../../common/decorators';
@@ -47,9 +49,30 @@ describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
       (name) => name !== 'constructor',
     );
 
-    expect(methods.length).toBe(24);
+    const allowAuthenticatedRoutes = new Set([
+      'issueTelegramLinkToken',
+      'getTelegramLinkStatus',
+      'unlinkTelegram',
+    ]);
+    const publicWebhookRoutes = new Set(['handleTelegramWebhook']);
+
+    expect(methods.length).toBe(28);
     for (const methodName of methods) {
       const handler = proto[methodName as keyof IntegrationsController];
+      if (allowAuthenticatedRoutes.has(methodName)) {
+        expect(
+          Reflect.getMetadata(ALLOW_AUTHENTICATED_KEY, handler),
+          `Missing @AllowAuthenticated on ${methodName}`,
+        ).toBe(true);
+        continue;
+      }
+      if (publicWebhookRoutes.has(methodName)) {
+        expect(
+          Reflect.getMetadata(IS_PUBLIC_KEY, handler),
+          `Missing @Public on ${methodName}`,
+        ).toBe(true);
+        continue;
+      }
       const meta = Reflect.getMetadata(
         REQUIRE_PERMISSION_KEY,
         handler,

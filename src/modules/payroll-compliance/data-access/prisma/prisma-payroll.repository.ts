@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
@@ -7,6 +8,10 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import Decimal from 'decimal.js';
+import {
+  unwrapUnitOfWork,
+  type UnitOfWork,
+} from '../../../../common/types/unit-of-work';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import { FieldEncryptionService } from '../../../../core/crypto/field-encryption.service';
 import {
@@ -14,7 +19,9 @@ import {
   type ActorEmployeeScopeRecord,
   type ApprovedPayrollAdjustmentFact,
   type ApproveCyclePersistInput,
+  type ApproveCyclePersistResult,
   type BankExportArtifactInput,
+  type CreateForwardPayrollAdjustmentInput,
   type CreatePayGroupInput,
   type CreatePayrollComponentInput,
   type CreatePayrollCycleInput,
@@ -25,6 +32,7 @@ import {
   type MarkCyclePaidPersistInput,
   type MarkCyclePaidPersistResult,
   type PayGroupRecord,
+  type PayrollAdjustmentRecord,
   type PayrollComponentRecord,
   type PayrollCycleExportAggregate,
   type PayrollCycleSummary,
@@ -36,6 +44,7 @@ import {
   type RuleTraceRecord,
   type SaveFinalSettlementInput,
   type SavePayrollRunInput,
+  type SoloOwnerOverrideEligibilityRecord,
   type StatutorySnapshotRecord,
 } from '../interfaces/payroll.repository.interface';
 
@@ -74,12 +83,17 @@ interface PrismaLikeClient {
   };
   payrollAdjustment?: {
     findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+    create?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   };
   deductionCarryForward?: {
     findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
   };
   dailyAttendanceSummary?: {
     findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+    updateMany?: (args: Record<string, unknown>) => Promise<{ count: number }>;
+  };
+  savedDailySchedule?: {
+    updateMany?: (args: Record<string, unknown>) => Promise<{ count: number }>;
   };
   leaveRequest?: {
     findMany: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
@@ -449,6 +463,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
       totalDisbursement: String(row.totalDisbursement ?? '0'),
       preparerId: String(row.preparerId),
       approverId: row.approverId ? String(row.approverId) : null,
+      soloOwnerOverride: Boolean(row.soloOwnerOverride ?? false),
       glExportBatchId: row.glExportBatchId ? String(row.glExportBatchId) : null,
       lockedAt: (row.lockedAt as Date | null) ?? null,
       createdAt: row.createdAt as Date,
@@ -2117,128 +2132,648 @@ export class PrismaPayrollRepository implements IPayrollRepository {
     }, input.tenantId);
   }
 
+  private async querySoloOwnerEligibilityInTx(
+    db: PrismaLikeClient,
+    tenantId: string,
+    userId: string,
+  ): Promise<SoloOwnerOverrideEligibilityRecord | null> {
+    if (typeof db.$queryRaw !== 'function') {
+      return null;
+    }
+    const rows = await db.$queryRaw<
+      Array<{
+        is_active_system_default_owner: boolean;
+        active_owner_count: number | bigint | string;
+        mfa_enabled: boolean;
+        totp_secret_enc: string | null;
+      }>
+    >`
+      SELECT
+        EXISTS (
+          SELECT 1
+            FROM tenant_memberships tm
+            JOIN user_roles ur
+              ON ur.tenant_id = tm.tenant_id
+             AND ur.membership_id = tm.membership_id
+            JOIN roles r
+              ON r.tenant_id = ur.tenant_id
+             AND r.role_id = ur.role_id
+            JOIN user_accounts ua
+              ON ua.user_id = tm.user_id
+           WHERE tm.tenant_id = ${tenantId}::uuid
+             AND tm.user_id = ${userId}::uuid
+             AND tm.status = 'ACTIVE'
+             AND ua.status = 'ACTIVE'
+             AND r.is_system_default = true
+             AND UPPER(BTRIM(r.role_name)) = 'OWNER'
+        ) AS is_active_system_default_owner,
+        (
+          SELECT COUNT(DISTINCT tm2.user_id)::int
+            FROM tenant_memberships tm2
+            JOIN user_roles ur2
+              ON ur2.tenant_id = tm2.tenant_id
+             AND ur2.membership_id = tm2.membership_id
+            JOIN roles r2
+              ON r2.tenant_id = ur2.tenant_id
+             AND r2.role_id = ur2.role_id
+            JOIN user_accounts ua2
+              ON ua2.user_id = tm2.user_id
+           WHERE tm2.tenant_id = ${tenantId}::uuid
+             AND tm2.status = 'ACTIVE'
+             AND ua2.status = 'ACTIVE'
+             AND UPPER(BTRIM(r2.role_name)) = 'OWNER'
+        ) AS active_owner_count,
+        COALESCE(
+          (SELECT ua3.mfa_enabled FROM user_accounts ua3 WHERE ua3.user_id = ${userId}::uuid AND ua3.status = 'ACTIVE'),
+          false
+        ) AS mfa_enabled,
+        (
+          SELECT ua4.totp_secret_enc FROM user_accounts ua4 WHERE ua4.user_id = ${userId}::uuid AND ua4.status = 'ACTIVE'
+        ) AS totp_secret_enc
+    `;
+    const row = rows[0];
+    if (!row) {
+      return null;
+    }
+    return {
+      isActiveSystemDefaultOwner: Boolean(row.is_active_system_default_owner),
+      activeOwnerCount: Number(row.active_owner_count ?? 0),
+      mfaEnabled: Boolean(row.mfa_enabled),
+      totpSecretEnc: row.totp_secret_enc ? String(row.totp_secret_enc) : null,
+    };
+  }
+
+  async getSoloOwnerOverrideEligibility(
+    tenantId: string,
+    userId: string,
+  ): Promise<SoloOwnerOverrideEligibilityRecord | null> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      return this.querySoloOwnerEligibilityInTx(
+        tx as PrismaLikeClient,
+        tenantId,
+        userId,
+      );
+    }, tenantId);
+  }
+
   async approveCycleAndAudit(
     input: ApproveCyclePersistInput,
-  ): Promise<{
-    cycleId: string;
-    cycleStatus: 'LOCKED';
-    approverId: string;
-    lockedAt: Date;
-    auditId: string;
-  }> {
-    const lockedAt = new Date();
+  ): Promise<ApproveCyclePersistResult> {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as PrismaLikeClient;
+      return this.approveCycleInTx(tx as PrismaLikeClient, input);
+    }, input.tenantId);
+  }
 
-      if (typeof db.$queryRaw === 'function') {
-        const lockedRows = await db.$queryRaw<
-          Array<{ cycle_id: string; cycle_status: string; preparer_id: string }>
-        >`
-          SELECT cycle_id, cycle_status, preparer_id
-            FROM payroll_cycles
-           WHERE tenant_id = ${input.tenantId}::uuid
-             AND cycle_id = ${input.cycleId}::uuid
-           FOR UPDATE
-        `;
-        const locked = lockedRows[0];
-        if (!locked) {
-          throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
-        }
-        if (
-          locked.cycle_status !== 'CALCULATED' &&
-          locked.cycle_status !== 'RECONCILED' &&
-          locked.cycle_status !== 'APPROVED'
-        ) {
-          throw new ConflictException(
-            `Invalid payroll cycle transition from ${locked.cycle_status} to LOCKED`,
-          );
-        }
-        if (
-          locked.preparer_id.trim().toLowerCase() ===
-          input.approverId.trim().toLowerCase()
-        ) {
-          const detail =
-            'Four-Eyes Segregation of Duties violation: preparer cannot approve their own payroll cycle';
-          throw new ForbiddenException({
-            title: 'Four-Eyes Segregation of Duties Violation',
-            message: detail,
-            detail,
-            code: 'PAYROLL_FOUR_EYES_SOD_VIOLATION',
-          });
-        }
-      } else {
-        const existing = await db.payrollCycle.findFirst({
-          where: { tenantId: input.tenantId, cycleId: input.cycleId },
+  async approveCycleAndAuditInUow(
+    uow: UnitOfWork,
+    input: ApproveCyclePersistInput,
+  ): Promise<ApproveCyclePersistResult> {
+    const db = unwrapUnitOfWork<PrismaLikeClient>(uow, input.tenantId);
+    return this.approveCycleInTx(db, input);
+  }
+
+  private async approveCycleInTx(
+    db: PrismaLikeClient,
+    input: ApproveCyclePersistInput,
+  ): Promise<ApproveCyclePersistResult> {
+    const lockedAt = new Date();
+    const useSoloOwnerOverride = input.soloOwnerOverride === true;
+    const trimmedOverrideReason = input.overrideReason?.trim() ?? null;
+    let isSamePreparerAndApprover = false;
+    let serviceStartDate: Date | null = null;
+    let serviceEndDate: Date | null = null;
+    let payGroupId: string | null = null;
+    let branchId: string | null = null;
+
+    if (typeof db.$queryRaw === 'function') {
+      const lockedRows = await db.$queryRaw<
+        Array<{
+          cycle_id: string;
+          cycle_status: string;
+          preparer_id: string;
+          service_start_date?: Date | string | null;
+          service_end_date?: Date | string | null;
+          pay_group_id?: string | null;
+          branch_id?: string | null;
+        }>
+      >`
+        SELECT cycle_id, cycle_status, preparer_id,
+               service_start_date, service_end_date, pay_group_id, branch_id
+          FROM payroll_cycles
+         WHERE tenant_id = ${input.tenantId}::uuid
+           AND cycle_id = ${input.cycleId}::uuid
+         FOR UPDATE
+      `;
+      const locked = lockedRows[0];
+      if (!locked) {
+        throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
+      }
+      if (
+        locked.cycle_status !== 'CALCULATED' &&
+        locked.cycle_status !== 'RECONCILED' &&
+        locked.cycle_status !== 'APPROVED'
+      ) {
+        throw new ConflictException(
+          `Invalid payroll cycle transition from ${locked.cycle_status} to LOCKED`,
+        );
+      }
+      isSamePreparerAndApprover =
+        locked.preparer_id.trim().toLowerCase() ===
+        input.approverId.trim().toLowerCase();
+      serviceStartDate = locked.service_start_date
+        ? toUtcDateOnly(locked.service_start_date)
+        : null;
+      serviceEndDate = locked.service_end_date
+        ? toUtcDateOnly(locked.service_end_date)
+        : null;
+      payGroupId = locked.pay_group_id ? String(locked.pay_group_id) : null;
+      branchId = locked.branch_id ? String(locked.branch_id) : null;
+    } else {
+      const existing = await db.payrollCycle.findFirst({
+        where: { tenantId: input.tenantId, cycleId: input.cycleId },
+      });
+      if (!existing) {
+        throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
+      }
+      const status = String(existing.cycleStatus);
+      if (
+        status !== 'CALCULATED' &&
+        status !== 'RECONCILED' &&
+        status !== 'APPROVED'
+      ) {
+        throw new ConflictException(
+          `Invalid payroll cycle transition from ${status} to LOCKED`,
+        );
+      }
+      isSamePreparerAndApprover =
+        String(existing.preparerId).trim().toLowerCase() ===
+        input.approverId.trim().toLowerCase();
+      serviceStartDate = existing.serviceStartDate
+        ? toUtcDateOnly(existing.serviceStartDate as Date | string)
+        : null;
+      serviceEndDate = existing.serviceEndDate
+        ? toUtcDateOnly(existing.serviceEndDate as Date | string)
+        : null;
+      payGroupId = existing.payGroupId ? String(existing.payGroupId) : null;
+      branchId = existing.branchId ? String(existing.branchId) : null;
+    }
+
+    if (isSamePreparerAndApprover) {
+      if (!useSoloOwnerOverride) {
+        const detail =
+          'Four-Eyes Segregation of Duties violation: preparer cannot approve their own payroll cycle';
+        throw new ForbiddenException({
+          title: 'Four-Eyes Segregation of Duties Violation',
+          message: detail,
+          detail,
+          code: 'PAYROLL_FOUR_EYES_SOD_VIOLATION',
         });
-        if (!existing) {
-          throw new NotFoundException(`Payroll cycle ${input.cycleId} not found`);
-        }
-        const status = String(existing.cycleStatus);
+      }
+      if (!trimmedOverrideReason) {
+        throw new BadRequestException({
+          title: 'Solo-Owner Override Reason Required',
+          message:
+            'overrideReason is required when approving a payroll cycle with soloOwnerOverride.',
+          detail:
+            'overrideReason is required when approving a payroll cycle with soloOwnerOverride.',
+          code: 'SOLO_OWNER_OVERRIDE_REASON_REQUIRED',
+        });
+      }
+      if (typeof db.$queryRaw === 'function') {
+        const eligibility = await this.querySoloOwnerEligibilityInTx(
+          db,
+          input.tenantId,
+          input.approverId,
+        );
         if (
-          status !== 'CALCULATED' &&
-          status !== 'RECONCILED' &&
-          status !== 'APPROVED'
-        ) {
-          throw new ConflictException(
-            `Invalid payroll cycle transition from ${status} to LOCKED`,
-          );
-        }
-        if (
-          String(existing.preparerId).trim().toLowerCase() ===
-          input.approverId.trim().toLowerCase()
+          !eligibility ||
+          !eligibility.isActiveSystemDefaultOwner ||
+          eligibility.activeOwnerCount !== 1
         ) {
           const detail =
-            'Four-Eyes Segregation of Duties violation: preparer cannot approve their own payroll cycle';
+            'Solo-Owner override rejected inside locked transaction: caller must be the sole active system-default OWNER in this tenant.';
           throw new ForbiddenException({
-            title: 'Four-Eyes Segregation of Duties Violation',
+            title: 'Solo-Owner Override Denied',
             message: detail,
             detail,
-            code: 'PAYROLL_FOUR_EYES_SOD_VIOLATION',
+            code: 'SOLO_OWNER_OVERRIDE_NOT_ELIGIBLE',
           });
         }
       }
+    }
 
-      await db.payrollCycle.update({
-        where: { cycleId: input.cycleId, tenantId: input.tenantId },
-        data: {
-          cycleStatus: 'LOCKED',
+    const persistSoloOwnerOverride =
+      isSamePreparerAndApprover && useSoloOwnerOverride;
+
+    await db.payrollCycle.update({
+      where: { cycleId: input.cycleId, tenantId: input.tenantId },
+      data: {
+        cycleStatus: 'LOCKED',
+        approverId: input.approverId,
+        lockedAt,
+        ...(persistSoloOwnerOverride ? { soloOwnerOverride: true } : {}),
+      },
+    });
+
+    await db.payslip.updateMany({
+      where: { tenantId: input.tenantId, cycleId: input.cycleId },
+      data: { status: 'LOCKED' },
+    });
+
+    // D6 Payroll Cutoff Lock: atomically lock DailyAttendanceSummary and SavedDailySchedule
+    // rows within [serviceStartDate, serviceEndDate] for employees in this cycle's scope.
+    let lockedAttendanceSummaryCount = 0;
+    let lockedDailyScheduleCount = 0;
+    const canLockAttendance =
+      serviceStartDate !== null &&
+      serviceEndDate !== null &&
+      (typeof db.dailyAttendanceSummary?.updateMany === 'function' ||
+        typeof db.savedDailySchedule?.updateMany === 'function');
+
+    if (canLockAttendance && serviceStartDate && serviceEndDate) {
+      let scopedEmployeeIds: string[] | null = null;
+      if (payGroupId || branchId) {
+        const empRows = await db.employee.findMany({
+          where: {
+            tenantId: input.tenantId,
+            ...(payGroupId ? { payGroupId } : {}),
+            ...(branchId ? { branchId } : {}),
+          },
+          select: { employeeId: true },
+        });
+        scopedEmployeeIds = empRows.map((row) => String(row.employeeId));
+      }
+
+      if (scopedEmployeeIds === null || scopedEmployeeIds.length > 0) {
+        const cutoffWhere: Record<string, unknown> = {
+          tenantId: input.tenantId,
+          workDate: { gte: serviceStartDate, lte: serviceEndDate },
+          lockedByCycleId: null,
+          ...(scopedEmployeeIds !== null
+            ? { employeeId: { in: scopedEmployeeIds } }
+            : {}),
+        };
+
+        if (typeof db.dailyAttendanceSummary?.updateMany === 'function') {
+          const summaryRes = await db.dailyAttendanceSummary.updateMany({
+            where: cutoffWhere,
+            data: {
+              lockedByCycleId: input.cycleId,
+              status: 'LOCKED',
+            },
+          });
+          lockedAttendanceSummaryCount = Number(summaryRes?.count ?? 0);
+        }
+
+        if (typeof db.savedDailySchedule?.updateMany === 'function') {
+          const schedRes = await db.savedDailySchedule.updateMany({
+            where: cutoffWhere,
+            data: {
+              lockedByCycleId: input.cycleId,
+              isLocked: true,
+              lockedByUserId: input.approverId,
+              lockedAt,
+            },
+          });
+          lockedDailyScheduleCount = Number(schedRes?.count ?? 0);
+        }
+      }
+    }
+
+    const audit = await db.wormAuditLog.create({
+      data: {
+        tenantId: input.tenantId,
+        actorUserId: input.approverId,
+        actorKind: 'HUMAN',
+        action: 'PAYROLL_CYCLE_APPROVED_LOCKED',
+        entityType: 'PayrollCycle',
+        entityId: input.cycleId,
+        isStatutoryOverride: false,
+        summaryEn: input.summaryEn,
+        beforeAfterJson: {
+          preparerId: input.preparerId,
           approverId: input.approverId,
-          lockedAt,
+          cycleStatus: 'LOCKED',
+          soloOwnerOverride: persistSoloOwnerOverride,
+          ...(persistSoloOwnerOverride
+            ? { overrideReason: trimmedOverrideReason }
+            : {}),
+          lockedAttendanceSummaryCount,
+          lockedDailyScheduleCount,
+          lockedAt: lockedAt.toISOString(),
         },
-      });
+      },
+    });
 
-      await db.payslip.updateMany({
-        where: { tenantId: input.tenantId, cycleId: input.cycleId },
-        data: { status: 'LOCKED' },
-      });
-
-      const audit = await db.wormAuditLog.create({
+    if (persistSoloOwnerOverride) {
+      await db.wormAuditLog.create({
         data: {
           tenantId: input.tenantId,
           actorUserId: input.approverId,
           actorKind: 'HUMAN',
-          action: 'PAYROLL_CYCLE_APPROVED_LOCKED',
+          action: 'SOLO_OWNER_OVERRIDE',
           entityType: 'PayrollCycle',
           entityId: input.cycleId,
           isStatutoryOverride: false,
-          summaryEn: input.summaryEn,
+          summaryEn: `Solo-Owner Step-Up MFA override used to approve and lock payroll cycle ${input.cycleId}: ${trimmedOverrideReason}`,
           beforeAfterJson: {
+            cycleId: input.cycleId,
             preparerId: input.preparerId,
             approverId: input.approverId,
-            cycleStatus: 'LOCKED',
+            soloOwnerOverride: true,
+            overrideReason: trimmedOverrideReason,
+            activeOwnerCount: 1,
             lockedAt: lockedAt.toISOString(),
           },
         },
       });
+    }
 
-      return {
-        cycleId: input.cycleId,
-        cycleStatus: 'LOCKED',
-        approverId: input.approverId,
-        lockedAt,
-        auditId: String(audit.auditId),
-      };
-    }, input.tenantId);
+    return {
+      cycleId: input.cycleId,
+      cycleStatus: 'LOCKED',
+      approverId: input.approverId,
+      lockedAt,
+      auditId: String(audit.auditId),
+      lockedAttendanceSummaryCount,
+      lockedDailyScheduleCount,
+    };
+  }
+
+  async findCycleByIdInUow(
+    uow: UnitOfWork,
+    tenantId: string,
+    cycleId: string,
+  ): Promise<PayrollCycleSummary | null> {
+    const db = unwrapUnitOfWork<PrismaLikeClient>(uow, tenantId);
+    const row = await db.payrollCycle.findFirst({
+      where: { tenantId, cycleId },
+      include: {
+        _count: { select: { payslips: true } },
+      },
+    });
+    return row ? this.mapCycle(row) : null;
+  }
+
+  async listPayslipsForCycleInUow(
+    uow: UnitOfWork,
+    tenantId: string,
+    cycleId: string,
+  ): Promise<PayslipDetailRecord[]> {
+    const db = unwrapUnitOfWork<PrismaLikeClient>(uow, tenantId);
+    const rows = await db.payslip.findMany({
+      where: { tenantId, cycleId },
+      orderBy: { payslipSeq: 'asc' },
+      include: {
+        tenant: { select: { companyName: true, khmerName: true } },
+        employee: {
+          select: {
+            userId: true,
+            branchId: true,
+            departmentId: true,
+            managerId: true,
+            employeeCode: true,
+            fullNameEn: true,
+            fullNameKh: true,
+            nssfId: true,
+            bankCode: true,
+            bankAccountEnc: true,
+            branch: { select: { branchName: true } },
+            department: { select: { deptName: true } },
+            contracts: {
+              where: {
+                tenantId,
+                status: { in: ['RUNNING', 'TERMINATED', 'EXPIRED'] },
+              },
+              orderBy: { validFrom: 'desc' },
+              take: 1,
+              select: { contractType: true, status: true },
+            },
+          },
+        },
+        payrollCycle: {
+          select: { periodMonth: true, nbcUsdKhrRate: true, lockedAt: true },
+        },
+      },
+    });
+    const allLines = await db.payslipLineItem.findMany({
+      where: { tenantId, cycleId },
+      orderBy: [{ payslipSeq: 'asc' }, { lineSeq: 'asc' }],
+    });
+    const linesBySeq = new Map<number, PayslipLineItemPersistRecord[]>();
+    for (const lineRow of allLines) {
+      const mapped = this.mapLineItem(lineRow);
+      const list = linesBySeq.get(mapped.payslipSeq) ?? [];
+      list.push(mapped);
+      linesBySeq.set(mapped.payslipSeq, list);
+    }
+    return rows.map((r) =>
+      this.mapPayslipDetail(r, linesBySeq.get(Number(r.payslipSeq)) ?? []),
+    );
+  }
+
+  async findPreviousCycleTotalsInUow(
+    uow: UnitOfWork,
+    tenantId: string,
+    periodMonth: string,
+  ): Promise<PreviousCycleTotals | null> {
+    const db = unwrapUnitOfWork<PrismaLikeClient>(uow, tenantId);
+    const previous = await db.payrollCycle.findFirst({
+      where: {
+        tenantId,
+        periodMonth: { lt: periodMonth },
+        cycleStatus: { in: ['LOCKED', 'PAID', 'APPROVED', 'CALCULATED'] },
+      },
+      orderBy: [{ periodMonth: 'desc' }, { createdAt: 'desc' }],
+    });
+    if (!previous) {
+      return null;
+    }
+    const cycleId = String(previous.cycleId);
+    const agg = await db.payslip.aggregate({
+      where: { tenantId, cycleId },
+      _count: { payslipSeq: true },
+      _sum: {
+        gdtTosTax: true,
+        seniorityIndemnity: true,
+        fdcSeverance: true,
+      },
+    });
+    const countObj = (agg._count as Record<string, unknown> | undefined) ?? {};
+    const sumObj = (agg._sum as Record<string, unknown> | undefined) ?? {};
+    return {
+      cycleId,
+      periodMonth: String(previous.periodMonth),
+      cycleCode: String(previous.cycleCode),
+      totalDisbursement: String(previous.totalDisbursement ?? '0'),
+      payslipCount: Number(countObj.payslipSeq ?? 0),
+      totalGdtTosTax: String(sumObj.gdtTosTax ?? '0'),
+      totalSeniorityIndemnity: String(sumObj.seniorityIndemnity ?? '0'),
+      totalFdcSeverance: String(sumObj.fdcSeverance ?? '0'),
+    };
+  }
+
+  /**
+   * Forward-only post-cutoff adjustment (D6/D19): inserts a `PayrollAdjustment`
+   * linked to the next open `PayrollCycle` (or queued with `targetCycleId = null`
+   * until the next cycle opens) without ever mutating a `LOCKED` or `PAID` origin cycle.
+   */
+  async createForwardPayrollAdjustmentInUow(
+    uow: UnitOfWork,
+    input: CreateForwardPayrollAdjustmentInput,
+  ): Promise<PayrollAdjustmentRecord> {
+    const db = unwrapUnitOfWork<PrismaLikeClient>(uow, input.tenantId);
+    if (typeof db.payrollAdjustment?.create !== 'function') {
+      throw new BadRequestException(
+        'Payroll adjustment delegate is not available on transaction client.',
+      );
+    }
+
+    const originCycle = await db.payrollCycle.findFirst({
+      where: { tenantId: input.tenantId, cycleId: input.originCycleId },
+    });
+    if (!originCycle) {
+      throw new NotFoundException(
+        `Origin payroll cycle ${input.originCycleId} not found.`,
+      );
+    }
+
+    let resolvedTargetCycleId: string | null = input.targetCycleId ?? null;
+    if (resolvedTargetCycleId) {
+      const targetCycle = await db.payrollCycle.findFirst({
+        where: { tenantId: input.tenantId, cycleId: resolvedTargetCycleId },
+      });
+      if (!targetCycle) {
+        throw new NotFoundException(
+          `Target payroll cycle ${resolvedTargetCycleId} not found.`,
+        );
+      }
+      const targetStatus = String(targetCycle.cycleStatus);
+      if (
+        targetStatus === 'LOCKED' ||
+        targetStatus === 'PAID' ||
+        targetStatus === 'VOIDED'
+      ) {
+        throw new ConflictException(
+          `Cannot route forward payroll adjustment into ${targetStatus} cycle ${resolvedTargetCycleId}; target cycle must be open.`,
+        );
+      }
+    } else {
+      const originEndDate = originCycle.serviceEndDate
+        ? toUtcDateOnly(originCycle.serviceEndDate as Date | string)
+        : null;
+      const originPayGroupId = originCycle.payGroupId
+        ? String(originCycle.payGroupId)
+        : null;
+      const nextOpen = await db.payrollCycle.findFirst({
+        where: {
+          tenantId: input.tenantId,
+          cycleId: { not: input.originCycleId },
+          cycleStatus: { in: ['DRAFT', 'CALCULATED'] },
+          ...(originPayGroupId ? { payGroupId: originPayGroupId } : {}),
+          ...(originEndDate ? { serviceStartDate: { gt: originEndDate } } : {}),
+        },
+        orderBy: [{ serviceStartDate: 'asc' }, { createdAt: 'asc' }],
+      });
+      resolvedTargetCycleId = nextOpen ? String(nextOpen.cycleId) : null;
+    }
+
+    let normalizedDeltaKhr: string;
+    try {
+      const parsed = new Decimal(String(input.deltaAmountKhr).trim());
+      if (!parsed.isFinite()) {
+        throw new Error('non-finite');
+      }
+      normalizedDeltaKhr = ROUND0(parsed).toFixed(0);
+    } catch {
+      throw new BadRequestException(
+        `Invalid deltaAmountKhr "${String(input.deltaAmountKhr)}" for forward payroll adjustment.`,
+      );
+    }
+
+    const created = await db.payrollAdjustment.create({
+      data: {
+        tenantId: input.tenantId,
+        employeeId: input.employeeId,
+        originCycleId: input.originCycleId,
+        targetCycleId: resolvedTargetCycleId,
+        componentCode: input.componentCode.trim().slice(0, 64),
+        deltaAmountKhr: normalizedDeltaKhr,
+        sourceType: input.sourceType.trim().slice(0, 32),
+        diffJson: input.diffJson,
+        status: input.status ?? 'APPROVED',
+        approvalWorkflowId: input.approvalWorkflowId ?? null,
+      },
+    });
+
+    await db.wormAuditLog.create({
+      data: {
+        tenantId: input.tenantId,
+        actorUserId: input.actorUserId,
+        actorKind: 'HUMAN',
+        workflowId: input.approvalWorkflowId ?? null,
+        action: 'PAYROLL_FORWARD_ADJUSTMENT_CREATED',
+        entityType: 'PayrollAdjustment',
+        entityId: String(created.adjustmentId),
+        isStatutoryOverride: false,
+        summaryEn:
+          input.summaryEn ??
+          `Created forward-only payroll adjustment (${input.sourceType}) from locked cycle ${input.originCycleId} to ${resolvedTargetCycleId ?? 'next open cycle queue'}.`,
+        beforeAfterJson: {
+          adjustmentId: String(created.adjustmentId),
+          employeeId: input.employeeId,
+          originCycleId: input.originCycleId,
+          targetCycleId: resolvedTargetCycleId,
+          componentCode: input.componentCode,
+          sourceType: input.sourceType,
+          status: String(created.status),
+        },
+      },
+    });
+
+    return {
+      adjustmentId: String(created.adjustmentId),
+      tenantId: String(created.tenantId),
+      employeeId: String(created.employeeId),
+      originCycleId: String(created.originCycleId),
+      targetCycleId: created.targetCycleId ? String(created.targetCycleId) : null,
+      componentCode: String(created.componentCode),
+      deltaAmountKhr: String(created.deltaAmountKhr),
+      sourceType: String(created.sourceType),
+      diffJson:
+        created.diffJson && typeof created.diffJson === 'object'
+          ? (created.diffJson as Record<string, unknown>)
+          : {},
+      status: String(created.status),
+      approvalWorkflowId: created.approvalWorkflowId
+        ? String(created.approvalWorkflowId)
+        : null,
+      createdAt:
+        created.createdAt instanceof Date
+          ? created.createdAt
+          : new Date(String(created.createdAt ?? new Date().toISOString())),
+    };
+  }
+
+  async recordWormAuditLogInUow(
+    uow: UnitOfWork,
+    input: RecordPayrollWormAuditInput,
+  ): Promise<{ auditId: string }> {
+    const db = unwrapUnitOfWork<PrismaLikeClient>(uow, input.tenantId);
+    const audit = await db.wormAuditLog.create({
+      data: {
+        tenantId: input.tenantId,
+        actorUserId: input.actorUserId,
+        actorKind: 'HUMAN',
+        action: input.action,
+        entityType: input.entityType,
+        entityId: input.entityId,
+        isStatutoryOverride: false,
+        summaryEn: input.summaryEn,
+        beforeAfterJson: input.beforeAfterJson,
+      },
+    });
+    return { auditId: String(audit.auditId) };
   }
 
   async markCyclePaidAndAudit(

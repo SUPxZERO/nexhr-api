@@ -2,11 +2,14 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Injectable,
   NotFoundException,
+  Optional,
   Param,
   Patch,
   type PipeTransform,
@@ -21,6 +24,7 @@ import {
   ApiBody,
   ApiCreatedResponse,
   ApiForbiddenResponse,
+  ApiHeader,
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
@@ -32,10 +36,13 @@ import {
   ApiUnprocessableEntityResponse,
 } from '@nestjs/swagger';
 import {
+  AllowAuthenticated,
   CurrentTenant,
   CurrentUser,
+  Public,
   RequirePermission,
 } from '../../../common/decorators';
+import { Action } from '../../../common/decorators/action.decorator';
 import { parseListQuery } from '../../../common/dto/list-query.dto';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import {
@@ -51,6 +58,7 @@ import {
 } from '../../../common/utils/excel-workbook.util';
 import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import { IntegrationsService } from '../services/integrations.service';
+import { TelegramSelfLinkService } from '../services/sub-modules/telegram-self-link.service';
 import {
   ApproveBiometricDeviceDto,
   BiometricDeviceResponseDto,
@@ -80,8 +88,13 @@ import {
   QueueDeviceSyncCommandDto,
   SendTelegramTestMessageDto,
   TelegramGroupConfigResponseDto,
+  TelegramLinkStatusResponseDto,
+  TelegramLinkTokenResponseDto,
   TelegramOutboxListEnvelopeDto,
   TelegramTestDispatchResponseDto,
+  TelegramUnlinkResponseDto,
+  TelegramWebhookResponseDto,
+  TelegramWebhookUpdateDto,
   UpdateBiometricDeviceDto,
   UpsertNbcFxRateDto,
   UpsertTelegramGroupConfigDto,
@@ -138,6 +151,14 @@ function requireTenantId(tenantId: string | null): string {
   return trimmed;
 }
 
+function requireActorUserId(userId: string | undefined): string {
+  const trimmed = userId?.trim();
+  if (!trimmed) {
+    throw new UnauthorizedException('Authenticated user context is required');
+  }
+  return trimmed;
+}
+
 @ApiTags('integrations')
 @ApiUnauthorizedResponse({
   description: 'Authentication or active tenant context required',
@@ -149,7 +170,11 @@ function requireTenantId(tenantId: string | null): string {
 })
 @Controller('integrations')
 export class IntegrationsController {
-  constructor(private readonly integrationsService: IntegrationsService) {}
+  constructor(
+    private readonly integrationsService: IntegrationsService,
+    @Optional()
+    private readonly telegramSelfLinkService?: TelegramSelfLinkService,
+  ) {}
 
   @Get('status')
   @RequirePermission('integrations:devices:read', 'TENANT')
@@ -277,10 +302,10 @@ export class IntegrationsController {
 
   @Post('devices/bulk-action')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('integrations:devices:approve', 'TENANT', 'Sensitive')
+  @Action('integrations.devices.approve')
   @ApiOperation({
     summary:
-      'Execute bulk APPROVE, QUARANTINE, or SYNC_TIME action across up to 200 unique tenant biometric devices with WORM audit',
+      'Execute bulk APPROVE (enforcing Four-Eyes SoD), QUARANTINE, or SYNC_TIME action across up to 200 unique tenant biometric devices with WORM audit',
   })
   @ApiBody({ type: BulkDeviceActionDto })
   @ApiOkResponse({
@@ -302,6 +327,9 @@ export class IntegrationsController {
         ids: dto.ids,
         action: dto.action,
         reason: dto.reason,
+        soloOwnerOverride: dto.soloOwnerOverride,
+        overrideReason: dto.overrideReason,
+        stepUpMfaCode: dto.stepUpMfaCode,
       },
       actorUserId,
     );
@@ -394,10 +422,10 @@ export class IntegrationsController {
   }
 
   @Post('devices/:id/approve')
-  @RequirePermission('integrations:devices:approve', 'TENANT', 'Sensitive')
+  @Action('integrations.devices.approve')
   @ApiOperation({
     summary:
-      'Approve and activate a pending/quarantined biometric device (optionally pinning hwFingerprint and allowedCidrs)',
+      'Approve and activate a pending/quarantined biometric device enforcing Four-Eyes SoD (or audited Solo-Owner Step-Up MFA override) and optionally pinning hwFingerprint and allowedCidrs',
   })
   @ApiParam({
     name: 'id',
@@ -410,7 +438,7 @@ export class IntegrationsController {
     type: BiometricDeviceResponseDto,
   })
   @ApiBadRequestResponse({
-    description: 'Invalid UUID, CIDR, or fingerprint payload',
+    description: 'Invalid UUID, CIDR, fingerprint payload, or missing solo-owner override reason',
     type: ProblemDetailsDto,
   })
   @ApiNotFoundResponse({
@@ -426,13 +454,21 @@ export class IntegrationsController {
     return this.integrationsService.approveDevice(
       requireTenantId(tenantId),
       id,
-      dto,
+      dto
+        ? {
+            hwFingerprint: dto.hwFingerprint,
+            allowedCidrs: dto.allowedCidrs,
+            soloOwnerOverride: dto.soloOwnerOverride,
+            overrideReason: dto.overrideReason,
+            stepUpMfaCode: dto.stepUpMfaCode,
+          }
+        : undefined,
       actorUserId,
     );
   }
 
   @Post('devices/:id/quarantine')
-  @RequirePermission('integrations:devices:approve', 'TENANT', 'Sensitive')
+  @Action('integrations.devices.approve')
   @ApiOperation({
     summary:
       'Quarantine and deactivate a biometric device, blocking all WebSocket/TCP gateway handshakes',
@@ -931,6 +967,105 @@ export class IntegrationsController {
       actorUserId,
       dto.chatId,
       dto.message,
+    );
+  }
+
+  @Post('telegram/link-token')
+  @AllowAuthenticated()
+  @ApiOperation({
+    summary:
+      'Generate a single-use 10-minute QR deep-link token so the authenticated user can self-link personal Telegram notifications',
+  })
+  @ApiCreatedResponse({
+    description: 'Single-use Telegram QR deep link generated',
+    type: TelegramLinkTokenResponseDto,
+  })
+  issueTelegramLinkToken(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser('userId') actorUserId: string | undefined,
+  ) {
+    if (!this.telegramSelfLinkService) {
+      throw new BadRequestException('Telegram self-link service is not available');
+    }
+    return this.telegramSelfLinkService.issueLinkToken(
+      requireTenantId(tenantId),
+      requireActorUserId(actorUserId),
+    );
+  }
+
+  @Get('telegram/link-status')
+  @AllowAuthenticated()
+  @ApiOperation({
+    summary:
+      'Lightweight polling endpoint returning whether the authenticated user has linked their personal Telegram chat',
+  })
+  @ApiOkResponse({
+    description: 'Personal Telegram link status',
+    type: TelegramLinkStatusResponseDto,
+  })
+  getTelegramLinkStatus(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser('userId') actorUserId: string | undefined,
+  ) {
+    if (!this.telegramSelfLinkService) {
+      throw new BadRequestException('Telegram self-link service is not available');
+    }
+    return this.telegramSelfLinkService.getLinkStatus(
+      requireTenantId(tenantId),
+      requireActorUserId(actorUserId),
+    );
+  }
+
+  @Delete('telegram/link')
+  @AllowAuthenticated()
+  @ApiOperation({
+    summary:
+      'Unlink the authenticated user personal Telegram chat ID and username with WORM audit',
+  })
+  @ApiOkResponse({
+    description: 'Telegram account unlinked',
+    type: TelegramUnlinkResponseDto,
+  })
+  unlinkTelegram(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser('userId') actorUserId: string | undefined,
+  ) {
+    if (!this.telegramSelfLinkService) {
+      throw new BadRequestException('Telegram self-link service is not available');
+    }
+    return this.telegramSelfLinkService.unlinkTelegram(
+      requireTenantId(tenantId),
+      requireActorUserId(actorUserId),
+    );
+  }
+
+  @Post('telegram/webhook')
+  @Public()
+  @HttpCode(HttpStatus.OK)
+  @ApiHeader({
+    name: 'X-Telegram-Bot-Api-Secret-Token',
+    required: true,
+    description: 'Telegram Bot API webhook secret token verified fail-closed',
+  })
+  @ApiOperation({
+    summary:
+      'Inbound Telegram Bot webhook handling QR /start u_<token> self-linking and signed low-risk 1-tap approval callbacks',
+  })
+  @ApiBody({ type: TelegramWebhookUpdateDto })
+  @ApiOkResponse({
+    description: 'Webhook update handled cleanly',
+    type: TelegramWebhookResponseDto,
+  })
+  handleTelegramWebhook(
+    @Headers('x-telegram-bot-api-secret-token') secretTokenHeader: string | undefined,
+    @Body() update: TelegramWebhookUpdateDto,
+  ) {
+    if (!this.telegramSelfLinkService) {
+      throw new BadRequestException('Telegram self-link service is not available');
+    }
+    return this.telegramSelfLinkService.handleWebhookUpdate(
+      secretTokenHeader,
+      update,
     );
   }
 

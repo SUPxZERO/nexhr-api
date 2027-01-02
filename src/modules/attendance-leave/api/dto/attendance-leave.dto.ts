@@ -474,6 +474,7 @@ export const upsertDailyScheduleSchema = z
 
 export const createHolidaySchema = z
   .object({
+    branchId: z.string().uuid().nullable().optional(),
     officialKhDate: isoTimestampSchema,
     holidayNameKh: z.string().trim().min(1).max(200),
     holidayNameEn: z.string().trim().min(1).max(200),
@@ -1009,6 +1010,17 @@ export class UpsertDailyScheduleDto {
 }
 
 export class CreateHolidayDto {
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    nullable: true,
+    description:
+      'Optional branch UUID for a per-branch observed holiday override (null/omitted means company-wide).',
+  })
+  @IsOptional()
+  @IsUUID()
+  branchId?: string | null;
+
   @ApiProperty({ type: String, example: '2026-04-14' })
   @IsISO8601({ strict: true })
   @Validate(StrictIsoDateConstraint)
@@ -1680,6 +1692,22 @@ export class HolidayCalendarResponseDto {
 
   @ApiProperty({ type: String, format: 'uuid' })
   tenantId!: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    nullable: true,
+    description:
+      'Null for company-wide holidays; populated with branch UUID for L2 per-branch observed overrides.',
+  })
+  branchId?: string | null;
+
+  @ApiProperty({
+    type: String,
+    enum: ['COMPANY', 'BRANCH'],
+    example: 'COMPANY',
+  })
+  source!: 'COMPANY' | 'BRANCH';
 
   @ApiProperty({ type: String, format: 'date-time' })
   officialKhDate!: Date;

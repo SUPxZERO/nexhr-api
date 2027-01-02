@@ -1,12 +1,19 @@
 import {
+  BadRequestException,
   ForbiddenException,
   Inject,
   Injectable,
   OnModuleDestroy,
   Optional,
 } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import Redis from 'ioredis';
-import { ROLE_DEFAULT_GRANTS } from '../../../../common/constants/permissions.catalog';
+import {
+  ROLE_DEFAULT_GRANTS,
+  SENSITIVE_COMPENSATION_PAYROLL_TARGETS,
+  SENSITIVE_IDENTITY_BANKING_TARGETS,
+} from '../../../../common/constants/permissions.catalog';
+import { mergeScopeBindings } from '../../../../common/utils/org-scope-resolver';
 import {
   FORBIDDEN_PROTOTYPE_KEYS,
   inspectPrototypePollution,
@@ -29,7 +36,28 @@ import {
   type RoleGrantInput,
   type RoleGrantRecord,
   type ScopeTierType,
+  type UserRoleScopeBindings,
 } from '../../data-access/interfaces/auth-rbac.repository.interface';
+
+export const RBAC_UPDATED_EVENT = 'rbac.updated';
+
+export interface RbacUpdatedEventPayload {
+  tenantId: string;
+  rbacVersion: number;
+  updatedAt: string;
+}
+
+export interface EffectiveAccessSnapshot {
+  roleKeys: string[];
+  permissions: string[];
+  scopeByTarget: Record<string, ScopeTierType>;
+  scopeBindings: UserRoleScopeBindings | null;
+  piiTiers: {
+    identityBanking: boolean;
+    compensationPayroll: boolean;
+  };
+  rbacVersion: number;
+}
 
 export interface PermissionEvaluationRequest {
   tenantId: string;
@@ -88,10 +116,139 @@ interface RbacRankedDecision {
 
 export const SCOPE_ORDER: Readonly<Record<ScopeTierType, number>> = {
   SELF: 1,
-  GROUP: 2,
-  BRANCH: 3,
-  TENANT: 4,
+  TEAM: 2,
+  DEPARTMENT: 3,
+  GROUP: 3,
+  BRANCH: 4,
+  TENANT: 5,
 };
+
+export const ALLOWED_CONDITION_KEYS: ReadonlySet<string> = new Set([
+  'actorId',
+  'creatorId',
+  'ownerId',
+  'branchId',
+  'departmentId',
+  'status',
+  'periodStatus',
+  'days',
+  'amount',
+  'hourUtc',
+  'dayOfWeekUtc',
+]);
+
+export const ALLOWED_CONDITION_OPERATORS: ReadonlySet<string> = new Set([
+  'eq',
+  'neq',
+  'in',
+  'notIn',
+  'gte',
+  'lte',
+]);
+
+const SELF_PAYSLIP_TARGETS: ReadonlySet<string> = new Set([
+  'payroll:payslips:read',
+  'payroll:payslips:pdf',
+  'payroll:payslips:explain',
+]);
+
+function isFinitePrimitive(val: unknown): boolean {
+  if (typeof val === 'string' || typeof val === 'boolean') {
+    return true;
+  }
+  return typeof val === 'number' && Number.isFinite(val);
+}
+
+/**
+ * Strictly validates ABAC `conditionsJson` against the canonical allowlist of
+ * safe attribute keys and comparison operators. Throws HTTP 400
+ * `INVALID_CONDITION_RULE` if any unknown key, unknown operator, or malformed
+ * operand is supplied.
+ */
+export function validateConditionsJson(conditions: unknown): void {
+  if (conditions === undefined || conditions === null) {
+    return;
+  }
+  if (typeof conditions !== 'object' || Array.isArray(conditions)) {
+    throw new BadRequestException(
+      'INVALID_CONDITION_RULE: conditionsJson must be a plain object.',
+    );
+  }
+
+  for (const [key, expected] of Object.entries(
+    conditions as Record<string, unknown>,
+  )) {
+    if (!ALLOWED_CONDITION_KEYS.has(key)) {
+      throw new BadRequestException(
+        `INVALID_CONDITION_RULE: condition key '${key}' is not in the allowlist.`,
+      );
+    }
+
+    if (isFinitePrimitive(expected)) {
+      continue;
+    }
+
+    if (Array.isArray(expected)) {
+      if (
+        expected.length === 0 ||
+        expected.length > 50 ||
+        !expected.every((item) => isFinitePrimitive(item))
+      ) {
+        throw new BadRequestException(
+          `INVALID_CONDITION_RULE: array condition for '${key}' must contain 1-50 finite primitives.`,
+        );
+      }
+      continue;
+    }
+
+    if (expected !== null && typeof expected === 'object') {
+      const ops = expected as Record<string, unknown>;
+      const opKeys = Object.keys(ops);
+      if (opKeys.length === 0) {
+        throw new BadRequestException(
+          `INVALID_CONDITION_RULE: operator object for '${key}' must not be empty.`,
+        );
+      }
+      for (const op of opKeys) {
+        if (!ALLOWED_CONDITION_OPERATORS.has(op)) {
+          throw new BadRequestException(
+            `INVALID_CONDITION_RULE: operator '${op}' on '${key}' is not supported.`,
+          );
+        }
+        const operand = ops[op];
+        if (op === 'eq' || op === 'neq') {
+          if (!isFinitePrimitive(operand)) {
+            throw new BadRequestException(
+              `INVALID_CONDITION_RULE: operator '${op}' on '${key}' requires a finite primitive.`,
+            );
+          }
+        } else if (op === 'in' || op === 'notIn') {
+          if (
+            !Array.isArray(operand) ||
+            operand.length === 0 ||
+            operand.length > 50 ||
+            !operand.every((item) => isFinitePrimitive(item))
+          ) {
+            throw new BadRequestException(
+              `INVALID_CONDITION_RULE: operator '${op}' on '${key}' requires 1-50 finite primitives.`,
+            );
+          }
+        } else if (op === 'gte' || op === 'lte') {
+          if (typeof operand !== 'number' || !Number.isFinite(operand)) {
+            throw new BadRequestException(
+              `INVALID_CONDITION_RULE: operator '${op}' on '${key}' requires a finite number.`,
+            );
+          }
+        }
+      }
+      continue;
+    }
+
+    throw new BadRequestException(
+      `INVALID_CONDITION_RULE: unsupported condition value for '${key}'.`,
+    );
+  }
+}
 
 function isValidScopeTier(scope: unknown): scope is ScopeTierType {
   return (
@@ -184,7 +341,13 @@ function pickHighestScope(scopes: ScopeTierType[]): ScopeTierType | null {
     if (!isValidScopeTier(scope)) {
       continue;
     }
-    if (highest === null || SCOPE_ORDER[scope] > SCOPE_ORDER[highest]) {
+    if (
+      highest === null ||
+      SCOPE_ORDER[scope] > SCOPE_ORDER[highest] ||
+      (SCOPE_ORDER[scope] === SCOPE_ORDER[highest] &&
+        highest === 'GROUP' &&
+        scope === 'DEPARTMENT')
+    ) {
       highest = scope;
     }
   }
@@ -319,6 +482,8 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
     private readonly authRbacRepo: IAuthRbacRepository,
     @Optional()
     rulePipeline?: RulePipelineRunner,
+    @Optional()
+    private readonly eventEmitter?: EventEmitter2,
   ) {
     this.pipeline = (rulePipeline ??
       new RulePipelineRunner()) as RulePipelineRunner<
@@ -490,6 +655,7 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
             `PRM-13 violation: unsafe conditionsJson (${pollutionCheck.reason ?? 'PROTOTYPE_POLLUTION'}).`,
           );
         }
+        validateConditionsJson(reqGrant.conditionsJson);
       }
     }
 
@@ -498,7 +664,9 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
       actorUserId,
     );
     const isCallerOwner = callerRoles.some(
-      (r) => r.roleName.trim().toUpperCase() === 'OWNER',
+      (r) =>
+        r.isSystemDefault === true &&
+        r.roleName.trim().toUpperCase() === 'OWNER',
     );
     if (isCallerOwner) {
       return;
@@ -647,18 +815,20 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
     });
   }
 
-  async getEffectivePermissions(
+  async getEffectiveAccessSnapshot(
     tenantId: string,
     userId: string,
-  ): Promise<{ roleKeys: string[]; permissions: string[] }> {
-    const roleVersion = await this.getCachedRoleVersion(tenantId);
-    const { activeRoles, grants } = await this.getCachedRolesAndGrants(
-      tenantId,
-      userId,
-      roleVersion,
-    );
+  ): Promise<EffectiveAccessSnapshot> {
+    const rbacVersion = await this.getCachedRoleVersion(tenantId);
+    const [{ activeRoles, grants }, activeLeases] = await Promise.all([
+      this.getCachedRolesAndGrants(tenantId, userId, rbacVersion),
+      this.getActiveBreakGlassLeases(tenantId, userId),
+    ]);
 
     const roleKeys = Array.from(new Set(activeRoles.map((r) => r.roleName)));
+    const scopeBindings = mergeScopeBindings(
+      activeRoles.map((r) => r.scopeBindingsJson ?? null),
+    );
     const denyPatterns = grants
       .filter((g) => g.effect === 'DENY')
       .map((g) => g.permissionTarget.trim())
@@ -667,23 +837,86 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
       denyPatterns.some((pattern) => matchesPermissionPattern(pattern, target));
 
     const allowed = new Set<string>();
+    const scopesByTargetMap = new Map<string, ScopeTierType[]>();
+    const recordScope = (target: string, scope: ScopeTierType): void => {
+      const list = scopesByTargetMap.get(target);
+      if (list) {
+        list.push(scope);
+      } else {
+        scopesByTargetMap.set(target, [scope]);
+      }
+    };
+
     for (const grant of grants) {
-      if (grant.effect === 'ALLOW' && !isExplicitlyDenied(grant.permissionTarget)) {
-        allowed.add(grant.permissionTarget);
+      const target = grant.permissionTarget.trim();
+      if (grant.effect === 'ALLOW' && target && !isExplicitlyDenied(target)) {
+        allowed.add(target);
+        recordScope(target, grant.scopeTier);
       }
     }
 
-    // Include active non-wildcard break-glass scopes
-    const activeLeases = await this.getActiveBreakGlassLeases(tenantId, userId);
+    // Include active non-wildcard break-glass scopes at TENANT scope
     for (const lease of activeLeases) {
       for (const scope of lease.grantedScopes) {
-        if (!scope.includes('*') && !isExplicitlyDenied(scope)) {
-          allowed.add(scope);
+        const trimmed = scope.trim();
+        if (trimmed && !trimmed.includes('*') && !isExplicitlyDenied(trimmed)) {
+          allowed.add(trimmed);
+          recordScope(trimmed, 'TENANT');
         }
       }
     }
 
-    return { roleKeys, permissions: Array.from(allowed).sort() };
+    const scopeByTarget: Record<string, ScopeTierType> = {};
+    for (const [target, scopes] of scopesByTargetMap.entries()) {
+      const highest = pickHighestScope(scopes);
+      if (highest) {
+        scopeByTarget[target] = highest;
+      }
+    }
+
+    const explicitNonWildcardAllowed = new Set(
+      Array.from(allowed).filter((target) => !target.includes('*')),
+    );
+    const identityBanking = SENSITIVE_IDENTITY_BANKING_TARGETS.some((target) =>
+      explicitNonWildcardAllowed.has(target),
+    );
+    const compensationPayroll = SENSITIVE_COMPENSATION_PAYROLL_TARGETS.some(
+      (target) => {
+        if (!explicitNonWildcardAllowed.has(target)) {
+          return false;
+        }
+        if (!SELF_PAYSLIP_TARGETS.has(target)) {
+          return true;
+        }
+        const highestScope = scopeByTarget[target];
+        return Boolean(
+          highestScope && SCOPE_ORDER[highestScope] > SCOPE_ORDER.SELF,
+        );
+      },
+    );
+
+    return {
+      roleKeys,
+      permissions: Array.from(allowed).sort(),
+      scopeByTarget,
+      scopeBindings,
+      piiTiers: {
+        identityBanking,
+        compensationPayroll,
+      },
+      rbacVersion,
+    };
+  }
+
+  async getEffectivePermissions(
+    tenantId: string,
+    userId: string,
+  ): Promise<{ roleKeys: string[]; permissions: string[] }> {
+    const snapshot = await this.getEffectiveAccessSnapshot(tenantId, userId);
+    return {
+      roleKeys: snapshot.roleKeys,
+      permissions: snapshot.permissions,
+    };
   }
 
   private async getActiveBreakGlassLeases(
@@ -1060,6 +1293,12 @@ export class DynamicRbacEngineService implements OnModuleDestroy {
         await client.del(key).catch(() => {});
       }
     }
+    this.eventEmitter?.emit(RBAC_UPDATED_EVENT, {
+      tenantId,
+      rbacVersion: nextVersion,
+      updatedAt: new Date().toISOString(),
+    } satisfies RbacUpdatedEventPayload);
+
     return nextVersion;
   }
 

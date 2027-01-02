@@ -1292,5 +1292,158 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
         decision: 'APPROVE',
       }).success,
     ).toBe(false);
+
+    // Verify versioned items[] & expectedTargetVersions & soloOwnerOverride + server-only stepUpVerified
+    expect(
+      bulkDecideApprovalsSchema.safeParse({
+        items: [{ id: WORKFLOW_ID, expectedTargetVersion: 3 }],
+        decision: 'APPROVE',
+      }).success,
+    ).toBe(true);
+    expect(
+      bulkDecideApprovalsSchema.safeParse({
+        items: [
+          { id: WORKFLOW_ID.toLowerCase(), expectedTargetVersion: 1 },
+          { id: WORKFLOW_ID.toUpperCase(), expectedTargetVersion: 2 },
+        ],
+        decision: 'APPROVE',
+      }).success,
+    ).toBe(false);
+
+    // Reject client attempting to spoof stepUpVerified in request body (.strict())
+    expect(
+      decideApprovalSchema.safeParse({
+        decision: 'APPROVE',
+        actualTargetVersion: 1,
+        soloOwnerOverride: true,
+        overrideReason: 'Emergency',
+        stepUpVerified: true,
+      }).success,
+    ).toBe(false);
+
+    // Accept valid 6-digit stepUpMfaCode and reject malformed codes
+    expect(
+      decideApprovalSchema.safeParse({
+        decision: 'APPROVE',
+        actualTargetVersion: 1,
+        soloOwnerOverride: true,
+        overrideReason: 'Emergency',
+        stepUpMfaCode: '123456',
+      }).success,
+    ).toBe(true);
+    expect(
+      decideApprovalSchema.safeParse({
+        decision: 'APPROVE',
+        actualTargetVersion: 1,
+        soloOwnerOverride: true,
+        overrideReason: 'Emergency',
+        stepUpMfaCode: '12345',
+      }).success,
+    ).toBe(false);
+    expect(
+      decideApprovalSchema.safeParse({
+        decision: 'APPROVE',
+        actualTargetVersion: 1,
+        soloOwnerOverride: true,
+        overrideReason: 'Emergency',
+        stepUpMfaCode: 'abcdef',
+      }).success,
+    ).toBe(false);
+
+    const decideMock = vi.fn().mockResolvedValue({ ok: true });
+    const upsertMock = vi.fn().mockResolvedValue({ ok: true });
+    const hardeningCtrl = new DynamicConfigAuditController({
+      decideApproval: decideMock,
+      upsertWorkflowPolicy: upsertMock,
+    } as unknown as DynamicConfigAuditService);
+
+    // Forward stepUpMfaCode without setting server-only stepUpVerified
+    await hardeningCtrl.decideApproval(
+      TENANT_ID,
+      makeAuthUser(['OWNER']),
+      {
+        rbacContext: {
+          effectiveScope: 'TENANT',
+          actorUserId: USER_ID,
+          actorEmployeeId: EMP_ID,
+          actorBranchId: BRANCH_ID,
+          actorDepartmentId: null,
+        },
+        headers: { 'idempotency-key': 'idem-totp-001' },
+      },
+      WORKFLOW_ID,
+      {
+        decision: 'APPROVE',
+        actualTargetVersion: 2,
+        soloOwnerOverride: true,
+        overrideReason: 'Sole SME owner approval via TOTP',
+        stepUpMfaCode: '654321',
+      },
+    );
+    expect(decideMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        soloOwnerOverride: true,
+        overrideReason: 'Sole SME owner approval via TOTP',
+        stepUpMfaCode: '654321',
+        idempotencyKey: 'idem-totp-001',
+      }),
+    );
+    expect(decideMock.mock.calls[0][0].stepUpVerified).toBeUndefined();
+
+    await hardeningCtrl.decideApproval(
+      TENANT_ID,
+      makeAuthUser(['OWNER']),
+      {
+        rbacContext: {
+          effectiveScope: 'TENANT',
+          actorUserId: USER_ID,
+          actorEmployeeId: EMP_ID,
+          actorBranchId: BRANCH_ID,
+          actorDepartmentId: null,
+          stepUpVerified: true,
+        },
+        headers: { 'idempotency-key': 'idem-key-123' },
+      },
+      WORKFLOW_ID,
+      {
+        decision: 'APPROVE',
+        actualTargetVersion: 2,
+        soloOwnerOverride: true,
+        overrideReason: 'Sole SME owner approval',
+      },
+    );
+    expect(decideMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        soloOwnerOverride: true,
+        overrideReason: 'Sole SME owner approval',
+        stepUpVerified: true,
+        idempotencyKey: 'idem-key-123',
+      }),
+    );
+
+    await hardeningCtrl.upsertWorkflowPolicy(
+      TENANT_ID,
+      'LEAVE_APPROVAL',
+      {
+        requireApproval: true,
+        stages: [
+          {
+            stageOrder: 1,
+            mode: 'SEQ',
+            quorum: 1,
+            approverType: 'ROLE',
+            approverRef: 'HR_DIRECTOR',
+          },
+        ],
+      },
+      makeAuthUser(['OWNER']),
+    );
+    expect(upsertMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId: TENANT_ID,
+        actionKey: 'LEAVE_APPROVAL',
+        actorUserId: USER_ID,
+      }),
+    );
   });
 });

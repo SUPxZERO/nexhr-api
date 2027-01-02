@@ -16,6 +16,10 @@ import {
 } from '@prisma/client';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import {
+  unwrapUnitOfWork,
+  type UnitOfWork,
+} from '../../../../common/types/unit-of-work';
+import {
   decodeCursor,
   encodeCursor,
 } from '../../../../common/dto/list-query.dto';
@@ -24,8 +28,9 @@ import {
   normalizeBilingualQuery,
   resolveSortField,
 } from '../../../../common/utils/bilingual-search.util';
-import type {
-  BranchRecord,
+import {
+  LAST_OWNER_AUDIT_RECORDED,
+  type BranchRecord,
   ContractTypeValue,
   ContractWithPriorTenureRecord,
   CoreHrCustomFieldDefinitionRecord,
@@ -48,6 +53,7 @@ import type {
   OffboardingBundleResult,
   PayBasisValue,
   SaveOpeningBalancesInput,
+  TenantOverrideSprawlRecord,
   TenantRecord,
   TenantSummaryRecord,
   UpdateBranchInput,
@@ -113,6 +119,15 @@ function mapBranch(
   row: Branch,
   geo?: Partial<BranchGeoProjection> | null,
 ): BranchRecord {
+  const rawConfig = row.configJson;
+  const configJson =
+    rawConfig !== null &&
+    rawConfig !== undefined &&
+    typeof rawConfig === 'object' &&
+    !Array.isArray(rawConfig)
+      ? (rawConfig as Record<string, unknown>)
+      : null;
+
   return {
     branchId: row.branchId,
     tenantId: row.tenantId,
@@ -120,6 +135,7 @@ function mapBranch(
     isPilot: row.isPilot,
     radiusMeters: row.radiusMeters,
     deviceIps: row.deviceIps,
+    configJson,
     latitude:
       geo?.latitude === undefined || geo?.latitude === null
         ? null
@@ -142,6 +158,9 @@ function mapDepartment(row: Department): DepartmentRecord {
     parentDeptId: row.parentDeptId,
     deptName: row.deptName,
     costCenterCode: row.costCenterCode,
+    defaultRoleId: row.defaultRoleId ?? null,
+    defaultApproverRef: row.defaultApproverRef ?? null,
+    version: row.version,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -234,20 +253,37 @@ function mapContract(row: EmploymentContract): ContractWithPriorTenureRecord {
 export class PrismaCoreHrRepository implements ICoreHrRepository {
   constructor(private readonly tenantPrisma: TenantPrismaService) {}
 
-  async findTenantById(tenantId: string): Promise<TenantRecord | null> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+  private runWithTx<T>(
+    tenantId: string,
+    uow: UnitOfWork | undefined,
+    work: (db: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    if (uow) {
+      const db = unwrapUnitOfWork<Prisma.TransactionClient>(uow, tenantId);
+      return work(db);
+    }
+    return this.tenantPrisma.runInTenantTransaction(
+      (tx) => work(tx as Prisma.TransactionClient),
+      tenantId,
+    );
+  }
+
+  async findTenantById(
+    tenantId: string,
+    uow?: UnitOfWork,
+  ): Promise<TenantRecord | null> {
+    return this.runWithTx(tenantId, uow, async (db) => {
       const row = await db.tenant.findUnique({ where: { tenantId } });
       return row ? mapTenant(row) : null;
-    }, tenantId);
+    });
   }
 
   async updateTenant(
     tenantId: string,
     input: UpdateTenantInput,
+    uow?: UnitOfWork,
   ): Promise<TenantRecord> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+    return this.runWithTx(tenantId, uow, async (db) => {
       const row = await db.tenant.update({
         where: { tenantId },
         data: {
@@ -260,7 +296,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
         },
       });
       return mapTenant(row);
-    }, tenantId);
+    });
   }
 
   async getTenantSummary(tenantId: string): Promise<TenantSummaryRecord> {
@@ -446,21 +482,23 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
   async findBranchById(
     tenantId: string,
     branchId: string,
+    uow?: UnitOfWork,
   ): Promise<BranchRecord | null> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+    return this.runWithTx(tenantId, uow, async (db) => {
       const row = await db.branch.findFirst({
         where: { tenantId, branchId },
       });
       if (!row) return null;
       const geoMap = await this.fetchBranchGeoMap(db, tenantId, branchId);
       return mapBranch(row, geoMap.get(row.branchId));
-    }, tenantId);
+    });
   }
 
-  async createBranch(input: CreateBranchInput): Promise<BranchRecord> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+  async createBranch(
+    input: CreateBranchInput,
+    uow?: UnitOfWork,
+  ): Promise<BranchRecord> {
+    return this.runWithTx(input.tenantId, uow, async (db) => {
       const row = await db.branch.create({
         data: {
           tenantId: input.tenantId,
@@ -477,16 +515,16 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
         row.branchId,
       );
       return mapBranch(row, geoMap.get(row.branchId));
-    }, input.tenantId);
+    });
   }
 
   async updateBranch(
     tenantId: string,
     branchId: string,
     input: UpdateBranchInput,
+    uow?: UnitOfWork,
   ): Promise<BranchRecord> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+    return this.runWithTx(tenantId, uow, async (db) => {
       const row = await db.branch.update({
         where: { branchId, tenantId },
         data: {
@@ -499,6 +537,94 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
       await this.applyBranchGeoUpdate(db, tenantId, row.branchId, input);
       const geoMap = await this.fetchBranchGeoMap(db, tenantId, row.branchId);
       return mapBranch(row, geoMap.get(row.branchId));
+    });
+  }
+
+  async updateBranchConfig(
+    tenantId: string,
+    branchId: string,
+    configJson: Record<string, unknown> | null,
+    uow?: UnitOfWork,
+  ): Promise<BranchRecord> {
+    return this.runWithTx(tenantId, uow, async (db) => {
+      const row = await db.branch.update({
+        where: { branchId, tenantId },
+        data: {
+          configJson: toPrismaNullableJson(configJson),
+        },
+      });
+      const geoMap = await this.fetchBranchGeoMap(db, tenantId, row.branchId);
+      return mapBranch(row, geoMap.get(row.branchId));
+    });
+  }
+
+  async getTenantOverrideSprawl(
+    tenantId: string,
+  ): Promise<TenantOverrideSprawlRecord> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as Prisma.TransactionClient;
+      const [
+        branches,
+        departments,
+        policyOverrideCount,
+        branchHolidayOverrideCount,
+      ] = await Promise.all([
+        db.branch.findMany({
+          where: { tenantId },
+          select: { branchId: true, configJson: true },
+        }),
+        db.department.findMany({
+          where: { tenantId },
+          select: {
+            departmentId: true,
+            defaultApproverRef: true,
+            defaultRoleId: true,
+          },
+        }),
+        db.policyOverride.count({
+          where: {
+            tenantId,
+            status: 'PUBLISHED',
+            layerScope: { in: ['BRANCH', 'DEPT', 'EMPLOYEE'] },
+          },
+        }),
+        db.holidayCalendar.count({
+          where: {
+            tenantId,
+            branchId: { not: null },
+          },
+        }),
+      ]);
+
+      const branchesWithOverrides = branches.filter((b) => {
+        if (
+          !b.configJson ||
+          typeof b.configJson !== 'object' ||
+          Array.isArray(b.configJson)
+        ) {
+          return false;
+        }
+        return Object.values(b.configJson as Record<string, unknown>).some(
+          (val) => val !== null && val !== undefined && val !== '',
+        );
+      }).length;
+
+      const departmentsWithOverrides = departments.filter(
+        (d) =>
+          (typeof d.defaultApproverRef === 'string' &&
+            d.defaultApproverRef.trim().length > 0) ||
+          (typeof d.defaultRoleId === 'string' &&
+            d.defaultRoleId.trim().length > 0),
+      ).length;
+
+      return {
+        totalBranches: branches.length,
+        branchesWithOverrides,
+        totalDepartments: departments.length,
+        departmentsWithOverrides,
+        policyOverrideCount,
+        branchHolidayOverrideCount,
+      };
     }, tenantId);
   }
 
@@ -556,21 +682,21 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
   async findDepartmentById(
     tenantId: string,
     departmentId: string,
+    uow?: UnitOfWork,
   ): Promise<DepartmentRecord | null> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+    return this.runWithTx(tenantId, uow, async (db) => {
       const row = await db.department.findFirst({
         where: { tenantId, departmentId },
       });
       return row ? mapDepartment(row) : null;
-    }, tenantId);
+    });
   }
 
   async createDepartment(
     input: CreateDepartmentInput,
+    uow?: UnitOfWork,
   ): Promise<DepartmentRecord> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+    return this.runWithTx(input.tenantId, uow, async (db) => {
       const row = await db.department.create({
         data: {
           tenantId: input.tenantId,
@@ -578,19 +704,21 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
           parentDeptId: input.parentDeptId ?? null,
           deptName: input.deptName,
           costCenterCode: input.costCenterCode ?? null,
+          defaultRoleId: input.defaultRoleId ?? null,
+          defaultApproverRef: input.defaultApproverRef ?? null,
         },
       });
       return mapDepartment(row);
-    }, input.tenantId);
+    });
   }
 
   async updateDepartment(
     tenantId: string,
     departmentId: string,
     input: UpdateDepartmentInput,
+    uow?: UnitOfWork,
   ): Promise<DepartmentRecord> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+    return this.runWithTx(tenantId, uow, async (db) => {
       const row = await db.department.update({
         where: { departmentId, tenantId },
         data: {
@@ -598,9 +726,23 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
           parentDeptId: input.parentDeptId,
           deptName: input.deptName,
           costCenterCode: input.costCenterCode,
+          defaultRoleId: input.defaultRoleId,
+          defaultApproverRef: input.defaultApproverRef,
+          version: { increment: 1 },
         },
       });
       return mapDepartment(row);
+    });
+  }
+
+  async roleExistsInTenant(tenantId: string, roleId: string): Promise<boolean> {
+    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
+      const db = tx as Prisma.TransactionClient;
+      const row = await db.role.findFirst({
+        where: { tenantId, roleId },
+        select: { roleId: true },
+      });
+      return Boolean(row);
     }, tenantId);
   }
 
@@ -625,6 +767,53 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     }, tenantId);
   }
 
+  private async expandDepartmentScopeIfNeeded(
+    db: Prisma.TransactionClient,
+    tenantId: string,
+    query: ListEmployeesQuery,
+  ): Promise<ListEmployeesQuery> {
+    if (!query.includeSubDepts) {
+      return query;
+    }
+    const seedIds = query.departmentId
+      ? [query.departmentId]
+      : query.departmentIds && query.departmentIds.length > 0
+        ? query.departmentIds
+        : [];
+    if (seedIds.length === 0) {
+      return query;
+    }
+    const allDepts = await db.department.findMany({
+      where: { tenantId },
+      select: { departmentId: true, parentDeptId: true },
+    });
+    const childrenByParent = new Map<string, string[]>();
+    for (const dept of allDepts) {
+      if (!dept.parentDeptId) continue;
+      const list = childrenByParent.get(dept.parentDeptId) ?? [];
+      list.push(dept.departmentId);
+      childrenByParent.set(dept.parentDeptId, list);
+    }
+    const expanded = new Set<string>(seedIds);
+    const queue = [...seedIds];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const children = childrenByParent.get(current);
+      if (!children) continue;
+      for (const childId of children) {
+        if (!expanded.has(childId)) {
+          expanded.add(childId);
+          queue.push(childId);
+        }
+      }
+    }
+    return {
+      ...query,
+      departmentId: undefined,
+      departmentIds: Array.from(expanded),
+    };
+  }
+
   private buildEmployeeWhere(
     tenantId: string,
     query: ListEmployeesQuery,
@@ -633,12 +822,55 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     },
   ): Prisma.EmployeeWhereInput {
     const where: Prisma.EmployeeWhereInput = { tenantId };
-    if (query.branchId && options?.excludeFacet !== 'branchId') {
+    const andClauses: Prisma.EmployeeWhereInput[] = [];
+
+    if (query.branchIds !== undefined) {
+      if (query.branchIds.length === 0) {
+        where.branchId = { in: [] };
+      } else if (query.branchId && options?.excludeFacet !== 'branchId') {
+        const lowerSet = new Set(query.branchIds.map((id) => id.toLowerCase()));
+        where.branchId = lowerSet.has(query.branchId.toLowerCase())
+          ? query.branchId
+          : { in: [] };
+      } else {
+        where.branchId = { in: query.branchIds };
+      }
+    } else if (query.branchId && options?.excludeFacet !== 'branchId') {
       where.branchId = query.branchId;
     }
-    if (query.departmentId && options?.excludeFacet !== 'departmentId') {
+
+    if (query.departmentIds !== undefined) {
+      if (query.departmentIds.length === 0) {
+        where.departmentId = { in: [] };
+      } else if (
+        query.departmentId &&
+        options?.excludeFacet !== 'departmentId'
+      ) {
+        const lowerSet = new Set(
+          query.departmentIds.map((id) => id.toLowerCase()),
+        );
+        where.departmentId = lowerSet.has(query.departmentId.toLowerCase())
+          ? query.departmentId
+          : { in: [] };
+      } else {
+        where.departmentId = { in: query.departmentIds };
+      }
+    } else if (
+      query.departmentId &&
+      options?.excludeFacet !== 'departmentId'
+    ) {
       where.departmentId = query.departmentId;
     }
+
+    if (query.teamManagerEmployeeId) {
+      andClauses.push({
+        OR: [
+          { managerId: query.teamManagerEmployeeId },
+          { employeeId: query.teamManagerEmployeeId },
+        ],
+      });
+    }
+
     if (query.employeeId && query.employeeIds !== undefined) {
       where.employeeId = query.employeeIds.includes(query.employeeId)
         ? query.employeeId
@@ -676,6 +908,9 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
         },
       ];
     }
+    if (andClauses.length > 0) {
+      where.AND = andClauses;
+    }
     return where;
   }
 
@@ -685,7 +920,12 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
   ): Promise<EmployeeRecord[]> {
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as Prisma.TransactionClient;
-      const where = this.buildEmployeeWhere(tenantId, query);
+      const effectiveQuery = await this.expandDepartmentScopeIfNeeded(
+        db,
+        tenantId,
+        query,
+      );
+      const where = this.buildEmployeeWhere(tenantId, effectiveQuery);
       const rows = await db.employee.findMany({
         where,
         orderBy: [{ employeeCode: 'asc' }],
@@ -727,7 +967,12 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
 
     return this.tenantPrisma.runInTenantTransaction(async (tx) => {
       const db = tx as Prisma.TransactionClient;
-      const baseWhere = this.buildEmployeeWhere(tenantId, query);
+      const effectiveQuery = await this.expandDepartmentScopeIfNeeded(
+        db,
+        tenantId,
+        query,
+      );
+      const baseWhere = this.buildEmployeeWhere(tenantId, effectiveQuery);
       const whereWithCursor: Prisma.EmployeeWhereInput = { ...baseWhere };
 
       if (
@@ -800,21 +1045,21 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
           await Promise.all([
             db.employee.groupBy({
               by: ['status'],
-              where: this.buildEmployeeWhere(tenantId, query, {
+              where: this.buildEmployeeWhere(tenantId, effectiveQuery, {
                 excludeFacet: 'status',
               }),
               _count: { _all: true },
             }),
             db.employee.groupBy({
               by: ['branchId'],
-              where: this.buildEmployeeWhere(tenantId, query, {
+              where: this.buildEmployeeWhere(tenantId, effectiveQuery, {
                 excludeFacet: 'branchId',
               }),
               _count: { _all: true },
             }),
             db.employee.groupBy({
               by: ['departmentId'],
-              where: this.buildEmployeeWhere(tenantId, query, {
+              where: this.buildEmployeeWhere(tenantId, effectiveQuery, {
                 excludeFacet: 'departmentId',
               }),
               _count: { _all: true },
@@ -824,7 +1069,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
               where: {
                 tenantId,
                 status: 'RUNNING',
-                employee: this.buildEmployeeWhere(tenantId, query, {
+                employee: this.buildEmployeeWhere(tenantId, effectiveQuery, {
                   excludeFacet: 'contractType',
                 }),
               },
@@ -876,14 +1121,14 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
   async findEmployeeById(
     tenantId: string,
     employeeId: string,
+    uow?: UnitOfWork,
   ): Promise<EmployeeRecord | null> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+    return this.runWithTx(tenantId, uow, async (db) => {
       const row = await db.employee.findFirst({
         where: { tenantId, employeeId },
       });
       return row ? mapEmployee(row) : null;
-    }, tenantId);
+    });
   }
 
   async findEmployeeByCode(
@@ -933,14 +1178,16 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     };
   }
 
-  async createEmployee(input: UpsertEmployeeInput): Promise<EmployeeRecord> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+  async createEmployee(
+    input: UpsertEmployeeInput,
+    uow?: UnitOfWork,
+  ): Promise<EmployeeRecord> {
+    return this.runWithTx(input.tenantId, uow, async (db) => {
       const row = await db.employee.create({
         data: this.buildEmployeeCreateData(input),
       });
       return mapEmployee(row);
-    }, input.tenantId);
+    });
   }
 
   async createEmployeeWithContractAtomic(
@@ -1084,9 +1331,9 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     tenantId: string,
     employeeId: string,
     input: UpdateEmployeeInput,
+    uow?: UnitOfWork,
   ): Promise<EmployeeRecord> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+    return this.runWithTx(tenantId, uow, async (db) => {
       const row = await db.employee.update({
         where: { employeeId, tenantId },
         data: {
@@ -1112,7 +1359,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
         },
       });
       return mapEmployee(row);
-    }, tenantId);
+    });
   }
 
   async upsertEmployee(input: UpsertEmployeeInput): Promise<EmployeeRecord> {
@@ -1201,24 +1448,34 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     tenantId: string,
     employeeId: string,
     contractId: string,
+    uow?: UnitOfWork,
   ): Promise<ContractWithPriorTenureRecord | null> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+    return this.runWithTx(tenantId, uow, async (db) => {
       const row = await db.employmentContract.findFirst({
         where: { tenantId, employeeId, contractId },
       });
       return row ? mapContract(row) : null;
-    }, tenantId);
+    });
+  }
+
+  async findContractByIdOnly(
+    tenantId: string,
+    contractId: string,
+    uow?: UnitOfWork,
+  ): Promise<ContractWithPriorTenureRecord | null> {
+    return this.runWithTx(tenantId, uow, async (db) => {
+      const row = await db.employmentContract.findFirst({
+        where: { tenantId, contractId },
+      });
+      return row ? mapContract(row) : null;
+    });
   }
 
   async createContract(
     input: CreateContractInput,
+    uow?: UnitOfWork,
   ): Promise<ContractWithPriorTenureRecord> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
-
-      // Atomically mark superseded contract BEFORE inserting new RUNNING contract
-      // so Postgres GiST exclusion `exclude_overlapping_running_contracts` is satisfied.
+    return this.runWithTx(input.tenantId, uow, async (db) => {
       if (input.supersedesContractId) {
         const superseded = await db.employmentContract.updateMany({
           where: {
@@ -1259,7 +1516,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
         },
       });
       return mapContract(row);
-    }, input.tenantId);
+    });
   }
 
   async updateContract(
@@ -1267,9 +1524,9 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
     employeeId: string,
     contractId: string,
     input: UpdateContractInput,
+    uow?: UnitOfWork,
   ): Promise<ContractWithPriorTenureRecord> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+    return this.runWithTx(tenantId, uow, async (db) => {
       const row = await db.employmentContract.update({
         where: { contractId, tenantId, employeeId },
         data: {
@@ -1290,7 +1547,7 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
         },
       });
       return mapContract(row);
-    }, tenantId);
+    });
   }
 
   private async applyOpeningBalancesInTx(
@@ -1476,123 +1733,151 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
 
   async executeOffboardingBundle(
     input: OffboardingBundleInput,
+    uow?: UnitOfWork,
   ): Promise<OffboardingBundleResult> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+    let blockedLastOwnerMeta: {
+      employeeId: string;
+      employeeCode: string;
+      targetUserId: string;
+    } | null = null;
 
-      const existing = await db.employee.findFirst({
-        where: { tenantId: input.tenantId, employeeId: input.employeeId },
-      });
-      if (!existing) {
-        throw new NotFoundException(
-          `Employee ${input.employeeId} not found in tenant ${input.tenantId}`,
-        );
-      }
-      if (existing.status === 'TERMINATED') {
-        throw new ConflictException(
-          `Employee ${existing.employeeCode} is already TERMINATED.`,
-        );
-      }
-      if (existing.userId && existing.userId === input.actorUserId) {
-        throw new ForbiddenException(
-          'Four-eyes control violation: actors cannot offboard their own linked employee record.',
-        );
-      }
+    try {
+      return await this.runWithTx(input.tenantId, uow, async (db) => {
+        const existing = await db.employee.findFirst({
+          where: { tenantId: input.tenantId, employeeId: input.employeeId },
+        });
+        if (!existing) {
+          throw new NotFoundException(
+            `Employee ${input.employeeId} not found in tenant ${input.tenantId}`,
+          );
+        }
+        if (existing.status === 'TERMINATED') {
+          throw new ConflictException(
+            `Employee ${existing.employeeCode} is already TERMINATED.`,
+          );
+        }
+        if (existing.userId && existing.userId === input.actorUserId) {
+          throw new ForbiddenException(
+            'Four-eyes control violation: actors cannot offboard their own linked employee record.',
+          );
+        }
 
-      const employee = await db.employee.update({
-        where: { employeeId: input.employeeId, tenantId: input.tenantId },
-        data: {
-          status: 'TERMINATED',
-          terminationDate: input.terminationDate,
-          departureReason: input.departureReason,
-          version: { increment: 1 },
-        },
-      });
+        // Phase 1 P0 Last-Owner Lockout Guard: lock active OWNER memberships
+        // (FOR UPDATE) inside the tenant transaction before mutating anything.
+        if (existing.userId) {
+          const targetUserLower = existing.userId.toLowerCase();
+          let activeOwnerUserIds: string[] = [];
 
-      // Detach direct reports so terminated employee no longer holds subordinate hierarchy
-      await db.employee.updateMany({
-        where: {
-          tenantId: input.tenantId,
-          managerId: input.employeeId,
-        },
-        data: {
-          managerId: null,
-        },
-      });
+          if (typeof db.$queryRaw === 'function') {
+            const ownerRows = await db.$queryRaw<Array<{ userId: string }>>`
+              SELECT tm.user_id AS "userId"
+              FROM public.tenant_memberships tm
+              INNER JOIN public.user_roles ur
+                ON ur.tenant_id = tm.tenant_id
+               AND ur.membership_id = tm.membership_id
+              INNER JOIN public.roles r
+                ON r.tenant_id = ur.tenant_id
+               AND r.role_id = ur.role_id
+              INNER JOIN public.user_accounts ua
+                ON ua.user_id = tm.user_id
+              WHERE tm.tenant_id = ${input.tenantId}::uuid
+                AND tm.status = 'ACTIVE'
+                AND ua.status = 'ACTIVE'
+                AND UPPER(BTRIM(r.role_name)) = 'OWNER'
+                AND r.is_system_default = true
+              FOR UPDATE OF tm
+            `;
+            activeOwnerUserIds = ownerRows
+              .map((row) =>
+                typeof row.userId === 'string' ? row.userId.toLowerCase() : '',
+              )
+              .filter(Boolean);
+          }
 
-      const closedContracts = await db.employmentContract.updateMany({
-        where: {
-          tenantId: input.tenantId,
-          employeeId: input.employeeId,
-          status: 'RUNNING',
-        },
-        data: {
-          status: 'TERMINATED',
-          validTo: input.terminationDate,
-        },
-      });
+          const distinctActiveOwners = new Set(activeOwnerUserIds);
+          const targetHoldsActiveOwner =
+            distinctActiveOwners.has(targetUserLower);
+          let remainingActiveOwners = 0;
+          for (const ownerUserId of distinctActiveOwners) {
+            if (ownerUserId !== targetUserLower) {
+              remainingActiveOwners += 1;
+            }
+          }
 
-      const closedEnrollments = await db.employeeDeviceEnrollment.updateMany({
-        where: {
-          tenantId: input.tenantId,
-          employeeId: input.employeeId,
-          validTo: null,
-        },
-        data: {
-          syncState: 'PENDING_DELETE',
-          validTo: new Date(),
-        },
-      });
+          if (targetHoldsActiveOwner && remainingActiveOwners < 1) {
+            blockedLastOwnerMeta = {
+              employeeId: existing.employeeId,
+              employeeCode: existing.employeeCode,
+              targetUserId: existing.userId,
+            };
+            throw new ConflictException(
+              'LAST_OWNER_LOCKOUT: Cannot offboard the sole active OWNER of this tenant.',
+            );
+          }
+        }
 
-      let userAccountDeactivated = false;
-      if (employee.userId) {
-        // SEC-02: Revoke ONLY the (tenantId, userId) membership + sessions first.
-        await db.tenantMembership.updateMany({
+        const employee = await db.employee.update({
+          where: { employeeId: input.employeeId, tenantId: input.tenantId },
+          data: {
+            status: 'TERMINATED',
+            terminationDate: input.terminationDate,
+            departureReason: input.departureReason,
+            version: { increment: 1 },
+          },
+        });
+
+        // Detach direct reports so terminated employee no longer holds subordinate hierarchy
+        await db.employee.updateMany({
           where: {
             tenantId: input.tenantId,
-            userId: employee.userId,
+            managerId: input.employeeId,
           },
           data: {
-            status: 'REVOKED',
+            managerId: null,
           },
         });
 
-        await db.userSession.updateMany({
+        const closedContracts = await db.employmentContract.updateMany({
           where: {
-            userId: employee.userId,
-            activeTenantId: input.tenantId,
-            revokedAt: null,
+            tenantId: input.tenantId,
+            employeeId: input.employeeId,
+            status: 'RUNNING',
           },
           data: {
-            revokedAt: new Date(),
+            status: 'TERMINATED',
+            validTo: input.terminationDate,
           },
         });
 
-        const remainingActiveMemberships = await db.tenantMembership.count({
+        const closedEnrollments = await db.employeeDeviceEnrollment.updateMany({
           where: {
-            userId: employee.userId,
-            tenantId: { not: input.tenantId },
-            status: 'ACTIVE',
+            tenantId: input.tenantId,
+            employeeId: input.employeeId,
+            validTo: null,
+          },
+          data: {
+            syncState: 'PENDING_DELETE',
+            validTo: new Date(),
           },
         });
 
-        // Suspend global UserAccount + revoke WebAuthn/Telegram ONLY if 0 other ACTIVE memberships remain.
-        if (remainingActiveMemberships === 0) {
-          await db.userAccount.update({
-            where: { userId: employee.userId },
+        let userAccountDeactivated = false;
+        if (employee.userId) {
+          // SEC-02: Revoke ONLY the (tenantId, userId) membership + sessions first.
+          await db.tenantMembership.updateMany({
+            where: {
+              tenantId: input.tenantId,
+              userId: employee.userId,
+            },
             data: {
-              status: 'SUSPENDED',
-              tokenVersion: { increment: 1 },
-              webauthnCredentialsJson: Prisma.DbNull,
-              passkeySignCount: BigInt(0),
-              telegramChatId: null,
-              telegramLinkTokenHash: null,
+              status: 'REVOKED',
             },
           });
 
           await db.userSession.updateMany({
             where: {
               userId: employee.userId,
+              activeTenantId: input.tenantId,
               revokedAt: null,
             },
             data: {
@@ -1600,57 +1885,127 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
             },
           });
 
-          userAccountDeactivated = true;
+          const remainingActiveMemberships = await db.tenantMembership.count({
+            where: {
+              userId: employee.userId,
+              tenantId: { not: input.tenantId },
+              status: 'ACTIVE',
+            },
+          });
+
+          // Suspend global UserAccount + revoke WebAuthn/Telegram ONLY if 0 other ACTIVE memberships remain.
+          if (remainingActiveMemberships === 0) {
+            await db.userAccount.update({
+              where: { userId: employee.userId },
+              data: {
+                status: 'SUSPENDED',
+                tokenVersion: { increment: 1 },
+                webauthnCredentialsJson: Prisma.DbNull,
+                passkeySignCount: BigInt(0),
+                telegramChatId: null,
+                telegramLinkTokenHash: null,
+              },
+            });
+
+            await db.userSession.updateMany({
+              where: {
+                userId: employee.userId,
+                revokedAt: null,
+              },
+              data: {
+                revokedAt: new Date(),
+              },
+            });
+
+            userAccountDeactivated = true;
+          }
         }
-      }
 
-      const biometricWipeQueued =
-        Boolean(employee.devicePin) || closedEnrollments.count > 0;
+        const biometricWipeQueued =
+          Boolean(employee.devicePin) || closedEnrollments.count > 0;
 
-      const beforeAfterJson = {
-        after: {
+        const beforeAfterJson = {
+          after: {
+            status: employee.status,
+            terminationDate: input.terminationDate.toISOString(),
+            departureReason: input.departureReason,
+            contractsClosedCount: closedContracts.count,
+            userAccountDeactivated,
+            biometricWipeQueued,
+            reasonNote: input.reasonNote ?? null,
+          },
+        };
+
+        // DB trigger owns tenant_seq, prev_hash, and row_hash chain computation.
+        const audit = await db.wormAuditLog.create({
+          data: {
+            tenantId: input.tenantId,
+            actorUserId: input.actorUserId,
+            actorKind: 'HUMAN',
+            action: 'EMPLOYEE_OFFBOARDED',
+            entityType: 'Employee',
+            entityId: employee.employeeId,
+            summaryEn: `Offboarded employee ${employee.employeeCode} (${input.departureReason})`,
+            summaryKh: `បានបញ្ចប់កិច្ចសន្យាបុគ្គលិក ${employee.employeeCode}`,
+            beforeAfterJson: beforeAfterJson as Prisma.InputJsonValue,
+          },
+        });
+
+        return {
+          employeeId: employee.employeeId,
+          tenantId: input.tenantId,
           status: employee.status,
-          terminationDate: input.terminationDate.toISOString(),
+          terminationDate: input.terminationDate,
           departureReason: input.departureReason,
           contractsClosedCount: closedContracts.count,
           userAccountDeactivated,
           biometricWipeQueued,
-          reasonNote: input.reasonNote ?? null,
-        },
-      };
-
-      // DB trigger owns tenant_seq, prev_hash, and row_hash chain computation.
-      const audit = await db.wormAuditLog.create({
-        data: {
-          tenantId: input.tenantId,
-          actorUserId: input.actorUserId,
-          actorKind: 'HUMAN',
-          action: 'EMPLOYEE_OFFBOARDED',
-          entityType: 'Employee',
-          entityId: employee.employeeId,
-          summaryEn: `Offboarded employee ${employee.employeeCode} (${input.departureReason})`,
-          summaryKh: `បានបញ្ចប់កិច្ចសន្យាបុគ្គលិក ${employee.employeeCode}`,
-          beforeAfterJson: beforeAfterJson as Prisma.InputJsonValue,
-        },
+          auditId: audit.auditId,
+        };
       });
-
-      return {
-        employeeId: employee.employeeId,
-        tenantId: input.tenantId,
-        status: employee.status,
-        terminationDate: input.terminationDate,
-        departureReason: input.departureReason,
-        contractsClosedCount: closedContracts.count,
-        userAccountDeactivated,
-        biometricWipeQueued,
-        auditId: audit.auditId,
-      };
-    }, input.tenantId);
+    } catch (err) {
+      if (blockedLastOwnerMeta && err instanceof ConflictException) {
+        const meta = blockedLastOwnerMeta as {
+          employeeId: string;
+          employeeCode: string;
+          targetUserId: string;
+        };
+        try {
+          await this.writeAuditLog({
+            tenantId: input.tenantId,
+            actorUserId: input.actorUserId,
+            actorKind: 'HUMAN',
+            action: 'EMPLOYEE_OFFBOARD_LAST_OWNER_DENIED',
+            entityType: 'Employee',
+            entityId: meta.employeeId,
+            summaryEn: `Blocked offboarding of sole active OWNER ${meta.employeeCode} (LAST_OWNER_LOCKOUT)`,
+            summaryKh: `បានរារាំងការបញ្ចប់កិច្ចសន្យាម្ចាស់ស្ថាប័នតែម្នាក់គត់ ${meta.employeeCode}`,
+            beforeAfterJson: {
+              denied: true,
+              reason: 'LAST_OWNER_LOCKOUT',
+              employeeId: meta.employeeId,
+              employeeCode: meta.employeeCode,
+              targetUserId: meta.targetUserId,
+              departureReason: input.departureReason,
+              terminationDate: input.terminationDate.toISOString(),
+            },
+          });
+          (err as unknown as Record<symbol, boolean>)[
+            LAST_OWNER_AUDIT_RECORDED
+          ] = true;
+        } catch {
+          // Do not mask ConflictException if WORM audit write fails in a mock/degraded env
+        }
+      }
+      throw err;
+    }
   }
 
-  async writeAuditLog(entry: WriteCoreHrAuditLogInput): Promise<string> {
-    return this.tenantPrisma.runInTenantTransaction(async (tx) => {
-      const db = tx as Prisma.TransactionClient;
+  async writeAuditLog(
+    entry: WriteCoreHrAuditLogInput,
+    uow?: UnitOfWork,
+  ): Promise<string> {
+    return this.runWithTx(entry.tenantId, uow, async (db) => {
       const audit = await db.wormAuditLog.create({
         data: {
           tenantId: entry.tenantId,
@@ -1666,6 +2021,6 @@ export class PrismaCoreHrRepository implements ICoreHrRepository {
         select: { auditId: true },
       });
       return audit.auditId;
-    }, entry.tenantId);
+    });
   }
 }

@@ -26,12 +26,13 @@ import type { AttendanceLeaveService } from '../services/attendance-leave.servic
 import { AttendanceController } from './attendance.controller';
 import {
   authorizeLeaveCancelScope,
+  enforceBranchReadScope,
   enforceBranchScope,
   enforceEmployeeReadScope,
   enforceEmployeeWriteScope,
   enforceExceptionResolutionScope,
-  inferRoleScopeTier,
   parseDateBound,
+  resolveEffectiveScope,
 } from './attendance-scope.util';
 import {
   BulkExceptionResolutionStatus,
@@ -124,9 +125,16 @@ describe('W4 attendance-scope.util.ts & AttendanceController: fail-closed RBAC/I
     sessionId: 'sess-admin',
   };
 
-  it('fails closed (SELF / 403) when user is undefined', async () => {
+  it('fails closed (SELF / 403) when user is undefined or lacks rbacContext regardless of roleKeys', async () => {
     const service = buildServiceStub();
-    expect(inferRoleScopeTier(undefined)).toBe('SELF');
+    expect(resolveEffectiveScope(undefined)).toBe('SELF');
+    // Zero hardcoded role-name fallbacks: even OWNER/HR_ADMIN/BRANCH_MANAGER without rbacContext fails closed to SELF
+    expect(
+      resolveEffectiveScope({
+        ...tenantAdmin,
+        roleKeys: ['OWNER', 'SUPER_ADMIN', 'HR_ADMIN', 'BRANCH_MANAGER', 'DEPT_MANAGER'],
+      }),
+    ).toBe('SELF');
 
     await expect(
       enforceEmployeeReadScope(service, TENANT_ID, undefined),
@@ -140,6 +148,11 @@ describe('W4 attendance-scope.util.ts & AttendanceController: fail-closed RBAC/I
     await expect(
       enforceExceptionResolutionScope(service, TENANT_ID, undefined, EX_1),
     ).rejects.toThrow(ForbiddenException);
+
+    // Owner/HR_ADMIN without rbacContext cannot read another employee's attendance
+    await expect(
+      enforceEmployeeReadScope(service, TENANT_ID, tenantAdmin, 'emp-other'),
+    ).rejects.toThrow(ForbiddenException);
   });
 
   it('blocks BRANCH manager IDOR when target employee is null/unresolvable on write', async () => {
@@ -148,7 +161,20 @@ describe('W4 attendance-scope.util.ts & AttendanceController: fail-closed RBAC/I
     });
 
     await expect(
-      enforceEmployeeWriteScope(service, TENANT_ID, branchMgr, 'emp-unknown'),
+      enforceEmployeeWriteScope(
+        service,
+        TENANT_ID,
+        branchMgr,
+        'emp-unknown',
+        undefined,
+        {
+          rbacContext: {
+            effectiveScope: 'BRANCH',
+            actorEmployeeId: 'emp-mgr',
+            actorBranchId: BRANCH_A,
+          },
+        },
+      ),
     ).rejects.toThrow(ForbiddenException);
   });
 
@@ -164,7 +190,13 @@ describe('W4 attendance-scope.util.ts & AttendanceController: fail-closed RBAC/I
     });
 
     await expect(
-      enforceExceptionResolutionScope(service, TENANT_ID, branchMgr, EX_1),
+      enforceExceptionResolutionScope(service, TENANT_ID, branchMgr, EX_1, {
+        rbacContext: {
+          effectiveScope: 'BRANCH',
+          actorEmployeeId: 'emp-mgr',
+          actorBranchId: BRANCH_A,
+        },
+      }),
     ).rejects.toThrow(ForbiddenException);
   });
 
@@ -188,7 +220,158 @@ describe('W4 attendance-scope.util.ts & AttendanceController: fail-closed RBAC/I
     });
 
     await expect(
-      enforceExceptionResolutionScope(service, TENANT_ID, groupMgr, EX_2),
+      enforceExceptionResolutionScope(service, TENANT_ID, groupMgr, EX_2, {
+        rbacContext: {
+          effectiveScope: 'GROUP',
+          actorEmployeeId: 'emp-mgr',
+          actorBranchId: BRANCH_A,
+          actorDepartmentId: 'dept-1',
+        },
+      }),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('enforces TEAM, DEPARTMENT, and multi-branch/multi-department scopeBindings strictly from rbacContext', async () => {
+    const BRANCH_C = '22222222-2222-4222-8222-222222222223';
+    const DEPT_1 = '55555555-5555-4555-8555-555555555501';
+    const DEPT_2 = '55555555-5555-4555-8555-555555555502';
+    const DEPT_3 = '55555555-5555-4555-8555-555555555503';
+    const EMP_DIRECT = '33333333-3333-4333-8333-333333333332';
+    const EMP_PEER = '33333333-3333-4333-8333-333333333333';
+
+    const service = buildServiceStub({
+      findEmployeeScopeTarget: vi.fn(async (_t: string, empId: string) => {
+        if (empId === EMP_DIRECT) {
+          return {
+            employeeId: EMP_DIRECT,
+            userId: 'u-dir',
+            branchId: BRANCH_A,
+            departmentId: DEPT_1,
+            managerId: 'emp-mgr',
+          };
+        }
+        if (empId === EMP_PEER) {
+          return {
+            employeeId: EMP_PEER,
+            userId: 'u-peer',
+            branchId: BRANCH_A,
+            departmentId: DEPT_1,
+            managerId: 'emp-other-mgr',
+          };
+        }
+        return {
+          employeeId: empId,
+          userId: 'u-x',
+          branchId: BRANCH_B,
+          departmentId: DEPT_2,
+          managerId: null,
+        };
+      }),
+    });
+
+    // TEAM scope: permits direct report, denies peer in same department, omits departmentId
+    const teamReq = {
+      rbacContext: {
+        effectiveScope: 'TEAM' as const,
+        actorEmployeeId: 'emp-mgr',
+        actorBranchId: BRANCH_A,
+        actorDepartmentId: DEPT_1,
+      },
+    };
+    const teamFilter = await enforceEmployeeReadScope(
+      service,
+      TENANT_ID,
+      branchMgr,
+      undefined,
+      undefined,
+      teamReq,
+    );
+    expect(teamFilter.managerEmployeeId).toBe('emp-mgr');
+    expect(teamFilter.departmentId).toBeUndefined();
+
+    await expect(
+      enforceEmployeeReadScope(
+        service,
+        TENANT_ID,
+        branchMgr,
+        EMP_DIRECT,
+        undefined,
+        teamReq,
+      ),
+    ).resolves.toMatchObject({ employeeId: EMP_DIRECT });
+    await expect(
+      enforceEmployeeReadScope(
+        service,
+        TENANT_ID,
+        branchMgr,
+        EMP_PEER,
+        undefined,
+        teamReq,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // DEPARTMENT scope with multi-department scopeBindings: forwards departmentIds and blocks unbound dept
+    const deptReq = {
+      rbacContext: {
+        effectiveScope: 'DEPARTMENT' as const,
+        actorEmployeeId: 'emp-mgr',
+        actorBranchId: null,
+        scopeBindings: { departmentIds: [DEPT_1, DEPT_2] },
+      },
+    };
+    const controller = new AttendanceController(service);
+    await controller.listPunches(TENANT_ID, branchMgr, {}, deptReq);
+    expect(service.listPunches).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        departmentIds: [DEPT_1, DEPT_2],
+      }),
+    );
+
+    // Employee in DEPT_3 rejected
+    (
+      service.findEmployeeScopeTarget as ReturnType<typeof vi.fn>
+    ).mockResolvedValueOnce({
+      employeeId: EMP_A,
+      userId: 'u-3',
+      branchId: BRANCH_A,
+      departmentId: DEPT_3,
+      managerId: null,
+    });
+    await expect(
+      enforceEmployeeReadScope(
+        service,
+        TENANT_ID,
+        branchMgr,
+        EMP_A,
+        undefined,
+        deptReq,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // Multi-branch scopeBindings: permits BRANCH_A & BRANCH_B, forwards branchIds, blocks BRANCH_C
+    const multiBranchReq = {
+      rbacContext: {
+        effectiveScope: 'BRANCH' as const,
+        actorEmployeeId: 'emp-mgr',
+        scopeBindings: { branchIds: [BRANCH_A, BRANCH_B] },
+      },
+    };
+    const branchRead = await enforceBranchReadScope(
+      service,
+      TENANT_ID,
+      branchMgr,
+      undefined,
+      multiBranchReq,
+    );
+    expect(branchRead).toEqual({
+      branchIds: [BRANCH_A, BRANCH_B],
+      effectiveScope: 'BRANCH',
+    });
+    await expect(
+      enforceBranchScope(service, TENANT_ID, branchMgr, BRANCH_B, multiBranchReq),
+    ).resolves.toBeUndefined();
+    await expect(
+      enforceBranchScope(service, TENANT_ID, branchMgr, BRANCH_C, multiBranchReq),
     ).rejects.toThrow(ForbiddenException);
   });
 

@@ -47,6 +47,20 @@ function createMockTx() {
         },
       ]),
     },
+    candidateApplication: {
+      count: vi.fn().mockResolvedValue(1),
+      findMany: vi.fn().mockResolvedValue([
+        {
+          applicationId: 'abcdef12-3333-4333-8333-333333333333',
+          jobId: 'job-1',
+          stage: 'INTERVIEW',
+          rankTier: 'A',
+          compositeScore: 88.5,
+          sourceChannel: 'TELEGRAM_BOT',
+          jobRequisition: { jobTitle: 'QC Inspector' },
+        },
+      ]),
+    },
     biometricDevice: {
       count: vi.fn().mockResolvedValue(1),
       findMany: vi.fn().mockResolvedValue([
@@ -304,5 +318,42 @@ describe('PrismaSearchRepository', () => {
     expect(tx.payrollCycle.findMany).not.toHaveBeenCalled();
     expect(tx.knowledgeRuleSnapshot.findMany).not.toHaveBeenCalled();
     expect(tx.wormAuditLog.findMany).not.toHaveBeenCalled();
+  });
+
+  it('searches blind-safe candidates by ANON code or job/tier without selecting candidatePiiEnc or cvObjectKey', async () => {
+    const { repo, tx } = createRepoWithMockTx();
+    const tenantId = '11111111-1111-4111-8111-111111111111';
+    const scope = {
+      effectiveScope: 'TENANT' as const,
+      actorUserId: 'user-1',
+      actorEmployeeId: 'emp-1',
+      actorBranchId: 'br-1',
+      actorDepartmentId: 'dp-1',
+    };
+
+    const groups = await repo.searchByTypes({
+      tenantId,
+      query: 'ANON-ABCDEF12',
+      limitPerType: 5,
+      targets: [{ entityType: 'candidates', scope }],
+    });
+
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toEqual({
+      entityType: 'candidates',
+      totalEstimate: 1,
+      items: [
+        {
+          id: 'abcdef12-3333-4333-8333-333333333333',
+          title: 'ANON-ABCDEF12',
+          subtitle: 'QC Inspector · INTERVIEW · 89 pts',
+          badge: 'TIER_A',
+        },
+      ],
+    });
+    const candArgs = tx.candidateApplication.findMany.mock.calls[0][0];
+    expect(candArgs.select.candidatePiiEnc).toBeUndefined();
+    expect(candArgs.select.cvObjectKey).toBeUndefined();
+    expect(candArgs.select.scrubbedText).toBeUndefined();
   });
 });

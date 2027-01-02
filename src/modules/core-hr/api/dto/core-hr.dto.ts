@@ -21,6 +21,13 @@ import {
 } from 'class-validator';
 import { z } from 'zod';
 import {
+  TenantBrandTokensDto,
+  TenantBrandingDto,
+  tenantBrandingSchema,
+} from './tenant-branch-config.dto';
+
+export * from './tenant-branch-config.dto';
+import {
   BulkIdsRequestDto,
   bulkIdsSchema,
 } from '../../../../common/dto/bulk-action.dto';
@@ -234,26 +241,6 @@ export const contractStatusInputSchema = z
 // Tenants
 // ---------------------------------------------------------------------------
 
-export const tenantBrandingSchema = z
-  .object({
-    primaryHex: z
-      .string()
-      .max(32)
-      .regex(HEX_COLOR_REGEX, 'primaryHex must be a valid hex color (e.g. #1E40AF).')
-      .nullable()
-      .optional(),
-    logoObjectKey: z
-      .string()
-      .max(512)
-      .refine(
-        (val) => !val.includes('..') && !val.startsWith('/'),
-        'logoObjectKey cannot contain path traversal or start with "/".',
-      )
-      .nullable()
-      .optional(),
-  })
-  .strict();
-
 export const updateTenantSchema = z
   .object({
     companyName: z.string().min(1).max(200).optional(),
@@ -264,31 +251,6 @@ export const updateTenantSchema = z
     brandingJson: tenantBrandingSchema.nullable().optional(),
   })
   .strict();
-
-export class TenantBrandingDto {
-  @ApiPropertyOptional({
-    type: String,
-    maxLength: 32,
-    example: '#1E40AF',
-    nullable: true,
-  })
-  @IsOptional()
-  @IsString()
-  @MaxLength(32)
-  @Matches(HEX_COLOR_REGEX)
-  primaryHex?: string | null;
-
-  @ApiPropertyOptional({
-    type: String,
-    maxLength: 512,
-    example: 'tenants/jl-enterprise/logo.png',
-    nullable: true,
-  })
-  @IsOptional()
-  @IsString()
-  @MaxLength(512)
-  logoObjectKey?: string | null;
-}
 
 export class UpdateTenantDto {
   @ApiPropertyOptional({
@@ -392,6 +354,26 @@ export class TenantResponseDto {
     nullable: true,
   })
   brandingJson!: unknown | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    example: '/api/v1/tenants/current/assets/logo',
+  })
+  logoUrl?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    example: '/api/v1/tenants/current/assets/stamp',
+  })
+  stampUrl?: string | null;
+
+  @ApiPropertyOptional({
+    type: () => TenantBrandTokensDto,
+    nullable: true,
+  })
+  tokens?: TenantBrandTokensDto | null;
 
   @ApiProperty({ type: Date })
   createdAt!: Date;
@@ -686,6 +668,8 @@ export const createDepartmentSchema = z
     parentDeptId: z.string().uuid().nullable().optional(),
     deptName: z.string().min(1).max(200),
     costCenterCode: z.string().max(64).nullable().optional(),
+    defaultRoleId: z.string().uuid().nullable().optional(),
+    defaultApproverRef: z.string().max(128).nullable().optional(),
   })
   .strict();
 
@@ -695,6 +679,8 @@ export const updateDepartmentSchema = z
     parentDeptId: z.string().uuid().nullable().optional(),
     deptName: z.string().min(1).max(200).optional(),
     costCenterCode: z.string().max(64).nullable().optional(),
+    defaultRoleId: z.string().uuid().nullable().optional(),
+    defaultApproverRef: z.string().max(128).nullable().optional(),
   })
   .strict();
 
@@ -730,6 +716,30 @@ export class CreateDepartmentDto {
   @IsString()
   @MaxLength(64)
   costCenterCode?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    nullable: true,
+    description:
+      'Optional default RBAC Role UUID auto-suggested for new hires in this department',
+  })
+  @IsOptional()
+  @IsUUID('all')
+  defaultRoleId?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    maxLength: 128,
+    example: 'role:HR_ADMIN',
+    nullable: true,
+    description:
+      'Optional fallback approver reference (user UUID, role key, or manager marker)',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  defaultApproverRef?: string | null;
 }
 
 export class UpdateDepartmentDto {
@@ -765,6 +775,30 @@ export class UpdateDepartmentDto {
   @IsString()
   @MaxLength(64)
   costCenterCode?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    nullable: true,
+    description:
+      'Optional default RBAC Role UUID auto-suggested for new hires in this department',
+  })
+  @IsOptional()
+  @IsUUID('all')
+  defaultRoleId?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    maxLength: 128,
+    example: 'role:BRANCH_MANAGER',
+    nullable: true,
+    description:
+      'Optional fallback approver reference (user UUID, role key, or manager marker)',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  defaultApproverRef?: string | null;
 }
 
 export class DepartmentResponseDto {
@@ -785,6 +819,15 @@ export class DepartmentResponseDto {
 
   @ApiPropertyOptional({ type: String, nullable: true })
   costCenterCode!: string | null;
+
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  defaultRoleId?: string | null;
+
+  @ApiPropertyOptional({ type: String, maxLength: 128, nullable: true })
+  defaultApproverRef?: string | null;
+
+  @ApiPropertyOptional({ type: Number })
+  version?: number;
 
   @ApiProperty({ type: Date })
   createdAt!: Date;

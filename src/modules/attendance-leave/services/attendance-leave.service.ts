@@ -83,6 +83,7 @@ import {
   type AttendanceModeEvalInput,
   type AttendanceModeEvalResult,
 } from './attendance-mode.registry';
+import { ApprovalEngineService } from '../../approvals/services/approval-engine.service';
 import {
   ATTENDANCE_INGEST_DEFAULTS,
   STATUTORY_NIGHT_WORK_WINDOW,
@@ -314,6 +315,7 @@ export interface IngestPunchCommand extends AppendPunchInput {
 
 export interface CreateHolidayCommand {
   tenantId: string;
+  branchId?: string | null;
   officialKhDate: Date;
   holidayNameKh: string;
   holidayNameEn: string;
@@ -382,6 +384,8 @@ export class AttendanceLeaveService {
     private readonly leaveGist: StatutoryLeaveGistService,
     @Optional()
     private readonly rulePipeline: RulePipelineRunner = new RulePipelineRunner(),
+    @Optional()
+    private readonly approvalEngine?: ApprovalEngineService,
   ) {}
 
   getModuleStatus() {
@@ -1847,8 +1851,32 @@ export class AttendanceLeaveService {
       },
     );
 
+    const resolvedBranchId = command.branchId ?? null;
+    if (resolvedBranchId !== null) {
+      if (
+        typeof resolvedBranchId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+          resolvedBranchId,
+        )
+      ) {
+        throw new BadRequestException('branchId must be a valid UUID.');
+      }
+      if (typeof this.attendanceRepo.branchExistsInTenant === 'function') {
+        const exists = await this.attendanceRepo.branchExistsInTenant(
+          command.tenantId,
+          resolvedBranchId,
+        );
+        if (!exists) {
+          throw new BadRequestException(
+            `Branch ${resolvedBranchId} not found in active tenant.`,
+          );
+        }
+      }
+    }
+
     const payload: CreateHolidayCalendarInput = {
       tenantId: command.tenantId,
+      ...(resolvedBranchId !== null ? { branchId: resolvedBranchId } : {}),
       officialKhDate: command.officialKhDate,
       observedDate: clashResolution.observedDate,
       holidayNameKh: command.holidayNameKh,
@@ -1863,8 +1891,11 @@ export class AttendanceLeaveService {
     };
 
     const created = await this.attendanceRepo.createHolidayCalendar(payload);
+    const finalBranchId = created.branchId ?? resolvedBranchId;
     return {
       ...created,
+      branchId: finalBranchId,
+      source: finalBranchId ? 'BRANCH' : 'COMPANY',
       clashResolution,
     };
   }
@@ -2623,6 +2654,34 @@ export class AttendanceLeaveService {
         leaveTypeId: resolvedLeaveTypeId,
         totalDays: deductibleDaysStr,
         sickMonthTier: resolvedSickMonthTier,
+        ...(this.approvalEngine
+          ? {
+              startWorkflow: async (uow, meta) => {
+                await this.approvalEngine!.startNativeWorkflow(uow, {
+                  tenantId: input.tenantId,
+                  actionKey: 'leave.requests.create',
+                  targetEntityType: 'LeaveRequest',
+                  targetEntityId: meta.leaveId,
+                  targetVersion: meta.targetVersion,
+                  requesterUserId: meta.requesterUserId,
+                  subjectUserId: meta.subjectUserId,
+                  branchId: meta.branchId,
+                  departmentId: meta.departmentId,
+                  conditionContext: {
+                    leaveType: normalizedCode,
+                    totalDays: deductibleDays.toNumber(),
+                    branchId: meta.branchId,
+                    departmentId: meta.departmentId,
+                    isProxySubmission: Boolean(
+                      meta.subjectUserId &&
+                        meta.requesterUserId.toLowerCase() !==
+                          meta.subjectUserId.toLowerCase(),
+                    ),
+                  },
+                });
+              },
+            }
+          : {}),
       });
     } catch (err) {
       this.rethrowLeaveDomainError(err);

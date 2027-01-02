@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   ForbiddenException,
   Get,
   HttpCode,
@@ -14,12 +15,15 @@ import {
   Query,
   Req,
   Res,
+  ServiceUnavailableException,
   UploadedFile,
+  UploadedFiles,
   UseInterceptors,
 } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
+import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
 import {
   ApiBearerAuth,
+  ApiBody,
   ApiConsumes,
   ApiCookieAuth,
   ApiCreatedResponse,
@@ -37,6 +41,7 @@ import {
   CurrentUser,
   RequirePermission,
 } from '../../../common/decorators';
+import { Action } from '../../../common/decorators/action.decorator';
 import { BulkActionResponseDto } from '../../../common/dto/bulk-action.dto';
 import {
   type ListEnvelope,
@@ -67,7 +72,46 @@ import {
   RecruitmentService,
 } from '../services/recruitment.service';
 import { BlindScreenResult } from '../services/sub-modules/job-pipeline-blind-screening.service';
+import { RecruitmentIntelligenceOrchestratorService } from '../services/sub-modules/recruitment-intelligence-orchestrator.service';
 import { LOCAL_CV_PARSER_CONFIG } from '../services/sub-modules/zero-cost-parser-ocr.service';
+import {
+  AggregatedScorecardsResponseDto,
+  BatchUploadCandidatesBodyDto,
+  BatchUploadCandidatesMultipartDto,
+  BatchUploadCandidatesResponseDto,
+  BlindModeQueryDto,
+  CandidateCvPreviewResponseDto,
+  CandidateIntelligenceDossierResponseDto,
+  CandidateTracesResponseDto,
+  CompareCandidatesDto,
+  CompareCandidatesResponseDto,
+  CriteriaMatrixResponseDto,
+  DeleteSkillGraphEdgeResponseDto,
+  GenerateOfferLetterPdfDto,
+  InterviewGuideQueryDto,
+  InterviewGuideResponseDto,
+  NaturalLanguageSearchDto,
+  NaturalLanguageSearchResponseDto,
+  OfferCostSimulationResponseDto,
+  OverrideCriterionDto,
+  RediscoverTalentDto,
+  RequestBlindUnmaskDto,
+  RequestBlindUnmaskResponseDto,
+  RescoreJobDto,
+  RescoreJobResponseDto,
+  RubricSimulationResponseDto,
+  SimulateOfferCostDto,
+  SimulateRubricDto,
+  SkillGraphEdgeResponseDto,
+  SkillGraphQueryDto,
+  SkillGraphResponseDto,
+  StoredOfferLetterPdfResponseDto,
+  TalentRediscoveryResponseDto,
+  TelegramApplyLinkQueryDto,
+  TelegramApplyLinkResponseDto,
+  UpsertInterviewScorecardDto,
+  UpsertSkillGraphEdgeDto,
+} from './dto/recruitment-intelligence.dto';
 import {
   ATS_STAGES,
   BlindScreenPreviewDto,
@@ -168,7 +212,43 @@ export class RecruitmentController {
   constructor(
     private readonly recruitmentService: RecruitmentService,
     @Optional() private readonly dynamicRbac?: DynamicRbacEngineService,
+    @Optional()
+    private readonly intelligenceOrchestrator?: RecruitmentIntelligenceOrchestratorService,
   ) {}
+
+  private requireOrchestrator(): RecruitmentIntelligenceOrchestratorService {
+    if (!this.intelligenceOrchestrator) {
+      throw new ServiceUnavailableException(
+        'RecruitmentIntelligenceOrchestratorService is not available.',
+      );
+    }
+    return this.intelligenceOrchestrator;
+  }
+
+  private async resolveBlindAccess(
+    tenantId: string,
+    user: AuthenticatedUser | undefined,
+    req: RecruitmentRequestLike | undefined,
+    rawBlindMode?: string | boolean,
+  ): Promise<{ blindMode: boolean; hasPiiUnmask: boolean }> {
+    const blindMode = parseBlindMode(rawBlindMode);
+    let hasPiiUnmask = req?.rbacContext?.hasPiiUnmask === true;
+    if (!blindMode) {
+      const clearance = await this.resolvePiiUnmaskClearance(
+        tenantId,
+        user,
+        req,
+        true,
+      );
+      if (!clearance.allowed) {
+        throw new ForbiddenException(
+          `Access denied (${clearance.decisionCode}) for recruitment:pii:unmask.`,
+        );
+      }
+      hasPiiUnmask = true;
+    }
+    return { blindMode, hasPiiUnmask };
+  }
 
   /**
    * Resolves ADM-15 `recruitment:pii:unmask` (Sensitive) clearance.
@@ -244,8 +324,11 @@ export class RecruitmentController {
   }
 
   @Post('jobs')
-  @RequirePermission('recruitment:jobs:write', 'TENANT')
-  @ApiOperation({ summary: 'Create a new job requisition with hybrid scoring rubric' })
+  @Action('recruitment.jobs.write')
+  @ApiOperation({
+    summary:
+      'Create a new job requisition with hybrid scoring rubric, job description, custom fields, 384d embedding, and optional default onboarding RBAC role',
+  })
   @ApiCreatedResponse({
     type: JobWithRubricResponseDto,
     description: 'Job requisition created and WORM-audited.',
@@ -371,8 +454,11 @@ export class RecruitmentController {
   }
 
   @Patch('jobs/:jobId')
-  @RequirePermission('recruitment:jobs:write', 'TENANT')
-  @ApiOperation({ summary: 'Update job requisition details or scoring rubric' })
+  @Action('recruitment.jobs.write')
+  @ApiOperation({
+    summary:
+      'Update job requisition details, scoring rubric, optimistic version, 384d embedding, or default onboarding RBAC role',
+  })
   @ApiParam({ name: 'jobId', format: 'uuid' })
   @ApiOkResponse({
     type: JobWithRubricResponseDto,
@@ -441,23 +527,12 @@ export class RecruitmentController {
     @Req() req?: RecruitmentRequestLike,
   ): Promise<ListEnvelope<CandidateShortlistItem>> {
     const resolvedTenantId = requireTenant(tenantId);
-    const blindMode = parseBlindMode(query.blindMode);
-    let hasPiiUnmask = req?.rbacContext?.hasPiiUnmask === true;
-
-    if (!blindMode) {
-      const clearance = await this.resolvePiiUnmaskClearance(
-        resolvedTenantId,
-        user,
-        req,
-        true,
-      );
-      if (!clearance.allowed) {
-        throw new ForbiddenException(
-          `Access denied (${clearance.decisionCode}) for recruitment:pii:unmask.`,
-        );
-      }
-      hasPiiUnmask = true;
-    }
+    const { blindMode, hasPiiUnmask } = await this.resolveBlindAccess(
+      resolvedTenantId,
+      user,
+      req,
+      query.blindMode,
+    );
 
     const parsed = parseListQuery(query as unknown as Record<string, unknown>);
     return this.recruitmentService.listCandidatesForJob(jobId, resolvedTenantId, {
@@ -609,7 +684,231 @@ export class RecruitmentController {
       ids: dto.ids,
       targetStage: dto.targetStage,
       reason: dto.reason,
+      ...(dto.reasonCode !== undefined ? { reasonCode: dto.reasonCode } : {}),
     });
+  }
+
+  @Post('jobs/:jobId/candidates/batch-upload')
+  @Action('recruitment.candidates.upload')
+  @UseInterceptors(
+    FilesInterceptor('files', 25, {
+      limits: {
+        fileSize: LOCAL_CV_PARSER_CONFIG.maxFileSizeBytes,
+        files: 25,
+      },
+    }),
+  )
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({ type: BatchUploadCandidatesMultipartDto })
+  @ApiOperation({
+    summary:
+      'Batch upload up to 25 candidate CVs (PDF/DOCX/image/text) for local Glass-Box evaluation or async cv-eval-local queue processing',
+  })
+  @ApiParam({ name: 'jobId', format: 'uuid' })
+  @ApiCreatedResponse({
+    type: BatchUploadCandidatesResponseDto,
+    description: 'Per-file batch CV upload & evaluation summary.',
+  })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'No files provided or exceeds 25-file batch cap.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
+  async batchUploadCandidates(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
+    @UploadedFiles() files: UploadedCvFile[] | undefined,
+    @Body() dto: BatchUploadCandidatesBodyDto,
+  ) {
+    return this.requireOrchestrator().batchUploadCandidates({
+      tenantId: requireTenant(tenantId),
+      actorUserId: requireActor(user),
+      jobId,
+      files: files ?? [],
+      sourceChannel: dto?.sourceChannel,
+      asyncMode: dto?.asyncMode,
+    });
+  }
+
+  @Post('jobs/:jobId/candidates/compare')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Blind-safe 2-to-4 candidate side-by-side comparison matrix across criteria verdicts, authenticity trust, and scores',
+  })
+  @ApiParam({ name: 'jobId', format: 'uuid' })
+  @ApiOkResponse({
+    type: CompareCandidatesResponseDto,
+    description: 'Side-by-side candidate comparison matrix.',
+  })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Requires 2-4 distinct candidate UUIDs belonging to the job.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
+  async compareCandidates(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
+    @Body() dto: CompareCandidatesDto,
+    @Req() req?: RecruitmentRequestLike,
+  ) {
+    const resolvedTenantId = requireTenant(tenantId);
+    const blindAccess = await this.resolveBlindAccess(
+      resolvedTenantId,
+      user,
+      req,
+      dto.blindMode,
+    );
+    return this.requireOrchestrator().compareJobCandidates(
+      resolvedTenantId,
+      jobId,
+      dto.applicationIds,
+      blindAccess,
+    );
+  }
+
+  @Post('jobs/:jobId/simulate-rubric')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('recruitment:jobs:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Sub-15ms LineUp What-If rubric weight, knockout, min-experience, and tier-cutoff simulation for a job requisition',
+  })
+  @ApiParam({ name: 'jobId', format: 'uuid' })
+  @ApiOkResponse({
+    type: RubricSimulationResponseDto,
+    description: 'Live What-If rank deltas, tier migrations, and impact metrics.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
+  async simulateRubric(
+    @CurrentTenant() tenantId: string | null,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
+    @Body() dto: SimulateRubricDto,
+  ) {
+    return this.requireOrchestrator().simulateJobRubric(
+      requireTenant(tenantId),
+      jobId,
+      dto,
+    );
+  }
+
+  @Post('jobs/:jobId/rescore')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('recruitment:jobs:write', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Batch re-score all candidates for a job requisition under the latest rubric/snapshot while preserving manual HR stages',
+  })
+  @ApiParam({ name: 'jobId', format: 'uuid' })
+  @ApiOkResponse({
+    type: RescoreJobResponseDto,
+    description: 'Job re-score execution summary.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
+  async rescoreJob(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
+    @Body() dto: RescoreJobDto,
+  ) {
+    return this.requireOrchestrator().rescoreJobCandidates(
+      requireTenant(tenantId),
+      jobId,
+      requireActor(user),
+      { asyncMode: dto?.asyncMode },
+    );
+  }
+
+  @Post('jobs/:jobId/rediscover')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Cross-job Silver-Medalist Talent Rediscovery via pgvector HNSW + bilingual BM25+ Reciprocal Rank Fusion (k=60)',
+  })
+  @ApiParam({ name: 'jobId', format: 'uuid' })
+  @ApiOkResponse({
+    type: TalentRediscoveryResponseDto,
+    description: 'Top rediscovered past applicants from other jobs.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
+  async rediscoverTalent(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
+    @Body() dto: RediscoverTalentDto,
+    @Req() req?: RecruitmentRequestLike,
+  ) {
+    const resolvedTenantId = requireTenant(tenantId);
+    const blindAccess = await this.resolveBlindAccess(
+      resolvedTenantId,
+      user,
+      req,
+      dto?.blindMode,
+    );
+    return this.requireOrchestrator().rediscoverTalentForJob(
+      resolvedTenantId,
+      jobId,
+      {
+        topK: dto?.topK,
+        minScore: dto?.minScore,
+        ...blindAccess,
+      },
+    );
+  }
+
+  @Get('jobs/:jobId/telegram-apply-link')
+  @RequirePermission('recruitment:jobs:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Generate Telegram Bot CV Drop-In deep-link and QR code payload for a job requisition',
+  })
+  @ApiParam({ name: 'jobId', format: 'uuid' })
+  @ApiQuery({ name: 'botUsername', required: false, type: String })
+  @ApiOkResponse({
+    type: TelegramApplyLinkResponseDto,
+    description: 'Telegram deep-link URL and QR payload.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Job requisition not found.',
+  })
+  async getTelegramApplyLink(
+    @CurrentTenant() tenantId: string | null,
+    @Param('jobId', new StrictUuidPipe('jobId')) jobId: string,
+    @Query() query: TelegramApplyLinkQueryDto,
+  ) {
+    return this.requireOrchestrator().getTelegramApplyLink(
+      requireTenant(tenantId),
+      jobId,
+      query?.botUsername,
+    );
   }
 
   @Post('jobs/:jobId/candidates/upload')
@@ -812,11 +1111,357 @@ export class RecruitmentController {
     );
   }
 
-  @Patch('candidates/:applicationId/stage')
+  @Post('candidates/nl-search')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Unified Bilingual EN/KM Natural-Language + Hybrid RRF Candidate Search returning parsed filter pills and reranked candidates',
+  })
+  @ApiOkResponse({
+    type: NaturalLanguageSearchResponseDto,
+    description: 'Parsed NL query filter pills and top reranked candidates.',
+  })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Empty or invalid natural-language search query.',
+  })
+  async naturalLanguageSearch(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Body() dto: NaturalLanguageSearchDto,
+    @Req() req?: RecruitmentRequestLike,
+  ) {
+    const resolvedTenantId = requireTenant(tenantId);
+    const blindAccess = await this.resolveBlindAccess(
+      resolvedTenantId,
+      user,
+      req,
+      dto.blindMode,
+    );
+    return this.requireOrchestrator().naturalLanguageSearch(resolvedTenantId, {
+      query: dto.query,
+      jobId: dto.jobId,
+      limit: clampLimit(dto.limit, 15, 50),
+      ...blindAccess,
+    });
+  }
+
+  @Get('candidates/:applicationId')
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Get full Glass-Box Candidate Intelligence Dossier (scores, parsed CV, evidence spans, PII redaction boxes, authenticity shield, criteria matrix, executive digest, stage timeline)',
+  })
+  @ApiParam({ name: 'applicationId', format: 'uuid' })
+  @ApiQuery({ name: 'blindMode', required: false, type: Boolean })
+  @ApiOkResponse({
+    type: CandidateIntelligenceDossierResponseDto,
+    description: 'Full Glass-Box Candidate Intelligence Dossier.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Candidate application not found.',
+  })
+  async getCandidateDossier(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
+    @Query() query: BlindModeQueryDto,
+    @Req() req?: RecruitmentRequestLike,
+  ) {
+    const resolvedTenantId = requireTenant(tenantId);
+    const blindAccess = await this.resolveBlindAccess(
+      resolvedTenantId,
+      user,
+      req,
+      query?.blindMode,
+    );
+    return this.requireOrchestrator().getCandidateDossier(
+      resolvedTenantId,
+      applicationId,
+      blindAccess,
+    );
+  }
+
+  @Get('candidates/:applicationId/trace')
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Inspect persisted RuleExecutionTrace records and KnowledgeRuleSnapshot SHA-256 cryptographic proof for a candidate evaluation',
+  })
+  @ApiParam({ name: 'applicationId', format: 'uuid' })
+  @ApiOkResponse({
+    type: CandidateTracesResponseDto,
+    description: 'Rule execution traces and snapshot cryptographic hash.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Candidate application not found.',
+  })
+  async getCandidateTraces(
+    @CurrentTenant() tenantId: string | null,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
+  ) {
+    return this.requireOrchestrator().getCandidateTraces(
+      requireTenant(tenantId),
+      applicationId,
+    );
+  }
+
+  @Get('candidates/:applicationId/cv')
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Get blind-safe CV preview payload (scrubbed text, sections, PDF evidence span bboxes, PII redaction boxes, and presigned R2 URL ONLY when unmasked)',
+  })
+  @ApiParam({ name: 'applicationId', format: 'uuid' })
+  @ApiQuery({ name: 'blindMode', required: false, type: Boolean })
+  @ApiOkResponse({
+    type: CandidateCvPreviewResponseDto,
+    description: 'Blind-safe CV preview payload.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Candidate application not found.',
+  })
+  async getCandidateCvPreview(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
+    @Query() query: BlindModeQueryDto,
+    @Req() req?: RecruitmentRequestLike,
+  ) {
+    const resolvedTenantId = requireTenant(tenantId);
+    const blindAccess = await this.resolveBlindAccess(
+      resolvedTenantId,
+      user,
+      req,
+      query?.blindMode,
+    );
+    return this.requireOrchestrator().getCandidateCvPreview(
+      resolvedTenantId,
+      applicationId,
+      blindAccess,
+    );
+  }
+
+  @Patch('candidates/:applicationId/criteria/:criterionKey')
   @RequirePermission('recruitment:candidates:write', 'TENANT')
   @ApiOperation({
     summary:
-      'Atomically validate and persist ATS candidate stage transition with WORM audit entry (RCT-02)',
+      'Audited human recruiter override of a single candidate criterion verdict (MEETS | DOES_NOT_MEET | UNDECIDED) with WORM audit entry',
+  })
+  @ApiParam({ name: 'applicationId', format: 'uuid' })
+  @ApiParam({ name: 'criterionKey', type: String })
+  @ApiOkResponse({
+    type: CriteriaMatrixResponseDto,
+    description: 'Updated criteria matrix with audited override metadata.',
+  })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid criterionKey or override payload.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Candidate application not found.',
+  })
+  async overrideCandidateCriterion(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
+    @Param('criterionKey') criterionKey: string,
+    @Body() dto: OverrideCriterionDto,
+  ) {
+    const trimmedKey = criterionKey?.trim();
+    if (!trimmedKey || trimmedKey.length > 200) {
+      throw new BadRequestException('criterionKey must be a non-empty string.');
+    }
+    return this.requireOrchestrator().overrideCandidateCriterion({
+      tenantId: requireTenant(tenantId),
+      applicationId,
+      criterionKey: trimmedKey,
+      actorUserId: requireActor(user),
+      verdict: dto.verdict,
+      reason: dto.reason,
+    });
+  }
+
+  @Get('candidates/:applicationId/interview-guide')
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Generate 100% local gap-driven bilingual EN/KM interview question cards plus Cambodian holiday-safe interview time slots',
+  })
+  @ApiParam({ name: 'applicationId', format: 'uuid' })
+  @ApiQuery({ name: 'branchId', required: false, format: 'uuid' })
+  @ApiQuery({ name: 'startDate', required: false, type: String })
+  @ApiQuery({ name: 'daysAhead', required: false, type: Number })
+  @ApiOkResponse({
+    type: InterviewGuideResponseDto,
+    description: 'Gap-driven bilingual interview guide and holiday-safe slots.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Candidate application not found.',
+  })
+  async getCandidateInterviewGuide(
+    @CurrentTenant() tenantId: string | null,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
+    @Query() query: InterviewGuideQueryDto,
+  ) {
+    return this.requireOrchestrator().getCandidateInterviewGuide(
+      requireTenant(tenantId),
+      applicationId,
+      {
+        branchId: query?.branchId,
+        startDate: query?.startDate,
+        daysAhead: query?.daysAhead,
+      },
+    );
+  }
+
+  @Get('candidates/:applicationId/scorecards')
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'List blind-calibrated multi-interviewer scorecards (hides peer ratings until the viewer submits their own scorecard)',
+  })
+  @ApiParam({ name: 'applicationId', format: 'uuid' })
+  @ApiOkResponse({
+    type: AggregatedScorecardsResponseDto,
+    description: 'Blind-calibrated aggregated interview scorecards.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Candidate application not found.',
+  })
+  async listCandidateScorecards(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
+  ) {
+    return this.requireOrchestrator().listCandidateScorecards(
+      requireTenant(tenantId),
+      applicationId,
+      requireActor(user),
+      false,
+    );
+  }
+
+  @Post('candidates/:applicationId/scorecards')
+  @RequirePermission('recruitment:candidates:write', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Create or update the authenticated interviewer scorecard for a candidate and unlock peer calibration view on submit',
+  })
+  @ApiParam({ name: 'applicationId', format: 'uuid' })
+  @ApiCreatedResponse({
+    type: AggregatedScorecardsResponseDto,
+    description: 'Updated blind-calibrated interview scorecards.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Candidate application not found.',
+  })
+  async upsertCandidateScorecard(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
+    @Body() dto: UpsertInterviewScorecardDto,
+  ) {
+    return this.requireOrchestrator().upsertCandidateScorecard(
+      requireTenant(tenantId),
+      applicationId,
+      requireActor(user),
+      dto,
+      false,
+    );
+  }
+
+  @Post('candidates/:applicationId/offer-letter/pdf')
+  @RequirePermission('recruitment:candidates:write', 'TENANT', 'Sensitive')
+  @ApiOperation({
+    summary:
+      'Compile 1-click bilingual EN/KM Typst Offer Letter PDF, store in R2 with SHA-256 checksum, update candidate offer metadata, and return presigned download URL',
+  })
+  @ApiParam({ name: 'applicationId', format: 'uuid' })
+  @ApiCreatedResponse({
+    type: StoredOfferLetterPdfResponseDto,
+    description: 'Stored bilingual Typst offer letter PDF metadata and presigned URL.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Candidate application not found.',
+  })
+  async generateOfferLetterPdf(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
+    @Body() dto: GenerateOfferLetterPdfDto,
+  ) {
+    return this.requireOrchestrator().generateOfferLetterPdf({
+      tenantId: requireTenant(tenantId),
+      applicationId,
+      actorUserId: requireActor(user),
+      contractType: dto.contractType,
+      baseSalaryUsd: dto.baseSalaryUsd,
+      salaryCurrency: dto.salaryCurrency,
+      startDate: dto.startDate,
+      validTo: dto.validTo,
+      probationMonths: dto.probationMonths,
+      candidateFullNameEn: dto.candidateFullNameEn,
+      candidateFullNameKh: dto.candidateFullNameKh,
+      branchId: dto.branchId,
+    });
+  }
+
+  @Post('candidates/:applicationId/request-unmask')
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Request a time-boxed (default 30-min) Break-Glass JIT lease for recruitment:pii:unmask (ADM-15 / BR-22)',
+  })
+  @ApiParam({ name: 'applicationId', format: 'uuid' })
+  @ApiCreatedResponse({
+    type: RequestBlindUnmaskResponseDto,
+    description: 'Time-boxed Break-Glass JIT unmask lease created.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Candidate application not found.',
+  })
+  async requestBlindUnmask(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
+    @Body() dto: RequestBlindUnmaskDto,
+  ) {
+    return this.requireOrchestrator().requestBlindUnmaskLease({
+      tenantId: requireTenant(tenantId),
+      applicationId,
+      requesterUserId: requireActor(user),
+      reason: dto.reason,
+      ttlMinutes: dto.ttlMinutes,
+    });
+  }
+
+  @Patch('candidates/:applicationId/stage')
+  @Action('recruitment.candidates.stage-update')
+  @ApiOperation({
+    summary:
+      'Atomically validate and persist ATS candidate stage transition with CandidateStageEvent + WORM audit entry (RCT-02)',
   })
   @ApiParam({ name: 'applicationId', format: 'uuid' })
   @ApiOkResponse({
@@ -851,14 +1496,15 @@ export class RecruitmentController {
       dto.toStage,
       dto.fromStage,
       dto.reason,
+      dto.reasonCode,
     );
   }
 
   @Post('candidates/:applicationId/convert-to-employee')
-  @RequirePermission('recruitment:candidates:write', 'TENANT', 'Sensitive')
+  @Action('recruitment.candidates.convert-to-employee')
   @ApiOperation({
     summary:
-      'Atomically convert a HIRED candidate into a Core HR Employee + RUNNING EmploymentContract with auto-close headcount check and WORM audit (RCT-03)',
+      'Atomically convert a HIRED candidate into a Core HR Employee + RUNNING EmploymentContract with auto-close headcount check, biometric auto-enrollment event, contract PDF, and WORM audit (RCT-03)',
   })
   @ApiParam({ name: 'applicationId', format: 'uuid' })
   @ApiCreatedResponse({
@@ -926,6 +1572,107 @@ export class RecruitmentController {
       dto.queryEmbedding,
       clampLimit(dto.topK, 10, 100),
       requireTenant(tenantId),
+    );
+  }
+
+  @Post('offers/simulate')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('recruitment:jobs:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Live Cambodian Statutory Offer Cost Simulator (Net Take-Home vs True Employer Cost including NSSF, GDT ToS, FBT, Prakas 443 Seniority, and FDC 5% Severance)',
+  })
+  @ApiOkResponse({
+    type: OfferCostSimulationResponseDto,
+    description: 'Deterministic Cambodian statutory offer cost breakdown.',
+  })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid offer simulation parameters.',
+  })
+  async simulateOfferCost(
+    @CurrentTenant() tenantId: string | null,
+    @Body() dto: SimulateOfferCostDto,
+  ) {
+    return this.requireOrchestrator().simulateOfferCost(
+      requireTenant(tenantId),
+      dto,
+    );
+  }
+
+  @Get('skill-graph')
+  @RequirePermission('recruitment:jobs:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'List curated 159-skill ESCO EN/KM ontology nodes and tenant-specific custom skill graph edges',
+  })
+  @ApiQuery({ name: 'domainTag', required: false, type: String })
+  @ApiOkResponse({
+    type: SkillGraphResponseDto,
+    description: 'Curated ESCO EN/KM skill graph and tenant custom edges.',
+  })
+  async listSkillGraph(
+    @CurrentTenant() tenantId: string | null,
+    @Query() query: SkillGraphQueryDto,
+  ) {
+    return this.requireOrchestrator().listSkillGraph(
+      requireTenant(tenantId),
+      query?.domainTag,
+    );
+  }
+
+  @Post('skill-graph')
+  @RequirePermission('recruitment:jobs:write', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Create or update a tenant-custom bilingual skill graph edge (SYNONYM_OF | ADJACENT_TO | PARENT_OF | IMPLIES)',
+  })
+  @ApiCreatedResponse({
+    type: SkillGraphEdgeResponseDto,
+    description: 'Tenant custom skill graph edge persisted.',
+  })
+  @ApiResponse({
+    status: 400,
+    type: ProblemDetailsDto,
+    description: 'Invalid skill edge payload.',
+  })
+  async upsertSkillGraphEdge(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Body() dto: UpsertSkillGraphEdgeDto,
+  ) {
+    return this.requireOrchestrator().upsertSkillGraphEdge(
+      requireTenant(tenantId),
+      requireActor(user),
+      dto,
+    );
+  }
+
+  @Delete('skill-graph/:edgeId')
+  @RequirePermission('recruitment:jobs:write', 'TENANT')
+  @ApiOperation({
+    summary: 'Delete a tenant-custom skill graph edge by UUID',
+  })
+  @ApiParam({ name: 'edgeId', format: 'uuid' })
+  @ApiOkResponse({
+    type: DeleteSkillGraphEdgeResponseDto,
+    description: 'Tenant custom skill graph edge deleted.',
+  })
+  @ApiResponse({
+    status: 404,
+    type: ProblemDetailsDto,
+    description: 'Skill graph edge not found.',
+  })
+  async deleteSkillGraphEdge(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('edgeId', new StrictUuidPipe('edgeId')) edgeId: string,
+  ) {
+    return this.requireOrchestrator().deleteSkillGraphEdge(
+      requireTenant(tenantId),
+      requireActor(user),
+      edgeId,
     );
   }
 

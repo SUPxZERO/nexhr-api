@@ -1,13 +1,20 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { validateTenantBranding } from '../../../../common/utils/contrast-guard.util';
 import { assertNoPrototypePollution } from '../../../../common/utils/prototype-pollution.util';
 import { isValidUuid } from '../../../../common/utils/uuid.util';
+import {
+  AUTH_RBAC_REPOSITORY,
+  type IAuthRbacRepository,
+} from '../../../auth-iam/data-access/interfaces/auth-rbac.repository.interface';
+import { DynamicRbacEngineService } from '../../../auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 import {
   CORE_HR_REPOSITORY,
   type BranchRecord,
@@ -219,7 +226,26 @@ function summarizeDepartmentForAudit(
     branchId: dept.branchId,
     parentDeptId: dept.parentDeptId,
     costCenterCode: dept.costCenterCode,
+    defaultRoleId: dept.defaultRoleId ?? null,
+    defaultApproverRef: dept.defaultApproverRef ?? null,
   };
+}
+
+function sanitizeOptionalApproverRef(
+  value: string | null | undefined,
+): string | null | undefined {
+  if (value === undefined || value === null) return value;
+  if (typeof value !== 'string') {
+    throw new BadRequestException('defaultApproverRef must be a string.');
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.length > 128 || CONTROL_CHAR_RE.test(trimmed)) {
+    throw new BadRequestException(
+      'defaultApproverRef must be 1-128 printable characters without control characters.',
+    );
+  }
+  return trimmed;
 }
 
 function summarizeTenantForAudit(tenant: TenantRecord): Record<string, unknown> {
@@ -239,7 +265,77 @@ export class TenantOrgHierarchyService {
   constructor(
     @Inject(CORE_HR_REPOSITORY)
     private readonly repository: ICoreHrRepository,
+    @Optional()
+    private readonly dynamicRbac?: DynamicRbacEngineService,
+    @Optional()
+    @Inject(AUTH_RBAC_REPOSITORY)
+    private readonly authRbacRepo?: IAuthRbacRepository,
   ) {}
+
+  private async validateDefaultRoleAssignment(
+    tenantId: string,
+    defaultRoleId: string,
+    actorUserId?: string,
+  ): Promise<void> {
+    if (!isValidUuid(defaultRoleId)) {
+      throw new BadRequestException('defaultRoleId must be a valid UUID.');
+    }
+
+    if (this.authRbacRepo) {
+      const targetRole = this.authRbacRepo.findRoleById
+        ? await this.authRbacRepo.findRoleById(tenantId, defaultRoleId)
+        : ((await this.authRbacRepo.listRoles(tenantId)).find(
+            (r) => r.roleId.toLowerCase() === defaultRoleId.toLowerCase(),
+          ) ?? null);
+      if (!targetRole) {
+        throw new BadRequestException(
+          `Default role ${defaultRoleId} not found in active tenant.`,
+        );
+      }
+      if (
+        targetRole.isSystemDefault === true &&
+        targetRole.roleName.trim().toUpperCase() === 'OWNER'
+      ) {
+        throw new ForbiddenException(
+          'DEFAULT_ROLE_OWNER_FORBIDDEN: System-default OWNER role cannot be assigned as a department default role.',
+        );
+      }
+
+      if (this.dynamicRbac) {
+        if (!actorUserId || !actorUserId.trim()) {
+          throw new ForbiddenException(
+            'PRM-13 violation: authenticated actor context is required to assign defaultRoleId.',
+          );
+        }
+        const targetGrants = await this.authRbacRepo.findRoleGrants(tenantId, [
+          targetRole.roleId,
+        ]);
+        await this.dynamicRbac.assertCallerCanAssignGrants(
+          tenantId,
+          actorUserId,
+          targetGrants.map((g) => ({
+            effect: g.effect,
+            permissionTarget: g.permissionTarget,
+            scopeTier: g.scopeTier,
+            conditionsJson: g.conditionsJson,
+          })),
+        );
+      }
+      return;
+    }
+
+    if (this.repository.roleExistsInTenant) {
+      const exists = await this.repository.roleExistsInTenant(
+        tenantId,
+        defaultRoleId,
+      );
+      if (!exists) {
+        throw new BadRequestException(
+          `Default role ${defaultRoleId} not found in active tenant.`,
+        );
+      }
+    }
+  }
 
   private async recordAuditIfAvailable(params: {
     tenantId: string;
@@ -319,7 +415,30 @@ export class TenantOrgHierarchyService {
     let sanitizedInput: UpdateTenantInput = rawInput;
     if (rawInput.brandingJson && typeof rawInput.brandingJson === 'object') {
       assertNoPrototypePollution(rawInput.brandingJson, 'brandingJson');
-      const validation = validateTenantBranding(rawInput.brandingJson);
+      const existingBranding =
+        existing.brandingJson &&
+        typeof existing.brandingJson === 'object' &&
+        !Array.isArray(existing.brandingJson)
+          ? (existing.brandingJson as Record<string, unknown>)
+          : {};
+      const mergedBranding: Record<string, unknown> = {
+        ...existingBranding,
+        ...rawInput.brandingJson,
+      };
+      if (
+        rawInput.brandingJson.letterheadMeta &&
+        typeof rawInput.brandingJson.letterheadMeta === 'object' &&
+        !Array.isArray(rawInput.brandingJson.letterheadMeta) &&
+        existingBranding.letterheadMeta &&
+        typeof existingBranding.letterheadMeta === 'object' &&
+        !Array.isArray(existingBranding.letterheadMeta)
+      ) {
+        mergedBranding.letterheadMeta = {
+          ...(existingBranding.letterheadMeta as Record<string, unknown>),
+          ...(rawInput.brandingJson.letterheadMeta as Record<string, unknown>),
+        };
+      }
+      const validation = validateTenantBranding(mergedBranding);
       if (
         !validation.valid ||
         (validation.darkRatio !== undefined && validation.darkRatio < 4.5)
@@ -332,7 +451,7 @@ export class TenantOrgHierarchyService {
       sanitizedInput = {
         ...rawInput,
         brandingJson: {
-          ...rawInput.brandingJson,
+          ...mergedBranding,
           ...(validation.primaryHex
             ? { primaryHex: validation.primaryHex }
             : {}),
@@ -556,9 +675,24 @@ export class TenantOrgHierarchyService {
       }
     }
 
+    if (rawInput.defaultRoleId) {
+      await this.validateDefaultRoleAssignment(
+        rawInput.tenantId,
+        rawInput.defaultRoleId,
+        actorUserId,
+      );
+    }
+
+    const sanitizedApproverRef = sanitizeOptionalApproverRef(
+      rawInput.defaultApproverRef,
+    );
+
     const created = await this.repository.createDepartment({
       ...rawInput,
       deptName,
+      ...(sanitizedApproverRef !== undefined
+        ? { defaultApproverRef: sanitizedApproverRef }
+        : {}),
     });
 
     await this.recordAuditIfAvailable({
@@ -705,6 +839,20 @@ export class TenantOrgHierarchyService {
         visited.add(cursor);
         cursor = deptById.get(cursor)?.parentDeptId ?? null;
       }
+    }
+
+    if (sanitized.defaultRoleId !== undefined && sanitized.defaultRoleId !== null) {
+      await this.validateDefaultRoleAssignment(
+        tenantId,
+        sanitized.defaultRoleId,
+        actorUserId,
+      );
+    }
+
+    if (sanitized.defaultApproverRef !== undefined) {
+      sanitized.defaultApproverRef = sanitizeOptionalApproverRef(
+        sanitized.defaultApproverRef,
+      );
     }
 
     const updated = await this.repository.updateDepartment(

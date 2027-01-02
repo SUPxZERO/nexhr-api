@@ -7,6 +7,9 @@ import { AuthIamService } from './services/auth-iam.service';
 import { BreakGlassJitService } from './services/sub-modules/break-glass-jit.service';
 import { DynamicRbacEngineService } from './services/sub-modules/dynamic-rbac-engine.service';
 import { LeanNestAuthRtrService } from './services/sub-modules/lean-nest-auth-rtr.service';
+import { RbacManagementService } from './services/sub-modules/rbac-management.service';
+import { RbacSafetyGuardService } from './services/sub-modules/rbac-safety-guard.service';
+import { UserPreferencesBrandingService } from './services/sub-modules/user-preferences-branding.service';
 import { WebAuthnPasskeyService } from './services/sub-modules/webauthn-passkey.service';
 
 @Global()
@@ -18,6 +21,9 @@ import { WebAuthnPasskeyService } from './services/sub-modules/webauthn-passkey.
     WebAuthnPasskeyService,
     DynamicRbacEngineService,
     BreakGlassJitService,
+    RbacSafetyGuardService,
+    RbacManagementService,
+    UserPreferencesBrandingService,
     {
       provide: AUTH_RBAC_REPOSITORY,
       useClass: PrismaAuthRbacRepository,
@@ -29,6 +35,9 @@ import { WebAuthnPasskeyService } from './services/sub-modules/webauthn-passkey.
     WebAuthnPasskeyService,
     DynamicRbacEngineService,
     BreakGlassJitService,
+    RbacSafetyGuardService,
+    RbacManagementService,
+    UserPreferencesBrandingService,
     AUTH_RBAC_REPOSITORY,
   ],
 })

@@ -110,6 +110,11 @@ const ENTITY_PERMISSION_RULES: Readonly<
     requestedScope: 'GROUP',
     buildHref: (id) => `/recruitment?jobId=${encodeURIComponent(id)}`,
   },
+  candidates: {
+    permissionTarget: PERMISSIONS.RECRUITMENT_CANDIDATES_READ,
+    requestedScope: 'GROUP',
+    buildHref: (id) => `/recruitment?applicationId=${encodeURIComponent(id)}`,
+  },
   devices: {
     permissionTarget: PERMISSIONS.INTEGRATIONS_DEVICES_READ,
     requestedScope: 'BRANCH',

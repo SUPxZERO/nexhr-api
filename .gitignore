@@ -30,3 +30,6 @@ Thumbs.db
 # Prisma local artifacts
 prisma/*.db
 prisma/*.db-journal
+
+# Offline ONNX ML model weights (provisioned via scripts/download-onnx-models.mjs)
+models/

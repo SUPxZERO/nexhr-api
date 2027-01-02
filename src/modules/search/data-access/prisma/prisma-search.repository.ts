@@ -93,6 +93,8 @@ export class PrismaSearchRepository implements ISearchRepository {
         return this.searchDepartments(tx, tenantId, escapedQuery, scope, limit);
       case 'jobs':
         return this.searchJobs(tx, tenantId, escapedQuery, scope, limit);
+      case 'candidates':
+        return this.searchCandidates(tx, tenantId, escapedQuery, scope, limit);
       case 'devices':
         return this.searchDevices(tx, tenantId, escapedQuery, scope, limit);
       case 'payroll_cycles':
@@ -369,6 +371,151 @@ export class PrismaSearchRepository implements ISearchRepository {
         title: row.jobTitle,
         subtitle: `Headcount: ${row.headcount}`,
         badge: String(row.status),
+      })),
+    };
+  }
+
+  private async searchCandidates(
+    tx: SearchTx,
+    tenantId: string,
+    escapedQuery: string,
+    scope: SearchScopeFilter,
+    limit: number,
+  ): Promise<SearchGroupRecord | null> {
+    const actorDepartmentId = normalizeBinding(scope.actorDepartmentId);
+    const actorBranchId = normalizeBinding(scope.actorBranchId);
+
+    if (scope.effectiveScope === 'GROUP') {
+      if (!actorDepartmentId) {
+        return null;
+      }
+    } else if (scope.effectiveScope === 'BRANCH') {
+      if (!actorBranchId) {
+        return null;
+      }
+    } else if (scope.effectiveScope !== 'TENANT') {
+      // Fail closed on SELF or any unrecognized scope tier
+      return null;
+    }
+
+    const scopeWhere: Prisma.CandidateApplicationWhereInput =
+      scope.effectiveScope === 'GROUP'
+        ? { jobRequisition: { tenantId, departmentId: actorDepartmentId! } }
+        : scope.effectiveScope === 'BRANCH'
+          ? {
+              jobRequisition: {
+                tenantId,
+                department: { tenantId, branchId: actorBranchId! },
+              },
+            }
+          : {};
+
+    // Unescape LIKE escapes for regex pattern inspection on ANON-XXXX / Tier queries
+    const plainQuery = escapedQuery
+      .replace(/\\_/g, '_')
+      .replace(/\\%/g, '%')
+      .replace(/\\\\/g, '\\')
+      .trim();
+
+    const anonPrefixMatch = /^anon[-_\s]?([0-9a-f]{2,8})$/i.exec(plainQuery);
+    const tierMatch = /^(?:tier[\s_-]*)?([abcd])$/i.exec(plainQuery);
+
+    const blindSelect = {
+      // Strictly blind-safe columns ONLY — NEVER select candidatePiiEnc, cvObjectKey, or scrubbedText
+      applicationId: true,
+      jobId: true,
+      stage: true,
+      rankTier: true,
+      compositeScore: true,
+      sourceChannel: true,
+      jobRequisition: {
+        select: {
+          jobTitle: true,
+        },
+      },
+    } as const;
+
+    if (anonPrefixMatch) {
+      const hexPrefix = anonPrefixMatch[1].toLowerCase();
+      const pool = await tx.candidateApplication.findMany({
+        where: {
+          tenantId,
+          ...scopeWhere,
+        },
+        select: blindSelect,
+        orderBy: [{ compositeScore: 'desc' }, { createdAt: 'desc' }],
+        take: Math.max(limit * 20, 100),
+      });
+      const matched = pool.filter((row) =>
+        row.applicationId.toLowerCase().startsWith(hexPrefix),
+      );
+      return {
+        entityType: 'candidates',
+        totalEstimate: matched.length,
+        items: matched.slice(0, limit).map((row) => ({
+          id: row.applicationId,
+          title: `ANON-${row.applicationId.slice(0, 8).toUpperCase()}`,
+          subtitle: [
+            row.jobRequisition?.jobTitle,
+            row.stage,
+            row.compositeScore !== null && row.compositeScore !== undefined
+              ? `${Number(row.compositeScore).toFixed(0)} pts`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          badge: row.rankTier ? `TIER_${String(row.rankTier)}` : String(row.stage),
+        })),
+      };
+    }
+
+    const orClauses: Prisma.CandidateApplicationWhereInput[] = [
+      {
+        jobRequisition: {
+          tenantId,
+          jobTitle: { contains: escapedQuery, mode: 'insensitive' },
+        },
+      },
+      { stage: { contains: escapedQuery, mode: 'insensitive' } },
+      { sourceChannel: { contains: escapedQuery, mode: 'insensitive' } },
+    ];
+    if (tierMatch) {
+      orClauses.push({
+        rankTier: tierMatch[1].toUpperCase() as 'A' | 'B' | 'C' | 'D',
+      });
+    }
+
+    const where: Prisma.CandidateApplicationWhereInput = {
+      tenantId,
+      AND: [scopeWhere, { OR: orClauses }],
+    };
+
+    const [totalEstimate, rows] = await Promise.all([
+      tx.candidateApplication.count({ where }),
+      tx.candidateApplication.findMany({
+        where,
+        select: blindSelect,
+        orderBy: [{ compositeScore: 'desc' }, { createdAt: 'desc' }],
+        take: limit,
+      }),
+    ]);
+
+    return {
+      entityType: 'candidates',
+      totalEstimate,
+      items: rows.map((row) => ({
+        id: row.applicationId,
+        title: `ANON-${row.applicationId.slice(0, 8).toUpperCase()}`,
+        subtitle: [
+          row.jobRequisition?.jobTitle,
+          row.stage,
+          row.compositeScore !== null && row.compositeScore !== undefined
+            ? `${Number(row.compositeScore).toFixed(0)} pts`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        badge: row.rankTier ? `TIER_${String(row.rankTier)}` : String(row.stage),
       })),
     };
   }

@@ -30,8 +30,10 @@ import {
   type RoleGrantInput,
   type RoleGrantRecord,
   type RoleRecord,
+  type ScopeTierType,
   type UserAccountRecord,
   type UserMembershipSummary,
+  type UserRoleScopeBindings,
 } from '../data-access/interfaces/auth-rbac.repository.interface';
 import {
   BreakGlassJitService,
@@ -44,6 +46,15 @@ import {
   type PermissionEvaluationRequest,
 } from './sub-modules/dynamic-rbac-engine.service';
 import { LeanNestAuthRtrService } from './sub-modules/lean-nest-auth-rtr.service';
+import { RbacSafetyGuardService } from './sub-modules/rbac-safety-guard.service';
+import {
+  UserPreferencesBrandingService,
+  buildTenantBrandingHydration,
+  normalizeUserPreferences,
+  type ResolvedUserPreferences,
+  type TenantBrandingHydrationView,
+  type UserPreferencesPatch,
+} from './sub-modules/user-preferences-branding.service';
 import {
   WebAuthnPasskeyService,
   type StoredPasskeyCredential,
@@ -78,6 +89,13 @@ export interface AuthContextFields {
   activeTenantId: string | null;
   roleKeys: string[];
   permissions: string[];
+  scopeByTarget?: Record<string, ScopeTierType>;
+  scopeBindings?: UserRoleScopeBindings | null;
+  piiTiers?: {
+    identityBanking: boolean;
+    compensationPayroll: boolean;
+  };
+  rbacVersion?: number;
   employeeId: string | null;
 }
 
@@ -93,6 +111,8 @@ export interface AuthSessionResult extends AuthContextFields {
 export interface AuthMeResult extends AuthContextFields {
   user: SafeUserView;
   memberships: UserMembershipSummary[];
+  preferences: ResolvedUserPreferences;
+  tenantBranding: TenantBrandingHydrationView | null;
 }
 
 export interface LoginMeta {
@@ -173,6 +193,10 @@ export class AuthIamService implements OnModuleDestroy {
     @Optional()
     @Inject(NOTIFICATIONS_QUEUE)
     private readonly notificationsQueue?: NotificationsQueueLike,
+    @Optional()
+    private readonly rbacSafetyGuard?: RbacSafetyGuardService,
+    @Optional()
+    private readonly userPreferencesBranding?: UserPreferencesBrandingService,
   ) {}
 
   async onModuleDestroy(): Promise<void> {
@@ -636,13 +660,56 @@ export class AuthIamService implements OnModuleDestroy {
       null;
 
     const activeTenantId = activeMembership?.tenantId ?? null;
-    const context = await this.buildAuthContextFields(activeTenantId, userId);
+    const [context, tenantBranding] = await Promise.all([
+      this.buildAuthContextFields(activeTenantId, userId),
+      this.resolveTenantBrandingForMe(activeTenantId),
+    ]);
 
     return {
       user: this.toSafeUser(account),
       memberships,
+      preferences: normalizeUserPreferences(account.preferencesJson),
+      tenantBranding,
       ...context,
     };
+  }
+
+  private async resolveTenantBrandingForMe(
+    tenantId: string | null,
+  ): Promise<TenantBrandingHydrationView | null> {
+    if (!tenantId) {
+      return null;
+    }
+    if (this.userPreferencesBranding) {
+      return this.userPreferencesBranding.resolveTenantBranding(tenantId);
+    }
+    if (typeof this.authRbacRepo.findTenantBrandingById === 'function') {
+      const tenant = await this.authRbacRepo.findTenantBrandingById(tenantId);
+      return tenant ? buildTenantBrandingHydration(tenant) : null;
+    }
+    return null;
+  }
+
+  async getUserPreferences(userId: string): Promise<ResolvedUserPreferences> {
+    if (this.userPreferencesBranding) {
+      return this.userPreferencesBranding.getUserPreferences(userId);
+    }
+    const account = await this.authRbacRepo.findUserAccountById(userId);
+    if (!account || account.status !== 'ACTIVE') {
+      throw new UnauthorizedException('Account is inactive or not found.');
+    }
+    return normalizeUserPreferences(account.preferencesJson);
+  }
+
+  async updateUserPreferences(
+    userId: string,
+    patch: UserPreferencesPatch,
+  ): Promise<ResolvedUserPreferences> {
+    if (this.userPreferencesBranding) {
+      return this.userPreferencesBranding.updateUserPreferences(userId, patch);
+    }
+    const fallback = new UserPreferencesBrandingService(this.authRbacRepo);
+    return fallback.updateUserPreferences(userId, patch);
   }
 
   async switchTenant(
@@ -1685,6 +1752,23 @@ export class AuthIamService implements OnModuleDestroy {
         actorUserId,
         grants,
       );
+
+      const callerRoles = await this.authRbacRepo.findActiveUserRoles(
+        tenantId,
+        actorUserId,
+      );
+      const callerGrants = await this.authRbacRepo.findRoleGrants(
+        tenantId,
+        callerRoles.map((r) => r.roleId),
+      );
+      const safetyGuard =
+        this.rbacSafetyGuard ?? new RbacSafetyGuardService(this.authRbacRepo);
+      safetyGuard.assertNotSelfStrippingRbac({
+        callerRoles,
+        callerGrants,
+        targetRoleId: roleId,
+        nextGrants: grants,
+      });
     }
 
     const updated = await this.authRbacRepo.replaceRoleGrants(
@@ -1782,19 +1866,40 @@ export class AuthIamService implements OnModuleDestroy {
         activeTenantId: null,
         roleKeys: [],
         permissions: [],
+        scopeByTarget: {},
+        scopeBindings: null,
+        piiTiers: {
+          identityBanking: false,
+          compensationPayroll: false,
+        },
+        rbacVersion: 0,
         employeeId: null,
       };
     }
 
-    const [{ roleKeys, permissions }, actorCtx] = await Promise.all([
-      this.dynamicRbac.getEffectivePermissions(activeTenantId, userId),
+    const [accessSnapshot, actorCtx] = await Promise.all([
+      typeof this.dynamicRbac.getEffectiveAccessSnapshot === 'function'
+        ? this.dynamicRbac.getEffectiveAccessSnapshot(activeTenantId, userId)
+        : this.dynamicRbac
+            .getEffectivePermissions(activeTenantId, userId)
+            .then((base) => ({
+              ...base,
+              scopeByTarget: {} as Record<string, ScopeTierType>,
+              scopeBindings: null as UserRoleScopeBindings | null,
+              piiTiers: { identityBanking: false, compensationPayroll: false },
+              rbacVersion: 1,
+            })),
       this.getActorEmployeeContext(activeTenantId, userId),
     ]);
 
     return {
       activeTenantId,
-      roleKeys,
-      permissions,
+      roleKeys: accessSnapshot.roleKeys,
+      permissions: accessSnapshot.permissions,
+      scopeByTarget: accessSnapshot.scopeByTarget,
+      scopeBindings: accessSnapshot.scopeBindings,
+      piiTiers: accessSnapshot.piiTiers,
+      rbacVersion: accessSnapshot.rbacVersion,
       employeeId: actorCtx?.employeeId ?? null,
     };
   }

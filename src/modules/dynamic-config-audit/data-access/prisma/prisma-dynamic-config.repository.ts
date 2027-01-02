@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -9,6 +10,10 @@ import {
   encodeCursor,
 } from '../../../../common/dto/list-query.dto';
 import {
+  unwrapUnitOfWork,
+  type UnitOfWork,
+} from '../../../../common/types/unit-of-work';
+import {
   buildFacetBuckets,
   normalizeBilingualQuery,
   resolveSortField,
@@ -16,6 +21,7 @@ import {
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import type {
   ActorApprovalRoles,
+  ActorStepUpMfaState,
   AllowedReportEntity,
   AppendWormAuditEntryInput,
   ApprovalActionLogRecord,
@@ -33,6 +39,8 @@ import type {
   ExportWormAuditLogsQuery,
   ExportWormAuditLogsRepositoryResult,
   FeatureFlagRecord,
+  FreezeSnapshotInUowInput,
+  FreezeSnapshotInUowResult,
   IDynamicConfigRepository,
   LayoutSurface,
   ListFilterSortQuery,
@@ -43,7 +51,9 @@ import type {
   ReadOnlyReportQueryResult,
   RecordWorkflowDecisionInput,
   RecordWorkflowDecisionResult,
+  RejectSnapshotInUowInput,
   ReportScopeContext,
+  DeleteRoleLayoutPreferenceInput,
   RoleLayoutPreferenceRecord,
   RuleModuleKeyValue,
   RuleSnapshotRecord,
@@ -110,6 +120,8 @@ interface DynamicConfigTxClient {
   dailyAttendanceSummary: PrismaDelegate;
   leaveRequest: PrismaDelegate;
   payrollCycle: PrismaDelegate;
+  jobRequisition: PrismaDelegate;
+  candidateApplication: PrismaDelegate;
   savedFilterView: PrismaDelegate;
   featureFlag: PrismaDelegate;
   roleLayoutPreference: PrismaDelegate;
@@ -140,6 +152,8 @@ const REPORT_ENTITY_TO_DELEGATE: Record<
   worm_audit_logs: 'wormAuditLog',
   change_requests: 'changeRequest',
   custom_field_definitions: 'customFieldDefinition',
+  job_requisitions: 'jobRequisition',
+  candidate_applications: 'candidateApplication',
 };
 
 function sanitizeReportValue(value: unknown): unknown {
@@ -391,59 +405,93 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
     }, tenantId);
   }
 
+  async findActiveDelegations(
+    tenantId: string,
+    actionKey: string,
+  ): Promise<ApprovalDelegationRecord[]> {
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      return this.queryActiveDelegationsInTx(client, tenantId, actionKey);
+    }, tenantId);
+  }
+
+  async countActiveOwners(tenantId: string): Promise<number> {
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      return this.countActiveOwnersInTx(client, tenantId);
+    }, tenantId);
+  }
+
   async upsertWorkflowPolicy(
     input: UpsertWorkflowPolicyInput,
   ): Promise<WorkflowDagRecord> {
     return this.prisma.runInTenantTransaction(async (tx: unknown) => {
       const client = tx as DynamicConfigTxClient;
+      const now = new Date();
+      const newValidFrom = input.validFrom ?? now;
+
       const existing = await client.approvalPolicy.findFirst({
         where: {
           tenantId: input.tenantId,
           actionKey: input.actionKey,
+          OR: [{ validTo: null }, { validTo: { gt: now } }],
         },
-        orderBy: { priority: 'asc' },
+        orderBy: [{ version: 'desc' }, { priority: 'asc' }],
       });
 
-      let policyRow: Record<string, unknown>;
-      if (existing) {
-        policyRow = await client.approvalPolicy.update({
+      const latestVersionRow =
+        existing ??
+        (await client.approvalPolicy.findFirst({
           where: {
-            policyId: String(existing.policyId),
-            tenantId: input.tenantId,
-          },
-          data: {
-            requireApproval: input.requireApproval,
-            allowTelegramTap: input.allowTelegramTap ?? false,
-            requireStepUpMfa: input.requireStepUpMfa ?? false,
-            conditionsJson: input.conditionsJson ?? null,
-            priority: input.priority ?? Number(existing.priority),
-            validFrom: input.validFrom ?? existing.validFrom,
-            validTo: input.validTo ?? null,
-            version: { increment: 1 },
-          },
-        });
-        await client.approvalStage.deleteMany({
-          where: {
-            tenantId: input.tenantId,
-            policyId: String(existing.policyId),
-          },
-        });
-      } else {
-        policyRow = await client.approvalPolicy.create({
-          data: {
             tenantId: input.tenantId,
             actionKey: input.actionKey,
-            requireApproval: input.requireApproval,
-            allowTelegramTap: input.allowTelegramTap ?? false,
-            requireStepUpMfa: input.requireStepUpMfa ?? false,
-            conditionsJson: input.conditionsJson ?? null,
-            priority: input.priority ?? 100,
-            validFrom: input.validFrom ?? new Date(),
-            validTo: input.validTo ?? null,
-            version: 1,
+          },
+          orderBy: { version: 'desc' },
+        }));
+
+      const nextVersion = latestVersionRow
+        ? Number(latestVersionRow.version) + 1
+        : 1;
+
+      let closedPriorValidTo: Date | null = null;
+      if (existing) {
+        const existingValidFrom =
+          existing.validFrom instanceof Date
+            ? existing.validFrom
+            : new Date(String(existing.validFrom));
+        closedPriorValidTo =
+          newValidFrom.getTime() >= existingValidFrom.getTime()
+            ? newValidFrom
+            : existingValidFrom;
+
+        // Immutable policy versioning: cap prior policy validTo WITHOUT deleting
+        // its ApprovalStage rows so pending/historical workflows remain intact.
+        await client.approvalPolicy.update({
+          where: {
+            policyId: String(existing.policyId),
+            tenantId: input.tenantId,
+          },
+          data: {
+            validTo: closedPriorValidTo,
           },
         });
       }
+
+      const policyRow = await client.approvalPolicy.create({
+        data: {
+          tenantId: input.tenantId,
+          actionKey: input.actionKey,
+          requireApproval: input.requireApproval,
+          allowTelegramTap: input.allowTelegramTap ?? false,
+          requireStepUpMfa: input.requireStepUpMfa ?? false,
+          conditionsJson: input.conditionsJson ?? null,
+          priority:
+            input.priority ?? (existing ? Number(existing.priority) : 100),
+          validFrom: newValidFrom,
+          validTo: input.validTo ?? null,
+          version: nextVersion,
+        },
+      });
 
       const policy = this.mapApprovalPolicy(policyRow);
       const createdStages: ApprovalStageRecord[] = [];
@@ -465,6 +513,46 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
           },
         });
         createdStages.push(this.mapApprovalStage(stageRow));
+      }
+
+      if (input.actorUserId && client.wormAuditLog) {
+        await client.wormAuditLog.create({
+          data: {
+            tenantId: input.tenantId,
+            actorUserId: input.actorUserId,
+            actorKind: 'HUMAN',
+            action: existing
+              ? 'APPROVAL_POLICY_UPDATED'
+              : 'APPROVAL_POLICY_CREATED',
+            entityType: 'APPROVAL_ROUTING',
+            entityId: policy.policyId,
+            isStatutoryOverride: false,
+            summaryEn: existing
+              ? `Versioned approval policy "${policy.actionKey}" to v${policy.version} (closed prior policy ${String(existing.policyId)}).`
+              : `Created approval policy "${policy.actionKey}" v${policy.version}.`,
+            summaryKh: existing
+              ? `បានបង្កើតជំនាន់ថ្មីនៃគោលការណ៍អនុម័ត "${policy.actionKey}" v${policy.version}។`
+              : `បានបង្កើតគោលការណ៍អនុម័ត "${policy.actionKey}" v${policy.version}។`,
+            beforeAfterJson: {
+              before: existing
+                ? {
+                    policyId: String(existing.policyId),
+                    version: Number(existing.version),
+                    validTo: closedPriorValidTo?.toISOString() ?? null,
+                  }
+                : null,
+              after: {
+                policyId: policy.policyId,
+                actionKey: policy.actionKey,
+                version: policy.version,
+                requireApproval: policy.requireApproval,
+                requireStepUpMfa: policy.requireStepUpMfa,
+                conditionsJson: policy.conditionsJson,
+                stageCount: createdStages.length,
+              },
+            },
+          },
+        });
       }
 
       return {
@@ -514,10 +602,14 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
             return [];
           }
           scopeWhere = { requesterId: { in: branchUserIds } };
-        } else if (scopeContext.effectiveScope === 'GROUP') {
+        } else if (
+          scopeContext.effectiveScope === 'GROUP' ||
+          scopeContext.effectiveScope === 'DEPARTMENT' ||
+          scopeContext.effectiveScope === 'TEAM'
+        ) {
           if (!scopeContext.actorDepartmentId) {
             throw new ForbiddenException(
-              'GROUP scope approval listing requires an assigned employee department.',
+              `${scopeContext.effectiveScope} scope approval listing requires an assigned employee department.`,
             );
           }
           const deptUserIds = await this.resolveApprovalScopedRequesterIdsInTx(
@@ -556,28 +648,38 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         return mapped;
       }
 
-      // Defense-in-depth: if stepsSnapshot declares an explicit branchId/departmentId,
-      // reject rows whose declared org scope disagrees with the caller's scope.
+      // Defense-in-depth: if the workflow or stepsSnapshot declares an explicit
+      // branchId/departmentId, reject rows whose org scope disagrees with caller's scope.
       if (scopeContext.effectiveScope === 'BRANCH' && scopeContext.actorBranchId) {
         const expectedBranch = scopeContext.actorBranchId.trim().toLowerCase();
         return mapped.filter((wf) => {
-          const snapBranch = wf.stepsSnapshot?.branchId;
+          const declaredBranch =
+            wf.branchId ??
+            (typeof wf.stepsSnapshot?.branchId === 'string'
+              ? wf.stepsSnapshot.branchId
+              : null);
           return (
-            typeof snapBranch !== 'string' ||
-            snapBranch.trim().toLowerCase() === expectedBranch
+            declaredBranch === null ||
+            declaredBranch.trim().toLowerCase() === expectedBranch
           );
         });
       }
       if (
-        scopeContext.effectiveScope === 'GROUP' &&
+        (scopeContext.effectiveScope === 'GROUP' ||
+          scopeContext.effectiveScope === 'DEPARTMENT' ||
+          scopeContext.effectiveScope === 'TEAM') &&
         scopeContext.actorDepartmentId
       ) {
         const expectedDept = scopeContext.actorDepartmentId.trim().toLowerCase();
         return mapped.filter((wf) => {
-          const snapDept = wf.stepsSnapshot?.departmentId;
+          const declaredDept =
+            wf.departmentId ??
+            (typeof wf.stepsSnapshot?.departmentId === 'string'
+              ? wf.stepsSnapshot.departmentId
+              : null);
           return (
-            typeof snapDept !== 'string' ||
-            snapDept.trim().toLowerCase() === expectedDept
+            declaredDept === null ||
+            declaredDept.trim().toLowerCase() === expectedDept
           );
         });
       }
@@ -618,13 +720,20 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
           tenantId: input.tenantId,
           snapshotId: input.snapshotId ?? null,
           changeRequestId: input.changeRequestId ?? null,
+          actionKey: input.actionKey ?? null,
+          policyId: input.policyId ?? null,
+          policyVersion: input.policyVersion ?? null,
           requesterId: input.requesterId,
+          subjectUserId: input.subjectUserId ?? null,
+          branchId: input.branchId ?? null,
+          departmentId: input.departmentId ?? null,
           targetEntityType: input.targetEntityType,
           targetEntityId: input.targetEntityId,
           targetVersion: input.targetVersion,
           payloadHash: input.payloadHash,
           currentStage: 1,
           totalStages: input.totalStages,
+          revisionTargetStage: input.revisionTargetStage ?? null,
           stepsSnapshot: input.stepsSnapshot ?? null,
           decision: 'PENDING',
           dueAt: input.dueAt ?? null,
@@ -682,6 +791,16 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
     }, tenantId);
   }
 
+  async getUserMfaState(
+    tenantId: string,
+    userId: string,
+  ): Promise<ActorStepUpMfaState | null> {
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      return this.queryUserMfaStateInTx(client, userId);
+    }, tenantId);
+  }
+
   async executeLockedApprovalDecision<T>(
     tenantId: string,
     workflowId: string,
@@ -723,6 +842,10 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
           ),
         findWorkflowDag: (actionKey: string) =>
           this.queryWorkflowDagInTx(client, actionKey, tenantId),
+        findActiveDelegations: (actionKey: string) =>
+          this.queryActiveDelegationsInTx(client, tenantId, actionKey),
+        countActiveOwners: () => this.countActiveOwnersInTx(client, tenantId),
+        getActorMfaState: () => this.queryUserMfaStateInTx(client, actorUserId),
         getUserRoles: (userId: string) =>
           this.queryUserRolesInTx(client, tenantId, userId),
         getRequesterOrgScope: (requesterId: string) =>
@@ -1647,13 +1770,21 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         },
       });
 
+      const resolvedIsLocked =
+        normalizedRoleId !== null ? Boolean(input.isLocked ?? false) : false;
+
       const savedRow = existing
         ? await client.roleLayoutPreference.update({
             where: {
               layoutId: String(existing.layoutId),
               tenantId: input.tenantId,
             },
-            data: { layoutJson: input.layoutJson },
+            data: {
+              layoutJson: input.layoutJson,
+              ...(normalizedRoleId !== null && input.isLocked !== undefined
+                ? { isLocked: resolvedIsLocked }
+                : {}),
+            },
           })
         : await client.roleLayoutPreference.create({
             data: {
@@ -1662,10 +1793,56 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
               roleId: normalizedRoleId,
               userId: normalizedUserId,
               layoutJson: input.layoutJson,
+              isLocked: resolvedIsLocked,
             },
           });
 
       return this.mapRoleLayoutPreference(savedRow);
+    }, input.tenantId);
+  }
+
+  async deleteRoleLayoutPreference(
+    input: DeleteRoleLayoutPreferenceInput,
+  ): Promise<{ deleted: boolean }> {
+    const normalizedRoleId = input.roleId ?? null;
+    const normalizedUserId = input.userId ?? null;
+    if (
+      (normalizedRoleId !== null && normalizedUserId !== null) ||
+      (normalizedRoleId === null && normalizedUserId === null)
+    ) {
+      throw new BadRequestException(
+        'deleteRoleLayoutPreference requires exactly one of roleId or userId.',
+      );
+    }
+    return this.prisma.runInTenantTransaction(async (tx: unknown) => {
+      const client = tx as DynamicConfigTxClient;
+      const existing = await client.roleLayoutPreference.findFirst({
+        where: {
+          tenantId: input.tenantId,
+          surface: input.surface,
+          roleId: normalizedRoleId,
+          userId: normalizedUserId,
+        },
+      });
+      if (!existing) {
+        return { deleted: false };
+      }
+      if (typeof client.roleLayoutPreference.delete === 'function') {
+        await client.roleLayoutPreference.delete({
+          where: {
+            layoutId: String(existing.layoutId),
+            tenantId: input.tenantId,
+          },
+        });
+      } else if (typeof client.roleLayoutPreference.deleteMany === 'function') {
+        await client.roleLayoutPreference.deleteMany({
+          where: {
+            layoutId: String(existing.layoutId),
+            tenantId: input.tenantId,
+          },
+        });
+      }
+      return { deleted: true };
     }, input.tenantId);
   }
 
@@ -1692,7 +1869,11 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         if (effectiveScope === 'BRANCH') {
           return { branchId: actorBranchId };
         }
-        if (effectiveScope === 'GROUP') {
+        if (
+          effectiveScope === 'GROUP' ||
+          effectiveScope === 'DEPARTMENT' ||
+          effectiveScope === 'TEAM'
+        ) {
           return { departmentId: actorDepartmentId };
         }
         return actorEmployeeId
@@ -1704,7 +1885,11 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         if (effectiveScope === 'BRANCH') {
           return { branchId: actorBranchId };
         }
-        if (effectiveScope === 'GROUP') {
+        if (
+          effectiveScope === 'GROUP' ||
+          effectiveScope === 'DEPARTMENT' ||
+          effectiveScope === 'TEAM'
+        ) {
           return { employee: { departmentId: actorDepartmentId } };
         }
         return { employeeId: actorEmployeeId };
@@ -1734,7 +1919,11 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         if (effectiveScope === 'BRANCH') {
           return { employee: { branchId: actorBranchId } };
         }
-        if (effectiveScope === 'GROUP') {
+        if (
+          effectiveScope === 'GROUP' ||
+          effectiveScope === 'DEPARTMENT' ||
+          effectiveScope === 'TEAM'
+        ) {
           return { employee: { departmentId: actorDepartmentId } };
         }
         return { employeeId: actorEmployeeId };
@@ -1779,6 +1968,34 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
 
       case 'custom_field_definitions': {
         return { sensitivity: 'Basic' };
+      }
+
+      case 'job_requisitions': {
+        if (effectiveScope === 'BRANCH') {
+          return { department: { branchId: actorBranchId } };
+        }
+        if (
+          effectiveScope === 'GROUP' ||
+          effectiveScope === 'DEPARTMENT' ||
+          effectiveScope === 'TEAM'
+        ) {
+          return { departmentId: actorDepartmentId };
+        }
+        return { jobId: '__DENY_INSUFFICIENT_SCOPE__' };
+      }
+
+      case 'candidate_applications': {
+        if (effectiveScope === 'BRANCH') {
+          return { jobRequisition: { department: { branchId: actorBranchId } } };
+        }
+        if (
+          effectiveScope === 'GROUP' ||
+          effectiveScope === 'DEPARTMENT' ||
+          effectiveScope === 'TEAM'
+        ) {
+          return { jobRequisition: { departmentId: actorDepartmentId } };
+        }
+        return { applicationId: '__DENY_INSUFFICIENT_SCOPE__' };
       }
     }
   }
@@ -1869,9 +2086,9 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         tenantId,
         actionKey,
         validFrom: { lte: now },
-        OR: [{ validTo: null }, { validTo: { gte: now } }],
+        OR: [{ validTo: null }, { validTo: { gt: now } }],
       },
-      orderBy: { priority: 'asc' },
+      orderBy: [{ priority: 'asc' }, { version: 'desc' }],
     });
 
     if (!policyRow) {
@@ -1887,27 +2104,100 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
       orderBy: { stageOrder: 'asc' },
     });
 
+    const activeDelegations = await this.queryActiveDelegationsInTx(
+      client,
+      policy.tenantId,
+      actionKey,
+      now,
+    );
+
+    return {
+      policy,
+      stages: stageRows.map((row) => this.mapApprovalStage(row)),
+      activeDelegations,
+    };
+  }
+
+  private async queryActiveDelegationsInTx(
+    client: DynamicConfigTxClient,
+    tenantId: string,
+    actionKey: string,
+    now: Date = new Date(),
+  ): Promise<ApprovalDelegationRecord[]> {
+    if (!client.approvalDelegation) {
+      return [];
+    }
     const delegationRows = await client.approvalDelegation.findMany({
       where: {
-        tenantId: policy.tenantId,
+        tenantId,
         isActive: true,
         validFrom: { lte: now },
         validTo: { gte: now },
       },
     });
 
-    const activeDelegations = delegationRows
+    return delegationRows
       .map((row) => this.mapApprovalDelegation(row))
       .filter(
         (delegation) =>
           delegation.actionKeys.length === 0 ||
+          delegation.actionKeys.includes('*') ||
           delegation.actionKeys.includes(actionKey),
       );
+  }
 
+  private async countActiveOwnersInTx(
+    client: DynamicConfigTxClient,
+    tenantId: string,
+  ): Promise<number> {
+    const rows = await client.$queryRaw<
+      Array<{ active_owner_count: number | bigint | string }>
+    >`
+      SELECT COUNT(DISTINCT tm.user_id)::int AS active_owner_count
+        FROM tenant_memberships tm
+        JOIN user_accounts ua
+          ON ua.user_id = tm.user_id
+        JOIN user_roles ur
+          ON ur.membership_id = tm.membership_id
+         AND ur.tenant_id = tm.tenant_id
+        JOIN roles r
+          ON r.role_id = ur.role_id
+         AND r.tenant_id = tm.tenant_id
+       WHERE tm.tenant_id = ${tenantId}::uuid
+         AND tm.status = 'ACTIVE'
+         AND ua.status = 'ACTIVE'
+         AND r.is_system_default = true
+         AND UPPER(BTRIM(r.role_name)) = 'OWNER'
+    `;
+    const rawCount = rows[0]?.active_owner_count;
+    return rawCount !== undefined ? Number(rawCount) : 0;
+  }
+
+  private async queryUserMfaStateInTx(
+    client: DynamicConfigTxClient,
+    userId: string,
+  ): Promise<ActorStepUpMfaState | null> {
+    const rows = await client.$queryRaw<
+      Array<{ mfaEnabled: boolean; totpSecretEnc: string | null }>
+    >`
+      SELECT
+        ua.mfa_enabled AS "mfaEnabled",
+        ua.totp_secret_enc AS "totpSecretEnc"
+      FROM public.user_accounts ua
+      WHERE ua.user_id = ${userId}::uuid
+        AND ua.status = 'ACTIVE'
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (!row) {
+      return null;
+    }
     return {
-      policy,
-      stages: stageRows.map((row) => this.mapApprovalStage(row)),
-      activeDelegations,
+      mfaEnabled: Boolean(row.mfaEnabled),
+      totpSecretEnc:
+        typeof row.totpSecretEnc === 'string' && row.totpSecretEnc.length > 0
+          ? row.totpSecretEnc
+          : null,
     };
   }
 
@@ -1978,6 +2268,7 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
 
     const roleNames = new Set<string>();
     const roleIds = new Set<string>();
+    let hasSystemDefaultOwner = false;
 
     for (const ur of membership.userRoles as Array<Record<string, unknown>>) {
       if (ur.roleId != null) {
@@ -1985,13 +2276,21 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
       }
       const roleObj = ur.role as Record<string, unknown> | undefined;
       if (roleObj?.roleName != null) {
-        roleNames.add(String(roleObj.roleName));
+        const name = String(roleObj.roleName);
+        roleNames.add(name);
+        if (
+          roleObj.isSystemDefault === true &&
+          name.trim().toUpperCase() === 'OWNER'
+        ) {
+          hasSystemDefaultOwner = true;
+        }
       }
     }
 
     return {
       roleNames: Array.from(roleNames),
       roleIds: Array.from(roleIds),
+      hasSystemDefaultOwner,
     };
   }
 
@@ -2006,18 +2305,22 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
       input.nextDecision === 'CANCELLED' ||
       input.nextDecision === 'INVALIDATED';
 
-    // Respect PostgreSQL chk_approval_four_eyes (approver_id IS NULL OR requester_id <> approver_id)
-    // when the requester cancels their own workflow or triggers stale-version invalidation.
-    const isRequesterSelfNonApproval =
+    // Respect PostgreSQL chk_approval_four_eyes
+    // (approver_id IS NULL OR (requester_id <> approver_id AND (subject_user_id IS NULL OR subject_user_id <> approver_id)) OR solo_owner_override = true)
+    // when the requester or subject cancels their own workflow or triggers stale-version invalidation.
+    const actorNorm = input.actorUserId.trim().toLowerCase();
+    const isSelfNonApproval =
       existingInstance !== null &&
-      existingInstance.requesterId.trim().toLowerCase() ===
-        input.actorUserId.trim().toLowerCase() &&
+      (existingInstance.requesterId.trim().toLowerCase() === actorNorm ||
+        (existingInstance.subjectUserId != null &&
+          existingInstance.subjectUserId.trim().toLowerCase() === actorNorm)) &&
       (input.nextDecision === 'CANCELLED' ||
         input.nextDecision === 'INVALIDATED');
 
-    const resolvedApproverId = isRequesterSelfNonApproval
-      ? (existingInstance?.approverId ?? null)
-      : input.actorUserId;
+    const resolvedApproverId =
+      isSelfNonApproval && input.soloOwnerOverride !== true
+        ? (existingInstance?.approverId ?? null)
+        : input.actorUserId;
 
     const updatedRow = await client.approvalWorkflowInstance.update({
       where: { workflowId: input.workflowId, tenantId: input.tenantId },
@@ -2028,6 +2331,9 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
         decision: input.nextDecision,
         comment: input.comment ?? null,
         decidedAt: isTerminal ? new Date() : null,
+        ...(input.soloOwnerOverride === true
+          ? { soloOwnerOverride: true }
+          : {}),
       },
     });
 
@@ -2171,7 +2477,15 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
       snapshotId: row.snapshotId == null ? null : String(row.snapshotId),
       changeRequestId:
         row.changeRequestId == null ? null : String(row.changeRequestId),
+      actionKey: row.actionKey == null ? null : String(row.actionKey),
+      policyId: row.policyId == null ? null : String(row.policyId),
+      policyVersion:
+        row.policyVersion == null ? null : Number(row.policyVersion),
       requesterId: String(row.requesterId),
+      subjectUserId:
+        row.subjectUserId == null ? null : String(row.subjectUserId),
+      branchId: row.branchId == null ? null : String(row.branchId),
+      departmentId: row.departmentId == null ? null : String(row.departmentId),
       approverId: row.approverId == null ? null : String(row.approverId),
       delegatedFromId:
         row.delegatedFromId == null ? null : String(row.delegatedFromId),
@@ -2181,6 +2495,11 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
       payloadHash: String(row.payloadHash ?? '').trim(),
       currentStage: Number(row.currentStage),
       totalStages: Number(row.totalStages),
+      revisionTargetStage:
+        row.revisionTargetStage == null
+          ? null
+          : Number(row.revisionTargetStage),
+      soloOwnerOverride: Boolean(row.soloOwnerOverride ?? false),
       stepsSnapshot:
         (row.stepsSnapshot as Record<string, unknown> | null) ?? null,
       decision: String(row.decision) as ApprovalDecisionValue,
@@ -2397,10 +2716,504 @@ export class PrismaDynamicConfigRepository implements IDynamicConfigRepository {
       userId: row.userId == null ? null : String(row.userId),
       surface: String(row.surface) as LayoutSurface,
       layoutJson: (row.layoutJson as Record<string, unknown>) ?? {},
+      isLocked: Boolean(row.isLocked ?? false),
       updatedAt:
         row.updatedAt instanceof Date
           ? row.updatedAt
           : new Date(String(row.updatedAt)),
     };
+  }
+
+  async findSnapshotByIdInUow(
+    uow: UnitOfWork,
+    tenantId: string,
+    snapshotId: string,
+  ): Promise<RuleSnapshotRecord | null> {
+    const client = unwrapUnitOfWork<DynamicConfigTxClient>(uow, tenantId);
+    const row = await client.knowledgeRuleSnapshot.findFirst({
+      where: { tenantId, snapshotId },
+    });
+    if (!row) {
+      return null;
+    }
+    const changeRequests = await client.changeRequest.findMany({
+      where: { tenantId },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+    const crBySnapshotId = this.indexChangeRequestsBySnapshot(changeRequests);
+    return this.mapRuleSnapshot(row, crBySnapshotId.get(snapshotId));
+  }
+
+  async freezeSnapshotInUow(
+    uow: UnitOfWork,
+    input: FreezeSnapshotInUowInput,
+  ): Promise<FreezeSnapshotInUowResult> {
+    const client = unwrapUnitOfWork<DynamicConfigTxClient>(uow, input.tenantId);
+    const now = new Date();
+
+    if (typeof client.$queryRaw === 'function') {
+      await client.$queryRaw`
+        SELECT snapshot_id
+          FROM knowledge_rule_snapshots
+         WHERE tenant_id = ${input.tenantId}::uuid
+           AND snapshot_id = ${input.snapshotId}::uuid
+         FOR UPDATE
+      `;
+    }
+
+    const source = await client.knowledgeRuleSnapshot.findFirst({
+      where: { tenantId: input.tenantId, snapshotId: input.snapshotId },
+    });
+    if (!source) {
+      throw new NotFoundException(`Snapshot "${input.snapshotId}" not found.`);
+    }
+
+    const sourceStatus = String(source.status);
+    if (sourceStatus === 'PUBLISHED' || sourceStatus === 'FROZEN') {
+      return {
+        snapshotId: String(source.snapshotId),
+        moduleKey: String(source.moduleKey),
+        versionTag: String(source.versionTag),
+        version: Number(source.version),
+        status: sourceStatus,
+        frozenHash: String(source.frozenHash).trim(),
+        alreadyPublished: true,
+        supersededSnapshotIds: [],
+        cappedSnapshotIds: [],
+      };
+    }
+
+    if (sourceStatus !== 'SANDBOXED' && sourceStatus !== 'DRAFT') {
+      throw new ConflictException(
+        `Snapshot "${input.snapshotId}" cannot be frozen from status "${sourceStatus}" (expected SANDBOXED or DRAFT).`,
+      );
+    }
+
+    const sourceValidFrom =
+      source.validFrom instanceof Date
+        ? source.validFrom
+        : new Date(String(source.validFrom));
+
+    const priorPublished = await client.knowledgeRuleSnapshot.findMany({
+      where: {
+        tenantId: input.tenantId,
+        moduleKey: String(source.moduleKey),
+        status: { in: ['PUBLISHED', 'FROZEN'] },
+        snapshotId: { not: input.snapshotId },
+      },
+      orderBy: { version: 'desc' },
+    });
+
+    const supersededSnapshotIds: string[] = [];
+    const cappedSnapshotIds: string[] = [];
+    const isFutureEffective = sourceValidFrom.getTime() > now.getTime();
+
+    for (const prior of priorPublished) {
+      const priorId = String(prior.snapshotId);
+      const priorValidFrom =
+        prior.validFrom instanceof Date
+          ? prior.validFrom
+          : new Date(String(prior.validFrom));
+      const priorValidTo =
+        prior.validTo == null
+          ? null
+          : prior.validTo instanceof Date
+            ? prior.validTo
+            : new Date(String(prior.validTo));
+
+      if (isFutureEffective) {
+        if (
+          priorValidFrom.getTime() < sourceValidFrom.getTime() &&
+          (priorValidTo === null ||
+            priorValidTo.getTime() > sourceValidFrom.getTime())
+        ) {
+          await client.knowledgeRuleSnapshot.update({
+            where: { snapshotId: priorId, tenantId: input.tenantId },
+            data: { validTo: sourceValidFrom },
+          });
+          cappedSnapshotIds.push(priorId);
+        }
+      } else {
+        const effectiveCap =
+          now.getTime() > priorValidFrom.getTime() ? now : priorValidFrom;
+        await client.knowledgeRuleSnapshot.update({
+          where: { snapshotId: priorId, tenantId: input.tenantId },
+          data: { status: 'SUPERSEDED', validTo: effectiveCap },
+        });
+        supersededSnapshotIds.push(priorId);
+      }
+    }
+
+    const preservedSupersedesId =
+      source.supersedesId != null
+        ? String(source.supersedesId)
+        : priorPublished[0]
+          ? String(priorPublished[0].snapshotId)
+          : null;
+
+    const promoted = await client.knowledgeRuleSnapshot.update({
+      where: { snapshotId: input.snapshotId, tenantId: input.tenantId },
+      data: {
+        status: 'PUBLISHED',
+        supersedesId: preservedSupersedesId,
+        approvedByUserId: input.actorUserId,
+        approvalWorkflowId: input.workflowId,
+        publishedAt: now,
+      },
+    });
+
+    const linkedChangeRequest = input.changeRequestId
+      ? await client.changeRequest.findFirst({
+          where: {
+            tenantId: input.tenantId,
+            changeRequestId: input.changeRequestId,
+          },
+        })
+      : await client.changeRequest.findFirst({
+          where: {
+            tenantId: input.tenantId,
+            entityId: input.snapshotId,
+            status: { in: ['SANDBOXED', 'DRAFT', 'PENDING_APPROVAL', 'APPROVED'] },
+          },
+          orderBy: { createdAt: 'desc' },
+        });
+
+    if (linkedChangeRequest) {
+      await client.changeRequest.update({
+        where: {
+          changeRequestId: String(linkedChangeRequest.changeRequestId),
+          tenantId: input.tenantId,
+        },
+        data: {
+          status: 'PUBLISHED',
+          workflowId: input.workflowId,
+        },
+      });
+    }
+
+    await client.wormAuditLog.create({
+      data: {
+        tenantId: input.tenantId,
+        actorUserId: input.actorUserId,
+        actorKind: 'HUMAN',
+        snapshotId: input.snapshotId,
+        changeRequestId: linkedChangeRequest
+          ? String(linkedChangeRequest.changeRequestId)
+          : null,
+        workflowId: input.workflowId,
+        action: 'SNAPSHOT_FROZEN',
+        entityType: String(promoted.moduleKey),
+        entityId: input.snapshotId,
+        isStatutoryOverride: Boolean(promoted.isStatutoryOverride),
+        summaryEn: `Published knowledge rule snapshot ${String(promoted.moduleKey)} (${String(promoted.versionTag)}) via approval workflow ${input.workflowId}.`,
+        beforeAfterJson: {
+          before: {
+            snapshotId: input.snapshotId,
+            status: sourceStatus,
+            supersededSnapshotIds,
+            cappedSnapshotIds,
+          },
+          after: {
+            snapshotId: input.snapshotId,
+            status: 'PUBLISHED',
+            version: Number(promoted.version),
+            frozenHash: String(promoted.frozenHash).trim(),
+            supersedesId: preservedSupersedesId,
+          },
+        },
+      },
+    });
+
+    return {
+      snapshotId: String(promoted.snapshotId),
+      moduleKey: String(promoted.moduleKey),
+      versionTag: String(promoted.versionTag),
+      version: Number(promoted.version),
+      status: String(promoted.status),
+      frozenHash: String(promoted.frozenHash).trim(),
+      alreadyPublished: false,
+      supersededSnapshotIds,
+      cappedSnapshotIds,
+    };
+  }
+
+  async rejectSnapshotInUow(
+    uow: UnitOfWork,
+    input: RejectSnapshotInUowInput,
+  ): Promise<void> {
+    const client = unwrapUnitOfWork<DynamicConfigTxClient>(uow, input.tenantId);
+    const linkedChangeRequest = input.changeRequestId
+      ? await client.changeRequest.findFirst({
+          where: {
+            tenantId: input.tenantId,
+            changeRequestId: input.changeRequestId,
+          },
+        })
+      : await client.changeRequest.findFirst({
+          where: { tenantId: input.tenantId, entityId: input.snapshotId },
+          orderBy: { createdAt: 'desc' },
+        });
+
+    if (linkedChangeRequest) {
+      await client.changeRequest.update({
+        where: {
+          changeRequestId: String(linkedChangeRequest.changeRequestId),
+          tenantId: input.tenantId,
+        },
+        data: { status: 'REJECTED', workflowId: input.workflowId },
+      });
+    }
+
+    await client.wormAuditLog.create({
+      data: {
+        tenantId: input.tenantId,
+        actorUserId: input.actorUserId,
+        actorKind: 'HUMAN',
+        snapshotId: input.snapshotId,
+        changeRequestId: linkedChangeRequest
+          ? String(linkedChangeRequest.changeRequestId)
+          : null,
+        workflowId: input.workflowId,
+        action: 'SNAPSHOT_FREEZE_REJECTED',
+        entityType: 'KnowledgeRuleSnapshot',
+        entityId: input.snapshotId,
+        isStatutoryOverride: false,
+        summaryEn: `Snapshot publish workflow ${input.workflowId} rejected: ${input.comment ?? 'No comment provided.'}`,
+        beforeAfterJson: {
+          snapshotId: input.snapshotId,
+          decision: 'REJECTED',
+          comment: input.comment ?? null,
+        },
+      },
+    });
+  }
+
+  async findCustomFieldDefinitionByIdInUow(
+    uow: UnitOfWork,
+    tenantId: string,
+    fieldDefId: string,
+  ): Promise<CustomFieldDefinitionRecord | null> {
+    const client = unwrapUnitOfWork<DynamicConfigTxClient>(uow, tenantId);
+    const row = await client.customFieldDefinition.findFirst({
+      where: { tenantId, fieldDefId },
+    });
+    return row ? this.mapCustomFieldDefinition(row) : null;
+  }
+
+  async saveCustomFieldDefinitionInUow(
+    uow: UnitOfWork,
+    input: SaveCustomFieldDefinitionInput & {
+      actorUserId?: string;
+      workflowId?: string | null;
+      changeRequestId?: string | null;
+    },
+  ): Promise<CustomFieldDefinitionRecord> {
+    const client = unwrapUnitOfWork<DynamicConfigTxClient>(uow, input.tenantId);
+    const row = await client.customFieldDefinition.upsert({
+      where: {
+        tenantId_entityType_fieldKey: {
+          tenantId: input.tenantId,
+          entityType: input.entityType,
+          fieldKey: input.fieldKey,
+        },
+      },
+      update: {
+        labelEn: input.labelEn,
+        labelKh: input.labelKh,
+        dataType: input.dataType,
+        validationJson: input.validationJson ?? null,
+        sensitivity: input.sensitivity,
+        version: { increment: 1 },
+      },
+      create: {
+        tenantId: input.tenantId,
+        entityType: input.entityType,
+        fieldKey: input.fieldKey,
+        labelEn: input.labelEn,
+        labelKh: input.labelKh,
+        dataType: input.dataType,
+        validationJson: input.validationJson ?? null,
+        sensitivity: input.sensitivity,
+        version: input.version ?? 1,
+      },
+    });
+
+    const mapped = this.mapCustomFieldDefinition(row);
+    if (input.actorUserId) {
+      await client.wormAuditLog.create({
+        data: {
+          tenantId: input.tenantId,
+          actorUserId: input.actorUserId,
+          actorKind: 'HUMAN',
+          changeRequestId: input.changeRequestId ?? null,
+          workflowId: input.workflowId ?? null,
+          action: 'CUSTOM_FIELD_SAVED',
+          entityType: 'CustomFieldDefinition',
+          entityId: mapped.fieldDefId,
+          isStatutoryOverride: false,
+          summaryEn: `Saved custom field "${mapped.entityType}.${mapped.fieldKey}" (v${mapped.version}) via Maker-Checker approval.`,
+          beforeAfterJson: { after: mapped },
+        },
+      });
+    }
+    return mapped;
+  }
+
+  async updateCustomFieldDefinitionInUow(
+    uow: UnitOfWork,
+    input: UpdateCustomFieldDefinitionInput & {
+      actorUserId?: string;
+      workflowId?: string | null;
+      changeRequestId?: string | null;
+    },
+  ): Promise<CustomFieldDefinitionRecord> {
+    const client = unwrapUnitOfWork<DynamicConfigTxClient>(uow, input.tenantId);
+    const existing = await client.customFieldDefinition.findFirst({
+      where: { tenantId: input.tenantId, fieldDefId: input.fieldDefId },
+    });
+    if (!existing) {
+      throw new NotFoundException(
+        `Custom field definition "${input.fieldDefId}" not found.`,
+      );
+    }
+
+    const data: Record<string, unknown> = { version: { increment: 1 } };
+    if (input.labelEn !== undefined) data.labelEn = input.labelEn;
+    if (input.labelKh !== undefined) data.labelKh = input.labelKh;
+    if (input.dataType !== undefined) data.dataType = input.dataType;
+    if (input.validationJson !== undefined) {
+      data.validationJson = input.validationJson;
+    }
+    if (input.sensitivity !== undefined) data.sensitivity = input.sensitivity;
+
+    const row = await client.customFieldDefinition.update({
+      where: { fieldDefId: input.fieldDefId, tenantId: input.tenantId },
+      data,
+    });
+    const mapped = this.mapCustomFieldDefinition(row);
+
+    if (input.actorUserId) {
+      await client.wormAuditLog.create({
+        data: {
+          tenantId: input.tenantId,
+          actorUserId: input.actorUserId,
+          actorKind: 'HUMAN',
+          changeRequestId: input.changeRequestId ?? null,
+          workflowId: input.workflowId ?? null,
+          action: 'CUSTOM_FIELD_UPDATED',
+          entityType: 'CustomFieldDefinition',
+          entityId: mapped.fieldDefId,
+          isStatutoryOverride: false,
+          summaryEn: `Updated custom field "${mapped.entityType}.${mapped.fieldKey}" to v${mapped.version} via Maker-Checker approval.`,
+          beforeAfterJson: {
+            before: this.mapCustomFieldDefinition(existing),
+            after: mapped,
+          },
+        },
+      });
+    }
+    return mapped;
+  }
+
+  async findFeatureFlagInUow(
+    uow: UnitOfWork,
+    tenantId: string,
+    flagIdOrKey: string,
+    branchId?: string | null,
+  ): Promise<FeatureFlagRecord | null> {
+    const client = unwrapUnitOfWork<DynamicConfigTxClient>(uow, tenantId);
+    const isUuid = AUDIT_UUID_RE.test(flagIdOrKey.trim());
+    const row = await client.featureFlag.findFirst({
+      where: isUuid
+        ? { tenantId, flagId: flagIdOrKey.trim() }
+        : {
+            tenantId,
+            flagKey: flagIdOrKey.trim(),
+            branchId: branchId ?? null,
+          },
+    });
+    return row ? this.mapFeatureFlag(row) : null;
+  }
+
+  async upsertFeatureFlagWithAuditInUow(
+    uow: UnitOfWork,
+    input: UpsertFeatureFlagInput & {
+      workflowId?: string | null;
+      changeRequestId?: string | null;
+    },
+  ): Promise<FeatureFlagRecord> {
+    const client = unwrapUnitOfWork<DynamicConfigTxClient>(uow, input.tenantId);
+    const normalizedBranchId = input.branchId ?? null;
+
+    if (normalizedBranchId !== null && client.branch) {
+      const branch = await client.branch.findFirst({
+        where: { tenantId: input.tenantId, branchId: normalizedBranchId },
+        select: { branchId: true },
+      });
+      if (!branch) {
+        throw new NotFoundException(
+          `Branch "${normalizedBranchId}" not found in active tenant.`,
+        );
+      }
+    }
+
+    const existing = await client.featureFlag.findFirst({
+      where: {
+        tenantId: input.tenantId,
+        flagKey: input.flagKey,
+        branchId: normalizedBranchId,
+      },
+    });
+
+    const savedRow = existing
+      ? await client.featureFlag.update({
+          where: {
+            flagId: String(existing.flagId),
+            tenantId: input.tenantId,
+          },
+          data: {
+            enabled: input.enabled,
+            ...(input.configJson !== undefined
+              ? { configJson: input.configJson }
+              : {}),
+            ...(input.description !== undefined
+              ? { description: input.description }
+              : {}),
+          },
+        })
+      : await client.featureFlag.create({
+          data: {
+            tenantId: input.tenantId,
+            branchId: normalizedBranchId,
+            flagKey: input.flagKey,
+            enabled: input.enabled,
+            configJson: input.configJson ?? null,
+            description: input.description ?? null,
+          },
+        });
+
+    const saved = this.mapFeatureFlag(savedRow);
+    await client.wormAuditLog.create({
+      data: {
+        tenantId: input.tenantId,
+        actorUserId: input.actorUserId,
+        actorKind: 'HUMAN',
+        changeRequestId: input.changeRequestId ?? null,
+        workflowId: input.workflowId ?? null,
+        action: 'FEATURE_FLAG_UPDATED',
+        entityType: 'FEATURE_FLAG',
+        entityId: saved.flagId,
+        isStatutoryOverride: false,
+        summaryEn: `Feature flag "${saved.flagKey}" set to ${saved.enabled ? 'enabled' : 'disabled'}`,
+        summaryKh: `Feature flag "${saved.flagKey}" ${saved.enabled ? 'បើក' : 'បិទ'}`,
+        beforeAfterJson: {
+          before: existing ? this.mapFeatureFlag(existing) : null,
+          after: saved,
+        },
+      },
+    });
+
+    return saved;
   }
 }

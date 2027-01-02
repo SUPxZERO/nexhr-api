@@ -103,6 +103,8 @@ const ALLOWED_REPORT_ENTITIES = [
   'worm_audit_logs',
   'change_requests',
   'custom_field_definitions',
+  'job_requisitions',
+  'candidate_applications',
 ] as const;
 const STAGE_MODES = ['SEQ', 'PAR_ALL', 'PAR_ANY'] as const;
 const WORKFLOW_STATES = [
@@ -172,6 +174,8 @@ export const allowedReportEntitySchema = z.enum([
   'worm_audit_logs',
   'change_requests',
   'custom_field_definitions',
+  'job_requisitions',
+  'candidate_applications',
 ]);
 
 /**
@@ -309,6 +313,21 @@ export const decideApprovalSchema = z
     actualTargetVersion: z.number().int().min(1),
     comment: z.string().max(1000).nullable().optional(),
     channel: z.enum(APPROVAL_CHANNELS).optional(),
+    soloOwnerOverride: z.boolean().optional(),
+    overrideReason: z.string().max(1000).nullable().optional(),
+    stepUpMfaCode: z
+      .string()
+      .trim()
+      .regex(/^\d{6}$/, 'stepUpMfaCode must be a 6-digit TOTP code.')
+      .nullable()
+      .optional(),
+  })
+  .strict();
+
+export const bulkDecideApprovalItemSchema = z
+  .object({
+    id: strictUuidSchema,
+    expectedTargetVersion: z.number().int().min(1),
   })
   .strict();
 
@@ -325,12 +344,38 @@ export const bulkDecideApprovalsSchema = z
         (items) =>
           new Set(items.map((id) => id.toLowerCase())).size === items.length,
         { message: 'ids must not contain duplicate UUIDs.' },
-      ),
+      )
+      .optional(),
+    items: z
+      .array(bulkDecideApprovalItemSchema)
+      .min(1, 'At least one approval workflow item is required.')
+      .max(
+        MAX_BULK_ITEMS,
+        `At most ${MAX_BULK_ITEMS} approval workflows are allowed per bulk request.`,
+      )
+      .refine(
+        (items) =>
+          new Set(items.map((item) => item.id.toLowerCase())).size ===
+          items.length,
+        { message: 'items must not contain duplicate workflow UUIDs.' },
+      )
+      .optional(),
+    expectedTargetVersions: z
+      .record(strictUuidSchema, z.number().int().min(1))
+      .optional(),
     decision: z.enum(['APPROVE', 'REJECT']),
     comment: z.string().max(1000).nullable().optional(),
     channel: z.enum(APPROVAL_CHANNELS).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (data) =>
+      (Array.isArray(data.items) && data.items.length > 0) ||
+      (Array.isArray(data.ids) && data.ids.length > 0),
+    {
+      message: 'Either items or ids must be provided with at least one workflow.',
+    },
+  );
 
 export const runSandboxDraftSchema = z
   .object({
@@ -507,6 +552,7 @@ export const upsertRoleLayoutPreferenceSchema = z
   .object({
     roleId: strictUuidSchema.nullable().optional(),
     layoutJson: safeJsonRecordSchema,
+    isLocked: z.boolean().optional(),
   })
   .strict();
 
@@ -940,17 +986,76 @@ export class DecideApprovalDto {
   @IsOptional()
   @IsIn(APPROVAL_CHANNELS)
   channel?: string;
+
+  @ApiPropertyOptional({
+    type: Boolean,
+    default: false,
+    description:
+      'Solo-owner Four-Eyes SoD override flag; only allowed when caller holds active system-default OWNER role, active tenant OWNER count === 1, Step-Up MFA is verified, and overrideReason is non-empty.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  soloOwnerOverride?: boolean;
+
+  @ApiPropertyOptional({
+    type: String,
+    maxLength: 1000,
+    nullable: true,
+    description:
+      'Mandatory WORM audit justification when soloOwnerOverride is true.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  overrideReason?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    example: '123456',
+    description:
+      '6-digit TOTP Step-Up MFA code required for soloOwnerOverride when not already verified by upstream session context.',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{6}$/, {
+    message: 'stepUpMfaCode must be a 6-digit TOTP code',
+  })
+  stepUpMfaCode?: string | null;
+}
+
+export class BulkDecideApprovalItemDto {
+  @ApiProperty({
+    type: String,
+    format: 'uuid',
+    description: 'Target approval workflow UUID.',
+    example: '55555555-5555-4555-8555-555555555555',
+  })
+  @IsUUID('all')
+  id!: string;
+
+  @ApiProperty({
+    type: Number,
+    minimum: 1,
+    example: 1,
+    description:
+      'Expected targetVersion of the workflow target for optimistic concurrency control.',
+  })
+  @IsInt()
+  @Min(1)
+  expectedTargetVersion!: number;
 }
 
 export class BulkDecideApprovalsDto {
-  @ApiProperty({
+  @ApiPropertyOptional({
     type: [String],
     minItems: 1,
     maxItems: MAX_BULK_ITEMS,
     uniqueItems: true,
-    description: `Target approval workflow UUIDs (1 to ${MAX_BULK_ITEMS} case-insensitive unique identifiers).`,
+    description: `Target approval workflow UUIDs (1 to ${MAX_BULK_ITEMS} case-insensitive unique identifiers). Pair with expectedTargetVersions or use items[].`,
     example: ['55555555-5555-4555-8555-555555555555'],
   })
+  @IsOptional()
   @IsArray()
   @ArrayMinSize(1)
   @ArrayMaxSize(MAX_BULK_ITEMS)
@@ -958,7 +1063,31 @@ export class BulkDecideApprovalsDto {
     typeof id === 'string' ? id.toLowerCase() : id,
   )
   @IsUUID('all', { each: true })
-  ids!: string[];
+  ids?: string[];
+
+  @ApiPropertyOptional({
+    type: () => [BulkDecideApprovalItemDto],
+    minItems: 1,
+    maxItems: MAX_BULK_ITEMS,
+    description: `Per-item approval workflow UUIDs with explicit expectedTargetVersion for optimistic locking (1 to ${MAX_BULK_ITEMS} items).`,
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_BULK_ITEMS)
+  @ValidateNested({ each: true })
+  @Type(() => BulkDecideApprovalItemDto)
+  items?: BulkDecideApprovalItemDto[];
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: { type: 'integer', minimum: 1 },
+    description:
+      'Optional map of workflow UUID -> expected targetVersion when using ids[].',
+  })
+  @IsOptional()
+  @IsObject()
+  expectedTargetVersions?: Record<string, number>;
 
   @ApiProperty({
     enum: BulkApprovalDecisionEnum,
@@ -1379,7 +1508,19 @@ export class ApprovalWorkflowInstanceResponseDto {
   snapshotId!: string | null;
   @ApiProperty({ type: String, format: 'uuid', nullable: true })
   changeRequestId!: string | null;
+  @ApiPropertyOptional({ type: String, nullable: true })
+  actionKey?: string | null;
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  policyId?: string | null;
+  @ApiPropertyOptional({ type: Number, nullable: true })
+  policyVersion?: number | null;
   @ApiProperty({ type: String, format: 'uuid' }) requesterId!: string;
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  subjectUserId?: string | null;
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  branchId?: string | null;
+  @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
+  departmentId?: string | null;
   @ApiProperty({ type: String, format: 'uuid', nullable: true })
   approverId!: string | null;
   @ApiProperty({ type: String, format: 'uuid', nullable: true })
@@ -1390,6 +1531,10 @@ export class ApprovalWorkflowInstanceResponseDto {
   @ApiProperty({ type: String }) payloadHash!: string;
   @ApiProperty({ type: Number }) currentStage!: number;
   @ApiProperty({ type: Number }) totalStages!: number;
+  @ApiPropertyOptional({ type: Number, nullable: true })
+  revisionTargetStage?: number | null;
+  @ApiPropertyOptional({ type: Boolean })
+  soloOwnerOverride?: boolean;
   @ApiProperty({ type: 'object', additionalProperties: true, nullable: true })
   stepsSnapshot!: Record<string, unknown> | null;
   @ApiProperty({
@@ -1807,6 +1952,15 @@ export class UpsertRoleLayoutPreferenceDto {
   @ApiProperty({ type: 'object', additionalProperties: true })
   @IsObject()
   layoutJson!: Record<string, unknown>;
+
+  @ApiPropertyOptional({
+    type: Boolean,
+    description:
+      'When saving a role layout template, locks the surface so users assigned to this role cannot override it personally.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  isLocked?: boolean;
 }
 
 export class MergedLayoutPreferenceResponseDto {
@@ -1820,6 +1974,8 @@ export class MergedLayoutPreferenceResponseDto {
   roleId!: string | null;
   @ApiProperty({ type: String, format: 'uuid', nullable: true })
   userId!: string | null;
+  @ApiProperty({ type: Boolean, default: false })
+  isLocked!: boolean;
   @ApiProperty({ type: String, format: 'date-time', nullable: true })
   updatedAt!: Date | null;
 }
@@ -1835,7 +1991,18 @@ export class RoleLayoutPreferenceResponseDto {
   surface!: string;
   @ApiProperty({ type: 'object', additionalProperties: true })
   layoutJson!: Record<string, unknown>;
+  @ApiProperty({ type: Boolean, default: false })
+  isLocked!: boolean;
   @ApiProperty({ type: String, format: 'date-time' }) updatedAt!: Date;
+}
+
+export class DeleteRoleLayoutPreferenceResponseDto {
+  @ApiProperty({ type: Boolean, example: true }) reset!: boolean;
+  @ApiProperty({ type: String, enum: ['sidebar', 'dashboard'] })
+  surface!: string;
+  @ApiProperty({ type: String, enum: ['user', 'role'] })
+  scope!: string;
+  @ApiProperty({ type: Boolean }) deleted!: boolean;
 }
 
 export class ReportCsvExportResponseDto {
@@ -1910,6 +2077,8 @@ export class ReadOnlyReportQueryResponseDto {
       'worm_audit_logs',
       'change_requests',
       'custom_field_definitions',
+      'job_requisitions',
+      'candidate_applications',
     ],
   })
   entity!: string;

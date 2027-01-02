@@ -2,7 +2,19 @@ export const AUTH_RBAC_REPOSITORY = Symbol('AUTH_RBAC_REPOSITORY');
 
 export type GrantEffectType = 'ALLOW' | 'DENY';
 
-export type ScopeTierType = 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT';
+export type ScopeTierType =
+  | 'SELF'
+  | 'TEAM'
+  | 'DEPARTMENT'
+  | 'GROUP'
+  | 'BRANCH'
+  | 'TENANT';
+
+export interface UserRoleScopeBindings {
+  branchIds?: string[];
+  departmentIds?: string[];
+  includeSubDepts?: boolean;
+}
 
 export type FieldSensitivityTier = 'Basic' | 'Personal' | 'Sensitive';
 
@@ -15,7 +27,9 @@ export interface ActiveUserRoleRecord {
   roleId: string;
   roleName: string;
   roleVersion: number;
+  isSystemDefault?: boolean;
   permissionStrings: string[];
+  scopeBindingsJson?: UserRoleScopeBindings | null;
   assignedAt: Date;
 }
 
@@ -34,10 +48,91 @@ export interface RoleRecord {
   roleId: string;
   tenantId: string;
   roleName: string;
+  displayNameKh?: string | null;
+  descriptionEn?: string | null;
+  descriptionKh?: string | null;
+  landingRoute?: string | null;
+  presetKey?: string | null;
   permissionStrings: string[];
   roleVersion: number;
+  version?: number;
   isSystemDefault: boolean;
+  assignedUserCount?: number;
+  updatedAt?: Date;
   grants?: RoleGrantRecord[];
+}
+
+export interface CreateRoleMetadataOptions {
+  displayNameKh?: string | null;
+  descriptionEn?: string | null;
+  descriptionKh?: string | null;
+  landingRoute?: string | null;
+  presetKey?: string | null;
+  grants?: RoleGrantInput[];
+}
+
+export interface UpdateRoleMetadataInput {
+  roleName?: string;
+  displayNameKh?: string | null;
+  descriptionEn?: string | null;
+  descriptionKh?: string | null;
+  landingRoute?: string | null;
+  presetKey?: string | null;
+  version?: number;
+}
+
+export interface AssignUserRoleEntryInput {
+  roleId: string;
+  scopeBindingsJson?: UserRoleScopeBindings | null;
+}
+
+export interface AssignedRoleSummaryRecord {
+  userRoleId: string;
+  roleId: string;
+  roleName: string;
+  displayNameKh: string | null;
+  isSystemDefault: boolean;
+  scopeBindingsJson: UserRoleScopeBindings | null;
+  assignedAt: Date;
+}
+
+export interface TenantUserWithRolesRecord {
+  membershipId: string;
+  userId: string;
+  email: string;
+  status: string;
+  mfaEnabled: boolean;
+  employeeId: string | null;
+  employeeCode: string | null;
+  fullNameEn: string | null;
+  fullNameKh: string | null;
+  branchId: string | null;
+  branchName: string | null;
+  departmentId: string | null;
+  deptName: string | null;
+  roles: AssignedRoleSummaryRecord[];
+}
+
+export interface ListTenantUsersQuery {
+  q?: string;
+  roleId?: string;
+  branchId?: string;
+  page: number;
+  limit: number;
+}
+
+export interface ListTenantUsersResult {
+  items: TenantUserWithRolesRecord[];
+  total: number;
+  page: number;
+  limit: number;
+}
+
+export interface ScopeBindingValidationResult {
+  validBranchIds: string[];
+  validDepartmentIds: string[];
+  invalidBranchIds: string[];
+  invalidDepartmentIds: string[];
 }
 
 export interface RoleGrantInput {
@@ -114,6 +209,7 @@ export interface UserAccountRecord {
   webauthnCredentialsJson: unknown;
   passkeySignCount: bigint;
   telegramChatId: string | null;
+  preferencesJson?: unknown;
   failedLoginAttempts?: number;
   lockedUntil?: Date | null;
   isSystemPrincipal: boolean;
@@ -144,6 +240,13 @@ export interface CreateUserSessionInput {
   userAgent: string | null;
   ipAddress: string | null;
   expiresAt: Date;
+}
+
+export interface TenantBrandingSummaryRecord {
+  tenantId: string;
+  companyName: string;
+  khmerName: string;
+  brandingJson: unknown | null;
 }
 
 export interface ActorEmployeeContext {
@@ -182,7 +285,41 @@ export interface IAuthRbacRepository {
     tenantId: string,
     roleName: string,
     permissionStrings: string[],
+    options?: CreateRoleMetadataOptions,
   ): Promise<RoleRecord>;
+
+  updateRoleMetadata?(
+    tenantId: string,
+    roleId: string,
+    input: UpdateRoleMetadataInput,
+  ): Promise<RoleRecord>;
+
+  deleteRole?(tenantId: string, roleId: string): Promise<void>;
+
+  countRoleAssignments?(tenantId: string, roleId: string): Promise<number>;
+
+  countActiveOwners?(
+    tenantId: string,
+    excludeUserId?: string,
+  ): Promise<number>;
+
+  validateScopeBindingIds?(
+    tenantId: string,
+    branchIds: string[],
+    departmentIds: string[],
+  ): Promise<ScopeBindingValidationResult>;
+
+  listTenantUsersWithRoles?(
+    tenantId: string,
+    query: ListTenantUsersQuery,
+  ): Promise<ListTenantUsersResult>;
+
+  assignUserRolesAtomic?(params: {
+    tenantId: string;
+    targetUserId: string;
+    actorUserId: string;
+    roles: AssignUserRoleEntryInput[];
+  }): Promise<AssignedRoleSummaryRecord[]>;
 
   replaceRoleGrants(
     tenantId: string,
@@ -258,6 +395,15 @@ export interface IAuthRbacRepository {
   ): Promise<void>;
 
   updateUserPasswordHash(userId: string, passwordHash: string): Promise<void>;
+
+  updateUserPreferences?(
+    userId: string,
+    preferencesJson: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
+
+  findTenantBrandingById?(
+    tenantId: string,
+  ): Promise<TenantBrandingSummaryRecord | null>;
 
   createUserSession(input: CreateUserSessionInput): Promise<UserSessionRecord>;
 

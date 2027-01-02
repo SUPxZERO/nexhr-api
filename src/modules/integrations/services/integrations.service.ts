@@ -10,6 +10,7 @@ import {
 import { OnEvent } from '@nestjs/event-emitter';
 import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
+import { authenticator } from 'otplib';
 import {
   buildBulkActionResponse,
   type BulkActionResponseDto,
@@ -109,6 +110,31 @@ export interface OffboardingDeviceQueueResult {
   employeeId: string;
   queuedCommands: number;
   commands: DeviceCommandRecord[];
+}
+
+export interface RecruitmentCandidateConvertedEvent {
+  tenantId: string;
+  applicationId: string;
+  jobId: string;
+  employeeId: string;
+  employeeCode: string;
+  fullNameEn: string;
+  fullNameKh?: string | null;
+  branchId: string;
+  departmentId?: string | null;
+  contractId?: string | null;
+  contractType?: string | null;
+  defaultRoleId?: string | null;
+  actorUserId?: string;
+}
+
+export interface OnboardingDeviceQueueResult {
+  employeeId: string;
+  branchId: string;
+  enrolledDevices: number;
+  queuedCommands: number;
+  commands: DeviceCommandRecord[];
+  errors: string[];
 }
 
 export interface TelegramTestDispatchResult extends DeliveryAttemptRecord {
@@ -351,6 +377,18 @@ function validateAllowedCidrsList(cidrs?: string[]): string[] | undefined {
 const MAX_LIST_LIMIT = 200;
 const DEFAULT_DEVICE_LIST_LIMIT = 100;
 const SYSTEM_ACTOR_UUID = '00000000-0000-0000-0000-000000000000';
+const DEVICE_STEP_UP_TOTP_VERIFIER = authenticator.clone({ window: 1 });
+const DEVICE_STEP_UP_TOTP_REPLAY_TTL_MS = 90_000;
+
+export interface ApproveDeviceOptions {
+  hwFingerprint?: string | null;
+  allowedCidrs?: string[];
+  soloOwnerOverride?: boolean;
+  overrideReason?: string | null;
+  stepUpMfaCode?: string | null;
+  /** Internal/upstream Step-Up MFA flag (never populated from untrusted HTTP body). */
+  stepUpMfaVerified?: boolean;
+}
 
 function clampListLimit(limit: number | undefined, fallback: number): number {
   if (limit === undefined || !Number.isFinite(limit)) {
@@ -362,6 +400,7 @@ function clampListLimit(limit: number | undefined, fallback: number): number {
 @Injectable()
 export class IntegrationsService {
   private readonly logger = new Logger(IntegrationsService.name);
+  private readonly usedStepUpTotpCodes = new Map<string, number>();
 
   constructor(
     @Inject(INTEGRATIONS_REPOSITORY)
@@ -519,10 +558,239 @@ export class IntegrationsService {
     return updated;
   }
 
+  private claimStepUpTotpCode(userId: string, code: string): boolean {
+    const key = `${userId.trim().toLowerCase()}:${code.trim()}`;
+    const now = Date.now();
+    const existing = this.usedStepUpTotpCodes.get(key);
+    if (existing !== undefined && existing > now) {
+      return false;
+    }
+    this.usedStepUpTotpCodes.set(key, now + DEVICE_STEP_UP_TOTP_REPLAY_TTL_MS);
+    if (this.usedStepUpTotpCodes.size > 5_000) {
+      for (const [k, exp] of this.usedStepUpTotpCodes) {
+        if (exp <= now) {
+          this.usedStepUpTotpCodes.delete(k);
+        }
+      }
+    }
+    return true;
+  }
+
+  private verifyStepUpTotpForUser(
+    userId: string,
+    totpSecretEnc: string | null,
+    mfaEnabled: boolean,
+    stepUpMfaCode: string | null | undefined,
+  ): boolean {
+    const trimmedCode =
+      typeof stepUpMfaCode === 'string' ? stepUpMfaCode.trim() : '';
+    if (!mfaEnabled || !totpSecretEnc || !trimmedCode) {
+      return false;
+    }
+    let secret: string;
+    try {
+      const aad = FieldEncryptionService.formatAad(
+        userId,
+        'user_accounts',
+        'totp_secret_enc',
+      );
+      secret = this.fieldEncryption.decrypt(totpSecretEnc, aad);
+    } catch {
+      return false;
+    }
+    if (
+      !secret ||
+      !DEVICE_STEP_UP_TOTP_VERIFIER.verify({ token: trimmedCode, secret })
+    ) {
+      return false;
+    }
+    return this.claimStepUpTotpCode(userId, trimmedCode);
+  }
+
+  private async enforceDeviceApprovalFourEyesSod(params: {
+    tenantId: string;
+    device: BiometricDeviceRecord;
+    actorUserId?: string;
+    soloOwnerOverride?: boolean;
+    overrideReason?: string | null;
+    stepUpMfaCode?: string | null;
+    stepUpMfaVerified?: boolean;
+  }): Promise<{
+    usedSoloOwnerOverride: boolean;
+    creatorUserId: string | null;
+    overrideReason: string | null;
+  }> {
+    const { tenantId, device, actorUserId } = params;
+    const creatorUserId =
+      device.createdByUserId ??
+      (typeof this.integrationsRepository.findDeviceCreatorUserId === 'function'
+        ? await this.integrationsRepository.findDeviceCreatorUserId(
+            tenantId,
+            device.deviceId,
+          )
+        : null);
+
+    const normalizedCreator = creatorUserId?.trim().toLowerCase() ?? '';
+    const normalizedActor = actorUserId?.trim().toLowerCase() ?? '';
+    const isSelfApproval =
+      normalizedCreator.length > 0 &&
+      normalizedActor.length > 0 &&
+      normalizedCreator === normalizedActor;
+
+    if (!isSelfApproval) {
+      return {
+        usedSoloOwnerOverride: false,
+        creatorUserId: creatorUserId ?? null,
+        overrideReason: null,
+      };
+    }
+
+    if (params.soloOwnerOverride !== true) {
+      const detail =
+        'Four-Eyes Segregation of Duties violation: the user who registered this biometric device cannot approve it.';
+      await this.recordWormAuditSafe({
+        tenantId,
+        action: 'APPROVAL_SOD_DENIED',
+        actorUserId,
+        entityId: device.deviceId,
+        summaryEn: `Four-Eyes SoD denied approval for biometric device ${device.serialNumber}: creator attempted self-approval`,
+        beforeState: {
+          deviceId: device.deviceId,
+          serialNumber: device.serialNumber,
+          deviceStatus: device.deviceStatus,
+          creatorUserId,
+        },
+        afterState: {
+          attemptedAction: 'BIOMETRIC_DEVICE_APPROVE',
+          actorUserId: actorUserId ?? null,
+          decision: 'DENIED_FOUR_EYES_SOD',
+        },
+      });
+      throw new ForbiddenException({
+        type: 'https://docs.nexhr.io/problems/approval-sod-denied',
+        title: 'Four-Eyes Segregation of Duties Violation',
+        message: detail,
+        detail,
+        code: 'APPROVAL_SOD_DENIED',
+        deviceId: device.deviceId,
+        creatorUserId,
+        actorUserId,
+      });
+    }
+
+    const trimmedReason = params.overrideReason?.trim() ?? '';
+    if (!trimmedReason) {
+      throw new BadRequestException({
+        type: 'https://docs.nexhr.io/problems/solo-owner-override-reason-required',
+        title: 'Solo-Owner Override Reason Required',
+        message:
+          'A non-empty overrideReason is required when approving a biometric device with soloOwnerOverride.',
+        detail:
+          'A non-empty overrideReason is required when approving a biometric device with soloOwnerOverride.',
+        code: 'SOLO_OWNER_OVERRIDE_REASON_REQUIRED',
+      });
+    }
+
+    const eligibility =
+      actorUserId &&
+      typeof this.integrationsRepository.getSoloOwnerOverrideEligibility ===
+        'function'
+        ? await this.integrationsRepository.getSoloOwnerOverrideEligibility(
+            tenantId,
+            actorUserId,
+          )
+        : null;
+
+    const isSoleSystemOwner =
+      eligibility !== null &&
+      eligibility.isActiveSystemDefaultOwner === true &&
+      eligibility.activeOwnerCount === 1;
+
+    if (!isSoleSystemOwner) {
+      const detail =
+        'Solo-Owner override denied: caller must be the sole active system-default OWNER in this tenant (active OWNER count must equal 1).';
+      await this.recordWormAuditSafe({
+        tenantId,
+        action: 'APPROVAL_SOD_DENIED',
+        actorUserId,
+        entityId: device.deviceId,
+        summaryEn: `Solo-Owner override denied for biometric device ${device.serialNumber}: tenant has multiple owners or caller is not system OWNER`,
+        beforeState: {
+          deviceId: device.deviceId,
+          serialNumber: device.serialNumber,
+          deviceStatus: device.deviceStatus,
+          creatorUserId,
+        },
+        afterState: {
+          attemptedAction: 'BIOMETRIC_DEVICE_APPROVE_SOLO_OWNER_OVERRIDE',
+          actorUserId: actorUserId ?? null,
+          isActiveSystemDefaultOwner:
+            eligibility?.isActiveSystemDefaultOwner ?? false,
+          activeOwnerCount: eligibility?.activeOwnerCount ?? null,
+          decision: 'DENIED_SOLO_OWNER_INELIGIBLE',
+        },
+      });
+      throw new ForbiddenException({
+        type: 'https://docs.nexhr.io/problems/approval-sod-denied',
+        title: 'Solo-Owner Override Denied',
+        message: detail,
+        detail,
+        code: 'APPROVAL_SOD_DENIED',
+      });
+    }
+
+    const stepUpVerified =
+      params.stepUpMfaVerified === true ||
+      (Boolean(actorUserId) &&
+        this.verifyStepUpTotpForUser(
+          actorUserId!,
+          eligibility.totpSecretEnc,
+          eligibility.mfaEnabled,
+          params.stepUpMfaCode,
+        ));
+
+    if (!stepUpVerified) {
+      const detail =
+        'Solo-Owner override denied: verified Step-Up MFA (valid TOTP code with MFA enabled) is required.';
+      await this.recordWormAuditSafe({
+        tenantId,
+        action: 'APPROVAL_SOD_DENIED',
+        actorUserId,
+        entityId: device.deviceId,
+        summaryEn: `Solo-Owner override denied for biometric device ${device.serialNumber}: Step-Up MFA verification failed`,
+        beforeState: {
+          deviceId: device.deviceId,
+          serialNumber: device.serialNumber,
+          deviceStatus: device.deviceStatus,
+          creatorUserId,
+        },
+        afterState: {
+          attemptedAction: 'BIOMETRIC_DEVICE_APPROVE_SOLO_OWNER_OVERRIDE',
+          actorUserId: actorUserId ?? null,
+          mfaEnabled: eligibility.mfaEnabled,
+          decision: 'DENIED_STEP_UP_MFA_REQUIRED',
+        },
+      });
+      throw new ForbiddenException({
+        type: 'https://docs.nexhr.io/problems/step-up-mfa-required',
+        title: 'Step-Up MFA Verification Required',
+        message: detail,
+        detail,
+        code: 'STEP_UP_MFA_REQUIRED',
+      });
+    }
+
+    return {
+      usedSoloOwnerOverride: true,
+      creatorUserId: creatorUserId ?? null,
+      overrideReason: trimmedReason,
+    };
+  }
+
   async approveDevice(
     tenantId: string,
     deviceId: string,
-    input?: { hwFingerprint?: string | null; allowedCidrs?: string[] },
+    input?: ApproveDeviceOptions,
     actorUserId?: string,
   ): Promise<BiometricDeviceRecord> {
     const allowedCidrs = validateAllowedCidrsList(input?.allowedCidrs);
@@ -532,6 +800,30 @@ export class IntegrationsService {
           ? this.biometricAdapter.validateHwFingerprint(input.hwFingerprint)
           : null
         : undefined;
+
+    const existing = await this.integrationsRepository.findDeviceById(
+      tenantId,
+      deviceId,
+    );
+    if (!existing) {
+      throw new NotFoundException(`Biometric device "${deviceId}" not found`);
+    }
+    if (existing.deviceStatus === 'DECOMMISSIONED') {
+      throw new ForbiddenException(
+        `Decommissioned biometric device "${existing.serialNumber}" cannot be re-approved.`,
+      );
+    }
+
+    const sodOutcome = await this.enforceDeviceApprovalFourEyesSod({
+      tenantId,
+      device: existing,
+      actorUserId,
+      soloOwnerOverride: input?.soloOwnerOverride,
+      overrideReason: input?.overrideReason,
+      stepUpMfaCode: input?.stepUpMfaCode,
+      stepUpMfaVerified: input?.stepUpMfaVerified,
+    });
+
     const patch: UpdateBiometricDeviceInput = {
       deviceStatus: 'ACTIVE',
       isActive: true,
@@ -552,8 +844,13 @@ export class IntegrationsService {
       action: 'BIOMETRIC_DEVICE_APPROVED',
       actorUserId,
       entityId: deviceId,
-      summaryEn: `Approved biometric device ${updated.serialNumber}`,
-      beforeState: null,
+      summaryEn: sodOutcome.usedSoloOwnerOverride
+        ? `Approved biometric device ${updated.serialNumber} via Solo-Owner Step-Up MFA override`
+        : `Approved biometric device ${updated.serialNumber}`,
+      beforeState: {
+        deviceStatus: existing.deviceStatus,
+        isActive: existing.isActive,
+      },
       afterState: {
         deviceId: updated.deviceId,
         serialNumber: updated.serialNumber,
@@ -561,8 +858,33 @@ export class IntegrationsService {
         isActive: updated.isActive,
         hwFingerprintPinned: Boolean(updated.hwFingerprint),
         allowedCidrs: updated.allowedCidrs ?? [],
+        soloOwnerOverride: sodOutcome.usedSoloOwnerOverride,
       },
     });
+    if (sodOutcome.usedSoloOwnerOverride) {
+      await this.recordWormAuditSafe({
+        tenantId,
+        action: 'SOLO_OWNER_OVERRIDE',
+        actorUserId,
+        entityId: deviceId,
+        summaryEn: `Solo-Owner Step-Up MFA override used to approve biometric device ${updated.serialNumber}: ${sodOutcome.overrideReason}`,
+        beforeState: {
+          deviceId: existing.deviceId,
+          serialNumber: existing.serialNumber,
+          deviceStatus: existing.deviceStatus,
+          creatorUserId: sodOutcome.creatorUserId,
+        },
+        afterState: {
+          deviceId: updated.deviceId,
+          serialNumber: updated.serialNumber,
+          deviceStatus: updated.deviceStatus,
+          actorUserId: actorUserId ?? null,
+          soloOwnerOverride: true,
+          overrideReason: sodOutcome.overrideReason,
+          activeOwnerCount: 1,
+        },
+      });
+    }
     return updated;
   }
 
@@ -1297,6 +1619,10 @@ export class IntegrationsService {
       ids: string[];
       action: BulkDeviceActionValue;
       reason?: string | null;
+      soloOwnerOverride?: boolean;
+      overrideReason?: string | null;
+      stepUpMfaCode?: string | null;
+      stepUpMfaVerified?: boolean;
     },
     actorUserId?: string,
   ): Promise<BulkActionResponseDto> {
@@ -1321,6 +1647,7 @@ export class IntegrationsService {
       );
     }
 
+    let batchStepUpVerified = input.stepUpMfaVerified === true;
     const results: BulkItemResultDto[] = [];
     for (const deviceId of validatedIds) {
       try {
@@ -1350,10 +1677,46 @@ export class IntegrationsService {
             });
             continue;
           }
+          const sodOutcome = await this.enforceDeviceApprovalFourEyesSod({
+            tenantId,
+            device,
+            actorUserId,
+            soloOwnerOverride: input.soloOwnerOverride,
+            overrideReason: input.overrideReason ?? cleanReason,
+            stepUpMfaCode: input.stepUpMfaCode,
+            stepUpMfaVerified: batchStepUpVerified,
+          });
+          if (sodOutcome.usedSoloOwnerOverride) {
+            batchStepUpVerified = true;
+          }
           await this.integrationsRepository.updateDevice(tenantId, deviceId, {
             deviceStatus: 'ACTIVE',
             isActive: true,
           });
+          if (sodOutcome.usedSoloOwnerOverride) {
+            await this.recordWormAuditSafe({
+              tenantId,
+              action: 'SOLO_OWNER_OVERRIDE',
+              actorUserId,
+              entityId: deviceId,
+              summaryEn: `Solo-Owner Step-Up MFA override used in bulk approve for biometric device ${device.serialNumber}: ${sodOutcome.overrideReason}`,
+              beforeState: {
+                deviceId: device.deviceId,
+                serialNumber: device.serialNumber,
+                deviceStatus: device.deviceStatus,
+                creatorUserId: sodOutcome.creatorUserId,
+              },
+              afterState: {
+                deviceId: device.deviceId,
+                serialNumber: device.serialNumber,
+                deviceStatus: 'ACTIVE',
+                actorUserId: actorUserId ?? null,
+                soloOwnerOverride: true,
+                overrideReason: sodOutcome.overrideReason,
+                activeOwnerCount: 1,
+              },
+            });
+          }
           results.push({
             id: deviceId,
             status: BulkItemStatus.SUCCEEDED,
@@ -1414,11 +1777,19 @@ export class IntegrationsService {
           message: null,
         });
       } catch (err) {
+        const respObj =
+          err instanceof ForbiddenException || err instanceof BadRequestException
+            ? (err.getResponse() as { code?: string } | string)
+            : null;
+        const explicitCode =
+          respObj && typeof respObj === 'object' && typeof respObj.code === 'string'
+            ? respObj.code
+            : null;
         results.push({
           id: deviceId,
           status: BulkItemStatus.FAILED,
           ok: false,
-          errorCode: 'DEVICE_BULK_ACTION_FAILED',
+          errorCode: explicitCode ?? 'DEVICE_BULK_ACTION_FAILED',
           message:
             err instanceof Error ? err.message : 'Bulk device action failed',
         });
@@ -1532,6 +1903,201 @@ export class IntegrationsService {
       queuedCommands: commands.length,
       commands,
     };
+  }
+
+  /**
+   * Event listener for hired candidate conversion: auto-enrolls the new hire
+   * on every ACTIVE biometric terminal in their assigned branch and queues a
+   * whitelisted Timmy AiFace `setuserinfo` command (mirror of `handleEmployeeOffboarded`).
+   * Strictly non-fatal so employee creation never fails if a branch has no terminal.
+   */
+  @OnEvent('recruitment.candidate.converted')
+  async handleRecruitmentCandidateConverted(
+    event: RecruitmentCandidateConvertedEvent,
+  ): Promise<OnboardingDeviceQueueResult> {
+    const commands: DeviceCommandRecord[] = [];
+    const errors: string[] = [];
+    let enrolledDevices = 0;
+
+    try {
+      const tenantId = String(event?.tenantId ?? '').trim();
+      const employeeId = String(event?.employeeId ?? '').trim();
+      const branchId = String(event?.branchId ?? '').trim();
+      if (!tenantId || !employeeId || !branchId) {
+        return {
+          employeeId,
+          branchId,
+          enrolledDevices: 0,
+          queuedCommands: 0,
+          commands: [],
+          errors: ['Missing tenantId, employeeId, or branchId on conversion event'],
+        };
+      }
+
+      const allDevices = await this.integrationsRepository.listDevices(tenantId);
+      const branchActiveDevices = allDevices.filter(
+        (d) =>
+          d.branchId === branchId &&
+          d.isActive &&
+          d.deviceStatus === 'ACTIVE',
+      );
+
+      if (branchActiveDevices.length === 0) {
+        return {
+          employeeId,
+          branchId,
+          enrolledDevices: 0,
+          queuedCommands: 0,
+          commands: [],
+          errors: [],
+        };
+      }
+
+      const safeCmd =
+        this.biometricAdapter.resolveSafeDeviceCommandType('setuserinfo');
+      const safeName = Array.from(
+        String(
+          event.fullNameEn?.trim() || event.employeeCode?.trim() || 'New Hire',
+        ),
+      )
+        .filter((ch) => {
+          const code = ch.charCodeAt(0);
+          return code > 0x1f && code !== 0x7f;
+        })
+        .join('')
+        .slice(0, 64);
+
+      for (const device of branchActiveDevices) {
+        try {
+          const existingEnrollments =
+            typeof this.integrationsRepository.listActiveEnrollmentsForDevice ===
+            'function'
+              ? await this.integrationsRepository.listActiveEnrollmentsForDevice(
+                  tenantId,
+                  device.deviceId,
+                )
+              : [];
+
+          const existingForEmployee = existingEnrollments.find(
+            (e) => e.employeeId === employeeId,
+          );
+
+          let enrollId: number;
+          let enrollmentId: string;
+
+          if (existingForEmployee) {
+            enrollId = existingForEmployee.enrollId;
+            enrollmentId = existingForEmployee.enrollmentId;
+          } else {
+            let maxEnrollId = 0;
+            for (const row of existingEnrollments) {
+              if (
+                Number.isInteger(row.enrollId) &&
+                row.enrollId > maxEnrollId
+              ) {
+                maxEnrollId = row.enrollId;
+              }
+            }
+            const nextEnrollId = Math.min(MAX_ENROLL_ID, maxEnrollId + 1);
+            const created =
+              await this.integrationsRepository.createDeviceEnrollment(
+                tenantId,
+                {
+                  deviceId: device.deviceId,
+                  employeeId,
+                  enrollId: nextEnrollId,
+                  syncSource: 'RECRUITMENT_AUTO_ONBOARD',
+                },
+              );
+            enrollId = created.enrollId;
+            enrollmentId = created.enrollmentId;
+            enrolledDevices += 1;
+          }
+
+          const envelope = this.biometricAdapter.buildSafeCommandEnvelope({
+            cmd: 'setuserinfo',
+            sn: device.serialNumber,
+            enrollid: enrollId,
+            name: safeName,
+          });
+
+          const dedupeKey = this.toHexDedupeKey(
+            `onboard:${tenantId}:${employeeId}:${device.deviceId}:${enrollId}`,
+          );
+
+          const command = await this.integrationsRepository.queueDeviceCommand(
+            tenantId,
+            {
+              deviceId: device.deviceId,
+              cmd: safeCmd,
+              enrollmentId,
+              payloadRefJson: {
+                cmd: envelope.cmd,
+                sn: envelope.sn,
+                enrollid: envelope.enrollid,
+                name: envelope.name,
+                employeeCode: event.employeeCode,
+                applicationId: event.applicationId,
+                source: 'RECRUITMENT_AUTO_ONBOARD',
+              },
+              dedupeKey,
+            },
+          );
+          commands.push(command);
+        } catch (deviceErr) {
+          const safeMsg = this.telegramReporting.redactBotToken(
+            deviceErr instanceof Error ? deviceErr.message : String(deviceErr),
+          );
+          errors.push(`device=${device.serialNumber}: ${safeMsg}`);
+          this.logger.warn(
+            `Auto biometric enrollment skipped for employee=${employeeId} device=${device.serialNumber}: ${safeMsg}`,
+          );
+        }
+      }
+
+      if (commands.length > 0) {
+        await this.recordWormAuditSafe({
+          tenantId,
+          action: 'BIOMETRIC_AUTO_ENROLLMENT_QUEUED',
+          actorUserId: event.actorUserId,
+          entityId: employeeId,
+          summaryEn: `Auto-enrolled converted hire ${event.employeeCode} and queued ${commands.length} setuserinfo command(s) across ${branchActiveDevices.length} active branch device(s)`,
+          beforeState: null,
+          afterState: {
+            employeeId,
+            employeeCode: event.employeeCode,
+            applicationId: event.applicationId,
+            branchId,
+            enrolledDevices,
+            queuedCommands: commands.length,
+          },
+        });
+      }
+
+      return {
+        employeeId,
+        branchId,
+        enrolledDevices,
+        queuedCommands: commands.length,
+        commands,
+        errors,
+      };
+    } catch (err) {
+      const safeMsg = this.telegramReporting.redactBotToken(
+        err instanceof Error ? err.message : String(err),
+      );
+      this.logger.warn(
+        `Non-fatal recruitment biometric auto-enrollment failure for employee=${event?.employeeId}: ${safeMsg}`,
+      );
+      return {
+        employeeId: String(event?.employeeId ?? ''),
+        branchId: String(event?.branchId ?? ''),
+        enrolledDevices,
+        queuedCommands: commands.length,
+        commands,
+        errors: [...errors, safeMsg],
+      };
+    }
   }
 
   async getTelegramGroupConfig(

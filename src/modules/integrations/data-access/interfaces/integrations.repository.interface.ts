@@ -1,4 +1,5 @@
 import type { ListEnvelope } from '../../../../common/dto/list-query.dto';
+import type { UnitOfWork } from '../../../../common/types/unit-of-work';
 
 export const INTEGRATIONS_REPOSITORY = Symbol('INTEGRATIONS_REPOSITORY');
 
@@ -101,6 +102,14 @@ export interface BiometricDeviceRecord {
   lastSeenIp: string | null;
   lastHeartbeatAt?: Date | null;
   isActive: boolean;
+  createdByUserId?: string | null;
+}
+
+export interface DeviceSoloOwnerOverrideEligibilityRecord {
+  isActiveSystemDefaultOwner: boolean;
+  activeOwnerCount: number;
+  mfaEnabled: boolean;
+  totpSecretEnc: string | null;
 }
 
 export interface CreateBiometricDeviceInput {
@@ -303,6 +312,67 @@ export interface CachedNbcRateRecord {
   fetchedAt: Date;
 }
 
+export interface BiometricDeviceReviewDetailsRecord extends BiometricDeviceRecord {
+  branchName: string | null;
+}
+
+export interface ActivateDeviceInUowInput {
+  tenantId: string;
+  deviceId: string;
+  actorUserId: string;
+  workflowId: string;
+  comment?: string | null;
+  soloOwnerOverride?: boolean;
+}
+
+export interface QuarantineDeviceInUowInput {
+  tenantId: string;
+  deviceId: string;
+  actorUserId: string;
+  workflowId: string;
+  reason?: string | null;
+}
+
+export interface UserTelegramLinkStatusRecord {
+  userId: string;
+  telegramChatId: string | null;
+  telegramUsername: string | null;
+  status: string;
+}
+
+export interface ConsumeTelegramLinkTokenInput {
+  tokenHash: string;
+  now: Date;
+  chatId: string;
+  username: string | null;
+}
+
+export interface ConsumeTelegramLinkTokenResult {
+  status: 'LINKED' | 'INVALID_OR_EXPIRED' | 'CHAT_ALREADY_LINKED';
+  userId?: string;
+  telegramUsername?: string | null;
+}
+
+export interface TelegramLinkedUserRecord {
+  userId: string;
+  status: string;
+  telegramChatId: string;
+  telegramUsername: string | null;
+  activeTenantIds: string[];
+}
+
+export interface TelegramCallbackWorkflowLookup {
+  tenantId: string;
+  workflowId: string;
+  actionKey: string | null;
+  targetEntityType: string;
+  targetEntityId: string;
+  targetVersion: number;
+  decision: string;
+  allowTelegramTap: boolean;
+  requireStepUpMfa: boolean;
+}
+
 export interface IIntegrationsRepository {
   listDevices(
     tenantId: string,
@@ -316,6 +386,14 @@ export interface IIntegrationsRepository {
     tenantId: string,
     deviceId: string,
   ): Promise<BiometricDeviceRecord | null>;
+  findDeviceCreatorUserId?(
+    tenantId: string,
+    deviceId: string,
+  ): Promise<string | null>;
+  getSoloOwnerOverrideEligibility?(
+    tenantId: string,
+    userId: string,
+  ): Promise<DeviceSoloOwnerOverrideEligibilityRecord | null>;
   findDeviceBySerial(
     serialNumber: string,
     tenantId?: string,
@@ -395,4 +473,39 @@ export interface IIntegrationsRepository {
     usdToKhr: string,
     source: string,
   ): Promise<CachedNbcRateRecord>;
+  findDeviceReviewDetailsInUow?(
+    uow: UnitOfWork,
+    tenantId: string,
+    deviceId: string,
+  ): Promise<BiometricDeviceReviewDetailsRecord | null>;
+  activateDeviceInUow?(
+    uow: UnitOfWork,
+    input: ActivateDeviceInUowInput,
+  ): Promise<BiometricDeviceRecord>;
+  quarantineDeviceInUow?(
+    uow: UnitOfWork,
+    input: QuarantineDeviceInUowInput,
+  ): Promise<BiometricDeviceRecord>;
+  saveUserTelegramLinkToken?(
+    userId: string,
+    tokenHash: string,
+    expiresAt: Date,
+  ): Promise<void>;
+  getUserTelegramLinkStatus?(
+    userId: string,
+  ): Promise<UserTelegramLinkStatusRecord | null>;
+  unlinkUserTelegram?(
+    userId: string,
+    tenantId: string,
+  ): Promise<{ unlinked: boolean; previousChatId: string | null }>;
+  consumeUserTelegramLinkToken?(
+    input: ConsumeTelegramLinkTokenInput,
+  ): Promise<ConsumeTelegramLinkTokenResult>;
+  findUserByTelegramChatId?(
+    chatId: string,
+  ): Promise<TelegramLinkedUserRecord | null>;
+  findWorkflowTenantForTelegramCallback?(
+    workflowId: string,
+    candidateTenantIds: string[],
+  ): Promise<TelegramCallbackWorkflowLookup | null>;
 }

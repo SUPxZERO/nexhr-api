@@ -10,6 +10,7 @@ import {
   IsInt,
   IsNotEmpty,
   IsNumber,
+  IsObject,
   IsOptional,
   IsString,
   IsUUID,
@@ -17,6 +18,7 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { BulkIdsRequestDto } from '../../../../common/dto/bulk-action.dto';
@@ -207,6 +209,30 @@ export class RubricWeightsDto {
   @ValidateNested()
   @Type(() => RecencyMultipliersDto)
   recencyMultipliers?: RecencyMultipliersDto;
+
+  @ApiPropertyOptional({
+    type: Number,
+    example: 2,
+    minimum: 0,
+    maximum: 60,
+    description: 'Optional minimum years of relevant experience knockout threshold',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(0)
+  @Max(60)
+  minYearsExperience?: number;
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    example: { A: 85, B: 70, C: 50 },
+    description: 'Optional rank tier cutoffs (default unified snapshot: A=85, B=70, C=50)',
+  })
+  @IsOptional()
+  @IsObject()
+  tierCutoffs?: { A: number; B: number; C: number };
 }
 
 export class CreateJobDto {
@@ -224,6 +250,18 @@ export class CreateJobDto {
   @MaxLength(200)
   jobTitle!: string;
 
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    example: 'Lead monthly payroll processing, NSSF filings, and Prakas 443 compliance.',
+    maxLength: 50_000,
+  })
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @IsString()
+  @MaxLength(50_000)
+  jobDescription?: string | null;
+
   @ApiProperty({
     type: [String],
     example: ['Cambodia Labor Law', 'NSSF', 'GDT Tax on Salary'],
@@ -239,6 +277,17 @@ export class CreateJobDto {
   @Type(() => RubricWeightsDto)
   rubricWeights!: RubricWeightsDto;
 
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+    description: 'Optional tenant custom fields JSONB payload',
+  })
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @IsObject()
+  customFields?: Record<string, unknown> | null;
+
   @ApiProperty({ type: Number, example: 1, minimum: 1, maximum: 10000 })
   @Type(() => Number)
   @IsInt()
@@ -250,6 +299,18 @@ export class CreateJobDto {
   @IsOptional()
   @IsIn(JOB_STATUSES)
   status?: JobStatusDto;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    nullable: true,
+    description:
+      'Optional tenant RBAC role UUID auto-suggested when converting a hired candidate to an employee.',
+  })
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @IsUUID('all')
+  defaultRoleId?: string | null;
 }
 
 export class UpdateJobDto {
@@ -263,6 +324,17 @@ export class UpdateJobDto {
   @IsNotEmpty()
   @MaxLength(200)
   jobTitle?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    maxLength: 50_000,
+  })
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @IsString()
+  @MaxLength(50_000)
+  jobDescription?: string | null;
 
   @ApiPropertyOptional({
     type: [String],
@@ -281,6 +353,16 @@ export class UpdateJobDto {
   @Type(() => RubricWeightsDto)
   rubricWeights?: RubricWeightsDto;
 
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @IsObject()
+  customFields?: Record<string, unknown> | null;
+
   @ApiPropertyOptional({ type: Number, example: 2, minimum: 1, maximum: 10000 })
   @IsOptional()
   @Type(() => Number)
@@ -293,6 +375,29 @@ export class UpdateJobDto {
   @IsOptional()
   @IsIn(JOB_STATUSES)
   status?: JobStatusDto;
+
+  @ApiPropertyOptional({
+    type: Number,
+    minimum: 1,
+    description: 'Optional optimistic concurrency version check (returns 409 on mismatch)',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  expectedVersion?: number;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    nullable: true,
+    description:
+      'Optional tenant RBAC role UUID auto-suggested when converting a hired candidate to an employee (pass null to clear).',
+  })
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @IsUUID('all')
+  defaultRoleId?: string | null;
 }
 
 function normalizeUpperString(value: unknown): unknown {
@@ -601,6 +706,17 @@ export class BulkStageCandidatesDto extends BulkIdsRequestDto {
   @IsString()
   @MaxLength(1000)
   reason?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional structured reason code recorded on CandidateStageEvent.',
+    maxLength: 64,
+    example: 'RUBRIC_SHORTLIST',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  reasonCode?: string;
 }
 
 export class JobFacetsQueryDto {
@@ -890,6 +1006,16 @@ export class StageTransitionDto {
   @IsString()
   @MaxLength(1000)
   reason?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    description: 'Optional structured reason code recorded on CandidateStageEvent',
+    maxLength: 64,
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  reasonCode?: string;
 }
 
 export class SemanticSearchDto {
@@ -1128,6 +1254,15 @@ export class ConvertCandidateToEmployeeResponseDto {
 
   @ApiProperty({ type: Boolean, example: true })
   jobAutoClosed!: boolean;
+
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    nullable: true,
+    description:
+      'Default onboarding RBAC role UUID inherited from the JobRequisition (or Department fallback) for HR auto-fill.',
+  })
+  defaultRoleId?: string | null;
 }
 
 export class ChannelAnalyticsQueryDto {
@@ -1154,8 +1289,20 @@ export class JobWithRubricResponseDto {
   @ApiProperty({ type: String, format: 'uuid' })
   snapshotId!: string;
 
+  @ApiPropertyOptional({
+    type: String,
+    format: 'uuid',
+    nullable: true,
+    description:
+      'Optional tenant RBAC role UUID auto-suggested when converting a hired candidate to an employee.',
+  })
+  defaultRoleId?: string | null;
+
   @ApiProperty({ type: String, example: 'HR & Payroll Officer' })
   jobTitle!: string;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  jobDescription?: string | null;
 
   @ApiProperty({ type: [String] })
   requiredSkills!: string[];
@@ -1163,11 +1310,21 @@ export class JobWithRubricResponseDto {
   @ApiProperty({ type: () => RubricWeightsDto })
   rubricWeights!: RubricWeightsDto;
 
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    nullable: true,
+  })
+  customFields?: Record<string, unknown> | null;
+
   @ApiProperty({ type: Number, example: 1 })
   headcount!: number;
 
   @ApiProperty({ type: String, enum: JOB_STATUSES })
   status!: JobStatusDto;
+
+  @ApiPropertyOptional({ type: Number, example: 1 })
+  version?: number;
 
   @ApiProperty({ type: String, format: 'date-time' })
   createdAt!: Date;
@@ -1225,6 +1382,9 @@ export class CandidateShortlistItemResponseDto {
   @ApiProperty({ type: String, example: 'SCREENING' })
   stage!: string;
 
+  @ApiPropertyOptional({ type: String, example: 'SCORED' })
+  evalStatus?: string;
+
   @ApiProperty({
     type: String,
     example: 'tenants/11111111-1111-1111-1111-111111111111/recruitment/job/uuid.pdf',
@@ -1254,6 +1414,21 @@ export class CandidateShortlistItemResponseDto {
 
   @ApiProperty({ type: Boolean, example: true })
   knockoutPassed!: boolean;
+
+  @ApiPropertyOptional({ type: Number, nullable: true })
+  trustScore?: number | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  authenticityRiskLevel?: string | null;
+
+  @ApiPropertyOptional({ type: Number, nullable: true })
+  inferredYearsExperience?: number | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  inferredEducationTier?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  embeddingEngine?: string | null;
 
   @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   convertedEmployeeId!: string | null;
@@ -1304,6 +1479,9 @@ export class SavedCandidateResponseDto {
 
   @ApiProperty({ type: String, example: 'SCREENING' })
   stage!: string;
+
+  @ApiPropertyOptional({ type: String, example: 'SCORED' })
+  evalStatus?: string;
 
   @ApiPropertyOptional({ type: String, format: 'uuid', nullable: true })
   convertedEmployeeId!: string | null;

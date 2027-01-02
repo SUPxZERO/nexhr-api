@@ -1,12 +1,15 @@
 import {
   Body,
   Controller,
+  Delete,
+  ForbiddenException,
   Get,
   HttpCode,
   HttpStatus,
   Param,
   Patch,
   Post,
+  Put,
   Query,
   Req,
   Res,
@@ -31,6 +34,7 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { Action } from '../../../common/decorators/action.decorator';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
 import {
@@ -63,10 +67,13 @@ import {
   buildBranchesExportXlsx,
 } from './dto/core-hr-export.dto';
 import {
+  BranchConfigResponseDto,
   BranchResponseDto,
   CreateBranchDto,
+  UpdateBranchConfigDto,
   UpdateBranchDto,
   createBranchSchema,
+  updateBranchConfigSchema,
   updateBranchSchema,
 } from './dto/core-hr.dto';
 
@@ -258,7 +265,7 @@ export class BranchesController {
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
-  @RequirePermission('core-hr:branches:write', 'TENANT')
+  @Action('core-hr.branches.create')
   @ApiOperation({ summary: 'Create a branch in the active tenant' })
   @ApiBody({ type: CreateBranchDto })
   @ApiCreatedResponse({ type: BranchResponseDto })
@@ -285,7 +292,7 @@ export class BranchesController {
   }
 
   @Patch(':id')
-  @RequirePermission('core-hr:branches:write', 'TENANT')
+  @Action('core-hr.branches.create')
   @ApiOperation({ summary: 'Update a branch in the active tenant' })
   @ApiParam({
     name: 'id',
@@ -317,5 +324,127 @@ export class BranchesController {
       geofencePolygon: dto.geofencePolygon,
       actorUserId: actor.userId,
     });
+  }
+
+  private assertBranchConfigScope(
+    rbac: CoreHrRbacContext,
+    branchId: string,
+  ): void {
+    if (rbac.effectiveScope === 'TENANT') {
+      return;
+    }
+    const boundBranches = rbac.scopeBindings?.branchIds;
+    if (Array.isArray(boundBranches) && boundBranches.length > 0) {
+      if (boundBranches.includes(branchId)) {
+        return;
+      }
+      throw new ForbiddenException(
+        'Access denied: branch is outside your assigned branch scope.',
+      );
+    }
+    if (rbac.actorBranchId && rbac.actorBranchId === branchId) {
+      return;
+    }
+    throw new ForbiddenException(
+      'Access denied: branch is outside your assigned branch scope.',
+    );
+  }
+
+  @Get(':id/config')
+  @RequirePermission('core-hr:branches:read', 'SELF')
+  @ApiOperation({
+    summary:
+      'Get L2 sparse-delta branch configuration with COMPANY vs BRANCH provenance',
+  })
+  @ApiParam({
+    name: 'id',
+    type: String,
+    format: 'uuid',
+    description: 'Branch UUID',
+  })
+  @ApiOkResponse({ type: BranchConfigResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  getBranchConfig(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
+    @Param('id', new StrictUuidPipe('id')) id: string,
+  ): Promise<BranchConfigResponseDto> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const branchId = assertUuid(id, 'id');
+    const rbac = resolveRbacContext(req, user);
+    this.assertBranchConfigScope(rbac, branchId);
+    return this.coreHrService.getBranchConfig(resolvedTenantId, branchId);
+  }
+
+  @Put(':id/config')
+  @RequirePermission('core-hr:branches:write', 'BRANCH')
+  @ApiOperation({
+    summary:
+      'Update L2 sparse-delta branch configuration overrides (null fields revert to Company default)',
+  })
+  @ApiParam({
+    name: 'id',
+    type: String,
+    format: 'uuid',
+    description: 'Branch UUID',
+  })
+  @ApiBody({ type: UpdateBranchConfigDto })
+  @ApiOkResponse({ type: BranchConfigResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  updateBranchConfig(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
+    @Param('id', new StrictUuidPipe('id')) id: string,
+    @Body() body: unknown,
+  ): Promise<BranchConfigResponseDto> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const actor = requireActorUser(user);
+    const branchId = assertUuid(id, 'id');
+    const rbac = resolveRbacContext(req, user);
+    this.assertBranchConfigScope(rbac, branchId);
+    const dto = parseBody(updateBranchConfigSchema, body);
+    return this.coreHrService.updateBranchConfig(
+      resolvedTenantId,
+      branchId,
+      dto,
+      actor.userId,
+    );
+  }
+
+  @Delete(':id/config')
+  @RequirePermission('core-hr:branches:write', 'BRANCH')
+  @ApiOperation({
+    summary:
+      'Reset all L2 branch configuration overrides cleanly back to inherited Company defaults',
+  })
+  @ApiParam({
+    name: 'id',
+    type: String,
+    format: 'uuid',
+    description: 'Branch UUID',
+  })
+  @ApiOkResponse({ type: BranchConfigResponseDto })
+  @ApiBadRequestResponse({ type: ProblemDetailsDto })
+  @ApiNotFoundResponse({ type: ProblemDetailsDto })
+  resetBranchConfig(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Req() req: CoreHrRequestLike,
+    @Param('id', new StrictUuidPipe('id')) id: string,
+  ): Promise<BranchConfigResponseDto> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const actor = requireActorUser(user);
+    const branchId = assertUuid(id, 'id');
+    const rbac = resolveRbacContext(req, user);
+    this.assertBranchConfigScope(rbac, branchId);
+    return this.coreHrService.resetBranchConfig(
+      resolvedTenantId,
+      branchId,
+      actor.userId,
+    );
   }
 }

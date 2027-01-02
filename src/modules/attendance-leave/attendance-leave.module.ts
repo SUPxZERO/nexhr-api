@@ -7,6 +7,7 @@ import { PrismaAttendanceRepository } from './data-access/prisma/prisma-attendan
 import { AttendanceLeaveService } from './services/attendance-leave.service';
 import { AttendanceModeRegistry } from './services/attendance-mode.registry';
 import { AntiSpoofingGeofenceService } from './services/sub-modules/anti-spoofing-geofence.service';
+import { AttendanceLeaveApprovalAdaptersService } from './services/sub-modules/attendance-leave-approval-adapters.service';
 import { CrossMidnightSplitOtService } from './services/sub-modules/cross-midnight-split-ot.service';
 import { HolidayCalendarClashService } from './services/sub-modules/holiday-calendar-clash.service';
 import { MultiPunchFsmIngestService } from './services/sub-modules/multi-punch-fsm-ingest.service';
@@ -27,8 +28,14 @@ import { StatutoryLeaveGistService } from './services/sub-modules/statutory-leav
     CrossMidnightSplitOtService,
     HolidayCalendarClashService,
     StatutoryLeaveGistService,
+    AttendanceLeaveApprovalAdaptersService,
     AttendanceLeaveService,
   ],
-  exports: [AttendanceLeaveService, AttendanceModeRegistry, ATTENDANCE_REPOSITORY],
+  exports: [
+    AttendanceLeaveService,
+    AttendanceLeaveApprovalAdaptersService,
+    AttendanceModeRegistry,
+    ATTENDANCE_REPOSITORY,
+  ],
 })
 export class AttendanceLeaveModule {}

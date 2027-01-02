@@ -565,4 +565,175 @@ describe('Unified IKnowledgeRepository & PrismaKnowledgeRepository', () => {
       ),
     ).rejects.toThrow(BadRequestException);
   });
+
+  it('prevents blackout on future-dated snapshot freeze (validFrom > now) by keeping prior active snapshot PUBLISHED with validTo = source.validFrom', async () => {
+    const tx = createMockTx();
+    const tenantPrisma = {
+      runInTenantTransaction: vi.fn(
+        async (fn: (client: unknown) => Promise<unknown>) => fn(tx),
+      ),
+    } as unknown as TenantPrismaService;
+    const repo = new PrismaKnowledgeRepository(tenantPrisma);
+
+    const futureValidFrom = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+    const laterScheduledFrom = new Date(Date.now() + 45 * 24 * 60 * 60 * 1000);
+    const activeValidFrom = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    const OLD_SCHEDULED_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+
+    tx.knowledgeRuleSnapshot.findFirst.mockResolvedValueOnce({
+      snapshotId: SANDBOX_SNAP_ID,
+      tenantId: TENANT_ID,
+      moduleKey: 'ATTENDANCE_LEAVE',
+      versionTag: 'v3-future',
+      rulePayload: { dayOtMultiplier: 1.5, nightOtMultiplier: 2.0 },
+      validFrom: futureValidFrom,
+      validTo: null,
+      frozenHash: 'd'.repeat(64),
+      isStatutoryOverride: false,
+      status: 'SANDBOXED',
+      supersedesId: null,
+      revertOfId: null,
+      approvalWorkflowId: null,
+      createdByUserId: CREATOR_ID,
+      approvedByUserId: null,
+      publishedAt: null,
+      version: 3,
+      createdAt: new Date(),
+    });
+
+    tx.knowledgeRuleSnapshot.findMany.mockResolvedValueOnce([
+      {
+        snapshotId: PRIOR_SNAP_ID,
+        validFrom: activeValidFrom,
+        validTo: null,
+      },
+      {
+        snapshotId: OLD_SCHEDULED_ID,
+        validFrom: laterScheduledFrom,
+        validTo: null,
+      },
+    ]);
+
+    tx.knowledgeRuleSnapshot.update.mockImplementation(
+      async ({
+        where,
+        data,
+      }: {
+        where: { snapshotId: string };
+        data: Record<string, unknown>;
+      }) => ({
+        snapshotId: where.snapshotId,
+        tenantId: TENANT_ID,
+        moduleKey: 'ATTENDANCE_LEAVE',
+        versionTag: 'v3-future',
+        rulePayload: { dayOtMultiplier: 1.5, nightOtMultiplier: 2.0 },
+        validFrom: futureValidFrom,
+        validTo: null,
+        frozenHash: String(data.frozenHash ?? 'd'.repeat(64)),
+        isStatutoryOverride: false,
+        status: String(data.status ?? 'PUBLISHED'),
+        supersedesId: (data.supersedesId as string | null) ?? null,
+        revertOfId: null,
+        approvalWorkflowId: null,
+        createdByUserId: CREATOR_ID,
+        approvedByUserId: FREEZER_ID,
+        publishedAt: new Date(),
+        version: 3,
+        createdAt: new Date(),
+      }),
+    );
+
+    await repo.freeze(
+      {
+        tenantId: TENANT_ID,
+        moduleKey: 'ATTENDANCE_LEAVE',
+        payload: { dayOtMultiplier: 1.5, nightOtMultiplier: 2.0 },
+        validFrom: futureValidFrom,
+        createdBy: CREATOR_ID,
+        frozenBy: FREEZER_ID,
+        snapshotId: SANDBOX_SNAP_ID,
+        recordWormAudit: true,
+      },
+      'd'.repeat(64),
+    );
+
+    // Currently active snapshot keeps status='PUBLISHED' and ONLY caps validTo = futureValidFrom!
+    expect(tx.knowledgeRuleSnapshot.updateMany).toHaveBeenCalledTimes(1);
+    expect(tx.knowledgeRuleSnapshot.updateMany).toHaveBeenCalledWith({
+      where: {
+        tenantId: TENANT_ID,
+        snapshotId: { in: [PRIOR_SNAP_ID] },
+      },
+      data: {
+        validTo: futureValidFrom,
+      },
+    });
+    expect(tx.knowledgeRuleSnapshot.updateMany).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: 'SUPERSEDED' }),
+      }),
+    );
+
+    // Previously scheduled overlapping future snapshot IS superseded cleanly without range overlap
+    expect(tx.knowledgeRuleSnapshot.update).toHaveBeenCalledWith({
+      where: { snapshotId: OLD_SCHEDULED_ID },
+      data: {
+        status: 'SUPERSEDED',
+        validTo: laterScheduledFrom,
+      },
+    });
+
+    // Direct mint mode with future validFrom also caps prior active snapshot without blackout
+    tx.knowledgeRuleSnapshot.updateMany.mockClear();
+    tx.knowledgeRuleSnapshot.findMany.mockResolvedValueOnce([
+      {
+        snapshotId: PRIOR_SNAP_ID,
+        validFrom: activeValidFrom,
+        validTo: null,
+      },
+    ]);
+    tx.knowledgeRuleSnapshot.findFirst.mockResolvedValueOnce({ version: 3 });
+    tx.knowledgeRuleSnapshot.create.mockResolvedValueOnce({
+      snapshotId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      tenantId: TENANT_ID,
+      moduleKey: 'PAYROLL',
+      versionTag: 'v4-eeeeeeee',
+      rulePayload: { divisorDays: 26 },
+      validFrom: futureValidFrom,
+      validTo: null,
+      frozenHash: 'e'.repeat(64),
+      isStatutoryOverride: false,
+      status: 'PUBLISHED',
+      supersedesId: PRIOR_SNAP_ID,
+      revertOfId: null,
+      approvalWorkflowId: null,
+      createdByUserId: CREATOR_ID,
+      approvedByUserId: FREEZER_ID,
+      publishedAt: new Date(),
+      version: 4,
+      createdAt: new Date(),
+    });
+
+    await repo.freeze(
+      {
+        tenantId: TENANT_ID,
+        moduleKey: 'PAYROLL',
+        payload: { divisorDays: 26 },
+        validFrom: futureValidFrom,
+        createdBy: CREATOR_ID,
+        frozenBy: FREEZER_ID,
+      },
+      'e'.repeat(64),
+    );
+
+    expect(tx.knowledgeRuleSnapshot.updateMany).toHaveBeenCalledWith({
+      where: {
+        tenantId: TENANT_ID,
+        snapshotId: { in: [PRIOR_SNAP_ID] },
+      },
+      data: {
+        validTo: futureValidFrom,
+      },
+    });
+  });
 });

@@ -8,6 +8,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import Decimal from 'decimal.js';
+import { authenticator } from 'otplib';
 import type { RequiredScopeTier } from '../../../common/decorators';
 import { MAX_BULK_ITEMS } from '../../../common/dto/bulk-action.dto';
 import { FieldEncryptionService } from '../../../core/crypto/field-encryption.service';
@@ -332,6 +333,17 @@ export interface MarkCyclePaidInput {
   paymentReference?: string | null;
   paidNote?: string | null;
 }
+
+export interface ApproveCycleOptions {
+  soloOwnerOverride?: boolean;
+  overrideReason?: string | null;
+  stepUpMfaCode?: string | null;
+  /** Internal/upstream Step-Up MFA verification flag (never populated from untrusted HTTP body). */
+  stepUpMfaVerified?: boolean;
+}
+
+const STEP_UP_TOTP_VERIFIER = authenticator.clone({ window: 1 });
+const STEP_UP_TOTP_REPLAY_TTL_MS = 90_000;
 
 export interface StatutoryPreviewInput {
   baseSalaryKhr: string;
@@ -674,6 +686,8 @@ interface EvaluatedPayrollFact {
 
 @Injectable()
 export class PayrollComplianceService {
+  private readonly usedStepUpTotpCodes = new Map<string, number>();
+
   constructor(
     @Inject(PAYROLL_REPOSITORY)
     private readonly payrollRepo: IPayrollRepository,
@@ -2699,11 +2713,57 @@ export class PayrollComplianceService {
     return errors;
   }
 
+  private claimStepUpTotpCode(userId: string, code: string): boolean {
+    const key = `${userId.trim().toLowerCase()}:${code.trim()}`;
+    const now = Date.now();
+    const existing = this.usedStepUpTotpCodes.get(key);
+    if (existing !== undefined && existing > now) {
+      return false;
+    }
+    this.usedStepUpTotpCodes.set(key, now + STEP_UP_TOTP_REPLAY_TTL_MS);
+    if (this.usedStepUpTotpCodes.size > 5_000) {
+      for (const [k, exp] of this.usedStepUpTotpCodes) {
+        if (exp <= now) {
+          this.usedStepUpTotpCodes.delete(k);
+        }
+      }
+    }
+    return true;
+  }
+
+  private verifyStepUpTotpForUser(
+    userId: string,
+    totpSecretEnc: string | null,
+    mfaEnabled: boolean,
+    stepUpMfaCode: string | null | undefined,
+  ): boolean {
+    const trimmedCode = typeof stepUpMfaCode === 'string' ? stepUpMfaCode.trim() : '';
+    if (!mfaEnabled || !totpSecretEnc || !trimmedCode) {
+      return false;
+    }
+    let secret: string;
+    try {
+      const aad = FieldEncryptionService.formatAad(
+        userId,
+        'user_accounts',
+        'totp_secret_enc',
+      );
+      secret = this.encryption.decrypt(totpSecretEnc, aad);
+    } catch {
+      return false;
+    }
+    if (!secret || !STEP_UP_TOTP_VERIFIER.verify({ token: trimmedCode, secret })) {
+      return false;
+    }
+    return this.claimStepUpTotpCode(userId, trimmedCode);
+  }
+
   async approveCycle(
     tenantId: string,
     cycleId: string,
     approverId: string,
     clientBlockingErrors: string[] = [],
+    options?: ApproveCycleOptions,
   ) {
     const cycle = await this.payrollRepo.findCycleById(tenantId, cycleId);
     if (!cycle) {
@@ -2714,29 +2774,136 @@ export class PayrollComplianceService {
       cycle.cycleStatus as PayrollLifecycleStatus,
       'LOCKED',
     );
-    try {
-      this.cycleCommitService.assertFourEyesSod(cycle.preparerId, approverId);
-    } catch (err) {
-      if (err instanceof ForbiddenException) {
+
+    const isSelfApproval =
+      cycle.preparerId.trim().toLowerCase() === approverId.trim().toLowerCase();
+    let effectiveSoloOwnerOverride = false;
+    let normalizedOverrideReason: string | null = null;
+
+    if (isSelfApproval && options?.soloOwnerOverride === true) {
+      const trimmedReason = options.overrideReason?.trim() ?? '';
+      if (!trimmedReason) {
+        throw new BadRequestException({
+          type: 'https://docs.nexhr.io/problems/solo-owner-override-reason-required',
+          title: 'Solo-Owner Override Reason Required',
+          message:
+            'A non-empty overrideReason is required when approving a payroll cycle with soloOwnerOverride.',
+          detail:
+            'A non-empty overrideReason is required when approving a payroll cycle with soloOwnerOverride.',
+          code: 'SOLO_OWNER_OVERRIDE_REASON_REQUIRED',
+        });
+      }
+
+      const eligibility =
+        typeof this.payrollRepo.getSoloOwnerOverrideEligibility === 'function'
+          ? await this.payrollRepo.getSoloOwnerOverrideEligibility(
+              tenantId,
+              approverId,
+            )
+          : null;
+
+      const isSoleSystemOwner =
+        eligibility !== null &&
+        eligibility.isActiveSystemDefaultOwner === true &&
+        eligibility.activeOwnerCount === 1;
+
+      if (!isSoleSystemOwner) {
+        const detail =
+          'Solo-Owner override denied: caller must be the sole active system-default OWNER in this tenant (active OWNER count must equal 1).';
         await this.recordWormAuditSafe({
           tenantId,
           actorUserId: approverId,
           action: 'PAYROLL_CYCLE_APPROVE_SOD_DENIED',
           entityType: 'PayrollCycle',
           entityId: cycleId,
-          summaryEn: `Four-Eyes SoD denied approval for cycle ${cycle.periodMonth} (${cycle.cycleCode}): preparer attempted self-approval`,
+          summaryEn: `Solo-Owner override denied for cycle ${cycle.periodMonth} (${cycle.cycleCode}): ${detail}`,
           beforeAfterJson: {
             cycleId,
             periodMonth: cycle.periodMonth,
             cycleCode: cycle.cycleCode,
-            attemptedAction: 'APPROVE',
+            attemptedAction: 'APPROVE_SOLO_OWNER_OVERRIDE',
             preparerId: cycle.preparerId,
             actorUserId: approverId,
-            decision: 'DENIED_FOUR_EYES_SOD',
+            isActiveSystemDefaultOwner: eligibility?.isActiveSystemDefaultOwner ?? false,
+            activeOwnerCount: eligibility?.activeOwnerCount ?? null,
+            decision: 'DENIED_SOLO_OWNER_INELIGIBLE',
           },
         });
+        throw new ForbiddenException({
+          type: 'https://docs.nexhr.io/problems/solo-owner-override-denied',
+          title: 'Solo-Owner Override Denied',
+          message: detail,
+          detail,
+          code: 'SOLO_OWNER_OVERRIDE_NOT_ELIGIBLE',
+        });
       }
-      throw err;
+
+      const stepUpVerified =
+        options.stepUpMfaVerified === true ||
+        this.verifyStepUpTotpForUser(
+          approverId,
+          eligibility.totpSecretEnc,
+          eligibility.mfaEnabled,
+          options.stepUpMfaCode,
+        );
+
+      if (!stepUpVerified) {
+        const detail =
+          'Solo-Owner override denied: verified Step-Up MFA (valid TOTP code with MFA enabled) is required.';
+        await this.recordWormAuditSafe({
+          tenantId,
+          actorUserId: approverId,
+          action: 'PAYROLL_CYCLE_APPROVE_SOD_DENIED',
+          entityType: 'PayrollCycle',
+          entityId: cycleId,
+          summaryEn: `Solo-Owner override denied for cycle ${cycle.periodMonth} (${cycle.cycleCode}): Step-Up MFA verification failed`,
+          beforeAfterJson: {
+            cycleId,
+            periodMonth: cycle.periodMonth,
+            cycleCode: cycle.cycleCode,
+            attemptedAction: 'APPROVE_SOLO_OWNER_OVERRIDE',
+            preparerId: cycle.preparerId,
+            actorUserId: approverId,
+            mfaEnabled: eligibility.mfaEnabled,
+            decision: 'DENIED_STEP_UP_MFA_REQUIRED',
+          },
+        });
+        throw new ForbiddenException({
+          type: 'https://docs.nexhr.io/problems/step-up-mfa-required',
+          title: 'Step-Up MFA Verification Required',
+          message: detail,
+          detail,
+          code: 'STEP_UP_MFA_REQUIRED',
+        });
+      }
+
+      effectiveSoloOwnerOverride = true;
+      normalizedOverrideReason = trimmedReason;
+    } else {
+      try {
+        this.cycleCommitService.assertFourEyesSod(cycle.preparerId, approverId);
+      } catch (err) {
+        if (err instanceof ForbiddenException) {
+          await this.recordWormAuditSafe({
+            tenantId,
+            actorUserId: approverId,
+            action: 'PAYROLL_CYCLE_APPROVE_SOD_DENIED',
+            entityType: 'PayrollCycle',
+            entityId: cycleId,
+            summaryEn: `Four-Eyes SoD denied approval for cycle ${cycle.periodMonth} (${cycle.cycleCode}): preparer attempted self-approval`,
+            beforeAfterJson: {
+              cycleId,
+              periodMonth: cycle.periodMonth,
+              cycleCode: cycle.cycleCode,
+              attemptedAction: 'APPROVE',
+              preparerId: cycle.preparerId,
+              actorUserId: approverId,
+              decision: 'DENIED_FOUR_EYES_SOD',
+            },
+          });
+        }
+        throw err;
+      }
     }
 
     const [payslips, payGroups, snapshot] = await Promise.all([
@@ -2771,7 +2938,15 @@ export class PayrollComplianceService {
       cycleId,
       approverId,
       preparerId: cycle.preparerId,
-      summaryEn: `Payroll cycle ${cycle.periodMonth} (${cycle.cycleCode}) approved and locked by ${approverId}`,
+      summaryEn: effectiveSoloOwnerOverride
+        ? `Payroll cycle ${cycle.periodMonth} (${cycle.cycleCode}) approved and locked via Solo-Owner Step-Up MFA override by ${approverId}`
+        : `Payroll cycle ${cycle.periodMonth} (${cycle.cycleCode}) approved and locked by ${approverId}`,
+      ...(effectiveSoloOwnerOverride
+        ? {
+            soloOwnerOverride: true,
+            overrideReason: normalizedOverrideReason,
+          }
+        : {}),
     });
 
     const pdfBatch = await this.payslipDeliveryService.enqueueBatchSafe(
@@ -2786,6 +2961,7 @@ export class PayrollComplianceService {
       approverId: persisted.approverId,
       lockedAt: persisted.lockedAt,
       auditId: persisted.auditId,
+      ...(effectiveSoloOwnerOverride ? { soloOwnerOverride: true } : {}),
       pdfQueue: {
         queue: pdfBatch.queue,
         concurrency: pdfBatch.concurrency,

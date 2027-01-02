@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createUnitOfWork } from '../../../../common/types/unit-of-work';
 import { HolidayCalendarClashService } from '../../services/sub-modules/holiday-calendar-clash.service';
 import { StatutoryLeaveGistService } from '../../services/sub-modules/statutory-leave-gist.service';
 import {
@@ -69,6 +70,18 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
       },
       wormAuditLog: {
         create: vi.fn().mockResolvedValue({ auditId: 'worm-1' }),
+      },
+      payrollAdjustment: {
+        create: vi.fn().mockResolvedValue({ adjustmentId: 'adj-1' }),
+      },
+      payrollCycle: {
+        findFirst: vi.fn().mockResolvedValue({ cycleId: 'cycle-next-open' }),
+      },
+      branch: {
+        findFirst: vi.fn().mockResolvedValue({ branchName: 'HQ' }),
+      },
+      department: {
+        findFirst: vi.fn().mockResolvedValue({ deptName: 'Ops' }),
       },
     };
     return {
@@ -1047,5 +1060,210 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
         }),
       }),
     );
+  });
+
+  it('approveLeaveRequestInUow emits forward-only LATE_LEAVE_POST_CUTOFF PayrollAdjustment without mutating locked DailyAttendanceSummary', async () => {
+    const queryRaw = vi
+      .fn()
+      .mockResolvedValueOnce([]) // GiST overlap check
+      .mockResolvedValueOnce([{ remaining_days: '12.00' }]); // balance deduction
+    const { tenantPrisma, tx } = createMockTenantPrisma(queryRaw);
+
+    tx.leaveRequest.findFirst
+      .mockResolvedValueOnce({
+        leaveId: 'lv-cutoff-1',
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        leaveTypeId: 'lt-al',
+        leaveType: 'AL',
+        startDate: '2026-04-20T00:00:00.000Z',
+        endDate: '2026-04-21T00:00:00.000Z',
+        totalDays: '2',
+        status: 'PENDING',
+        createdAt: '2026-04-19T00:00:00.000Z',
+      })
+      .mockResolvedValueOnce({
+        leaveId: 'lv-cutoff-1',
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        leaveTypeId: 'lt-al',
+        leaveType: 'AL',
+        startDate: '2026-04-20T00:00:00.000Z',
+        endDate: '2026-04-21T00:00:00.000Z',
+        totalDays: '2',
+        status: 'APPROVED',
+        createdAt: '2026-04-19T00:00:00.000Z',
+      });
+    tx.employee.findFirst.mockResolvedValueOnce({
+      userId: '11111111-1111-4111-8111-111111111111',
+    });
+    tx.leaveType.findFirst.mockResolvedValueOnce({ isPaid: true });
+    tx.dailyAttendanceSummary.findMany.mockResolvedValueOnce([
+      {
+        summaryId: 'sum-locked-1',
+        workDate: new Date('2026-04-20T00:00:00.000Z'),
+        lockedByCycleId: 'cycle-locked-apr',
+      },
+    ]);
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    const uow = createUnitOfWork('t-1', tx);
+    const res = await repo.approveLeaveRequestInUow(uow, {
+      tenantId: 't-1',
+      leaveId: 'lv-cutoff-1',
+      approverUserId: '22222222-2222-4222-8222-222222222222',
+      workflowId: 'wf-1',
+    });
+
+    expect(res.postCutoffAdjustmentCreated).toBe(true);
+    expect(res.adjustmentIds).toEqual(['adj-1']);
+    expect(res.lockedCycleIds).toEqual(['cycle-locked-apr']);
+    expect(tx.dailyAttendanceSummary.upsert).not.toHaveBeenCalled();
+    expect(tx.payrollAdjustment.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          tenantId: 't-1',
+          employeeId: 'emp-1',
+          originCycleId: 'cycle-locked-apr',
+          targetCycleId: 'cycle-next-open',
+          sourceType: 'LATE_LEAVE_POST_CUTOFF',
+          componentCode: 'LATE_LEAVE_POST_CUTOFF',
+          status: 'PENDING',
+          approvalWorkflowId: 'wf-1',
+        }),
+      }),
+    );
+  });
+
+  it('resolveAttendanceExceptionInUow NEVER calls dailyAttendanceSummary.upsert when lockedByCycleId !== null and inserts LATE_ATTENDANCE_POST_CUTOFF adjustment', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    tx.attendanceException.findFirst.mockResolvedValueOnce({
+      exceptionId: 'exc-locked-1',
+      tenantId: 't-1',
+      employeeId: 'emp-1',
+      workDate: new Date('2026-04-18T00:00:00.000Z'),
+      exceptionType: 'OUTSIDE_GEOFENCE',
+      status: 'OPEN',
+      detailsJson: { punchId: 'p-1', nextFsmState: 'CHECKED_IN' },
+      createdAt: new Date('2026-04-18T01:00:00.000Z'),
+    });
+    tx.employee.findFirst.mockResolvedValueOnce({
+      userId: '11111111-1111-4111-8111-111111111111',
+      employeeCode: 'JL-01',
+      fullNameEn: 'Sok Dara',
+      fullNameKh: 'សុខ តារា',
+    });
+    tx.attendancePunch.findMany.mockResolvedValueOnce([
+      {
+        punchId: 'p-1',
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        branchId: 'br-1',
+        punchedAt: new Date('2026-04-18T01:00:00.000Z'),
+        source: 'PWA',
+        fsmState: 'CHECKED_IN',
+        geofenceValid: false,
+        debounced: false,
+        overtimeMinutes: 0,
+        nightMinutes2205: 0,
+        riskScore: 55,
+        clientRequestId: null,
+        idempotencyKey: 'k-1',
+      },
+    ]);
+    tx.attendanceException.findMany.mockResolvedValueOnce([
+      {
+        exceptionId: 'exc-locked-1',
+        status: 'OPEN',
+        exceptionType: 'OUTSIDE_GEOFENCE',
+        detailsJson: { punchId: 'p-1' },
+      },
+    ]);
+    tx.dailyAttendanceSummary.findMany.mockResolvedValueOnce([
+      {
+        summaryId: 'sum-locked-2',
+        workDate: new Date('2026-04-18T00:00:00.000Z'),
+        lockedByCycleId: 'cycle-locked-apr',
+      },
+    ]);
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    const uow = createUnitOfWork('t-1', tx);
+    const res = await repo.resolveAttendanceExceptionInUow(uow, {
+      tenantId: 't-1',
+      exceptionId: 'exc-locked-1',
+      actorUserId: '22222222-2222-4222-8222-222222222222',
+      action: 'APPROVE',
+      resolutionNote: 'Verified field visit',
+      workflowId: 'wf-exc-1',
+    });
+
+    expect(res.postCutoffAdjustmentCreated).toBe(true);
+    expect(res.adjustmentId).toBe('adj-1');
+    expect(res.lockedByCycleId).toBe('cycle-locked-apr');
+    expect(res.summary).toBeNull();
+    expect(tx.dailyAttendanceSummary.upsert).not.toHaveBeenCalled();
+    expect(tx.attendancePunch.update).toHaveBeenCalled();
+    expect(tx.payrollAdjustment.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          originCycleId: 'cycle-locked-apr',
+          targetCycleId: 'cycle-next-open',
+          sourceType: 'LATE_ATTENDANCE_POST_CUTOFF',
+          componentCode: 'LATE_ATTENDANCE_POST_CUTOFF',
+          approvalWorkflowId: 'wf-exc-1',
+        }),
+      }),
+    );
+  });
+
+  it('createLeaveRequest passes subjectUserId, branchId, departmentId to startWorkflow callback for proxy submissions', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    tx.leaveRequest.create.mockResolvedValueOnce({
+      leaveId: 'lv-proxy-1',
+      tenantId: 't-1',
+      employeeId: 'emp-sub',
+      leaveTypeId: 'lt-al',
+      leaveType: 'AL',
+      startDate: new Date('2026-06-08T00:00:00.000Z'),
+      endDate: new Date('2026-06-10T00:00:00.000Z'),
+      totalDays: '3',
+      sickMonthTier: null,
+      status: 'PENDING',
+      reason: 'Proxy',
+      version: 1,
+      createdAt: new Date(),
+    });
+    tx.employee.findFirst.mockResolvedValueOnce({
+      userId: 'user-subordinate',
+      branchId: 'br-1',
+      departmentId: 'dept-1',
+    });
+
+    const startWorkflow = vi.fn().mockResolvedValue(undefined);
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    await repo.createLeaveRequest({
+      tenantId: 't-1',
+      employeeId: 'emp-sub',
+      actorUserId: 'user-supervisor',
+      leaveTypeId: 'lt-al',
+      leaveType: 'AL',
+      startDate: new Date('2026-06-08T00:00:00.000Z'),
+      endDate: new Date('2026-06-10T00:00:00.000Z'),
+      totalDays: '3',
+      reason: 'Proxy',
+      startWorkflow,
+    });
+
+    expect(startWorkflow).toHaveBeenCalledTimes(1);
+    expect(startWorkflow.mock.calls[0][1]).toEqual({
+      leaveId: 'lv-proxy-1',
+      targetVersion: 1,
+      requesterUserId: 'user-supervisor',
+      subjectUserId: 'user-subordinate',
+      branchId: 'br-1',
+      departmentId: 'dept-1',
+    });
+    expect(tx.approvalWorkflowInstance.create).not.toHaveBeenCalled();
   });
 });

@@ -12,6 +12,7 @@ import {
   Query,
   Req,
   Res,
+  SetMetadata,
   StreamableFile,
   UnauthorizedException,
   type PipeTransform,
@@ -34,6 +35,11 @@ import {
   type AuthenticatedUser,
   type RequiredScopeTier,
 } from '../../../common/decorators';
+import {
+  ACTION_KEY_META,
+  ACTION_SCOPE_META,
+  Action,
+} from '../../../common/decorators/action.decorator';
 import type { RbacContext } from '../../../common/guards/rbac.guard';
 import { buildContentDispositionHeader } from '../../../common/utils/csv-export.util';
 import {
@@ -335,7 +341,7 @@ export class PayrollComplianceController {
   }
 
   @Post('cycles')
-  @RequirePermission('payroll:cycles:calculate', 'TENANT')
+  @Action('payroll.cycles.calculate')
   @ApiOperation({ summary: 'Create a new DRAFT payroll cycle for the current tenant' })
   @ApiCreatedResponse({
     type: PayrollCycleResponseDto,
@@ -386,7 +392,7 @@ export class PayrollComplianceController {
 
   @Post('preview')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('payroll:cycles:calculate', 'TENANT')
+  @Action('payroll.cycles.calculate')
   @ApiOperation({
     summary: 'Preview NSSF, GDT ToS/FBT, Prakas 443, and FDC 5% calculation against tenant snapshot policy',
   })
@@ -403,7 +409,7 @@ export class PayrollComplianceController {
   }
 
   @Post('cycles/calculate')
-  @RequirePermission('payroll:cycles:calculate', 'TENANT')
+  @Action('payroll.cycles.calculate')
   @ApiOperation({
     summary: 'Execute Two-Phase Draft payroll calculation persisting Payslip, PayslipLineItem, and RuleExecutionTrace',
   })
@@ -469,9 +475,9 @@ export class PayrollComplianceController {
   }
 
   @Post('cycles/:id/approve')
-  @RequirePermission('payroll:cycles:approve', 'TENANT')
+  @Action('payroll.cycles.lock')
   @ApiOperation({
-    summary: 'Approve and LOCK payroll cycle enforcing server-side reconciliation, Four-Eyes SoD, WORM audit, and PDF queue dispatch',
+    summary: 'Approve and LOCK payroll cycle enforcing server-side reconciliation, Four-Eyes SoD (or audited Solo-Owner Step-Up MFA override), WORM audit, and PDF queue dispatch',
   })
   @ApiParam({ name: 'id', description: 'Payroll cycle UUID' })
   @ApiCreatedResponse({
@@ -481,12 +487,12 @@ export class PayrollComplianceController {
   @ApiResponse({
     status: 400,
     type: ProblemDetailsDto,
-    description: 'Invalid UUID or server-side reconciliation blocking errors detected',
+    description: 'Invalid UUID, missing solo-owner override reason, or server-side reconciliation blocking errors detected',
   })
   @ApiResponse({
     status: 403,
     type: ProblemDetailsDto,
-    description: 'Four-Eyes Segregation of Duties violation',
+    description: 'Four-Eyes Segregation of Duties violation or failed Solo-Owner Step-Up MFA check',
   })
   @ApiResponse({
     status: 404,
@@ -509,12 +515,19 @@ export class PayrollComplianceController {
       cycleId,
       this.requireUser(user).userId,
       dto?.blockingErrors ?? [],
+      {
+        soloOwnerOverride: dto?.soloOwnerOverride,
+        overrideReason: dto?.overrideReason,
+        stepUpMfaCode: dto?.stepUpMfaCode,
+      },
     );
   }
 
   @Post('cycles/:id/mark-paid')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('payroll:cycles:approve', 'TENANT')
+  @SetMetadata(ACTION_KEY_META, 'payroll.cycles.mark-paid')
+  @SetMetadata(ACTION_SCOPE_META, 'TENANT')
+  @RequirePermission('payroll:cycles:approve', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary: 'Transition a LOCKED payroll cycle to PAID enforcing Four-Eyes SoD and WORM audit',
   })

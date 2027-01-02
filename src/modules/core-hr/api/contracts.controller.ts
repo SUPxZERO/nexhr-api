@@ -10,6 +10,7 @@ import {
   Query,
   Req,
   Res,
+  SetMetadata,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
@@ -32,6 +33,10 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import {
+  ACTION_KEY_META,
+  Action,
+} from '../../../common/decorators/action.decorator';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
 import {
@@ -337,7 +342,7 @@ export class ContractsController {
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
-  @RequirePermission('core-hr:contracts:write', 'TENANT', 'Sensitive')
+  @Action('core-hr.contracts.create')
   @ApiOperation({
     summary:
       'Create a bi-temporal UDC/FDC contract (salary encrypted server-side)',
@@ -393,6 +398,7 @@ export class ContractsController {
   }
 
   @Patch(':contractId')
+  @SetMetadata(ACTION_KEY_META, 'core-hr.contracts.salary.update')
   @RequirePermission('core-hr:contracts:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary: 'Update a bi-temporal UDC/FDC contract',

@@ -38,6 +38,7 @@ import {
   CONTRACT_TYPES,
   CORE_HR_REPOSITORY,
   EMPLOYEE_STATUSES,
+  LAST_OWNER_AUDIT_RECORDED,
   type BranchRecord,
   type BulkEmployeeActionValue,
   type ContractTypeValue,
@@ -146,6 +147,26 @@ export interface EmployeeOffboardedEventPayload {
   auditId: string;
 }
 
+export interface EmployeePiiClearanceOptions {
+  /** Legacy combined flag: enables both Identity/Banking & Compensation/Payroll packs when granular flags are omitted. */
+  includeSensitive?: boolean;
+  /** Pack 2 — HR Identity & Banking (`nssfId`, `bankCode`, `nationalIdMasked`, `bankAccountMasked`, Personal customFields). */
+  hasIdentityBankingPii?: boolean;
+  /** Pack 3 — Compensation & Payroll (`baseSalary`, `salaryCurrency`, `opening6mWageHistory`, `devicePin`, Sensitive customFields). */
+  hasCompensationPayrollPii?: boolean;
+}
+
+function resolvePiiPacks(options?: EmployeePiiClearanceOptions): {
+  hasIdentityBankingPii: boolean;
+  hasCompensationPayrollPii: boolean;
+} {
+  const legacyAll = options?.includeSensitive === true;
+  const hasIdentityBankingPii = options?.hasIdentityBankingPii ?? legacyAll;
+  const hasCompensationPayrollPii =
+    options?.hasCompensationPayrollPii ?? legacyAll;
+  return { hasIdentityBankingPii, hasCompensationPayrollPii };
+}
+
 export interface EmployeePublicView
   extends Omit<
     EmployeeRecord,
@@ -156,11 +177,21 @@ export interface EmployeePublicView
   fdcAlert?: FdcAlertSummary;
 }
 
+export type SanitizedFdcTenureContract = Omit<
+  ContractWithPriorTenureRecord,
+  'baseSalaryEnc' | 'salaryCurrency' | 'priorFdcGrossWagesTotal'
+> & {
+  salaryCurrency: string | null;
+  priorFdcGrossWagesTotal: number | null;
+};
+
 export interface EmployeeDetailView extends EmployeePublicView {
   opening6mWageHistory?: unknown | null;
   devicePin?: string | null;
   activeContract: DecryptedContractView | null;
-  fdcTenure: FdcTenureEvaluation;
+  fdcTenure: Omit<FdcTenureEvaluation, 'contracts'> & {
+    contracts: SanitizedFdcTenureContract[];
+  };
 }
 
 export interface CreateEmployeeCommand extends UpsertEmployeeInput {
@@ -423,7 +454,10 @@ function buildCustomFieldZodSchema(
 function filterCustomFieldsByClearance(
   customFields: unknown,
   definitions: ReadonlyArray<CoreHrCustomFieldDefinitionRecord>,
-  includeSensitive: boolean,
+  clearance: {
+    hasIdentityBankingPii: boolean;
+    hasCompensationPayrollPii: boolean;
+  },
 ): Record<string, unknown> | null {
   if (
     customFields === null ||
@@ -435,7 +469,10 @@ function filterCustomFieldsByClearance(
   }
 
   const record = customFields as Record<string, unknown>;
-  if (includeSensitive) {
+  if (
+    clearance.hasIdentityBankingPii &&
+    clearance.hasCompensationPayrollPii
+  ) {
     return { ...record };
   }
 
@@ -446,8 +483,11 @@ function filterCustomFieldsByClearance(
   const filtered: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(record)) {
     const tier = sensitivityByKey.get(key) ?? 'Personal';
-    // Strip Sensitive and Personal keys when caller lacks Sensitive clearance
     if (tier === 'Basic') {
+      filtered[key] = value;
+    } else if (tier === 'Personal' && clearance.hasIdentityBankingPii) {
+      filtered[key] = value;
+    } else if (tier === 'Sensitive' && clearance.hasCompensationPayrollPii) {
       filtered[key] = value;
     }
   }
@@ -594,41 +634,40 @@ export class EmployeeLifecycleService {
 
   private toPublicView(
     row: EmployeeRecord,
-    options?: {
+    options?: EmployeePiiClearanceOptions & {
       fdcAlert?: FdcAlertSummary;
       definitions?: ReadonlyArray<CoreHrCustomFieldDefinitionRecord>;
-      includeSensitive?: boolean;
     },
   ): EmployeePublicView {
     const {
       nationalIdEnc,
       bankAccountEnc,
+      nssfId,
+      bankCode,
       opening6mWageHistory: _opening6mWageHistory,
       devicePin: _devicePin,
       customFields,
       ...rest
     } = row;
 
-    const includeSensitive = options?.includeSensitive ?? false;
+    const clearance = resolvePiiPacks(options);
     const sanitizedCustomFields = filterCustomFieldsByClearance(
       customFields,
       options?.definitions ?? [],
-      includeSensitive,
+      clearance,
     );
 
     return {
       ...rest,
+      nssfId: clearance.hasIdentityBankingPii ? nssfId : null,
+      bankCode: clearance.hasIdentityBankingPii ? bankCode : null,
       customFields: sanitizedCustomFields,
-      nationalIdMasked: this.decryptToMask(
-        row.tenantId,
-        'national_id_enc',
-        nationalIdEnc,
-      ),
-      bankAccountMasked: this.decryptToMask(
-        row.tenantId,
-        'bank_account_enc',
-        bankAccountEnc,
-      ),
+      nationalIdMasked: clearance.hasIdentityBankingPii
+        ? this.decryptToMask(row.tenantId, 'national_id_enc', nationalIdEnc)
+        : null,
+      bankAccountMasked: clearance.hasIdentityBankingPii
+        ? this.decryptToMask(row.tenantId, 'bank_account_enc', bankAccountEnc)
+        : null,
       ...(options?.fdcAlert !== undefined
         ? { fdcAlert: options.fdcAlert }
         : {}),
@@ -637,7 +676,7 @@ export class EmployeeLifecycleService {
 
   async toEmployeePublicView(
     row: EmployeeRecord,
-    options?: { fdcAlert?: FdcAlertSummary; includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions & { fdcAlert?: FdcAlertSummary },
   ): Promise<EmployeePublicView> {
     const definitions =
       (await this.repository.listCustomFieldDefinitions(
@@ -647,7 +686,9 @@ export class EmployeeLifecycleService {
     return this.toPublicView(row, {
       fdcAlert: options?.fdcAlert,
       definitions,
-      includeSensitive: options?.includeSensitive ?? false,
+      includeSensitive: options?.includeSensitive,
+      hasIdentityBankingPii: options?.hasIdentityBankingPii,
+      hasCompensationPayrollPii: options?.hasCompensationPayrollPii,
     });
   }
 
@@ -825,7 +866,7 @@ export class EmployeeLifecycleService {
   async listEmployees(
     tenantId: string,
     query: ListEmployeesQuery,
-    options?: { includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions,
   ): Promise<EmployeePublicView[]> {
     const [rows, definitions] = await Promise.all([
       this.repository.listEmployees(tenantId, query),
@@ -835,7 +876,7 @@ export class EmployeeLifecycleService {
       return [];
     }
 
-    const includeSensitive = options?.includeSensitive ?? false;
+    const clearance = resolvePiiPacks(options);
 
     // Batch-fetch contracts in a single query to avoid N+1 on /employees.
     const employeeIds = rows.map((r) => r.employeeId);
@@ -859,7 +900,7 @@ export class EmployeeLifecycleService {
           contractsByEmp.get(row.employeeId) ?? [],
         ),
         definitions: definitions ?? [],
-        includeSensitive,
+        ...clearance,
       }),
     );
   }
@@ -867,9 +908,9 @@ export class EmployeeLifecycleService {
   async listEmployeesPage(
     tenantId: string,
     query: ListEmployeesQuery,
-    options?: { includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions,
   ): Promise<ListEnvelope<EmployeePublicView>> {
-    const includeSensitive = options?.includeSensitive ?? false;
+    const clearance = resolvePiiPacks(options);
     const limit = Math.min(200, Math.max(1, query.limit ?? 25));
     const needsFdcEvaluation = Boolean(query.fdcAlert || query.includeFacets);
 
@@ -1024,7 +1065,7 @@ export class EmployeeLifecycleService {
             contractsByEmp.get(row.employeeId) ?? [],
           ),
           definitions: definitions ?? [],
-          includeSensitive,
+          ...clearance,
         }),
       ),
       pageInfo: page.pageInfo,
@@ -1035,7 +1076,7 @@ export class EmployeeLifecycleService {
   async getEmployeeById(
     tenantId: string,
     employeeId: string,
-    options?: { includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions,
   ): Promise<EmployeeDetailView> {
     const [row, definitions] = await Promise.all([
       this.repository.findEmployeeById(tenantId, employeeId),
@@ -1045,11 +1086,11 @@ export class EmployeeLifecycleService {
       throw new NotFoundException(`Employee ${employeeId} not found`);
     }
 
-    const includeSensitive = options?.includeSensitive ?? false;
+    const clearance = resolvePiiPacks(options);
 
     const [contracts, fdcTenure] = await Promise.all([
       this.biTemporalContractFdc.listContracts(tenantId, employeeId, {
-        includeSalary: includeSensitive,
+        includeSalary: clearance.hasCompensationPayrollPii,
       }),
       this.biTemporalContractFdc.evaluateFdcTenure(tenantId, employeeId),
     ]);
@@ -1065,23 +1106,44 @@ export class EmployeeLifecycleService {
         tacitUdcConversionPending: fdcTenure.tacitUdcConversionPending,
       },
       definitions: definitions ?? [],
-      includeSensitive,
+      ...clearance,
     });
 
-    if (includeSensitive) {
+    const sanitizedFdcTenure: EmployeeDetailView['fdcTenure'] = {
+      ...fdcTenure,
+      contracts: fdcTenure.contracts.map((contract) => {
+        const {
+          baseSalaryEnc: _baseSalaryEnc,
+          salaryCurrency,
+          priorFdcGrossWagesTotal,
+          ...safeContract
+        } = contract;
+        return {
+          ...safeContract,
+          salaryCurrency: clearance.hasCompensationPayrollPii
+            ? salaryCurrency
+            : null,
+          priorFdcGrossWagesTotal: clearance.hasCompensationPayrollPii
+            ? priorFdcGrossWagesTotal
+            : null,
+        };
+      }),
+    };
+
+    if (clearance.hasCompensationPayrollPii) {
       return {
         ...base,
         opening6mWageHistory: row.opening6mWageHistory,
         devicePin: row.devicePin,
         activeContract,
-        fdcTenure,
+        fdcTenure: sanitizedFdcTenure,
       };
     }
 
     return {
       ...base,
       activeContract,
-      fdcTenure,
+      fdcTenure: sanitizedFdcTenure,
     };
   }
 
@@ -1687,9 +1749,10 @@ export class EmployeeLifecycleService {
   private async prepareEmployeesExportRows(
     tenantId: string,
     query: ListEmployeesQuery,
-    options?: { includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions,
   ): Promise<{
-    includeSensitive: boolean;
+    hasIdentityBankingPii: boolean;
+    hasCompensationPayrollPii: boolean;
     rows: Array<{
       employeeCode: string;
       fullNameEn: string;
@@ -1713,7 +1776,8 @@ export class EmployeeLifecycleService {
       fdcCapAlert: string;
     }>;
   }> {
-    const includeSensitive = options?.includeSensitive ?? false;
+    const { hasIdentityBankingPii, hasCompensationPayrollPii } =
+      resolvePiiPacks(options);
     const { fdcAlert: fdcAlertFilter, ...repoQuery } = query;
 
     const [rawEmployees, branches, departments] = await Promise.all([
@@ -1806,7 +1870,7 @@ export class EmployeeLifecycleService {
       const fdcAlert = buildFdcAlertSummary(empContracts);
 
       let decryptedSalary = '';
-      if (includeSensitive && activeContract) {
+      if (hasCompensationPayrollPii && activeContract) {
         try {
           decryptedSalary = this.fieldEncryption.decrypt(
             activeContract.baseSalaryEnc,
@@ -1828,16 +1892,16 @@ export class EmployeeLifecycleService {
         terminationDate: formatIsoDateOnly(emp.terminationDate),
         residencyStatus: emp.residencyStatus,
         dependentsCount: emp.dependentsCount,
-        nssfId: includeSensitive ? (emp.nssfId ?? '') : '',
-        bankCode: includeSensitive ? (emp.bankCode ?? '') : '',
-        nationalIdMasked: includeSensitive
+        nssfId: hasIdentityBankingPii ? (emp.nssfId ?? '') : '',
+        bankCode: hasIdentityBankingPii ? (emp.bankCode ?? '') : '',
+        nationalIdMasked: hasIdentityBankingPii
           ? (this.decryptToMask(
               emp.tenantId,
               'national_id_enc',
               emp.nationalIdEnc,
             ) ?? '')
           : '',
-        bankAccountMasked: includeSensitive
+        bankAccountMasked: hasIdentityBankingPii
           ? (this.decryptToMask(
               emp.tenantId,
               'bank_account_enc',
@@ -1847,7 +1911,7 @@ export class EmployeeLifecycleService {
         activeContractType: activeContract?.contractType ?? '',
         payBasis: activeContract?.payBasis ?? '',
         baseSalary: decryptedSalary,
-        salaryCurrency: includeSensitive
+        salaryCurrency: hasCompensationPayrollPii
           ? (activeContract?.salaryCurrency ?? '')
           : '',
         fdcCumulativeMonths: fdcAlert.totalCumulativeFdcMonths,
@@ -1855,13 +1919,13 @@ export class EmployeeLifecycleService {
       };
     });
 
-    return { includeSensitive, rows };
+    return { hasIdentityBankingPii, hasCompensationPayrollPii, rows };
   }
 
   async exportEmployeesCsv(
     tenantId: string,
     query: ListEmployeesQuery,
-    options?: { includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions,
   ): Promise<string> {
     const { rows } = await this.prepareEmployeesExportRows(
       tenantId,
@@ -1898,16 +1962,13 @@ export class EmployeeLifecycleService {
   async exportEmployeesXlsx(
     tenantId: string,
     query: ListEmployeesQuery,
-    options?: { includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions,
   ): Promise<Buffer> {
-    const { includeSensitive, rows } = await this.prepareEmployeesExportRows(
-      tenantId,
-      query,
-      options,
-    );
+    const { hasIdentityBankingPii, hasCompensationPayrollPii, rows } =
+      await this.prepareEmployeesExportRows(tenantId, query, options);
 
     let salaryColType: ExcelColumnType = 'text';
-    if (includeSensitive) {
+    if (hasCompensationPayrollPii) {
       const currencies = new Set(
         rows
           .map((r) => r.salaryCurrency.trim().toUpperCase())
@@ -1977,12 +2038,19 @@ export class EmployeeLifecycleService {
       },
     ];
 
+    const exportSubtitle =
+      hasIdentityBankingPii && hasCompensationPayrollPii
+        ? 'RBAC-Scoped Employee Directory (Authorized Compensation & Masked PII)'
+        : hasCompensationPayrollPii
+          ? 'RBAC-Scoped Employee Directory (Authorized Compensation; Identity & Banking Masked)'
+          : hasIdentityBankingPii
+            ? 'RBAC-Scoped Employee Directory (Authorized Identity & Banking; Compensation Masked)'
+            : 'RBAC-Scoped Employee Directory (PII & Compensation Masked)';
+
     return buildStyledExcelWorkbook({
       sheetName: 'Employees',
       title: 'NEXHR Employee Directory',
-      subtitle: includeSensitive
-        ? 'RBAC-Scoped Employee Directory (Authorized Compensation & Masked PII)'
-        : 'RBAC-Scoped Employee Directory (PII & Compensation Masked)',
+      subtitle: exportSubtitle,
       columns,
       rows,
     });
@@ -3084,7 +3152,39 @@ export class EmployeeLifecycleService {
       );
     }
 
-    const result = await this.repository.executeOffboardingBundle(input);
+    let result: OffboardingBundleResult;
+    try {
+      result = await this.repository.executeOffboardingBundle(input);
+    } catch (err) {
+      const isLastOwnerConflict =
+        err instanceof ConflictException &&
+        err.message.includes('LAST_OWNER_LOCKOUT');
+      const alreadyAudited =
+        isLastOwnerConflict &&
+        Boolean((err as unknown as Record<symbol, unknown>)[LAST_OWNER_AUDIT_RECORDED]);
+      if (isLastOwnerConflict && !alreadyAudited) {
+        await this.repository.writeAuditLog?.({
+          tenantId: input.tenantId,
+          actorUserId: input.actorUserId,
+          actorKind: 'HUMAN',
+          action: 'EMPLOYEE_OFFBOARD_LAST_OWNER_DENIED',
+          entityType: 'Employee',
+          entityId: existing.employeeId,
+          summaryEn: `Blocked offboarding of sole active OWNER ${existing.employeeCode} (LAST_OWNER_LOCKOUT)`,
+          summaryKh: `បានរារាំងការបញ្ចប់កិច្ចសន្យាម្ចាស់ស្ថាប័នតែម្នាក់គត់ ${existing.employeeCode}`,
+          beforeAfterJson: {
+            denied: true,
+            reason: 'LAST_OWNER_LOCKOUT',
+            employeeId: existing.employeeId,
+            employeeCode: existing.employeeCode,
+            targetUserId: existing.userId,
+            departureReason: input.departureReason,
+            terminationDate: input.terminationDate.toISOString(),
+          },
+        });
+      }
+      throw err;
+    }
     const payload: EmployeeOffboardedEventPayload = {
       tenantId: result.tenantId,
       employeeId: result.employeeId,

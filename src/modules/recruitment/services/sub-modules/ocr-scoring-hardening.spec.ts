@@ -1,4 +1,5 @@
 import { BadRequestException, PayloadTooLargeException } from '@nestjs/common';
+import { writeFile } from 'node:fs/promises';
 import { describe, expect, it, vi } from 'vitest';
 import {
   HybridScoringTaxonomyService,
@@ -12,8 +13,32 @@ import {
   MAX_PDF_PAGES,
   buildSanitizedExecEnv,
   inspectDocxZipSafety,
+  inspectPdfOperatorListAnomalies,
   ZeroCostParserOcrService,
 } from './zero-cost-parser-ocr.service';
+
+function buildMinimalSyntheticPdf(streamContent: string): Buffer {
+  const objs = [
+    '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n',
+    '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n',
+    '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n',
+    '4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n',
+    `5 0 obj << /Length ${Buffer.byteLength(streamContent, 'latin1')} >> stream\n${streamContent}\nendstream endobj\n`,
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  for (const o of objs) {
+    offsets.push(pdf.length);
+    pdf += o;
+  }
+  const xrefPos = pdf.length;
+  pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objs.length; i += 1) {
+    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer << /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF`;
+  return Buffer.from(pdf, 'latin1');
+}
 
 interface SyntheticZipEntry {
   name: string;
@@ -286,5 +311,201 @@ describe('HybridScoringTaxonomyService Hardening', () => {
     expect(Number.isFinite(evalResult.scores.educationScore)).toBe(true);
     expect(evalResult.externalApiCalls).toBe(0);
     expect(evalResult.marginalCostUsd).toBe(0);
+  });
+});
+
+describe('ZeroCostParserOcrService Wave 1A Glass-Box Parser & Operator Inspection', () => {
+  it('preserves inline content after colon/dash on EN and Khmer section headers without breaking narrative prose', () => {
+    const parser = new ZeroCostParserOcrService();
+    const segmented = parser.segmentSections(
+      [
+        'Summary: Dedicated payroll specialist with 5 years in Cambodia.',
+        'Experience working across multi-branch factories in Phnom Penh.',
+        'Skills: TypeScript, NestJS, PostgreSQL',
+        'ជំនាញ៖ គណនេយ្យ, ប.ស.ស, ច្បាប់ការងារកម្ពុជា',
+        'Education - Bachelor of Accounting',
+        'Languages: Khmer, English',
+      ].join('\n'),
+    );
+
+    expect(segmented.SUMMARY).toContain('Dedicated payroll specialist');
+    // Narrative sentence starting with "Experience working..." stays inside SUMMARY (not swallowed)
+    expect(segmented.SUMMARY).toContain('Experience working across multi-branch');
+    expect(segmented.SKILLS).toContain('TypeScript, NestJS, PostgreSQL');
+    expect(segmented.SKILLS).toContain('គណនេយ្យ, ប.ស.ស');
+    expect(segmented.EDUCATION).toContain('Bachelor of Accounting');
+    expect(segmented.LANGUAGES).toContain('Khmer, English');
+  });
+
+  it('triggers per-page OCR ONLY on sparse pages of mixed digital + scanned PDFs while preserving digital pages', async () => {
+    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const ocrRunner = vi.fn(
+      async () => 'Scanned Page 2 OCR\nជំនាញ៖ ប.ស.ស, ច្បាប់ការងារកម្ពុជា',
+    );
+    const parser = new ZeroCostParserOcrService(ocrRunner);
+
+    // Mixed 3-page PDF: page 1 digital (120+ chars), page 2 scanned (0 chars), page 3 digital (100+ chars)
+    (parser as unknown as { loadUnpdf: () => Promise<unknown> }).loadUnpdf = vi.fn(
+      async () => ({
+        extractText: async () => ({
+          totalPages: 3,
+          text: [
+            'Page 1 Digital Summary: Senior HR & Payroll Officer with extensive experience managing Cambodian Labor Law compliance and monthly payroll.',
+            '   ',
+            'Page 3 Digital Education: Bachelor of Business Administration from Norton University, Phnom Penh, Cambodia.',
+          ],
+        }),
+      }),
+    );
+
+    const execSpy = vi.fn(async (_bin: string, args: readonly string[]) => {
+      // Must target ONLY page 2 (-f 2 -l 2)
+      expect(_bin).toBe('pdftoppm');
+      expect(args.slice(0, 6)).toEqual(['-png', '-r', '200', '-f', '2', '-l']);
+      expect(args[6]).toBe('2');
+      const prefix = args[8]!;
+      await writeFile(`${prefix}-2.png`, fakePng);
+      return { stdout: '', stderr: '' };
+    });
+    (parser as unknown as { pdfExecFile: typeof execSpy }).pdfExecFile = execSpy;
+
+    const parsed = await parser.extractTextFromBuffer(
+      Buffer.from('%PDF-1.7\nmixed-digital-scanned', 'utf8'),
+      'mixed-cv.pdf',
+      'application/pdf',
+    );
+
+    expect(execSpy).toHaveBeenCalledTimes(1);
+    expect(ocrRunner).toHaveBeenCalledTimes(1);
+    expect(parsed.usedOcr).toBe(true);
+    expect(parsed.ocrPages).toEqual([2]);
+    expect(parsed.rawText).toContain('Page 1 Digital Summary');
+    expect(parsed.rawText).toContain('Scanned Page 2 OCR');
+    expect(parsed.rawText).toContain('Page 3 Digital Education');
+    expect(parsed.sections.SKILLS).toContain('ប.ស.ស');
+  });
+
+  it('extracts normalized [0..1] PDF bounding boxes and detects white-on-white, micro-font, and off-page operator anomalies on a real synthetic PDF', async () => {
+    const parser = new ZeroCostParserOcrService();
+    const stream = [
+      'BT',
+      '/F1 12 Tf 0 0 0 rg 1 0 0 1 72 720 Tm (EXPERIENCE) Tj',
+      '/F1 11 Tf 0 0 0 rg 1 0 0 1 72 700 Tm (Senior HR Officer at JL Enterprise managing NSSF and Payroll compliance) Tj',
+      '1 1 1 rg /F1 10 Tf 1 0 0 1 72 680 Tm (hidden white text kubernetes rust) Tj',
+      '0 0 0 rg /F1 1.5 Tf 1 0 0 1 72 660 Tm (micro font stuffed keywords) Tj',
+      '0 0 0 rg /F1 10 Tf 1 0 0 1 -150 640 Tm (offpage secret text) Tj',
+      'ET',
+    ].join('\n');
+    const pdfBuffer = buildMinimalSyntheticPdf(stream);
+
+    const parsed = await parser.extractTextFromBuffer(
+      pdfBuffer,
+      'adversarial-cv.pdf',
+      'application/pdf',
+    );
+
+    expect(parsed.pageCount).toBe(1);
+    expect(parsed.pageTextSpans).toBeDefined();
+    expect(parsed.pageTextSpans!.length).toBeGreaterThanOrEqual(2);
+    for (const span of parsed.pageTextSpans!) {
+      expect(span.page).toBe(1);
+      expect(span.x).toBeGreaterThanOrEqual(0);
+      expect(span.x).toBeLessThanOrEqual(1);
+      expect(span.top).toBeGreaterThanOrEqual(0);
+      expect(span.top).toBeLessThanOrEqual(1);
+      expect(span.width).toBeGreaterThanOrEqual(0);
+      expect(span.height).toBeGreaterThan(0);
+    }
+
+    const anomalyTypes = (parsed.pdfOperatorAnomalies ?? []).map((a) => a.type);
+    expect(anomalyTypes).toContain('WHITE_TEXT');
+    expect(anomalyTypes).toContain('MICRO_FONT');
+    expect(anomalyTypes).toContain('OFF_PAGE_TEXT');
+    expect(
+      parsed.pdfOperatorAnomalies!.find((a) => a.type === 'WHITE_TEXT')?.snippet,
+    ).toContain('hidden white text');
+  });
+
+  it('orders multi-column PDF spans in column-aware reading order (left column before right column)', async () => {
+    const parser = new ZeroCostParserOcrService();
+    const leftLines = [
+      { str: 'EXPERIENCE', y: 700 },
+      { str: '2022 - Present: HR Lead', y: 675 },
+      { str: 'Managed NSSF filings', y: 650 },
+      { str: '2019 - 2022: HR Officer', y: 625 },
+      { str: 'Handled GDT payroll', y: 600 },
+    ];
+    const rightLines = [
+      { str: 'SKILLS', y: 700 },
+      { str: 'Cambodia Labor Law', y: 675 },
+      { str: 'Prakas 443', y: 650 },
+      { str: 'EDUCATION', y: 625 },
+      { str: 'Bachelor of Business', y: 600 },
+    ];
+
+    const items = [
+      // Interleaved top-to-bottom like raw PDF streams
+      ...leftLines.flatMap((l, idx) => [
+        { str: l.str, width: 180, height: 11, transform: [11, 0, 0, 11, 40, l.y] },
+        {
+          str: rightLines[idx].str,
+          width: 180,
+          height: 11,
+          transform: [11, 0, 0, 11, 330, rightLines[idx].y],
+        },
+      ]),
+    ];
+
+    (parser as unknown as { loadUnpdf: () => Promise<unknown> }).loadUnpdf = vi.fn(
+      async () => ({
+        getDocumentProxy: async () => ({
+          numPages: 1,
+          getPage: async () => ({
+            getViewport: () => ({ width: 612, height: 792, viewBox: [0, 0, 612, 792] }),
+            getTextContent: async () => ({ items }),
+            getOperatorList: async () => ({ fnArray: [], argsArray: [] }),
+          }),
+        }),
+      }),
+    );
+
+    const parsed = await parser.extractTextFromBuffer(
+      Buffer.from('%PDF-1.7\nmulti-col', 'utf8'),
+      'two-col-cv.pdf',
+      'application/pdf',
+    );
+
+    expect(parsed.pagesMeta?.[0]?.columnLayout).toBe('MULTI_COLUMN');
+    // Left column (EXPERIENCE + GDT payroll) MUST appear completely before right column (SKILLS + Bachelor)
+    expect(parsed.rawText.indexOf('Handled GDT payroll')).toBeLessThan(
+      parsed.rawText.indexOf('SKILLS'),
+    );
+    expect(parsed.sections.EXPERIENCE).toContain('Handled GDT payroll');
+    expect(parsed.sections.SKILLS).toContain('Prakas 443');
+    expect(parsed.sections.EDUCATION).toContain('Bachelor of Business');
+  });
+
+  it('detects invisible rendering mode (Tr=3) in inspectPdfOperatorListAnomalies and keeps preprocessImageForOcr fail-open', async () => {
+    const anomalies = inspectPdfOperatorListAnomalies(
+      {
+        fnArray: [31, 38, 37, 42, 44, 32],
+        argsArray: [
+          null,
+          [3],
+          ['F1', 10],
+          [1, 0, 0, 1, 72, 700],
+          [[{ unicode: 'invisible hidden prompt injection' }]],
+          null,
+        ],
+      },
+      1,
+      { width: 612, height: 792, viewBox: [0, 0, 612, 792] },
+    );
+    expect(anomalies.some((a) => a.type === 'INVISIBLE_RENDER_MODE')).toBe(true);
+
+    const parser = new ZeroCostParserOcrService();
+    const tinyBuf = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+    const prepared = await parser.preprocessImageForOcr(tinyBuf);
+    expect(prepared).toEqual(tinyBuf);
   });
 });

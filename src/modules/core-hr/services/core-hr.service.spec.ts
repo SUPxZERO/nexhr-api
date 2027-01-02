@@ -2484,5 +2484,254 @@ describe('CoreHrService', () => {
         leaveAsOfDate: '2026-01-01',
       });
     });
+
+    it('enforces 3-Pack PII stripping identically across listEmployees, listEmployeesPage, getEmployeeById, exportEmployeesCsv, and exportEmployeesXlsx', async () => {
+      const { service, repository, fieldEncryption } = buildService();
+      vi.mocked(repository.listCustomFieldDefinitions).mockResolvedValue([
+        {
+          fieldDefId: 'cf-b',
+          tenantId: TENANT_ID,
+          entityType: 'employees',
+          fieldKey: 'work_desk',
+          labelEn: 'Desk',
+          labelKh: 'តុ',
+          dataType: 'STRING',
+          validationJson: null,
+          sensitivity: 'Basic',
+          version: 1,
+        },
+        {
+          fieldDefId: 'cf-p',
+          tenantId: TENANT_ID,
+          entityType: 'employees',
+          fieldKey: 'emergency_contact',
+          labelEn: 'Emergency',
+          labelKh: 'បន្ទាន់',
+          dataType: 'STRING',
+          validationJson: null,
+          sensitivity: 'Personal',
+          version: 1,
+        },
+        {
+          fieldDefId: 'cf-s',
+          tenantId: TENANT_ID,
+          entityType: 'employees',
+          fieldKey: 'bonus_band',
+          labelEn: 'Bonus Band',
+          labelKh: 'ប្រាក់រង្វាន់',
+          dataType: 'STRING',
+          validationJson: null,
+          sensitivity: 'Sensitive',
+          version: 1,
+        },
+      ]);
+
+      const empRow = makeEmployee({
+        nssfId: 'NSSF-999888',
+        bankCode: 'ABA',
+        nationalIdEnc: fieldEncryption.encrypt('0123456789'),
+        bankAccountEnc: fieldEncryption.encrypt('0009994321'),
+        devicePin: '7788',
+        opening6mWageHistory: [{ month: '2026-01', gross: 850 }],
+        customFields: {
+          work_desk: 'B2-14',
+          emergency_contact: '012-555-777',
+          bonus_band: 'EXEC-TIER-A',
+        },
+      });
+      const contractRow = makeContract(
+        {
+          baseSalaryEnc: fieldEncryption.encrypt(
+            '850.00',
+            FieldEncryptionService.formatAad(
+              TENANT_ID,
+              'employment_contracts',
+              'base_salary_enc',
+            ),
+          ),
+          salaryCurrency: 'USD',
+          priorFdcGrossWagesTotal: 5100,
+        },
+        fieldEncryption,
+      );
+
+      vi.mocked(repository.listEmployees).mockResolvedValue([empRow]);
+      repository.listEmployeesPage = vi.fn().mockResolvedValue({
+        items: [empRow],
+        pageInfo: { nextCursor: null, hasNextPage: false, limit: 25, total: 1 },
+      });
+      vi.mocked(repository.findEmployeeById).mockResolvedValue(empRow);
+      vi.mocked(repository.listContractsByEmployeeIds).mockResolvedValue([
+        contractRow,
+      ]);
+      vi.mocked(repository.findContractsWithPriorTenure).mockResolvedValue([
+        contractRow,
+      ]);
+
+      // 1) Pack 1 ONLY (BASIC_DIRECTORY): strips identity, banking, AND compensation on JSON + CSV + XLSX
+      const basicClearance = {
+        hasIdentityBankingPii: false,
+        hasCompensationPayrollPii: false,
+      };
+      const basicPage = await service.listEmployeesPage(
+        TENANT_ID,
+        {},
+        basicClearance,
+      );
+      expect(basicPage.items[0].nssfId).toBeNull();
+      expect(basicPage.items[0].bankCode).toBeNull();
+      expect(basicPage.items[0].nationalIdMasked).toBeNull();
+      expect(basicPage.items[0].bankAccountMasked).toBeNull();
+      expect(basicPage.items[0].customFields).toEqual({ work_desk: 'B2-14' });
+
+      const basicDetail = await service.getEmployeeById(
+        TENANT_ID,
+        EMP_ID,
+        basicClearance,
+      );
+      expect(basicDetail.nssfId).toBeNull();
+      expect(basicDetail.bankCode).toBeNull();
+      expect(basicDetail.nationalIdMasked).toBeNull();
+      expect(basicDetail.bankAccountMasked).toBeNull();
+      expect(basicDetail.activeContract?.baseSalary).toBeNull();
+      expect(basicDetail.activeContract?.salaryCurrency).toBeNull();
+      expect(basicDetail.activeContract?.priorFdcGrossWagesTotal).toBeNull();
+      expect('baseSalaryEnc' in basicDetail.fdcTenure.contracts[0]).toBe(false);
+      expect(basicDetail.fdcTenure.contracts[0].salaryCurrency).toBeNull();
+      expect(
+        basicDetail.fdcTenure.contracts[0].priorFdcGrossWagesTotal,
+      ).toBeNull();
+      expect('opening6mWageHistory' in basicDetail).toBe(false);
+      expect('devicePin' in basicDetail).toBe(false);
+      expect(basicDetail.customFields).toEqual({ work_desk: 'B2-14' });
+
+      const basicCsv = await service.exportEmployeesCsv(
+        TENANT_ID,
+        {},
+        basicClearance,
+      );
+      expect(basicCsv).not.toContain('NSSF-999888');
+      expect(basicCsv).not.toContain('ABA');
+      expect(basicCsv).not.toContain('6789');
+      expect(basicCsv).not.toContain('4321');
+      expect(basicCsv).not.toContain('850.00');
+      expect(basicCsv).not.toContain(',USD,');
+
+      const basicXlsx = await service.exportEmployeesXlsx(
+        TENANT_ID,
+        {},
+        basicClearance,
+      );
+      const parsedBasicXlsx = await parseSpreadsheetUpload(
+        { buffer: basicXlsx, fileName: 'basic.xlsx' },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(parsedBasicXlsx.rows[0].values['NSSF ID']).toBe('');
+      expect(parsedBasicXlsx.rows[0].values['Bank Code']).toBe('');
+      expect(parsedBasicXlsx.rows[0].values['National ID (Masked)']).toBe('');
+      expect(parsedBasicXlsx.rows[0].values['Bank Account (Masked)']).toBe('');
+      expect(parsedBasicXlsx.rows[0].values['Base Salary']).toBe('');
+      expect(parsedBasicXlsx.rows[0].values['Currency']).toBe('');
+
+      // 2) Pack 2 ONLY (IDENTITY_BANKING without COMPENSATION_PAYROLL): identity/banking present, salary STILL stripped
+      const identityClearance = {
+        hasIdentityBankingPii: true,
+        hasCompensationPayrollPii: false,
+      };
+      const idDetail = await service.getEmployeeById(
+        TENANT_ID,
+        EMP_ID,
+        identityClearance,
+      );
+      expect(idDetail.nssfId).toBe('NSSF-999888');
+      expect(idDetail.bankCode).toBe('ABA');
+      expect(idDetail.nationalIdMasked).toBe('******6789');
+      expect(idDetail.bankAccountMasked).toBe('******4321');
+      expect(idDetail.customFields).toEqual({
+        work_desk: 'B2-14',
+        emergency_contact: '012-555-777',
+      });
+      expect(idDetail.activeContract?.baseSalary).toBeNull();
+      expect(idDetail.activeContract?.salaryCurrency).toBeNull();
+      expect('opening6mWageHistory' in idDetail).toBe(false);
+      expect('devicePin' in idDetail).toBe(false);
+
+      const idXlsx = await service.exportEmployeesXlsx(
+        TENANT_ID,
+        {},
+        identityClearance,
+      );
+      const parsedIdXlsx = await parseSpreadsheetUpload(
+        { buffer: idXlsx, fileName: 'identity.xlsx' },
+        { maxRows: 50, headerRowNumber: 3 },
+      );
+      expect(parsedIdXlsx.rows[0].values['NSSF ID']).toBe('NSSF-999888');
+      expect(parsedIdXlsx.rows[0].values['Bank Code']).toBe('ABA');
+      expect(parsedIdXlsx.rows[0].values['National ID (Masked)']).toBe(
+        '******6789',
+      );
+      expect(parsedIdXlsx.rows[0].values['Bank Account (Masked)']).toBe(
+        '******4321',
+      );
+      expect(parsedIdXlsx.rows[0].values['Base Salary']).toBe('');
+      expect(parsedIdXlsx.rows[0].values['Currency']).toBe('');
+
+      // 3) Pack 3 ONLY (COMPENSATION_PAYROLL without IDENTITY_BANKING): salary present, identity/banking STILL stripped
+      const compOnlyClearance = {
+        hasIdentityBankingPii: false,
+        hasCompensationPayrollPii: true,
+      };
+      const compDetail = await service.getEmployeeById(
+        TENANT_ID,
+        EMP_ID,
+        compOnlyClearance,
+      );
+      expect(compDetail.nssfId).toBeNull();
+      expect(compDetail.bankCode).toBeNull();
+      expect(compDetail.nationalIdMasked).toBeNull();
+      expect(compDetail.bankAccountMasked).toBeNull();
+      expect(compDetail.activeContract?.baseSalary).toBe('850.00');
+      expect(compDetail.activeContract?.salaryCurrency).toBe('USD');
+      expect(compDetail.activeContract?.priorFdcGrossWagesTotal).toBe(5100);
+      expect(compDetail.devicePin).toBe('7788');
+      expect(compDetail.customFields).toEqual({
+        work_desk: 'B2-14',
+        bonus_band: 'EXEC-TIER-A',
+      });
+    });
+
+    it('records WORM security audit on service-layer LAST_OWNER_LOCKOUT denial when repository has not already audited it', async () => {
+      const { service, repository } = buildService();
+      vi.mocked(repository.findEmployeeById).mockResolvedValue(
+        makeEmployee({
+          userId: '55555555-5555-4555-8555-555555555599',
+        }),
+      );
+      vi.mocked(repository.executeOffboardingBundle).mockRejectedValue(
+        new ConflictException(
+          'LAST_OWNER_LOCKOUT: Cannot offboard the sole active OWNER of this tenant.',
+        ),
+      );
+
+      await expect(
+        service.executeOffboardingBundle({
+          tenantId: TENANT_ID,
+          employeeId: EMP_ID,
+          terminationDate: new Date('2026-12-31T00:00:00.000Z'),
+          departureReason: 'RESIGNATION',
+          actorUserId: ACTOR_ID,
+        }),
+      ).rejects.toThrow(/LAST_OWNER_LOCKOUT/);
+
+      expect(repository.writeAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: TENANT_ID,
+          actorUserId: ACTOR_ID,
+          action: 'EMPLOYEE_OFFBOARD_LAST_OWNER_DENIED',
+          entityType: 'Employee',
+          entityId: EMP_ID,
+        }),
+      );
+    });
   });
 });

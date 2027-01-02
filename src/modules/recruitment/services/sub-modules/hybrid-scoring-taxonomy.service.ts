@@ -3,6 +3,46 @@ import { createHash } from 'node:crypto';
 
 export type EducationTier = 'HIGH_SCHOOL' | 'ASSOCIATE' | 'BACHELOR' | 'MASTER' | 'PHD';
 export type CandidateRankTier = 'A' | 'B' | 'C' | 'D';
+export type EmbeddingEngineTag =
+  | 'ONNX_E5_SMALL_INT8'
+  | 'ONNX_MINILM_INT8'
+  | 'HASH_FALLBACK_384';
+
+export interface TierCutoffs {
+  A: number;
+  B: number;
+  C: number;
+}
+
+export interface SectionWeightsConfig {
+  EXPERIENCE: number;
+  SKILLS: number;
+  SUMMARY: number;
+  EDUCATION: number;
+  LANGUAGES: number;
+  OTHER: number;
+}
+
+export type CvSectionTexts = Partial<
+  Record<
+    'SUMMARY' | 'EXPERIENCE' | 'EDUCATION' | 'SKILLS' | 'LANGUAGES' | 'CONTACT' | 'OTHER',
+    string
+  >
+>;
+
+export interface AdjacentSkillMatch {
+  skill: string;
+  creditWeight: number;
+  matchedVia: string;
+  relationType?: 'SYNONYM_OF' | 'IMPLIES' | 'PARENT_OF' | 'ADJACENT_TO' | string;
+  section?: string;
+}
+
+export interface Bm25CorpusStats {
+  totalDocs: number;
+  docFreqs: Record<string, number>;
+  avgDocLength: number;
+}
 
 export interface Bm25PlusParams {
   k1: number;
@@ -16,6 +56,8 @@ export interface RecruitmentScoringSnapshotOverrides {
   defaultRubricWeights?: Partial<
     Pick<RubricConfig, 'detWeight' | 'bm25Weight' | 'semanticWeight'>
   >;
+  tierCutoffs?: Partial<TierCutoffs>;
+  skillAliases?: Record<string, string[]>;
 }
 
 export interface OfflineMiniLmConfig {
@@ -24,6 +66,15 @@ export interface OfflineMiniLmConfig {
   dimensions: 384;
   allowRemoteModels: false;
   modelPath: '/app/models/';
+  marginalCostUsd: 0;
+}
+
+export interface LocalOnnxEmbeddingConfig {
+  modelId: 'Xenova/multilingual-e5-small';
+  quantization: 'INT8';
+  dimensions: 384;
+  allowRemoteModels: false;
+  modelPath: '/app/models/multilingual-e5-small';
   marginalCostUsd: 0;
 }
 
@@ -52,6 +103,9 @@ export interface RubricConfig {
   knockoutSkills?: string[];
   preferredEducationTier?: EducationTier;
   recencyMultipliers?: RecencyMultipliers;
+  tierCutoffs?: TierCutoffs;
+  minYearsExperience?: number;
+  sectionWeights?: Partial<SectionWeightsConfig>;
 }
 
 export interface HybridEvaluationInput {
@@ -59,15 +113,24 @@ export interface HybridEvaluationInput {
   requiredSkills: string[];
   jobDescriptionText: string;
   rubric: RubricConfig;
-  yearsSinceRelevantExperience?: number;
-  educationTier?: EducationTier;
+  yearsSinceRelevantExperience?: number | null;
+  educationTier?: EducationTier | 'UNKNOWN' | null;
   cvEmbedding?: number[];
   jobEmbedding?: number[];
+  embeddingEngine?: EmbeddingEngineTag;
   skillAliases?: Record<string, string[]>;
   bm25PlusParams?: Partial<Bm25PlusParams>;
   defaultRubricWeights?: Partial<
     Pick<RubricConfig, 'detWeight' | 'bm25Weight' | 'semanticWeight'>
   >;
+  tierCutoffs?: Partial<TierCutoffs>;
+  corpusStats?: Bm25CorpusStats;
+  expandedQueryTerms?: string[];
+  sections?: CvSectionTexts;
+  adjacentSkillMatches?: readonly AdjacentSkillMatch[];
+  sectionWeights?: Partial<SectionWeightsConfig>;
+  minYearsExperience?: number;
+  inferredYearsExperience?: number | null;
 }
 
 export interface HybridScoreBreakdown {
@@ -84,8 +147,16 @@ export interface HybridEvaluationResult {
   rankTier: CandidateRankTier;
   knockoutPassed: boolean;
   missingKnockoutSkills: string[];
+  knockoutReasons: string[];
+  minYearsExperiencePassed: boolean | null;
   skillMatch: SkillMatchResult;
+  adjacentSkillsCredited: AdjacentSkillMatch[];
+  weightedSkillCoverage: number;
+  sectionSkillMatches: Record<string, string>;
   cvEmbedding: number[];
+  embeddingEngine: EmbeddingEngineTag;
+  tierCutoffsUsed: TierCutoffs;
+  usedCorpusIdf: boolean;
   explainLines: string[];
   externalApiCalls: 0;
   marginalCostUsd: 0;
@@ -98,6 +169,25 @@ export const BM25_PLUS_DEFAULTS: Bm25PlusParams = {
   delta: 1.0,
   avgDocLength: 350,
 };
+
+/**
+ * Canonical Tier Cutoffs unified with `KnowledgeRuleSnapshot` (`RECRUITMENT` default)
+ * and `prisma/seed-jl-v1.ts` (`tier_cutoffs: { A: 85, B: 70, C: 50 }`).
+ */
+export const DEFAULT_TIER_CUTOFFS: Readonly<TierCutoffs> = Object.freeze({
+  A: 85,
+  B: 70,
+  C: 50,
+});
+
+export const DEFAULT_SECTION_WEIGHTS: Readonly<SectionWeightsConfig> = Object.freeze({
+  EXPERIENCE: 1.0,
+  SKILLS: 0.85,
+  SUMMARY: 0.75,
+  EDUCATION: 0.7,
+  LANGUAGES: 0.7,
+  OTHER: 0.65,
+});
 
 const DEFAULT_RECENCY: RecencyMultipliers = {
   current: 1.2,
@@ -112,6 +202,7 @@ export const DEFAULT_RUBRIC_WEIGHTS: RubricConfig = {
   knockoutSkills: [],
   preferredEducationTier: 'BACHELOR',
   recencyMultipliers: { ...DEFAULT_RECENCY },
+  tierCutoffs: { ...DEFAULT_TIER_CUTOFFS },
 };
 
 export const DETERMINISTIC_EMBEDDING_LABEL =
@@ -123,8 +214,91 @@ export const MAX_SKILL_LENGTH = 128;
 export const MAX_ALIAS_COUNT_PER_SKILL = 30;
 export const MAX_RUBRIC_WEIGHT = 100;
 export const MAX_RECENCY_MULTIPLIER = 10;
+export const MAX_MIN_YEARS_EXPERIENCE = 60;
+const MAX_KHMER_TRIGRAMS_PER_DOC = 2000;
+const KHMER_TRIGRAM_QUERY_WEIGHT = 0.35;
+const EXPANDED_TERM_QUERY_WEIGHT = 0.85;
+const EXPANDED_TRIGRAM_QUERY_WEIGHT = 0.3;
+const NEUTRAL_UNKNOWN_EDUCATION_SCORE = 50;
 
 const DANGEROUS_PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * English + Khmer functional stopwords excluded from BM25+ lexical scoring
+ * so high-frequency glue words never dilute domain-term IDF.
+ * Preserves short technical tokens (`ts`, `js`, `go`, `qa`, `qc`, `hr`, `ai`, `ml`, `rls`, `ppe`).
+ */
+const EN_STOPWORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'are',
+  'as',
+  'at',
+  'be',
+  'been',
+  'being',
+  'by',
+  'for',
+  'from',
+  'had',
+  'has',
+  'have',
+  'he',
+  'her',
+  'his',
+  'in',
+  'into',
+  'is',
+  'it',
+  'its',
+  'of',
+  'on',
+  'or',
+  'our',
+  'she',
+  'that',
+  'the',
+  'their',
+  'them',
+  'they',
+  'this',
+  'to',
+  'was',
+  'we',
+  'were',
+  'will',
+  'with',
+  'you',
+  'your',
+]);
+
+const KM_STOPWORDS = new Set([
+  'និង',
+  'នៃ',
+  'ក្នុង',
+  'សម្រាប់',
+  'ដែល',
+  'បាន',
+  'គឺ',
+  'ទៅ',
+  'មក',
+  'លើ',
+  'ដោយ',
+  'ជា',
+  'មាន',
+  'ពី',
+  'នេះ',
+  'នោះ',
+  'របស់',
+  'ឬ',
+  'ជាមួយ',
+  'ទាំង',
+  'តាម',
+  'ដល់',
+  'អាច',
+  'ត្រូវ',
+]);
 
 function isSafeOwnKey(obj: object, key: string): boolean {
   return (
@@ -169,15 +343,162 @@ export function resolveBm25PlusParams(
 }
 
 /**
- * Normalizes rubric weights from either flat keys (`detWeight`/`bm25Weight`/`semanticWeight`)
- * or nested keys (`weights.{det,bm25,sem}`), defaulting to 0.45 / 0.30 / 0.25 (or optional
- * RECRUITMENT snapshot override defaults) and clamping all weights and recency multipliers `>= 0`.
+ * Resolves and monotonically clamps tier cutoffs (`A >= B >= C` in `[0, 100]`),
+ * defaulting to unified `{ A: 85, B: 70, C: 50 }` from `KnowledgeRuleSnapshot`.
+ */
+export function resolveTierCutoffs(
+  raw?: unknown,
+  fallback: TierCutoffs = DEFAULT_TIER_CUTOFFS,
+): TierCutoffs {
+  const baseA =
+    typeof fallback.A === 'number' && Number.isFinite(fallback.A)
+      ? Math.min(100, Math.max(0, fallback.A))
+      : DEFAULT_TIER_CUTOFFS.A;
+  const baseB =
+    typeof fallback.B === 'number' && Number.isFinite(fallback.B)
+      ? Math.min(baseA, Math.max(0, fallback.B))
+      : DEFAULT_TIER_CUTOFFS.B;
+  const baseC =
+    typeof fallback.C === 'number' && Number.isFinite(fallback.C)
+      ? Math.min(baseB, Math.max(0, fallback.C))
+      : DEFAULT_TIER_CUTOFFS.C;
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { A: baseA, B: baseB, C: baseC };
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const pickCutoff = (key: 'A' | 'B' | 'C', fb: number): number => {
+    const candidate = isSafeOwnKey(obj, key)
+      ? obj[key]
+      : isSafeOwnKey(obj, key.toLowerCase())
+        ? obj[key.toLowerCase()]
+        : undefined;
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+      return Math.min(100, Math.max(0, candidate));
+    }
+    return fb;
+  };
+
+  const a = pickCutoff('A', baseA);
+  const b = Math.min(a, pickCutoff('B', baseB));
+  const c = Math.min(b, pickCutoff('C', baseC));
+  return { A: a, B: b, C: c };
+}
+
+export function resolveSectionWeights(
+  overrides?: Partial<SectionWeightsConfig>,
+): SectionWeightsConfig {
+  if (!overrides || typeof overrides !== 'object') {
+    return { ...DEFAULT_SECTION_WEIGHTS };
+  }
+  const pick = (key: keyof SectionWeightsConfig): number => {
+    const val = isSafeOwnKey(overrides, key) ? overrides[key] : undefined;
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return Math.min(2, Math.max(0, val));
+    }
+    return DEFAULT_SECTION_WEIGHTS[key];
+  };
+  return {
+    EXPERIENCE: pick('EXPERIENCE'),
+    SKILLS: pick('SKILLS'),
+    SUMMARY: pick('SUMMARY'),
+    EDUCATION: pick('EDUCATION'),
+    LANGUAGES: pick('LANGUAGES'),
+    OTHER: pick('OTHER'),
+  };
+}
+
+/**
+ * Extracts `RecruitmentScoringSnapshotOverrides` from a persisted `KnowledgeRuleSnapshot.rulePayload`
+ * (supporting both snake_case snapshot conventions `w_det/w_bm25/w_sem/tier_cutoffs` and camelCase keys).
+ */
+export function extractSnapshotScoringOverrides(
+  rulePayload: unknown,
+): RecruitmentScoringSnapshotOverrides {
+  if (!rulePayload || typeof rulePayload !== 'object' || Array.isArray(rulePayload)) {
+    return {};
+  }
+  const obj = rulePayload as Record<string, unknown>;
+  const overrides: RecruitmentScoringSnapshotOverrides = {};
+
+  const det = isSafeOwnKey(obj, 'detWeight')
+    ? obj.detWeight
+    : isSafeOwnKey(obj, 'w_det')
+      ? obj.w_det
+      : undefined;
+  const bm25 = isSafeOwnKey(obj, 'bm25Weight')
+    ? obj.bm25Weight
+    : isSafeOwnKey(obj, 'w_bm25')
+      ? obj.w_bm25
+      : undefined;
+  const sem = isSafeOwnKey(obj, 'semanticWeight')
+    ? obj.semanticWeight
+    : isSafeOwnKey(obj, 'w_sem')
+      ? obj.w_sem
+      : undefined;
+
+  if (
+    typeof det === 'number' ||
+    typeof bm25 === 'number' ||
+    typeof sem === 'number'
+  ) {
+    overrides.defaultRubricWeights = {
+      ...(typeof det === 'number' && Number.isFinite(det) ? { detWeight: det } : {}),
+      ...(typeof bm25 === 'number' && Number.isFinite(bm25) ? { bm25Weight: bm25 } : {}),
+      ...(typeof sem === 'number' && Number.isFinite(sem) ? { semanticWeight: sem } : {}),
+    };
+  }
+
+  const rawCutoffs = isSafeOwnKey(obj, 'tierCutoffs')
+    ? obj.tierCutoffs
+    : isSafeOwnKey(obj, 'tier_cutoffs')
+      ? obj.tier_cutoffs
+      : undefined;
+  if (rawCutoffs && typeof rawCutoffs === 'object' && !Array.isArray(rawCutoffs)) {
+    overrides.tierCutoffs = resolveTierCutoffs(rawCutoffs);
+  }
+
+  const rawBm25 = isSafeOwnKey(obj, 'bm25Plus')
+    ? obj.bm25Plus
+    : isSafeOwnKey(obj, 'bm25_plus')
+      ? obj.bm25_plus
+      : undefined;
+  if (rawBm25 && typeof rawBm25 === 'object' && !Array.isArray(rawBm25)) {
+    overrides.bm25Plus = resolveBm25PlusParams(rawBm25 as Partial<Bm25PlusParams>);
+  }
+
+  const rawAliases = isSafeOwnKey(obj, 'skillAliases')
+    ? obj.skillAliases
+    : isSafeOwnKey(obj, 'skill_aliases')
+      ? obj.skill_aliases
+      : undefined;
+  if (rawAliases && typeof rawAliases === 'object' && !Array.isArray(rawAliases)) {
+    const cleanAliases: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(rawAliases as Record<string, unknown>)) {
+      if (DANGEROUS_PROTOTYPE_KEYS.has(k) || !Array.isArray(v)) continue;
+      cleanAliases[k] = v
+        .filter((item): item is string => typeof item === 'string')
+        .slice(0, MAX_ALIAS_COUNT_PER_SKILL);
+    }
+    overrides.skillAliases = cleanAliases;
+  }
+
+  return overrides;
+}
+
+/**
+ * Normalizes rubric weights from flat keys (`detWeight`/`bm25Weight`/`semanticWeight`),
+ * nested keys (`weights.{det,bm25,sem}`), or snapshot snake_case keys (`w_det`/`w_bm25`/`w_sem`),
+ * defaulting to 0.45 / 0.30 / 0.25 (or optional RECRUITMENT snapshot override defaults)
+ * and clamping all weights, recency multipliers, minYearsExperience, and tierCutoffs safely.
  */
 export function normalizeRubricConfig(
   raw: unknown,
   defaultOverrides?: Partial<
     Pick<RubricConfig, 'detWeight' | 'bm25Weight' | 'semanticWeight'>
   >,
+  defaultTierCutoffs?: Partial<TierCutoffs>,
 ): RubricConfig {
   const clampWeight = (val: unknown, fallback: number): number =>
     typeof val === 'number' && Number.isFinite(val)
@@ -196,6 +517,10 @@ export function normalizeRubricConfig(
     defaultOverrides?.semanticWeight,
     DEFAULT_RUBRIC_WEIGHTS.semanticWeight,
   );
+  const resolvedDefaultCutoffs = resolveTierCutoffs(
+    defaultTierCutoffs,
+    DEFAULT_TIER_CUTOFFS,
+  );
 
   if (!raw || typeof raw !== 'object') {
     return {
@@ -204,6 +529,7 @@ export function normalizeRubricConfig(
       bm25Weight: defaultBm25,
       semanticWeight: defaultSem,
       recencyMultipliers: { ...DEFAULT_RECENCY },
+      tierCutoffs: resolvedDefaultCutoffs,
     };
   }
 
@@ -218,12 +544,19 @@ export function normalizeRubricConfig(
   const pickWeight = (
     flatKey: 'detWeight' | 'bm25Weight' | 'semanticWeight',
     nestedKey: 'det' | 'bm25' | 'sem',
+    snakeKey: 'w_det' | 'w_bm25' | 'w_sem',
     fallback: number,
   ): number => {
     if (isSafeOwnKey(obj, flatKey)) {
       const flatVal = obj[flatKey];
       if (typeof flatVal === 'number' && Number.isFinite(flatVal)) {
         return Math.min(MAX_RUBRIC_WEIGHT, Math.max(0, flatVal));
+      }
+    }
+    if (isSafeOwnKey(obj, snakeKey)) {
+      const snakeVal = obj[snakeKey];
+      if (typeof snakeVal === 'number' && Number.isFinite(snakeVal)) {
+        return Math.min(MAX_RUBRIC_WEIGHT, Math.max(0, snakeVal));
       }
     }
     if (nested && isSafeOwnKey(nested, nestedKey)) {
@@ -237,7 +570,9 @@ export function normalizeRubricConfig(
 
   const preferredRaw = isSafeOwnKey(obj, 'preferredEducationTier')
     ? obj.preferredEducationTier
-    : undefined;
+    : isSafeOwnKey(obj, 'preferred_education_tier')
+      ? obj.preferred_education_tier
+      : undefined;
   const preferredEducationTier: EducationTier =
     preferredRaw === 'HIGH_SCHOOL' ||
     preferredRaw === 'ASSOCIATE' ||
@@ -262,23 +597,56 @@ export function normalizeRubricConfig(
       : DEFAULT_RECENCY[key];
   };
 
+  const rawKnockouts = isSafeOwnKey(obj, 'knockoutSkills')
+    ? obj.knockoutSkills
+    : isSafeOwnKey(obj, 'knockout_skills')
+      ? obj.knockout_skills
+      : undefined;
+
+  const rawCutoffs = isSafeOwnKey(obj, 'tierCutoffs')
+    ? obj.tierCutoffs
+    : isSafeOwnKey(obj, 'tier_cutoffs')
+      ? obj.tier_cutoffs
+      : undefined;
+  const tierCutoffs = resolveTierCutoffs(rawCutoffs, resolvedDefaultCutoffs);
+
+  const rawMinYears = isSafeOwnKey(obj, 'minYearsExperience')
+    ? obj.minYearsExperience
+    : isSafeOwnKey(obj, 'min_years_experience')
+      ? obj.min_years_experience
+      : undefined;
+  const minYearsExperience =
+    typeof rawMinYears === 'number' && Number.isFinite(rawMinYears) && rawMinYears > 0
+      ? Math.min(MAX_MIN_YEARS_EXPERIENCE, rawMinYears)
+      : undefined;
+
+  const rawSectionWeights =
+    isSafeOwnKey(obj, 'sectionWeights') &&
+    obj.sectionWeights &&
+    typeof obj.sectionWeights === 'object' &&
+    !Array.isArray(obj.sectionWeights)
+      ? resolveSectionWeights(obj.sectionWeights as Partial<SectionWeightsConfig>)
+      : undefined;
+
   return {
-    detWeight: pickWeight('detWeight', 'det', defaultDet),
-    bm25Weight: pickWeight('bm25Weight', 'bm25', defaultBm25),
-    semanticWeight: pickWeight('semanticWeight', 'sem', defaultSem),
-    knockoutSkills:
-      isSafeOwnKey(obj, 'knockoutSkills') && Array.isArray(obj.knockoutSkills)
-        ? obj.knockoutSkills
-            .filter((s): s is string => typeof s === 'string')
-            .slice(0, MAX_REQUIRED_SKILLS)
-            .map((s) => s.slice(0, MAX_SKILL_LENGTH))
-        : [],
+    detWeight: pickWeight('detWeight', 'det', 'w_det', defaultDet),
+    bm25Weight: pickWeight('bm25Weight', 'bm25', 'w_bm25', defaultBm25),
+    semanticWeight: pickWeight('semanticWeight', 'sem', 'w_sem', defaultSem),
+    knockoutSkills: Array.isArray(rawKnockouts)
+      ? rawKnockouts
+          .filter((s): s is string => typeof s === 'string')
+          .slice(0, MAX_REQUIRED_SKILLS)
+          .map((s) => s.slice(0, MAX_SKILL_LENGTH))
+      : [],
     preferredEducationTier,
     recencyMultipliers: {
       current: pickRecency('current'),
       recent: pickRecency('recent'),
       older: pickRecency('older'),
     },
+    tierCutoffs,
+    ...(minYearsExperience !== undefined ? { minYearsExperience } : {}),
+    ...(rawSectionWeights !== undefined ? { sectionWeights: rawSectionWeights } : {}),
   };
 }
 
@@ -288,6 +656,15 @@ export const OFFLINE_MINILM_CONFIG: OfflineMiniLmConfig = {
   dimensions: 384,
   allowRemoteModels: false,
   modelPath: '/app/models/',
+  marginalCostUsd: 0,
+};
+
+export const LOCAL_ONNX_EMBEDDING_CONFIG: LocalOnnxEmbeddingConfig = {
+  modelId: 'Xenova/multilingual-e5-small',
+  quantization: 'INT8',
+  dimensions: 384,
+  allowRemoteModels: false,
+  modelPath: '/app/models/multilingual-e5-small',
   marginalCostUsd: 0,
 };
 
@@ -329,7 +706,65 @@ const EDUCATION_RANK: Record<EducationTier, number> = {
 
 const VALID_TOKEN_PATTERN = /[a-z0-9\u1780-\u17ff+#]+/i;
 const KHMER_CHAR_PATTERN = /[\u1780-\u17ff]/;
+const KHMER_RUN_PATTERN = /[\u1780-\u17ff]{3,}/g;
 const ASCII_WORD_CHAR_PATTERN = /[a-z0-9_]/i;
+
+const MAX_NEGATION_SCOPE_CHARS = 160;
+const SENTENCE_SPLIT_PATTERN = /(?:\r?\n|[!?;。\u17D4\u17D5]|\.(?=\s|$))/;
+const CONTRAST_SPLIT_PATTERN =
+  /(?:,\s*)?(?:\b(?:but|however|although|though|whereas|instead|yet)\b|ប៉ុន្តែ|ផ្ទុយទៅវិញ|ទោះបីជា)/i;
+
+/**
+ * EN + KM negation-scope trigger pattern (linear-time, ReDoS-safe).
+ * Protects positive achievement phrases ("no safety incidents", "without errors",
+ * "not only ...", "No. 12", "គ្មានគ្រោះថ្នាក់", "គ្មានកំហុស").
+ */
+const NEGATION_TRIGGER_PATTERN =
+  /(?:\bno\b(?!\s*\.\s*\d)(?!\s+(?:safety\s+incidents?|accidents?|incidents?|downtime|defects?|errors?|issues?|complaints?|delays?|penalties|violations?|findings?|problems?)\b)|\bwithout\b(?!\s+(?:any\s+)?(?:errors?|issues?|defects?|downtime|accidents?|incidents?|delays?|complaints?)\b)|\blacks?\b|\blacking\b|\black\s+of\b|\bnever\s+(?:used|worked\s+with|handled|managed|filed|done)\b|\bzero\s+(?:experience|knowledge|exposure|skills?)\b|\bnot\s+(?!only\b)(?:experienced|proficient|familiar|skilled|certified|versed)\b|\b(?:do|does|did|have|has)\s+not\s+(?:have|use|know|handle|manage|work\s+with)\b|\b(?:don't|doesn't|didn't|haven't|hasn't)\s+(?:have|use|know|handle|manage|work\s+with)\b|(?:មិនមាន|គ្មាន|ពុំមាន|មិនធ្លាប់|ពុំធ្លាប់|មិនចេះ|មិនស្គាល់|មិនទាន់មាន|ដោយគ្មាន)(?!\s*(?:គ្រោះថ្នាក់|កំហុស|បញ្ហា|ការយឺតយ៉ាវ)))/i;
+
+/**
+ * Strips negated EN + KM clauses (e.g. "No NSSF or GDT Tax on Salary...",
+ * "without Workshop Supervision...", "lack of NestJS", "មិនមាន ប.ស.ស", "គ្មាន គ្រប់គ្រងរោងជាង")
+ * bounded strictly to the current sub-clause (max 160 chars) before sentence terminators
+ * or contrastive pivots ("but", "however", "ប៉ុន្តែ"), preserving positive mentions elsewhere.
+ */
+export function stripNegatedClauses(rawText: string): string {
+  const normalized = normalizeBilingualText(rawText);
+  if (!normalized) {
+    return '';
+  }
+
+  const sentences = normalized.split(SENTENCE_SPLIT_PATTERN);
+  const cleanedSentences: string[] = [];
+
+  for (const sentence of sentences) {
+    if (!sentence) {
+      continue;
+    }
+    const subClauses = sentence.split(CONTRAST_SPLIT_PATTERN);
+    const cleanedClauses: string[] = [];
+
+    for (const clause of subClauses) {
+      if (!clause) {
+        continue;
+      }
+      const match = NEGATION_TRIGGER_PATTERN.exec(clause);
+      if (!match || match.index === undefined) {
+        cleanedClauses.push(clause);
+      } else {
+        const before = clause.slice(0, match.index);
+        const after = clause.slice(match.index + MAX_NEGATION_SCOPE_CHARS);
+        cleanedClauses.push(after ? `${before} ${after}` : before);
+      }
+    }
+
+    if (cleanedClauses.length > 0) {
+      cleanedSentences.push(cleanedClauses.join(' '));
+    }
+  }
+
+  return cleanedSentences.join(' ');
+}
 
 function isPureAscii(value: string): boolean {
   if (value.length === 0) {
@@ -355,7 +790,7 @@ function clampScore(value: number): number {
   return Number(Math.max(0, Math.min(100, value)).toFixed(4));
 }
 
-function tokenize(text: string): string[] {
+function tokenizeRaw(text: string): string[] {
   const normalized = normalizeBilingualText(text).toLowerCase();
   if (KM_WORD_SEGMENTER) {
     const tokens: string[] = [];
@@ -373,6 +808,86 @@ function tokenize(text: string): string[] {
   return normalized
     .split(/[^a-z0-9\u1780-\u17ff+#]+/i)
     .filter((token) => token.length > 0);
+}
+
+function isStopword(token: string): boolean {
+  return EN_STOPWORDS.has(token) || KM_STOPWORDS.has(token);
+}
+
+/**
+ * Extracts overlapping Khmer character trigrams (`km3:<3 chars>`) across Khmer Unicode
+ * runs so ICU `Intl.Segmenter('km')` under-segmentation on proper nouns or loanwords
+ * still achieves strong lexical recall.
+ */
+export function extractKhmerCharTrigrams(
+  text: string,
+  maxTrigrams = MAX_KHMER_TRIGRAMS_PER_DOC,
+): string[] {
+  const normalized = normalizeBilingualText(text).toLowerCase();
+  if (!KHMER_CHAR_PATTERN.test(normalized)) {
+    return [];
+  }
+  const trigrams: string[] = [];
+  const runs = normalized.match(KHMER_RUN_PATTERN);
+  if (!runs) {
+    return [];
+  }
+  for (const run of runs) {
+    const chars = Array.from(run);
+    for (let i = 0; i <= chars.length - 3; i += 1) {
+      if (trigrams.length >= maxTrigrams) {
+        return trigrams;
+      }
+      trigrams.push(`km3:${chars[i]}${chars[i + 1]}${chars[i + 2]}`);
+    }
+  }
+  return trigrams;
+}
+
+/**
+ * Bilingual BM25+ tokenizer combining `Intl.Segmenter('km')` word tokens (with EN+KM
+ * stopword filtering) and overlapping Khmer character trigrams.
+ */
+export function tokenizeBilingualForBm25(text: string): {
+  wordTokens: string[];
+  khmerTrigrams: string[];
+} {
+  const raw = tokenizeRaw(text);
+  const filtered = raw.filter((tok) => !isStopword(tok));
+  const wordTokens = filtered.length > 0 ? filtered : raw;
+  const khmerTrigrams = extractKhmerCharTrigrams(text);
+  return { wordTokens, khmerTrigrams };
+}
+
+/**
+ * Computes corpus-wide document frequencies and average document length over a set of
+ * candidate CV documents for real Robertson-Sparck Jones IDF in `computeBm25PlusScore`.
+ */
+export function computeBm25CorpusStats(documents: readonly string[]): Bm25CorpusStats {
+  const docFreqs: Record<string, number> = Object.create(null) as Record<
+    string,
+    number
+  >;
+  let totalLength = 0;
+  let validDocs = 0;
+
+  for (const doc of documents) {
+    if (typeof doc !== 'string') continue;
+    validDocs += 1;
+    const { wordTokens, khmerTrigrams } = tokenizeBilingualForBm25(doc);
+    totalLength += wordTokens.length;
+    const uniqueInDoc = new Set<string>([...wordTokens, ...khmerTrigrams]);
+    for (const term of uniqueInDoc) {
+      if (DANGEROUS_PROTOTYPE_KEYS.has(term)) continue;
+      docFreqs[term] = (docFreqs[term] ?? 0) + 1;
+    }
+  }
+
+  return {
+    totalDocs: validDocs,
+    docFreqs,
+    avgDocLength: validDocs > 0 ? Math.max(1, totalLength / validDocs) : BM25_PLUS_DEFAULTS.avgDocLength,
+  };
 }
 
 /**
@@ -425,6 +940,22 @@ function projectSha256Token384(
     const sign = (h[8 + k] & 1) === 0 ? 1 : -1;
     vec[idx] += sign * weight;
   }
+}
+
+function lookupSectionWeight(
+  sectionKey: string | undefined,
+  weights: SectionWeightsConfig,
+): number {
+  if (!sectionKey) {
+    return 1.0;
+  }
+  const normalized = sectionKey.trim().toUpperCase();
+  if (normalized === 'EXPERIENCE') return weights.EXPERIENCE;
+  if (normalized === 'SKILLS') return weights.SKILLS;
+  if (normalized === 'SUMMARY') return weights.SUMMARY;
+  if (normalized === 'EDUCATION') return weights.EDUCATION;
+  if (normalized === 'LANGUAGES') return weights.LANGUAGES;
+  return weights.OTHER;
 }
 
 @Injectable()
@@ -550,7 +1081,7 @@ export class HybridScoringTaxonomyService {
     }
 
     const root = this.buildAhoCorasickTrie(triePatterns);
-    const haystack = normalizeBilingualText(text).toLowerCase();
+    const haystack = stripNegatedClauses(text).toLowerCase();
     const matched = new Set<string>();
 
     let node: AhoCorasickTrieNode = root;
@@ -580,54 +1111,151 @@ export class HybridScoringTaxonomyService {
   }
 
   /**
-   * Lv & Zhai (2011) BM25+ lexical scoring with `Intl.Segmenter('km')` Khmer word segmentation.
-   * Applies the lower-bound `+ delta` strictly when `tf > 0` so zero-match CVs score `0`.
+   * Corpus-aware bilingual Lv & Zhai (2011) BM25+ lexical scoring:
+   * - Uses `Intl.Segmenter('km')` word segmentation + overlapping Khmer character trigrams
+   *   so under-segmented Khmer proper nouns / loanwords retain recall.
+   * - Strips EN + KM stopwords so glue words never dilute IDF.
+   * - Computes real Robertson-Sparck Jones IDF when `corpusStats` is supplied (falling back to
+   *   `ln(2)` in single-document mode).
+   * - Expands bilingual EN↔KM synonyms via `expandedQueryTerms` as additive recall without
+   *   penalizing monolingual CVs.
+   * - Applies `+ delta` strictly when `tf > 0` so zero-match CVs score strictly `0`.
    */
   computeBm25PlusScore(
     queryText: string,
     documentText: string,
     params: Bm25PlusParams = BM25_PLUS_DEFAULTS,
+    options?: {
+      corpusStats?: Bm25CorpusStats;
+      expandedQueryTerms?: readonly string[];
+    },
   ): number {
     const safeParams = resolveBm25PlusParams(params);
-    const queryTerms = Array.from(new Set(tokenize(queryText)));
-    const docTokens = tokenize(documentText);
-    if (queryTerms.length === 0 || docTokens.length === 0) {
+    const { wordTokens: queryWords, khmerTrigrams: queryTrigrams } =
+      tokenizeBilingualForBm25(queryText);
+    const { wordTokens: docWords, khmerTrigrams: docTrigrams } =
+      tokenizeBilingualForBm25(documentText);
+
+    const baseTerms = new Map<string, number>();
+    for (const term of queryWords) {
+      baseTerms.set(term, 1.0);
+    }
+    for (const tri of queryTrigrams) {
+      if (!baseTerms.has(tri)) {
+        baseTerms.set(tri, KHMER_TRIGRAM_QUERY_WEIGHT);
+      }
+    }
+
+    const expandedOnlyTerms = new Map<string, number>();
+    if (options?.expandedQueryTerms && options.expandedQueryTerms.length > 0) {
+      const joinedExpanded = options.expandedQueryTerms
+        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        .join(' ');
+      if (joinedExpanded.length > 0) {
+        const { wordTokens: expWords, khmerTrigrams: expTrigrams } =
+          tokenizeBilingualForBm25(joinedExpanded);
+        for (const term of expWords) {
+          if (!baseTerms.has(term)) {
+            expandedOnlyTerms.set(term, EXPANDED_TERM_QUERY_WEIGHT);
+          }
+        }
+        for (const tri of expTrigrams) {
+          if (!baseTerms.has(tri) && !expandedOnlyTerms.has(tri)) {
+            expandedOnlyTerms.set(tri, EXPANDED_TRIGRAM_QUERY_WEIGHT);
+          }
+        }
+      }
+    }
+
+    if ((baseTerms.size === 0 && expandedOnlyTerms.size === 0) || docWords.length === 0) {
       return 0;
     }
 
     const tfMap = new Map<string, number>();
-    for (const token of docTokens) {
+    for (const token of docWords) {
       tfMap.set(token, (tfMap.get(token) ?? 0) + 1);
     }
+    for (const tri of docTrigrams) {
+      tfMap.set(tri, (tfMap.get(tri) ?? 0) + 1);
+    }
 
-    const docLen = docTokens.length;
-    const avgDl = Math.max(1, safeParams.avgDocLength);
+    const corpus =
+      options?.corpusStats &&
+      Number.isFinite(options.corpusStats.totalDocs) &&
+      options.corpusStats.totalDocs >= 1
+        ? options.corpusStats
+        : undefined;
+
+    const docLen = docWords.length;
+    const avgDl = Math.max(
+      1,
+      corpus && Number.isFinite(corpus.avgDocLength) && corpus.avgDocLength > 0
+        ? corpus.avgDocLength
+        : safeParams.avgDocLength,
+    );
     const normFactor = Math.max(
       0.0001,
       1 - safeParams.b + safeParams.b * (docLen / avgDl),
     );
 
-    // Fixed single-doc IDF baseline (ln(2) ≈ 0.6931) scaled by query length for 0-100 stability
-    const baseIdf = Math.log(2);
-    let rawSum = 0;
+    const resolveIdf = (term: string): number => {
+      if (!corpus) {
+        return Math.log(2);
+      }
+      const n = corpus.totalDocs;
+      const rawDf =
+        corpus.docFreqs && isSafeOwnKey(corpus.docFreqs, term)
+          ? corpus.docFreqs[term]
+          : 0;
+      const df =
+        typeof rawDf === 'number' && Number.isFinite(rawDf)
+          ? Math.max(0, Math.min(n, rawDf))
+          : 0;
+      return Math.log(1 + (n - df + 0.5) / (df + 0.5));
+    };
 
-    for (const term of queryTerms) {
+    const scoreTerm = (term: string, termWeight: number): number => {
       const tf = tfMap.get(term) ?? 0;
       if (tf <= 0) {
-        continue;
+        return 0;
       }
+      const idf = resolveIdf(term);
       const numerator = tf * (safeParams.k1 + 1);
       const denominator = tf + safeParams.k1 * normFactor;
-      rawSum += baseIdf * (numerator / Math.max(0.0001, denominator) + safeParams.delta);
+      return (
+        termWeight *
+        idf *
+        (numerator / Math.max(0.0001, denominator) + safeParams.delta)
+      );
+    };
+
+    let rawSum = 0;
+    let maxPossible = 0;
+
+    // Normalize against base query terms (or expanded terms when base query is empty)
+    const denomTerms = baseTerms.size > 0 ? baseTerms : expandedOnlyTerms;
+    for (const [term, weight] of denomTerms.entries()) {
+      const idf = resolveIdf(term);
+      maxPossible += weight * idf * (safeParams.k1 + 1 + safeParams.delta);
+      rawSum += scoreTerm(term, weight);
     }
 
-    const maxPossible =
-      queryTerms.length * baseIdf * (safeParams.k1 + 1 + safeParams.delta);
+    // Add bilingual synonym/alias recall credit without inflating denominator
+    if (baseTerms.size > 0 && expandedOnlyTerms.size > 0) {
+      for (const [term, weight] of expandedOnlyTerms.entries()) {
+        rawSum += scoreTerm(term, weight);
+      }
+    }
+
+    if (rawSum <= 0 || maxPossible <= 0) {
+      return 0;
+    }
+
     return clampScore((rawSum / Math.max(0.0001, maxPossible)) * 100);
   }
 
   /**
-   * Canonical 384-dimensional L2-normalized bilingual feature-hashed embedding.
+   * Canonical 384-dimensional L2-normalized bilingual feature-hashed fallback embedding.
    * Uses identical SHA-256 4-projection signed hashing as `prisma/seed-jl-v1.ts`
    * (`buildDeterministicEmbedding384`) for 1:1 cosine similarity with seeded CVs,
    * while also indexing `Intl.Segmenter('km')` Khmer sub-words for unspaced Khmer queries.
@@ -696,15 +1324,23 @@ export class HybridScoringTaxonomyService {
     return Math.max(0, Math.min(1, sim));
   }
 
+  /**
+   * Resolves experience recency multiplier.
+   * When `yearsSinceRelevant` is omitted/null/non-finite (unknown), returns neutral `config.recent`
+   * (1.0x default) rather than silently awarding the 1.2x `current` boost.
+   */
   resolveRecencyMultiplier(
-    yearsSinceRelevant?: number,
+    yearsSinceRelevant?: number | null,
     config: RecencyMultipliers = DEFAULT_RECENCY,
   ): number {
     if (
       yearsSinceRelevant === undefined ||
-      !Number.isFinite(yearsSinceRelevant) ||
-      yearsSinceRelevant <= 1
+      yearsSinceRelevant === null ||
+      !Number.isFinite(yearsSinceRelevant)
     ) {
+      return config.recent;
+    }
+    if (yearsSinceRelevant <= 1) {
       return config.current;
     }
     if (yearsSinceRelevant <= 3) {
@@ -713,17 +1349,26 @@ export class HybridScoringTaxonomyService {
     return config.older;
   }
 
-  assignRankTier(compositeScore: number, knockoutPassed: boolean): CandidateRankTier {
-    if (!knockoutPassed) {
+  /**
+   * Assigns canonical `A | B | C | D` rank tier using unified `{ A: 85, B: 70, C: 50 }`
+   * defaults (or snapshot-provided `tierCutoffs`). Failed knockouts are always Tier `D`.
+   */
+  assignRankTier(
+    compositeScore: number,
+    knockoutPassed: boolean,
+    tierCutoffs?: Partial<TierCutoffs>,
+  ): CandidateRankTier {
+    if (!knockoutPassed || !Number.isFinite(compositeScore)) {
       return 'D';
     }
-    if (compositeScore >= 80) {
+    const cutoffs = resolveTierCutoffs(tierCutoffs, DEFAULT_TIER_CUTOFFS);
+    if (compositeScore >= cutoffs.A) {
       return 'A';
     }
-    if (compositeScore >= 65) {
+    if (compositeScore >= cutoffs.B) {
       return 'B';
     }
-    if (compositeScore >= 50) {
+    if (compositeScore >= cutoffs.C) {
       return 'C';
     }
     return 'D';
@@ -731,8 +1376,19 @@ export class HybridScoringTaxonomyService {
 
   evaluateCandidate(input: HybridEvaluationInput): HybridEvaluationResult {
     const startedAt = Date.now();
-    const rubric = normalizeRubricConfig(input.rubric, input.defaultRubricWeights);
+    const rubric = normalizeRubricConfig(
+      input.rubric,
+      input.defaultRubricWeights,
+      input.tierCutoffs,
+    );
+    const tierCutoffsUsed = resolveTierCutoffs(
+      input.tierCutoffs ?? rubric.tierCutoffs,
+      DEFAULT_TIER_CUTOFFS,
+    );
     const bm25Params = resolveBm25PlusParams(input.bm25PlusParams);
+    const sectionWeights = resolveSectionWeights(
+      input.sectionWeights ?? rubric.sectionWeights,
+    );
 
     const normalizedRequired = Array.from(
       new Set(
@@ -772,10 +1428,148 @@ export class HybridScoringTaxonomyService {
           : matchedRequiredSkills.length / normalizedRequired.length,
     };
 
+    // Section-weighted deterministic credit when structured CV sections are provided
+    const sectionSkillMatches: Record<string, string> = {};
+    const skillCreditMap = new Map<string, number>();
+
+    const nonEmptySections = input.sections
+      ? Object.entries(input.sections).filter(
+          ([, text]) => typeof text === 'string' && text.trim().length > 0,
+        )
+      : [];
+
+    if (nonEmptySections.length > 0 && normalizedRequired.length > 0) {
+      for (const [secKey, secText] of nonEmptySections) {
+        const secWeight = lookupSectionWeight(secKey, sectionWeights);
+        const secMatch = this.matchSkillsWithTrie(
+          secText as string,
+          normalizedRequired,
+          input.skillAliases,
+        );
+        for (const matchedSkill of secMatch.matchedSkills) {
+          const prev = skillCreditMap.get(matchedSkill) ?? 0;
+          if (secWeight > prev) {
+            skillCreditMap.set(matchedSkill, Math.min(1, secWeight));
+            sectionSkillMatches[matchedSkill] = secKey.toUpperCase();
+          }
+        }
+      }
+      // Any skill matched in full cvText outside named buckets gets OTHER weight
+      for (const skill of matchedRequiredSkills) {
+        if (!skillCreditMap.has(skill)) {
+          skillCreditMap.set(skill, Math.min(1, sectionWeights.OTHER));
+          sectionSkillMatches[skill] = 'OTHER';
+        }
+      }
+    } else {
+      // Backwards-compatible raw-text mode: direct matches receive full 1.0 credit
+      for (const skill of matchedRequiredSkills) {
+        skillCreditMap.set(skill, 1.0);
+      }
+    }
+
+    // Apply adjacent / skill-graph partial credit (never double-counting above 1.0)
+    const adjacentSkillsCredited: AdjacentSkillMatch[] = [];
+    const synonymKnockoutMatches = new Set<string>();
+    if (input.adjacentSkillMatches && input.adjacentSkillMatches.length > 0) {
+      const bestAdjBySkill = new Map<
+        string,
+        { match: AdjacentSkillMatch; credit: number }
+      >();
+
+      for (const rawAdj of input.adjacentSkillMatches) {
+        if (!rawAdj || typeof rawAdj.skill !== 'string') continue;
+        const normSkill = normalizeBilingualText(rawAdj.skill).trim().toLowerCase();
+        if (!normSkill) continue;
+
+        const baseWeight =
+          typeof rawAdj.creditWeight === 'number' && Number.isFinite(rawAdj.creditWeight)
+            ? Math.max(0, Math.min(1, rawAdj.creditWeight))
+            : 0;
+        if (baseWeight <= 0) continue;
+
+        if (rawAdj.relationType === 'SYNONYM_OF' && baseWeight >= 1) {
+          synonymKnockoutMatches.add(normSkill);
+        }
+
+        if (!requiredSet.has(normSkill)) continue;
+
+        const secMult = rawAdj.section
+          ? Math.min(1, lookupSectionWeight(rawAdj.section, sectionWeights))
+          : 1.0;
+        const effectiveCredit = Math.min(1, Number((baseWeight * secMult).toFixed(4)));
+        const existingDirect = skillCreditMap.get(normSkill) ?? 0;
+
+        if (effectiveCredit > existingDirect) {
+          const prevBest = bestAdjBySkill.get(normSkill);
+          if (!prevBest || effectiveCredit > prevBest.credit) {
+            bestAdjBySkill.set(normSkill, {
+              match: { ...rawAdj, skill: normSkill, creditWeight: effectiveCredit },
+              credit: effectiveCredit,
+            });
+          }
+        }
+      }
+
+      for (const [skill, entry] of bestAdjBySkill.entries()) {
+        skillCreditMap.set(skill, entry.credit);
+        if (entry.match.section && !sectionSkillMatches[skill]) {
+          sectionSkillMatches[skill] = entry.match.section.toUpperCase();
+        }
+        adjacentSkillsCredited.push(entry.match);
+      }
+    }
+
+    let weightedCreditSum = 0;
+    for (const reqSkill of normalizedRequired) {
+      weightedCreditSum += skillCreditMap.get(reqSkill) ?? 0;
+    }
+    const weightedSkillCoverage =
+      normalizedRequired.length === 0
+        ? 1
+        : Number(
+            Math.max(0, Math.min(1, weightedCreditSum / normalizedRequired.length)).toFixed(
+              4,
+            ),
+          );
+
+    // Knockout checks: (1) required knockout skills + (2) minYearsExperience when configured
+    const directAndSynonymSet = new Set([
+      ...combinedMatch.matchedSkills,
+      ...synonymKnockoutMatches,
+    ]);
     const missingKnockoutSkills = knockoutList.filter(
-      (req) => !combinedMatch.matchedSkills.includes(req),
+      (req) => !directAndSynonymSet.has(req),
     );
-    const knockoutPassed = missingKnockoutSkills.length === 0;
+    const knockoutReasons: string[] = missingKnockoutSkills.map(
+      (s) => `MISSING_KNOCKOUT_SKILL:${s}`,
+    );
+
+    const effectiveMinYears =
+      typeof input.minYearsExperience === 'number' &&
+      Number.isFinite(input.minYearsExperience) &&
+      input.minYearsExperience > 0
+        ? Math.min(MAX_MIN_YEARS_EXPERIENCE, input.minYearsExperience)
+        : rubric.minYearsExperience;
+
+    let minYearsExperiencePassed: boolean | null = null;
+    if (
+      effectiveMinYears !== undefined &&
+      effectiveMinYears > 0 &&
+      input.inferredYearsExperience !== undefined &&
+      input.inferredYearsExperience !== null &&
+      Number.isFinite(input.inferredYearsExperience)
+    ) {
+      minYearsExperiencePassed = input.inferredYearsExperience >= effectiveMinYears;
+      if (!minYearsExperiencePassed) {
+        knockoutReasons.push(
+          `BELOW_MIN_YEARS_EXPERIENCE:${input.inferredYearsExperience}<${effectiveMinYears}`,
+        );
+      }
+    }
+
+    const knockoutPassed =
+      missingKnockoutSkills.length === 0 && minYearsExperiencePassed !== false;
 
     const recencyMultiplier = this.resolveRecencyMultiplier(
       input.yearsSinceRelevantExperience,
@@ -786,21 +1580,41 @@ export class HybridScoringTaxonomyService {
     const preferredEdu: EducationTier = isSafeOwnKey(EDUCATION_RANK, preferredEduRaw)
       ? preferredEduRaw
       : 'BACHELOR';
-    const candidateEduRaw = input.educationTier ?? 'BACHELOR';
-    const candidateEdu: EducationTier = isSafeOwnKey(EDUCATION_RANK, candidateEduRaw)
-      ? candidateEduRaw
-      : 'BACHELOR';
-    const educationScore =
-      EDUCATION_RANK[candidateEdu] >= EDUCATION_RANK[preferredEdu]
+
+    const hasKnownCandidateEdu =
+      typeof input.educationTier === 'string' &&
+      isSafeOwnKey(EDUCATION_RANK, input.educationTier);
+
+    const educationScore = hasKnownCandidateEdu
+      ? EDUCATION_RANK[input.educationTier as EducationTier] >=
+        EDUCATION_RANK[preferredEdu]
         ? 100
-        : (EDUCATION_RANK[candidateEdu] / EDUCATION_RANK[preferredEdu]) * 100;
+        : (EDUCATION_RANK[input.educationTier as EducationTier] /
+            EDUCATION_RANK[preferredEdu]) *
+          100
+      : NEUTRAL_UNKNOWN_EDUCATION_SCORE;
 
     const rawDet =
-      (skillMatch.coverageRatio * 80 + (educationScore / 100) * 20) * recencyMultiplier;
+      (weightedSkillCoverage * 80 + (educationScore / 100) * 20) * recencyMultiplier;
     const detScore = clampScore(rawDet);
 
     const queryText = [input.jobDescriptionText, ...input.requiredSkills].join(' ');
-    const bm25Score = this.computeBm25PlusScore(queryText, input.cvText, bm25Params);
+    const usedCorpusIdf = Boolean(
+      input.corpusStats &&
+        Number.isFinite(input.corpusStats.totalDocs) &&
+        input.corpusStats.totalDocs >= 1,
+    );
+    const bm25Score = this.computeBm25PlusScore(queryText, input.cvText, bm25Params, {
+      corpusStats: input.corpusStats,
+      expandedQueryTerms: input.expandedQueryTerms,
+    });
+
+    const hasCallerVectors = Boolean(
+      input.cvEmbedding &&
+        input.cvEmbedding.length === OFFLINE_MINILM_CONFIG.dimensions &&
+        input.jobEmbedding &&
+        input.jobEmbedding.length === OFFLINE_MINILM_CONFIG.dimensions,
+    );
 
     const cvEmbedding =
       input.cvEmbedding && input.cvEmbedding.length === OFFLINE_MINILM_CONFIG.dimensions
@@ -810,6 +1624,10 @@ export class HybridScoringTaxonomyService {
       input.jobEmbedding && input.jobEmbedding.length === OFFLINE_MINILM_CONFIG.dimensions
         ? input.jobEmbedding
         : this.computeLocalHashEmbedding384(queryText);
+
+    const embeddingEngine: EmbeddingEngineTag =
+      input.embeddingEngine ??
+      (hasCallerVectors ? 'ONNX_E5_SMALL_INT8' : 'HASH_FALLBACK_384');
 
     const semanticScore = clampScore(
       this.computeCosineSimilarity(cvEmbedding, jobEmbedding) * 100,
@@ -828,23 +1646,31 @@ export class HybridScoringTaxonomyService {
         safeWeight,
     );
 
-    const rankTier = this.assignRankTier(compositeScore, knockoutPassed);
-
-    const onnxLoaded = Boolean(
-      process.env.ONNX_MODEL_PATH && input.cvEmbedding && input.jobEmbedding,
+    const rankTier = this.assignRankTier(
+      compositeScore,
+      knockoutPassed,
+      tierCutoffsUsed,
     );
-    const embeddingLabel = onnxLoaded
-      ? `ONNX MiniLM-L12-v2 (${process.env.ONNX_MODEL_PATH})`
-      : DETERMINISTIC_EMBEDDING_LABEL;
+
+    const embeddingLabel =
+      embeddingEngine === 'ONNX_E5_SMALL_INT8'
+        ? `ONNX_E5_SMALL_INT8 (${LOCAL_ONNX_EMBEDDING_CONFIG.modelId})`
+        : embeddingEngine === 'ONNX_MINILM_INT8'
+          ? `ONNX_MINILM_INT8 (${process.env.ONNX_MODEL_PATH || OFFLINE_MINILM_CONFIG.modelId})`
+          : `HASH_FALLBACK_384 (${DETERMINISTIC_EMBEDDING_LABEL})`;
+
+    const eduLabel = hasKnownCandidateEdu
+      ? String(input.educationTier)
+      : 'UNKNOWN (neutral 50)';
 
     const explainLines = [
-      `Aho-Corasick (EN/KM) matched ${skillMatch.matchCount}/${normalizedRequired.length} required skills.`,
-      `Deterministic S_det=${detScore} (recency=${recencyMultiplier}x, education=${candidateEdu}).`,
-      `BM25+ (k1=${bm25Params.k1}, b=${bm25Params.b}, delta=${bm25Params.delta}, Intl.Segmenter('km'))=${bm25Score}.`,
+      `Aho-Corasick (EN/KM) matched ${skillMatch.matchCount}/${normalizedRequired.length} required skills${adjacentSkillsCredited.length > 0 ? ` (+${adjacentSkillsCredited.length} adjacent graph inferences, weightedCoverage=${(weightedSkillCoverage * 100).toFixed(1)}%)` : ''}.`,
+      `Deterministic S_det=${detScore} (recency=${recencyMultiplier}x, education=${eduLabel}).`,
+      `BM25+ (k1=${bm25Params.k1}, b=${bm25Params.b}, delta=${bm25Params.delta}, Intl.Segmenter('km')+km3, idf=${usedCorpusIdf ? `corpus(N=${input.corpusStats!.totalDocs})` : 'single-doc'})=${bm25Score}.`,
       `${embeddingLabel} semantic=${semanticScore}.`,
       knockoutPassed
-        ? `Knockout filter passed -> Composite=${compositeScore} -> Tier ${rankTier}.`
-        : `Knockout filter failed (missing: ${missingKnockoutSkills.join(', ')}) -> Forced Tier D.`,
+        ? `Knockout filter passed -> Composite=${compositeScore} (cutoffs A>=${tierCutoffsUsed.A}/B>=${tierCutoffsUsed.B}/C>=${tierCutoffsUsed.C}) -> Tier ${rankTier}.`
+        : `Knockout filter failed (${knockoutReasons.join(', ')}) -> Forced Tier D.`,
       `Cost: $0.00 marginal API cost (0 external API calls).`,
     ];
 
@@ -860,8 +1686,16 @@ export class HybridScoringTaxonomyService {
       rankTier,
       knockoutPassed,
       missingKnockoutSkills,
+      knockoutReasons,
+      minYearsExperiencePassed,
       skillMatch,
+      adjacentSkillsCredited,
+      weightedSkillCoverage,
+      sectionSkillMatches,
       cvEmbedding,
+      embeddingEngine,
+      tierCutoffsUsed,
+      usedCorpusIdf,
       explainLines,
       externalApiCalls: 0,
       marginalCostUsd: 0,

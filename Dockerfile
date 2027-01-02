@@ -13,10 +13,15 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 RUN corepack enable && corepack prepare pnpm@12.6.0 --activate
 WORKDIR /app
 
-# Static runtime assets stage (Typst binary, Battambang fonts, and official Khmer+English tessdata_fast)
+# Static runtime assets stage (Typst binary, Battambang fonts, official Khmer+English tessdata_fast,
+# and optional offline quantized Xenova/multilingual-e5-small ONNX model when BAKE_ONNX_MODELS=1).
 # All downloads use immutable commit SHAs or tagged releases verified with strict SHA-256 checksums.
 # Keeps curl and xz-utils completely out of the final production runner image.
 FROM node:22-bookworm-slim AS assets
+ARG BAKE_ONNX_MODELS=0
+ARG ONNX_E5_SMALL_COMMIT=761b726dd34fb83930e26aab4e9ac3899aa1fa78
+ARG ONNX_E5_SMALL_MODEL_INT8_SHA256=4d24e2bc01a447951524466ef533e52944bf48509e6552810bcee1a2711cb02c
+ARG ONNX_E5_SMALL_TOKENIZER_SHA256=0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39
 ARG GOOGLE_FONTS_COMMIT=d50d12f162efc7bde4ce60f64b03949c56c9f317
 ARG BATTAMBANG_REGULAR_SHA256=1fd3eb9960911396cb7955f2c68afe5ee21c2c14f8097e945d05b768ed4de942
 ARG BATTAMBANG_BOLD_SHA256=4cd10f7a56a7d9d1fb4184b2219821f8ad6f425be290243ef73c4ef3a80c86ff
@@ -67,7 +72,23 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     gzip -9 -k /tessdata/eng.traineddata /tessdata/khm.traineddata; \
     chmod 0644 /assets/fonts/battambang/*.ttf /tessdata/*; \
     test -s /tessdata/eng.traineddata.gz; \
-    test -s /tessdata/khm.traineddata.gz
+    test -s /tessdata/khm.traineddata.gz; \
+    mkdir -p /models; \
+    if [ "${BAKE_ONNX_MODELS}" = "1" ]; then \
+      mkdir -p /models/multilingual-e5-small/onnx; \
+      HF_BASE="https://huggingface.co/Xenova/multilingual-e5-small/resolve/${ONNX_E5_SMALL_COMMIT}"; \
+      curl -fsSL "${HF_BASE}/config.json" -o /models/multilingual-e5-small/config.json; \
+      curl -fsSL "${HF_BASE}/quant_config.json" -o /models/multilingual-e5-small/quant_config.json; \
+      curl -fsSL "${HF_BASE}/special_tokens_map.json" -o /models/multilingual-e5-small/special_tokens_map.json; \
+      curl -fsSL "${HF_BASE}/tokenizer_config.json" -o /models/multilingual-e5-small/tokenizer_config.json; \
+      curl -fsSL "${HF_BASE}/tokenizer.json" -o /models/multilingual-e5-small/tokenizer.json; \
+      curl -fsSL "${HF_BASE}/onnx/model_int8.onnx" -o /models/multilingual-e5-small/onnx/model_int8.onnx; \
+      printf '%s  %s\n%s  %s\n' \
+        "${ONNX_E5_SMALL_TOKENIZER_SHA256}" "/models/multilingual-e5-small/tokenizer.json" \
+        "${ONNX_E5_SMALL_MODEL_INT8_SHA256}" "/models/multilingual-e5-small/onnx/model_int8.onnx" \
+        | sha256sum -c -; \
+      chmod -R u=rwX,go=rX /models; \
+    fi
 
 # Build dependencies (includes devDeps + native build toolchain for argon2 if needed)
 FROM base AS build-deps
@@ -99,6 +120,7 @@ RUN set -eux; \
     pnpm rebuild argon2
 
 FROM node:22-bookworm-slim AS runner
+ARG BAKE_ONNX_MODELS=0
 ENV NODE_ENV=production
 ENV CHECKPOINT_DISABLE=1
 ENV TMPDIR=/tmp
@@ -107,6 +129,10 @@ ENV TYPST_BIN_PATH=/usr/local/bin/typst
 ENV TYPST_FONT_PATHS=/usr/share/fonts
 ENV TYPST_FONT_PATH=/usr/share/fonts
 ENV TESSERACT_LANG_PATH=/app/tessdata
+ENV ONNX_MODEL_PATH=/app/models/multilingual-e5-small
+ENV ONNX_ALLOW_REMOTE_MODELS=false
+ENV OMP_NUM_THREADS=1
+ENV ORT_NUM_THREADS=1
 WORKDIR /app
 
 # Install runtime OpenSSL, fontconfig, Noto Sans Khmer, and poppler-utils (pdftoppm) — NO curl / xz-utils in runner
@@ -125,6 +151,7 @@ RUN fc-cache -fv
 
 # Copy immutable runtime application artifacts owned by root:root (read/exec only for runtime USER node)
 COPY --from=assets --chown=root:root /tessdata ./tessdata
+COPY --from=assets --chown=root:root /models ./models
 COPY --from=prod-deps --chown=root:root /app/node_modules ./node_modules
 COPY --from=build --chown=root:root /app/dist ./dist
 COPY --from=build --chown=root:root /app/prisma ./prisma
@@ -293,7 +320,10 @@ RUN test "$(id -u)" -ne 0 \
     && test -s /app/tessdata/eng.traineddata \
     && test -s /app/tessdata/khm.traineddata \
     && test -s /app/tessdata/eng.traineddata.gz \
-    && test -s /app/tessdata/khm.traineddata.gz
+    && test -s /app/tessdata/khm.traineddata.gz \
+    && test -d /app/models \
+    && test ! -w /app/models \
+    && ([ "${BAKE_ONNX_MODELS}" != "1" ] || (test -s /app/models/multilingual-e5-small/onnx/model_int8.onnx && test -s /app/models/multilingual-e5-small/tokenizer.json))
 
 EXPOSE 4000 7788
 

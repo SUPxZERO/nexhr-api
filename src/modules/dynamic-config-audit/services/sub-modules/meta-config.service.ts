@@ -89,6 +89,7 @@ export interface MergedLayoutPreferenceResult {
   layoutJson: Record<string, unknown>;
   roleId: string | null;
   userId: string | null;
+  isLocked: boolean;
   updatedAt: Date | null;
 }
 
@@ -99,6 +100,21 @@ export interface UpsertLayoutInput {
   actorRoleKeys?: string[];
   roleId?: string | null;
   layoutJson: Record<string, unknown>;
+  isLocked?: boolean;
+}
+
+export interface ResetLayoutInput {
+  tenantId: string;
+  surface: LayoutSurface;
+  actorUserId: string;
+  roleId?: string | null;
+}
+
+export interface ResetLayoutResult {
+  reset: true;
+  surface: LayoutSurface;
+  scope: 'user' | 'role';
+  deleted: boolean;
 }
 
 @Injectable()
@@ -318,8 +334,15 @@ export class MetaConfigService {
       actorContext.roleIds,
     );
 
-    const rolePref = records.find((r) => r.userId === null && r.roleId !== null);
-    const userPref = records.find((r) => r.userId === userId);
+    const lockedRolePref = records.find(
+      (r) => r.userId === null && r.roleId !== null && r.isLocked === true,
+    );
+    const rolePref =
+      lockedRolePref ??
+      records.find((r) => r.userId === null && r.roleId !== null);
+    const userPref = lockedRolePref
+      ? undefined
+      : records.find((r) => r.userId === userId);
     const baseDefault = DEFAULT_LAYOUTS[surface];
 
     const sanitizedRoleLayout = rolePref
@@ -347,6 +370,7 @@ export class MetaConfigService {
       layoutJson: mergedLayout,
       roleId: userPref?.roleId ?? rolePref?.roleId ?? null,
       userId: userPref?.userId ?? null,
+      isLocked: Boolean(lockedRolePref),
       updatedAt: userPref?.updatedAt ?? rolePref?.updatedAt ?? null,
     };
   }
@@ -380,7 +404,34 @@ export class MetaConfigService {
         roleId: input.roleId,
         userId: null,
         layoutJson: sanitizedLayout,
+        ...(input.isLocked !== undefined ? { isLocked: input.isLocked } : {}),
       });
+    }
+
+    // Enforce RoleLayoutPreference.isLocked when a user attempts a personal override
+    if (this.repository.findRoleLayoutPreferences) {
+      const actorContext =
+        (this.repository.getActorApprovalContext
+          ? await this.repository.getActorApprovalContext(
+              input.tenantId,
+              input.actorUserId,
+            )
+          : null) ?? { roleIds: [], roleNames: [] };
+      const existingPrefs =
+        (await this.repository.findRoleLayoutPreferences(
+          input.tenantId,
+          input.surface,
+          input.actorUserId,
+          actorContext.roleIds,
+        )) ?? [];
+      const lockedRole = existingPrefs.find(
+        (pref) => pref.userId === null && pref.roleId !== null && pref.isLocked === true,
+      );
+      if (lockedRole) {
+        throw new ForbiddenException(
+          `Layout surface "${input.surface}" is locked by company role policy and cannot be overridden personally.`,
+        );
+      }
     }
 
     return this.repository.upsertRoleLayoutPreference({
@@ -389,7 +440,56 @@ export class MetaConfigService {
       roleId: null,
       userId: input.actorUserId,
       layoutJson: sanitizedLayout,
+      isLocked: false,
     });
+  }
+
+  async deleteLayoutPreference(
+    input: ResetLayoutInput,
+  ): Promise<ResetLayoutResult> {
+    assertValidLayoutSurface(input.surface);
+    if (!this.repository.deleteRoleLayoutPreference) {
+      throw new BadRequestException(
+        'Layout preferences delete repository is not configured.',
+      );
+    }
+
+    if (input.roleId) {
+      const canWriteConfig = await this.hasConfigWriteAccess(
+        input.tenantId,
+        input.actorUserId,
+      );
+      if (!canWriteConfig) {
+        throw new ForbiddenException(
+          'config:write permission is required to reset a role layout template.',
+        );
+      }
+      const res = await this.repository.deleteRoleLayoutPreference({
+        tenantId: input.tenantId,
+        surface: input.surface,
+        roleId: input.roleId,
+        userId: null,
+      });
+      return {
+        reset: true,
+        surface: input.surface,
+        scope: 'role',
+        deleted: res.deleted,
+      };
+    }
+
+    const res = await this.repository.deleteRoleLayoutPreference({
+      tenantId: input.tenantId,
+      surface: input.surface,
+      roleId: null,
+      userId: input.actorUserId,
+    });
+    return {
+      reset: true,
+      surface: input.surface,
+      scope: 'user',
+      deleted: res.deleted,
+    };
   }
 
   private async hasSharedSavedViewManagePermission(

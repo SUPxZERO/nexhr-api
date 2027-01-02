@@ -4,34 +4,58 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import {
+  decodeCursor,
+  encodeCursor,
+  type ListEnvelope,
+} from '../../../../common/dto/list-query.dto';
+import {
+  buildFacetBuckets,
   normalizeBilingualQuery,
   resolveSortField,
 } from '../../../../common/utils/bilingual-search.util';
+import { isValidUuid } from '../../../../common/utils/uuid.util';
 import { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.service';
 import {
+  AppendCandidateStageEventInput,
+  CandidateEvalStatus,
   CandidateParsedCvInput,
+  CandidateStageEventRecord,
   CandidateWithPiiRecord,
   ChannelEntryRecord,
   ConvertCandidateToEmployeeRepoInput,
   ConvertCandidateToEmployeeRepoResult,
+  CorpusDocumentStats,
   CreateJobInput,
   EvaluationTraceInput,
   EvaluationTraceRecord,
+  InterviewRecommendation,
+  InterviewScorecardRecord,
   IRecruitmentRepository,
   JobStatusCountsRecord,
   JobWithRubricRecord,
+  ListCandidatesSqlEnvelope,
+  ListCandidatesSqlOptions,
   ListJobsFilter,
   RecruitmentContractType,
   RecruitmentJobStatus,
   RecruitmentPayBasis,
   RecruitmentRankTier,
   RubricWeightsRecord,
+  RuleExecutionTraceDetailRecord,
   SavedCandidateRecord,
   SemanticCandidateMatch,
+  SkillGraphEdgeRecord,
+  SkillGraphRelationType,
+  TalentRediscoveryMatch,
   TransitionStageAtomicInput,
   TransitionStageAtomicOutcome,
+  UpdateCandidateEvaluationInput,
+  UpdateCandidateOfferLetterInput,
   UpdateJobInput,
+  UpsertInterviewScorecardInput,
+  UpsertSkillGraphEdgeInput,
   WormAuditInput,
 } from '../interfaces/recruitment.repository.interface';
 
@@ -46,16 +70,110 @@ const JOB_SORT_ALLOWLIST: Record<
   headcount: 'headcount',
 };
 
+type CandidateSqlSortField =
+  | 'compositeScore'
+  | 'detScore'
+  | 'bm25Score'
+  | 'semanticScore'
+  | 'createdAt'
+  | 'updatedAt'
+  | 'stage'
+  | 'rankTier'
+  | 'sourceChannel'
+  | 'applicationId';
+
+const CANDIDATE_SORT_ALLOWLIST: Record<string, CandidateSqlSortField> = {
+  compositeScore: 'compositeScore',
+  totalScore: 'compositeScore',
+  detScore: 'detScore',
+  bm25Score: 'bm25Score',
+  semanticScore: 'semanticScore',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt',
+  stage: 'stage',
+  rankTier: 'rankTier',
+  tier: 'rankTier',
+  sourceChannel: 'sourceChannel',
+  channel: 'sourceChannel',
+  applicationId: 'applicationId',
+};
+
+const NULLABLE_CANDIDATE_SORT_FIELDS = new Set<CandidateSqlSortField>([
+  'compositeScore',
+  'detScore',
+  'bm25Score',
+  'semanticScore',
+  'rankTier',
+]);
+
+const NUMERIC_CANDIDATE_SORT_FIELDS = new Set<CandidateSqlSortField>([
+  'compositeScore',
+  'detScore',
+  'bm25Score',
+  'semanticScore',
+]);
+
+const DATE_CANDIDATE_SORT_FIELDS = new Set<CandidateSqlSortField>([
+  'createdAt',
+  'updatedAt',
+]);
+
+const CANONICAL_RANK_TIERS: readonly RecruitmentRankTier[] = ['A', 'B', 'C', 'D'];
+
+const VALID_EVAL_STATUSES = new Set<CandidateEvalStatus>([
+  'QUEUED',
+  'PARSING',
+  'SCORED',
+  'FAILED',
+]);
+
+const VALID_ATS_STAGES = new Set<string>([
+  'APPLIED',
+  'SCREENING',
+  'SCREENED',
+  'SHORTLISTED',
+  'INTERVIEW',
+  'OFFER',
+  'HIRED',
+  'REJECTED',
+  'WITHDRAWN',
+]);
+
+const VALID_RECOMMENDATIONS = new Set<InterviewRecommendation>([
+  'STRONG_HIRE',
+  'HIRE',
+  'NEUTRAL',
+  'NO_HIRE',
+  'STRONG_NO_HIRE',
+]);
+
+const VALID_SKILL_RELATIONS = new Set<SkillGraphRelationType>([
+  'SYNONYM_OF',
+  'ADJACENT_TO',
+  'PARENT_OF',
+  'IMPLIES',
+]);
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const ANON_PREFIX_RE = /^(?:anon-)?([0-9a-f]{2,8})$/i;
+const MAX_COMPARISON_IDS = 50;
+const MAX_CORPUS_DOCS = 1000;
+const DEFAULT_CORPUS_DOCS = 500;
+
 interface PrismaJobRow {
   jobId: string;
   tenantId: string;
   departmentId: string;
   snapshotId: string;
+  defaultRoleId?: string | null;
   jobTitle: string;
+  jobDescription?: string | null;
   requiredSkills: string[];
   rubricWeights: unknown;
+  customFields?: unknown;
   headcount: number;
   status: string;
+  version?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -74,6 +192,16 @@ interface PrismaCandidateRow {
   rankTier: string | null;
   knockoutPassed?: boolean;
   stage: string;
+  evalStatus?: string;
+  parsedCvJson?: unknown;
+  scrubbedText?: string | null;
+  evidenceSpansJson?: unknown;
+  authenticityFlagsJson?: unknown;
+  criteriaVerdictsJson?: unknown;
+  customFields?: unknown;
+  offerLetterObjectKey?: string | null;
+  offerLetterSha256?: string | null;
+  offerMetadataJson?: unknown;
   convertedEmployeeId?: string | null;
   createdAt: Date;
   updatedAt: Date;
@@ -83,10 +211,57 @@ interface PrismaTraceRow {
   snapshotId: string;
   traceSeq: number;
   tenantId: string;
+  moduleKey?: string;
   targetRecordId: string;
+  factsSummary?: unknown;
   filterVerdict: string;
   rankPosition: number | null;
+  explainJson?: unknown;
   executedAt: Date;
+}
+
+interface PrismaStageEventRow {
+  eventId: string;
+  tenantId: string;
+  applicationId: string;
+  jobId: string;
+  fromStage: string | null;
+  toStage: string;
+  reasonCode: string | null;
+  reasonNote: string | null;
+  actorUserId: string | null;
+  createdAt: Date;
+}
+
+interface PrismaInterviewScorecardRow {
+  scorecardId: string;
+  tenantId: string;
+  applicationId: string;
+  jobId: string;
+  interviewerUserId: string;
+  criteriaRatingsJson: unknown;
+  overallRating: { toNumber?: () => number } | number | string;
+  recommendation: string;
+  strengthsNote: string | null;
+  concernsNote: string | null;
+  blindModeUsed: boolean;
+  submittedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+interface PrismaSkillGraphEdgeRow {
+  edgeId: string;
+  tenantId: string;
+  sourceSkill: string;
+  targetSkill: string;
+  relationType: string;
+  transferWeight: { toNumber?: () => number } | number | string;
+  aliasesKm: string[];
+  aliasesEn: string[];
+  domainTag: string | null;
+  createdAt: Date;
+  updatedAt: Date;
 }
 
 interface PrismaEmployeeCreatedRow {
@@ -114,6 +289,30 @@ interface SemanticRawRow {
   cosine_similarity: number | string;
 }
 
+interface TalentRediscoveryRawRow {
+  application_id: string;
+  job_id: string;
+  original_job_title: string;
+  source_channel: string;
+  stage: string;
+  rank_tier: string | null;
+  det_score: number | string | null;
+  bm25_score: number | string | null;
+  semantic_score: number | string | null;
+  composite_score: number | string | null;
+  knockout_passed: boolean | null;
+  converted_employee_id: string | null;
+  cosine_similarity: number | string;
+  created_at: Date | string;
+}
+
+interface GroupByFacetRow {
+  rankTier?: string | null;
+  stage?: string | null;
+  sourceChannel?: string | null;
+  _count?: { _all?: number };
+}
+
 interface RecruitmentTxClient {
   branch: {
     findFirst: (args: {
@@ -124,8 +323,14 @@ interface RecruitmentTxClient {
   department: {
     findFirst: (args: {
       where: { departmentId: string; tenantId: string };
-      select?: { departmentId: true };
-    }) => Promise<{ departmentId: string } | null>;
+      select?: { departmentId: true; defaultRoleId?: true };
+    }) => Promise<{ departmentId: string; defaultRoleId?: string | null } | null>;
+  };
+  role?: {
+    findFirst: (args: {
+      where: { roleId: string; tenantId: string };
+      select?: { roleId: true };
+    }) => Promise<{ roleId: string } | null>;
   };
   employee: {
     findFirst: (args: {
@@ -166,11 +371,7 @@ interface RecruitmentTxClient {
   };
   jobRequisition: {
     findMany: (args: {
-      where: {
-        tenantId: string;
-        status?: RecruitmentJobStatus;
-        jobTitle?: { contains: string; mode: 'insensitive' };
-      };
+      where: Record<string, unknown>;
       orderBy?: Record<string, 'asc' | 'desc'>;
       take?: number;
       select?: { status: true };
@@ -179,56 +380,92 @@ interface RecruitmentTxClient {
       where: { jobId: string; tenantId?: string };
     }) => Promise<PrismaJobRow | null>;
     create: (args: {
-      data: {
-        tenantId: string;
-        departmentId: string;
-        snapshotId: string;
-        jobTitle: string;
-        requiredSkills: string[];
-        rubricWeights: RubricWeightsRecord;
-        headcount: number;
-        status: RecruitmentJobStatus;
-      };
+      data: Record<string, unknown>;
     }) => Promise<PrismaJobRow>;
     update: (args: {
       where: { jobId: string; tenantId: string };
-      data: Partial<{
-        jobTitle: string;
-        requiredSkills: string[];
-        rubricWeights: RubricWeightsRecord;
-        headcount: number;
-        status: RecruitmentJobStatus;
-      }>;
+      data: Record<string, unknown>;
     }) => Promise<PrismaJobRow>;
+    updateMany?: (args: {
+      where: Record<string, unknown>;
+      data: Record<string, unknown>;
+    }) => Promise<{ count: number }>;
   };
   candidateApplication: {
     findMany: (args: {
-      where: { tenantId: string; jobId?: string | { in: string[] } };
-      orderBy?: Array<{ compositeScore: 'desc' } | { createdAt: 'desc' }>;
-      select?: { sourceChannel: true; stage: true } | { jobId: true };
+      where: Record<string, unknown>;
+      orderBy?: unknown;
+      take?: number;
+      select?: Record<string, boolean>;
     }) => Promise<PrismaCandidateRow[]>;
     findFirst: (args: {
       where: { applicationId: string; tenantId: string };
     }) => Promise<PrismaCandidateRow | null>;
     count: (args: {
-      where: { tenantId: string; jobId: string; stage: string };
+      where: Record<string, unknown>;
     }) => Promise<number>;
     create: (args: {
-      data: {
-        tenantId: string;
-        jobId: string;
-        candidatePiiEnc: string;
-        sourceChannel: string;
-        cvObjectKey: string;
-        detScore: number;
-        bm25Score: number;
-        semanticScore: number;
-        compositeScore: number;
-        rankTier: RecruitmentRankTier;
-        knockoutPassed: boolean;
-        stage: string;
-      };
+      data: Record<string, unknown>;
     }) => Promise<PrismaCandidateRow>;
+    updateMany?: (args: {
+      where: Record<string, unknown>;
+      data: Record<string, unknown>;
+    }) => Promise<{ count: number }>;
+    groupBy?: (args: {
+      by: string[];
+      where: Record<string, unknown>;
+      _count: { _all: true };
+    }) => Promise<GroupByFacetRow[]>;
+  };
+  candidateStageEvent?: {
+    create: (args: {
+      data: Record<string, unknown>;
+    }) => Promise<PrismaStageEventRow>;
+    findMany: (args: {
+      where: Record<string, unknown>;
+      orderBy?: Record<string, 'asc' | 'desc'>;
+      take?: number;
+    }) => Promise<PrismaStageEventRow[]>;
+  };
+  interviewScorecard?: {
+    upsert: (args: {
+      where: {
+        tenantId_applicationId_interviewerUserId: {
+          tenantId: string;
+          applicationId: string;
+          interviewerUserId: string;
+        };
+      };
+      create: Record<string, unknown>;
+      update: Record<string, unknown>;
+    }) => Promise<PrismaInterviewScorecardRow>;
+    findMany: (args: {
+      where: Record<string, unknown>;
+      orderBy?: Record<string, 'asc' | 'desc'>;
+      take?: number;
+    }) => Promise<PrismaInterviewScorecardRow[]>;
+  };
+  skillGraphEdge?: {
+    findMany: (args: {
+      where: Record<string, unknown>;
+      orderBy?: Array<Record<string, 'asc' | 'desc'>>;
+      take?: number;
+    }) => Promise<PrismaSkillGraphEdgeRow[]>;
+    upsert: (args: {
+      where: {
+        tenantId_sourceSkill_targetSkill_relationType: {
+          tenantId: string;
+          sourceSkill: string;
+          targetSkill: string;
+          relationType: string;
+        };
+      };
+      create: Record<string, unknown>;
+      update: Record<string, unknown>;
+    }) => Promise<PrismaSkillGraphEdgeRow>;
+    deleteMany: (args: {
+      where: { tenantId: string; edgeId: string };
+    }) => Promise<{ count: number }>;
   };
   ruleExecutionTrace: {
     aggregate: (args: {
@@ -248,6 +485,11 @@ interface RecruitmentTxClient {
         explainJson: Record<string, unknown>;
       };
     }) => Promise<PrismaTraceRow>;
+    findMany?: (args: {
+      where: Record<string, unknown>;
+      orderBy?: Array<Record<string, 'asc' | 'desc'>>;
+      take?: number;
+    }) => Promise<PrismaTraceRow[]>;
   };
   wormAuditLog: {
     create: (args: {
@@ -283,22 +525,38 @@ const DEFAULT_RUBRIC_WEIGHTS: RubricWeightsRecord = {
 };
 
 function toNullableNumber(
-  value: { toNumber?: () => number } | number | string | null,
+  value: { toNumber?: () => number } | number | string | null | undefined,
 ): number | null {
   if (value === null || value === undefined) {
     return null;
   }
   if (typeof value === 'number') {
-    return value;
+    return Number.isFinite(value) ? value : null;
   }
   if (typeof value === 'string') {
     const parsed = Number(value);
     return Number.isFinite(parsed) ? parsed : null;
   }
   if (typeof value.toNumber === 'function') {
-    return value.toNumber();
+    const n = value.toNumber();
+    return Number.isFinite(n) ? n : null;
   }
   return null;
+}
+
+function toJsonRecordOrNull(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return null;
+}
+
+function toPrismaNullableJson(
+  value: unknown,
+): Prisma.InputJsonValue | Prisma.NullableJsonNullValueInput | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return Prisma.DbNull;
+  return value as Prisma.InputJsonValue;
 }
 
 const EMBEDDING_DIM = 384;
@@ -373,6 +631,35 @@ function toRubricWeights(raw: unknown): RubricWeightsRecord {
       : defaultRecency[key];
   };
 
+  const minYearsRaw = isSafeOwnKey(obj, 'minYearsExperience')
+    ? obj.minYearsExperience
+    : undefined;
+  const minYearsExperience =
+    typeof minYearsRaw === 'number' && Number.isFinite(minYearsRaw) && minYearsRaw >= 0
+      ? Math.min(60, minYearsRaw)
+      : undefined;
+
+  const cutoffsRaw =
+    isSafeOwnKey(obj, 'tierCutoffs') &&
+    obj.tierCutoffs &&
+    typeof obj.tierCutoffs === 'object'
+      ? (obj.tierCutoffs as Record<string, unknown>)
+      : undefined;
+  const tierCutoffs =
+    cutoffsRaw &&
+    typeof cutoffsRaw.A === 'number' &&
+    typeof cutoffsRaw.B === 'number' &&
+    typeof cutoffsRaw.C === 'number' &&
+    Number.isFinite(cutoffsRaw.A) &&
+    Number.isFinite(cutoffsRaw.B) &&
+    Number.isFinite(cutoffsRaw.C)
+      ? {
+          A: Math.max(0, Math.min(100, cutoffsRaw.A)),
+          B: Math.max(0, Math.min(100, cutoffsRaw.B)),
+          C: Math.max(0, Math.min(100, cutoffsRaw.C)),
+        }
+      : undefined;
+
   return {
     detWeight: pickWeight('detWeight', 'det', DEFAULT_RUBRIC_WEIGHTS.detWeight),
     bm25Weight: pickWeight('bm25Weight', 'bm25', DEFAULT_RUBRIC_WEIGHTS.bm25Weight),
@@ -388,6 +675,8 @@ function toRubricWeights(raw: unknown): RubricWeightsRecord {
             .slice(0, 100)
         : [],
     preferredEducationTier,
+    ...(minYearsExperience !== undefined ? { minYearsExperience } : {}),
+    ...(tierCutoffs !== undefined ? { tierCutoffs } : {}),
     recencyMultipliers: {
       current: pickRecency('current'),
       recent: pickRecency('recent'),
@@ -408,7 +697,7 @@ function formatPgVector(embedding: number[]): string {
   return `[${sanitized.join(',')}]`;
 }
 
-function toRankTier(value: string | null): RecruitmentRankTier | null {
+function toRankTier(value: string | null | undefined): RecruitmentRankTier | null {
   if (!value) {
     return null;
   }
@@ -434,17 +723,71 @@ function toJobStatus(value: string): RecruitmentJobStatus {
   return 'OPEN';
 }
 
+function toEvalStatus(value: string | null | undefined): CandidateEvalStatus {
+  if (value && VALID_EVAL_STATUSES.has(value as CandidateEvalStatus)) {
+    return value as CandidateEvalStatus;
+  }
+  return 'SCORED';
+}
+
+function assertValidEvalStatus(raw: string): CandidateEvalStatus {
+  const normalized = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (!VALID_EVAL_STATUSES.has(normalized as CandidateEvalStatus)) {
+    throw new BadRequestException(
+      `Invalid candidate evalStatus "${String(raw)}". Expected QUEUED, PARSING, SCORED, or FAILED.`,
+    );
+  }
+  return normalized as CandidateEvalStatus;
+}
+
+function assertValidStage(raw: string, fieldName = 'stage'): string {
+  const normalized = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (!VALID_ATS_STAGES.has(normalized)) {
+    throw new BadRequestException(
+      `Invalid ${fieldName} "${String(raw)}".`,
+    );
+  }
+  return normalized;
+}
+
+function assertValidRecommendation(raw: string): InterviewRecommendation {
+  const normalized = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (!VALID_RECOMMENDATIONS.has(normalized as InterviewRecommendation)) {
+    throw new BadRequestException(
+      `Invalid interview recommendation "${String(raw)}".`,
+    );
+  }
+  return normalized as InterviewRecommendation;
+}
+
+function assertValidSkillRelation(raw: string): SkillGraphRelationType {
+  const normalized = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (!VALID_SKILL_RELATIONS.has(normalized as SkillGraphRelationType)) {
+    throw new BadRequestException(
+      `Invalid skill graph relationType "${String(raw)}".`,
+    );
+  }
+  return normalized as SkillGraphRelationType;
+}
+
 function mapJobRow(row: PrismaJobRow): JobWithRubricRecord {
   return {
     jobId: row.jobId,
     tenantId: row.tenantId,
     departmentId: row.departmentId,
     snapshotId: row.snapshotId,
+    defaultRoleId: row.defaultRoleId ?? null,
     jobTitle: row.jobTitle,
+    jobDescription: row.jobDescription ?? null,
     requiredSkills: row.requiredSkills,
     rubricWeights: toRubricWeights(row.rubricWeights),
+    customFields: toJsonRecordOrNull(row.customFields),
     headcount: row.headcount,
     status: toJobStatus(row.status),
+    version:
+      typeof row.version === 'number' && Number.isFinite(row.version)
+        ? row.version
+        : 1,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -464,6 +807,16 @@ function mapCandidateRow(row: PrismaCandidateRow): SavedCandidateRecord {
     rankTier: toRankTier(row.rankTier),
     knockoutPassed: row.knockoutPassed === undefined ? true : Boolean(row.knockoutPassed),
     stage: row.stage,
+    evalStatus: toEvalStatus(row.evalStatus),
+    parsedCvJson: toJsonRecordOrNull(row.parsedCvJson),
+    scrubbedText: row.scrubbedText ?? null,
+    evidenceSpansJson: row.evidenceSpansJson ?? null,
+    authenticityFlagsJson: toJsonRecordOrNull(row.authenticityFlagsJson),
+    criteriaVerdictsJson: row.criteriaVerdictsJson ?? null,
+    customFields: toJsonRecordOrNull(row.customFields),
+    offerLetterObjectKey: row.offerLetterObjectKey ?? null,
+    offerLetterSha256: row.offerLetterSha256 ? row.offerLetterSha256.trim() : null,
+    offerMetadataJson: toJsonRecordOrNull(row.offerMetadataJson),
     convertedEmployeeId: row.convertedEmployeeId ?? null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -477,6 +830,62 @@ function mapCandidateWithPiiRow(row: PrismaCandidateRow): CandidateWithPiiRecord
   };
 }
 
+function mapStageEventRow(row: PrismaStageEventRow): CandidateStageEventRecord {
+  return {
+    eventId: row.eventId,
+    tenantId: row.tenantId,
+    applicationId: row.applicationId,
+    jobId: row.jobId,
+    fromStage: row.fromStage ?? null,
+    toStage: row.toStage,
+    reasonCode: row.reasonCode ?? null,
+    reasonNote: row.reasonNote ?? null,
+    actorUserId: row.actorUserId ?? null,
+    createdAt: row.createdAt,
+  };
+}
+
+function mapScorecardRow(row: PrismaInterviewScorecardRow): InterviewScorecardRecord {
+  const rating = toNullableNumber(row.overallRating) ?? 0;
+  const criteriaRatingsJson =
+    row.criteriaRatingsJson && typeof row.criteriaRatingsJson === 'object'
+      ? (row.criteriaRatingsJson as Record<string, unknown> | unknown[])
+      : {};
+  return {
+    scorecardId: row.scorecardId,
+    tenantId: row.tenantId,
+    applicationId: row.applicationId,
+    jobId: row.jobId,
+    interviewerUserId: row.interviewerUserId,
+    criteriaRatingsJson,
+    overallRating: rating,
+    recommendation: assertValidRecommendation(row.recommendation),
+    strengthsNote: row.strengthsNote ?? null,
+    concernsNote: row.concernsNote ?? null,
+    blindModeUsed: Boolean(row.blindModeUsed),
+    submittedAt: row.submittedAt ?? null,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function mapSkillEdgeRow(row: PrismaSkillGraphEdgeRow): SkillGraphEdgeRecord {
+  const weight = toNullableNumber(row.transferWeight) ?? 0.6;
+  return {
+    edgeId: row.edgeId,
+    tenantId: row.tenantId,
+    sourceSkill: row.sourceSkill,
+    targetSkill: row.targetSkill,
+    relationType: assertValidSkillRelation(row.relationType),
+    transferWeight: weight,
+    aliasesKm: Array.isArray(row.aliasesKm) ? row.aliasesKm : [],
+    aliasesEn: Array.isArray(row.aliasesEn) ? row.aliasesEn : [],
+    domainTag: row.domainTag ?? null,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
 function assertRequiredTenantId(tenantId: string | undefined): string {
   const trimmed = typeof tenantId === 'string' ? tenantId.trim() : '';
   if (!trimmed) {
@@ -485,6 +894,139 @@ function assertRequiredTenantId(tenantId: string | undefined): string {
     );
   }
   return trimmed;
+}
+
+function assertTenantOfferObjectKey(objectKey: string, tenantId: string): string {
+  const trimmed = typeof objectKey === 'string' ? objectKey.trim() : '';
+  const expectedPrefix = `tenants/${tenantId}/`;
+  if (
+    !trimmed.startsWith(expectedPrefix) ||
+    trimmed.length <= expectedPrefix.length ||
+    trimmed.includes('..') ||
+    trimmed.includes('\\')
+  ) {
+    throw new BadRequestException(
+      `Invalid offerLetterObjectKey: must start with "${expectedPrefix}" without path traversal.`,
+    );
+  }
+  return trimmed;
+}
+
+function getCandidateCursorSortValue(
+  item: CandidateWithPiiRecord,
+  sortField: CandidateSqlSortField,
+): string | number | null {
+  switch (sortField) {
+    case 'compositeScore':
+      return item.compositeScore;
+    case 'detScore':
+      return item.detScore;
+    case 'bm25Score':
+      return item.bm25Score;
+    case 'semanticScore':
+      return item.semanticScore;
+    case 'createdAt':
+      return item.createdAt instanceof Date
+        ? item.createdAt.toISOString()
+        : String(item.createdAt);
+    case 'updatedAt':
+      return item.updatedAt instanceof Date
+        ? item.updatedAt.toISOString()
+        : String(item.updatedAt);
+    case 'stage':
+      return item.stage;
+    case 'rankTier':
+      return item.rankTier;
+    case 'sourceChannel':
+      return item.sourceChannel;
+    case 'applicationId':
+      return item.applicationId;
+  }
+}
+
+function buildCandidateCursorWhere(
+  baseWhere: Record<string, unknown>,
+  cursorRaw: string | undefined,
+  sortField: CandidateSqlSortField,
+  sortDir: 'asc' | 'desc',
+): Record<string, unknown> {
+  const decoded = decodeCursor<{
+    sortBy?: string;
+    sortVal?: string | number | null;
+    id?: string;
+  }>(cursorRaw);
+
+  if (!decoded || typeof decoded.id !== 'string' || !decoded.id.trim()) {
+    return baseWhere;
+  }
+  if (decoded.sortBy && decoded.sortBy !== sortField) {
+    return baseWhere;
+  }
+
+  const cmp = sortDir === 'asc' ? 'gt' : 'lt';
+  const cursorId = decoded.id.trim();
+  const rawVal = decoded.sortVal;
+
+  let cursorPredicate: Record<string, unknown>;
+  if (sortField === 'applicationId') {
+    cursorPredicate = { applicationId: { [cmp]: cursorId } };
+  } else if (NULLABLE_CANDIDATE_SORT_FIELDS.has(sortField)) {
+    if (rawVal === undefined || rawVal === null) {
+      cursorPredicate = {
+        AND: [{ [sortField]: null }, { applicationId: { [cmp]: cursorId } }],
+      };
+    } else {
+      const typedVal = NUMERIC_CANDIDATE_SORT_FIELDS.has(sortField)
+        ? Number(rawVal)
+        : String(rawVal);
+      if (
+        NUMERIC_CANDIDATE_SORT_FIELDS.has(sortField) &&
+        !Number.isFinite(typedVal as number)
+      ) {
+        return baseWhere;
+      }
+      cursorPredicate = {
+        OR: [
+          { [sortField]: { [cmp]: typedVal } },
+          { AND: [{ [sortField]: typedVal }, { applicationId: { [cmp]: cursorId } }] },
+          { [sortField]: null },
+        ],
+      };
+    }
+  } else if (DATE_CANDIDATE_SORT_FIELDS.has(sortField)) {
+    if (rawVal === undefined || rawVal === null) {
+      return baseWhere;
+    }
+    const parsedDate = new Date(String(rawVal));
+    if (Number.isNaN(parsedDate.getTime())) {
+      return baseWhere;
+    }
+    cursorPredicate = {
+      OR: [
+        { [sortField]: { [cmp]: parsedDate } },
+        { AND: [{ [sortField]: parsedDate }, { applicationId: { [cmp]: cursorId } }] },
+      ],
+    };
+  } else {
+    if (rawVal === undefined || rawVal === null) {
+      return baseWhere;
+    }
+    const strVal = String(rawVal);
+    cursorPredicate = {
+      OR: [
+        { [sortField]: { [cmp]: strVal } },
+        { AND: [{ [sortField]: strVal }, { applicationId: { [cmp]: cursorId } }] },
+      ],
+    };
+  }
+
+  return {
+    ...baseWhere,
+    AND: [
+      ...(Array.isArray(baseWhere.AND) ? baseWhere.AND : []),
+      cursorPredicate,
+    ],
+  };
 }
 
 @Injectable()
@@ -519,7 +1061,14 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         where: {
           tenantId: resolvedTenantId,
           ...(status ? { status } : {}),
-          ...(q ? { jobTitle: { contains: q, mode: 'insensitive' as const } } : {}),
+          ...(q
+            ? {
+                OR: [
+                  { jobTitle: { contains: q, mode: 'insensitive' as const } },
+                  { jobDescription: { contains: q, mode: 'insensitive' as const } },
+                ],
+              }
+            : {}),
         },
         orderBy: { [sortField]: sortDir },
         ...(take !== undefined ? { take } : {}),
@@ -545,18 +1094,73 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     }, resolvedTenantId);
   }
 
+  private async assertDefaultRoleInTenantTx(
+    tx: RecruitmentTxClient,
+    tenantId: string,
+    defaultRoleId: string | null | undefined,
+  ): Promise<void> {
+    if (!defaultRoleId) {
+      return;
+    }
+    if (!tx.role) {
+      throw new BadRequestException(
+        `Role lookup unavailable: cannot validate defaultRoleId "${defaultRoleId}" in active tenant.`,
+      );
+    }
+    const found = await tx.role.findFirst({
+      where: { roleId: defaultRoleId, tenantId },
+      select: { roleId: true },
+    });
+    if (!found) {
+      throw new BadRequestException(
+        `Default role "${defaultRoleId}" does not exist in active tenant.`,
+      );
+    }
+  }
+
+  async roleExistsInTenant(roleId: string, tenantId: string): Promise<boolean> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      if (!tx.role) {
+        return false;
+      }
+      const found = await tx.role.findFirst({
+        where: { roleId, tenantId: resolvedTenantId },
+        select: { roleId: true },
+      });
+      return Boolean(found);
+    }, resolvedTenantId);
+  }
+
   async createJob(input: CreateJobInput, tenantId: string): Promise<JobWithRubricRecord> {
     const resolvedTenantId = assertRequiredTenantId(tenantId);
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
+      if (input.defaultRoleId) {
+        await this.assertDefaultRoleInTenantTx(
+          tx,
+          resolvedTenantId,
+          input.defaultRoleId,
+        );
+      }
       const row = await tx.jobRequisition.create({
         data: {
           tenantId: resolvedTenantId,
           departmentId: input.departmentId,
           snapshotId: input.snapshotId,
+          ...(input.defaultRoleId !== undefined
+            ? { defaultRoleId: input.defaultRoleId }
+            : {}),
           jobTitle: input.jobTitle,
+          ...(input.jobDescription !== undefined
+            ? { jobDescription: input.jobDescription }
+            : {}),
           requiredSkills: input.requiredSkills,
           rubricWeights: input.rubricWeights,
+          ...(input.customFields !== undefined
+            ? { customFields: toPrismaNullableJson(input.customFields) }
+            : {}),
           headcount: input.headcount,
           status: input.status ?? 'OPEN',
         },
@@ -571,6 +1175,15 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     tenantId: string,
   ): Promise<JobWithRubricRecord | null> {
     const resolvedTenantId = assertRequiredTenantId(tenantId);
+    if (
+      input.expectedVersion !== undefined &&
+      (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 1)
+    ) {
+      throw new BadRequestException(
+        'expectedVersion must be a positive integer.',
+      );
+    }
+
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
       const existing = await tx.jobRequisition.findFirst({
@@ -580,22 +1193,79 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         return null;
       }
 
-      const data: Partial<{
-        jobTitle: string;
-        requiredSkills: string[];
-        rubricWeights: RubricWeightsRecord;
-        headcount: number;
-        status: RecruitmentJobStatus;
-      }> = {};
+      if (input.defaultRoleId) {
+        await this.assertDefaultRoleInTenantTx(
+          tx,
+          resolvedTenantId,
+          input.defaultRoleId,
+        );
+      }
+
+      const data: Record<string, unknown> = {};
+      if (input.defaultRoleId !== undefined) data.defaultRoleId = input.defaultRoleId;
       if (input.jobTitle !== undefined) data.jobTitle = input.jobTitle;
+      if (input.jobDescription !== undefined) data.jobDescription = input.jobDescription;
       if (input.requiredSkills !== undefined) data.requiredSkills = input.requiredSkills;
       if (input.rubricWeights !== undefined) data.rubricWeights = input.rubricWeights;
+      if (input.customFields !== undefined) {
+        data.customFields = toPrismaNullableJson(input.customFields);
+      }
       if (input.headcount !== undefined) data.headcount = input.headcount;
       if (input.status !== undefined) data.status = input.status;
 
+      if (input.expectedVersion !== undefined) {
+        if (typeof tx.jobRequisition.updateMany === 'function') {
+          const result = await tx.jobRequisition.updateMany({
+            where: {
+              jobId,
+              tenantId: resolvedTenantId,
+              version: input.expectedVersion,
+            },
+            data: {
+              ...data,
+              version: { increment: 1 },
+            },
+          });
+          if (result.count === 0) {
+            const latest = await tx.jobRequisition.findFirst({
+              where: { jobId, tenantId: resolvedTenantId },
+            });
+            if (!latest) {
+              return null;
+            }
+            throw new ConflictException(
+              `Job requisition ${jobId} version conflict: expected version ${input.expectedVersion} but found ${latest.version ?? 1}.`,
+            );
+          }
+          const refreshed = await tx.jobRequisition.findFirst({
+            where: { jobId, tenantId: resolvedTenantId },
+          });
+          return refreshed ? mapJobRow(refreshed) : null;
+        }
+
+        const currentVersion =
+          typeof existing.version === 'number' ? existing.version : 1;
+        if (currentVersion !== input.expectedVersion) {
+          throw new ConflictException(
+            `Job requisition ${jobId} version conflict: expected version ${input.expectedVersion} but found ${currentVersion}.`,
+          );
+        }
+        const updated = await tx.jobRequisition.update({
+          where: { jobId, tenantId: resolvedTenantId },
+          data: {
+            ...data,
+            version: { increment: 1 },
+          },
+        });
+        return mapJobRow(updated);
+      }
+
       const updated = await tx.jobRequisition.update({
         where: { jobId, tenantId: resolvedTenantId },
-        data,
+        data: {
+          ...data,
+          version: { increment: 1 },
+        },
       });
       return mapJobRow(updated);
     }, resolvedTenantId);
@@ -615,6 +1285,32 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     }, resolvedTenantId);
   }
 
+  async findJobById(
+    tenantId: string,
+    jobId: string,
+  ): Promise<JobWithRubricRecord | null> {
+    return this.findJobWithRubric(jobId, tenantId);
+  }
+
+  async updateJobEmbedding(
+    tenantId: string,
+    jobId: string,
+    embedding384: number[],
+  ): Promise<void> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const vectorLiteral = formatPgVector(embedding384);
+    await this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      await tx.$executeRaw`
+        UPDATE job_requisitions
+           SET job_embedding = ${vectorLiteral}::vector(384),
+               updated_at = NOW()
+         WHERE tenant_id = ${resolvedTenantId}::uuid
+           AND job_id = ${jobId}::uuid
+      `;
+    }, resolvedTenantId);
+  }
+
   async listCandidatesByJob(
     jobId: string,
     tenantId: string,
@@ -630,6 +1326,218 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     }, resolvedTenantId);
   }
 
+  async listCandidatesForJob(
+    tenantId: string,
+    jobId: string,
+    options: ListCandidatesSqlOptions = {},
+  ): Promise<ListCandidatesSqlEnvelope> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const blindMode = options.blindMode !== false;
+    const q = normalizeBilingualQuery(options.q);
+    const sortField = resolveSortField(
+      options.sortBy,
+      CANDIDATE_SORT_ALLOWLIST,
+      'compositeScore',
+    );
+    const sortDir: 'asc' | 'desc' = options.sortDir === 'asc' ? 'asc' : 'desc';
+    const limit =
+      typeof options.limit === 'number' && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(200, Math.trunc(options.limit)))
+        : 25;
+
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const queryBaseWhere: Record<string, unknown> = {
+        tenantId: resolvedTenantId,
+        jobId,
+      };
+
+      if (q) {
+        const orClauses: Array<Record<string, unknown>> = [
+          { sourceChannel: { contains: q, mode: 'insensitive' } },
+          { stage: { contains: q, mode: 'insensitive' } },
+        ];
+        const maybeTier = toRankTier(q);
+        if (maybeTier) {
+          orClauses.push({ rankTier: maybeTier });
+        }
+        const queryValue: unknown = q;
+        if (isValidUuid(queryValue)) {
+          orClauses.push({ applicationId: queryValue.toLowerCase() });
+        } else if (ANON_PREFIX_RE.test(q) && typeof tx.$queryRaw === 'function') {
+          const hexPrefix = q.replace(/^anon-/i, '').toUpperCase();
+          const anonLike = `ANON-${hexPrefix}%`;
+          const matchedRows = await tx.$queryRaw<Array<{ application_id: string }>>`
+            SELECT application_id
+              FROM candidate_applications
+             WHERE tenant_id = ${resolvedTenantId}::uuid
+               AND job_id = ${jobId}::uuid
+               AND ('ANON-' || UPPER(LEFT(application_id::text, 8))) LIKE ${anonLike}
+             LIMIT 500
+          `;
+          if (matchedRows.length > 0) {
+            orClauses.push({
+              applicationId: { in: matchedRows.map((r) => r.application_id) },
+            });
+          }
+        }
+        // BR-22 blind-mode search-oracle protection: NEVER match cvObjectKey when blindMode=true
+        if (!blindMode) {
+          orClauses.push({ cvObjectKey: { contains: q, mode: 'insensitive' } });
+        }
+        queryBaseWhere.AND = [{ OR: orClauses }];
+      }
+
+      const filteredWhere: Record<string, unknown> = { ...queryBaseWhere };
+      if (options.stage) {
+        filteredWhere.stage = {
+          equals: options.stage.trim().toUpperCase(),
+          mode: 'insensitive',
+        };
+      }
+      if (options.rankTier) {
+        const normalizedTier = toRankTier(options.rankTier);
+        if (normalizedTier) {
+          filteredWhere.rankTier = normalizedTier;
+        }
+      }
+      if (options.channel) {
+        filteredWhere.sourceChannel = {
+          equals: options.channel.trim(),
+          mode: 'insensitive',
+        };
+      }
+      if (options.evalStatus) {
+        filteredWhere.evalStatus = assertValidEvalStatus(options.evalStatus);
+      }
+      if (typeof options.knockoutPassed === 'boolean') {
+        filteredWhere.knockoutPassed = options.knockoutPassed;
+      }
+
+      const pagedWhere = buildCandidateCursorWhere(
+        filteredWhere,
+        options.cursor,
+        sortField,
+        sortDir,
+      );
+
+      const orderBy =
+        sortField === 'applicationId'
+          ? [{ applicationId: sortDir }]
+          : NULLABLE_CANDIDATE_SORT_FIELDS.has(sortField)
+            ? [{ [sortField]: { sort: sortDir, nulls: 'last' } }, { applicationId: sortDir }]
+            : [{ [sortField]: sortDir }, { applicationId: sortDir }];
+
+      const [rows, total] = await Promise.all([
+        tx.candidateApplication.findMany({
+          where: pagedWhere,
+          orderBy,
+          take: limit + 1,
+        }),
+        tx.candidateApplication.count({ where: filteredWhere }),
+      ]);
+
+      const hasNextPage = rows.length > limit;
+      const pageRows = hasNextPage ? rows.slice(0, limit) : rows;
+      const items = pageRows.map(mapCandidateWithPiiRow);
+      const lastItem = items.length > 0 ? items[items.length - 1] : null;
+      const lastSortVal = lastItem
+        ? getCandidateCursorSortValue(lastItem, sortField)
+        : null;
+      const nextCursor =
+        hasNextPage && lastItem
+          ? encodeCursor({
+              sortBy: sortField,
+              ...(lastSortVal !== null ? { sortVal: lastSortVal } : {}),
+              id: lastItem.applicationId,
+            })
+          : null;
+
+      let facets: ListEnvelope<CandidateWithPiiRecord>['facets'];
+      if (options.includeFacets) {
+        if (typeof tx.candidateApplication.groupBy === 'function') {
+          const [tierGroups, stageGroups, channelGroups] = await Promise.all([
+            tx.candidateApplication.groupBy({
+              by: ['rankTier'],
+              where: queryBaseWhere,
+              _count: { _all: true },
+            }),
+            tx.candidateApplication.groupBy({
+              by: ['stage'],
+              where: queryBaseWhere,
+              _count: { _all: true },
+            }),
+            tx.candidateApplication.groupBy({
+              by: ['sourceChannel'],
+              where: queryBaseWhere,
+              _count: { _all: true },
+            }),
+          ]);
+
+          const tierCounts = new Map<RecruitmentRankTier, number>();
+          for (const g of tierGroups) {
+            const tier = toRankTier(g.rankTier);
+            if (tier) {
+              tierCounts.set(
+                tier,
+                (tierCounts.get(tier) ?? 0) + Number(g._count?._all ?? 0),
+              );
+            }
+          }
+
+          facets = {
+            rankTier: CANONICAL_RANK_TIERS.map((tier) => ({
+              value: tier,
+              count: tierCounts.get(tier) ?? 0,
+            })),
+            stage: buildFacetBuckets(
+              stageGroups.map((g) => ({
+                value: (g.stage ?? '').trim().toUpperCase(),
+                count: Number(g._count?._all ?? 0),
+              })),
+            ),
+            channel: buildFacetBuckets(
+              channelGroups.map((g) => ({
+                value: (g.sourceChannel ?? '').trim().toUpperCase(),
+                count: Number(g._count?._all ?? 0),
+              })),
+            ),
+          };
+        } else {
+          facets = {
+            rankTier: CANONICAL_RANK_TIERS.map((tier) => ({
+              value: tier,
+              count: items.filter((item) => item.rankTier === tier).length,
+            })),
+            stage: buildFacetBuckets(
+              items.map((item) => ({
+                value: item.stage.trim().toUpperCase(),
+                count: 1,
+              })),
+            ),
+            channel: buildFacetBuckets(
+              items.map((item) => ({
+                value: item.sourceChannel.trim().toUpperCase(),
+                count: 1,
+              })),
+            ),
+          };
+        }
+      }
+
+      return {
+        items,
+        pageInfo: {
+          nextCursor,
+          hasNextPage,
+          limit,
+          total,
+        },
+        ...(facets !== undefined ? { facets } : {}),
+      };
+    }, resolvedTenantId);
+  }
+
   async findCandidateById(
     applicationId: string,
     tenantId: string,
@@ -641,6 +1549,53 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         where: { applicationId, tenantId: resolvedTenantId },
       });
       return row ? mapCandidateWithPiiRow(row) : null;
+    }, resolvedTenantId);
+  }
+
+  async findCandidateDetail(
+    tenantId: string,
+    applicationId: string,
+  ): Promise<CandidateWithPiiRecord | null> {
+    return this.findCandidateById(applicationId, tenantId);
+  }
+
+  async listCandidatesByIds(
+    tenantId: string,
+    applicationIds: string[],
+  ): Promise<CandidateWithPiiRecord[]> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const uniqueIds = Array.from(
+      new Set(
+        (applicationIds ?? [])
+          .filter((id): id is string => typeof id === 'string')
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0),
+      ),
+    ).slice(0, MAX_COMPARISON_IDS);
+
+    if (uniqueIds.length === 0) {
+      return [];
+    }
+
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const rows = await tx.candidateApplication.findMany({
+        where: {
+          tenantId: resolvedTenantId,
+          applicationId: { in: uniqueIds },
+        },
+      });
+      const byId = new Map(
+        rows.map((row) => [row.applicationId, mapCandidateWithPiiRow(row)]),
+      );
+      const ordered: CandidateWithPiiRecord[] = [];
+      for (const id of uniqueIds) {
+        const hit = byId.get(id);
+        if (hit) {
+          ordered.push(hit);
+        }
+      }
+      return ordered;
     }, resolvedTenantId);
   }
 
@@ -724,6 +1679,21 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         return { outcome: 'NOT_FOUND' };
       }
 
+      if (tx.candidateStageEvent && typeof tx.candidateStageEvent.create === 'function') {
+        await tx.candidateStageEvent.create({
+          data: {
+            tenantId: resolvedTenantId,
+            applicationId: input.applicationId,
+            jobId: updated.jobId,
+            fromStage: input.expectedFromStage,
+            toStage: input.toStage,
+            reasonCode: input.reasonCode ?? null,
+            reasonNote: input.reason ?? null,
+            actorUserId: isValidUuid(input.actorUserId) ? input.actorUserId : null,
+          },
+        });
+      }
+
       await tx.wormAuditLog.create({
         data: {
           tenantId: resolvedTenantId,
@@ -788,7 +1758,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         }),
         tx.department.findFirst({
           where: { departmentId: resolvedDepartmentId, tenantId: input.tenantId },
-          select: { departmentId: true },
+          select: { departmentId: true, defaultRoleId: true },
         }),
         tx.employee.findFirst({
           where: { tenantId: input.tenantId, employeeCode: input.employeeCode },
@@ -878,6 +1848,9 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         jobAutoClosed = true;
       }
 
+      const resolvedDefaultRoleId =
+        job.defaultRoleId ?? department.defaultRoleId ?? null;
+
       await tx.wormAuditLog.create({
         data: {
           tenantId: input.tenantId,
@@ -904,6 +1877,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
               headcount: job.headcount,
               jobStatus: finalJobStatus,
               jobAutoClosed,
+              defaultRoleId: resolvedDefaultRoleId,
             },
           },
         },
@@ -925,6 +1899,7 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         headcount: job.headcount,
         jobStatus: finalJobStatus,
         jobAutoClosed,
+        defaultRoleId: resolvedDefaultRoleId,
       };
     }, input.tenantId);
   }
@@ -939,25 +1914,310 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         'Candidate tenantId does not match active tenant context.',
       );
     }
+    const evalStatus =
+      input.evalStatus !== undefined
+        ? assertValidEvalStatus(input.evalStatus)
+        : undefined;
+
     return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
       const tx = rawTx as RecruitmentTxClient;
-      const row = await tx.candidateApplication.create({
+      const data: Record<string, unknown> = {
+        tenantId: resolvedTenantId,
+        jobId: input.jobId,
+        candidatePiiEnc: input.candidatePiiEnc,
+        sourceChannel: input.sourceChannel,
+        cvObjectKey: input.cvObjectKey,
+        detScore: input.detScore ?? null,
+        bm25Score: input.bm25Score ?? null,
+        semanticScore: input.semanticScore ?? null,
+        compositeScore: input.compositeScore ?? null,
+        rankTier: input.rankTier ?? null,
+        knockoutPassed: input.knockoutPassed ?? true,
+        stage: input.stage ?? 'APPLIED',
+      };
+      if (evalStatus !== undefined) data.evalStatus = evalStatus;
+      if (input.parsedCvJson !== undefined) {
+        data.parsedCvJson = toPrismaNullableJson(input.parsedCvJson);
+      }
+      if (input.scrubbedText !== undefined) data.scrubbedText = input.scrubbedText;
+      if (input.evidenceSpansJson !== undefined) {
+        data.evidenceSpansJson = toPrismaNullableJson(input.evidenceSpansJson);
+      }
+      if (input.authenticityFlagsJson !== undefined) {
+        data.authenticityFlagsJson = toPrismaNullableJson(input.authenticityFlagsJson);
+      }
+      if (input.criteriaVerdictsJson !== undefined) {
+        data.criteriaVerdictsJson = toPrismaNullableJson(input.criteriaVerdictsJson);
+      }
+      if (input.customFields !== undefined) {
+        data.customFields = toPrismaNullableJson(input.customFields);
+      }
+      if (input.offerLetterObjectKey !== undefined) {
+        data.offerLetterObjectKey = input.offerLetterObjectKey;
+      }
+      if (input.offerLetterSha256 !== undefined) {
+        data.offerLetterSha256 = input.offerLetterSha256;
+      }
+      if (input.offerMetadataJson !== undefined) {
+        data.offerMetadataJson = toPrismaNullableJson(input.offerMetadataJson);
+      }
+
+      const row = await tx.candidateApplication.create({ data });
+      return mapCandidateRow(row);
+    }, resolvedTenantId);
+  }
+
+  async createCandidateApplication(
+    tenantId: string,
+    input: Omit<CandidateParsedCvInput, 'tenantId'> & { tenantId?: string },
+  ): Promise<SavedCandidateRecord> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    return this.saveCandidateAndParsedCv(
+      {
+        ...input,
+        tenantId: input.tenantId ?? resolvedTenantId,
+      },
+      resolvedTenantId,
+    );
+  }
+
+  async updateCandidateEvaluation(
+    tenantId: string,
+    applicationId: string,
+    payload: UpdateCandidateEvaluationInput,
+  ): Promise<SavedCandidateRecord | null> {
+    return this.updateCandidateEvaluationSafe(tenantId, applicationId, payload);
+  }
+
+  /**
+   * Atomically updates candidate evaluation scores, JSONB intelligence payloads,
+   * optional 384d pgvector embedding, and `evalStatus` (default `'SCORED'`)
+   * WITHOUT clobbering manual HR stage transitions once a candidate has moved
+   * past `'APPLIED'`.
+   */
+  async updateCandidateEvaluationSafe(
+    tenantId: string,
+    applicationId: string,
+    payload: UpdateCandidateEvaluationInput,
+  ): Promise<SavedCandidateRecord | null> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const evalStatus = assertValidEvalStatus(payload.evalStatus ?? 'SCORED');
+    const vectorLiteral =
+      payload.cvEmbedding !== undefined ? formatPgVector(payload.cvEmbedding) : null;
+    const initialStage =
+      payload.initialStage === 'SCREENING' ? 'SCREENING' : 'SCREENED';
+
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const updateData: Record<string, unknown> = { evalStatus };
+
+      if (payload.detScore !== undefined) updateData.detScore = payload.detScore;
+      if (payload.bm25Score !== undefined) updateData.bm25Score = payload.bm25Score;
+      if (payload.semanticScore !== undefined) {
+        updateData.semanticScore = payload.semanticScore;
+      }
+      if (payload.compositeScore !== undefined) {
+        updateData.compositeScore = payload.compositeScore;
+      }
+      if (payload.rankTier !== undefined) updateData.rankTier = payload.rankTier;
+      if (payload.knockoutPassed !== undefined) {
+        updateData.knockoutPassed = payload.knockoutPassed;
+      }
+      if (payload.parsedCvJson !== undefined) {
+        updateData.parsedCvJson = toPrismaNullableJson(payload.parsedCvJson);
+      }
+      if (payload.scrubbedText !== undefined) {
+        updateData.scrubbedText = payload.scrubbedText;
+      }
+      if (payload.evidenceSpansJson !== undefined) {
+        updateData.evidenceSpansJson = toPrismaNullableJson(payload.evidenceSpansJson);
+      }
+      if (payload.authenticityFlagsJson !== undefined) {
+        updateData.authenticityFlagsJson = toPrismaNullableJson(
+          payload.authenticityFlagsJson,
+        );
+      }
+      if (payload.criteriaVerdictsJson !== undefined) {
+        updateData.criteriaVerdictsJson = toPrismaNullableJson(
+          payload.criteriaVerdictsJson,
+        );
+      }
+      if (payload.customFields !== undefined) {
+        updateData.customFields = toPrismaNullableJson(payload.customFields);
+      }
+
+      if (typeof tx.candidateApplication.updateMany !== 'function') {
+        throw new BadRequestException(
+          'CandidateApplication updateMany is unavailable in repository transaction.',
+        );
+      }
+
+      const updatedResult = await tx.candidateApplication.updateMany({
+        where: { tenantId: resolvedTenantId, applicationId },
+        data: updateData,
+      });
+      if (updatedResult.count === 0) {
+        return null;
+      }
+
+      // Only advance stage from APPLIED -> initialStage; NEVER overwrite HR stages!
+      let stageAdvanced = false;
+      if (payload.preserveStage !== true) {
+        const stageAffected = await tx.$executeRaw`
+          UPDATE candidate_applications
+             SET stage = ${initialStage},
+                 updated_at = NOW()
+           WHERE tenant_id = ${resolvedTenantId}::uuid
+             AND application_id = ${applicationId}::uuid
+             AND stage = 'APPLIED'
+        `;
+        stageAdvanced = stageAffected > 0;
+      }
+
+      if (vectorLiteral !== null) {
+        await tx.$executeRaw`
+          UPDATE candidate_applications
+             SET cv_embedding = ${vectorLiteral}::vector(384),
+                 updated_at = NOW()
+           WHERE tenant_id = ${resolvedTenantId}::uuid
+             AND application_id = ${applicationId}::uuid
+        `;
+      }
+
+      const refreshed = await tx.candidateApplication.findFirst({
+        where: { tenantId: resolvedTenantId, applicationId },
+      });
+      if (!refreshed) {
+        return null;
+      }
+
+      if (
+        stageAdvanced &&
+        tx.candidateStageEvent &&
+        typeof tx.candidateStageEvent.create === 'function'
+      ) {
+        await tx.candidateStageEvent.create({
+          data: {
+            tenantId: resolvedTenantId,
+            applicationId,
+            jobId: refreshed.jobId,
+            fromStage: 'APPLIED',
+            toStage: initialStage,
+            reasonCode: 'AUTO_EVAL_SCORED',
+            reasonNote: 'Automated local CV evaluation completed.',
+            actorUserId:
+              payload.actorUserId && isValidUuid(payload.actorUserId)
+                ? payload.actorUserId
+                : null,
+          },
+        });
+      }
+
+      return mapCandidateRow(refreshed);
+    }, resolvedTenantId);
+  }
+
+  async updateCandidateEvalStatus(
+    tenantId: string,
+    applicationId: string,
+    evalStatus: CandidateEvalStatus,
+  ): Promise<SavedCandidateRecord | null> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const validatedStatus = assertValidEvalStatus(evalStatus);
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      if (typeof tx.candidateApplication.updateMany !== 'function') {
+        throw new BadRequestException(
+          'CandidateApplication updateMany is unavailable in repository transaction.',
+        );
+      }
+      const res = await tx.candidateApplication.updateMany({
+        where: { tenantId: resolvedTenantId, applicationId },
+        data: { evalStatus: validatedStatus },
+      });
+      if (res.count === 0) {
+        return null;
+      }
+      const row = await tx.candidateApplication.findFirst({
+        where: { tenantId: resolvedTenantId, applicationId },
+      });
+      return row ? mapCandidateRow(row) : null;
+    }, resolvedTenantId);
+  }
+
+  async updateCandidateCriteriaVerdicts(
+    tenantId: string,
+    applicationId: string,
+    criteriaVerdictsJson: unknown,
+  ): Promise<SavedCandidateRecord | null> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      if (typeof tx.candidateApplication.updateMany !== 'function') {
+        throw new BadRequestException(
+          'CandidateApplication updateMany is unavailable in repository transaction.',
+        );
+      }
+      const res = await tx.candidateApplication.updateMany({
+        where: { tenantId: resolvedTenantId, applicationId },
         data: {
-          tenantId: resolvedTenantId,
-          jobId: input.jobId,
-          candidatePiiEnc: input.candidatePiiEnc,
-          sourceChannel: input.sourceChannel,
-          cvObjectKey: input.cvObjectKey,
-          detScore: input.detScore,
-          bm25Score: input.bm25Score,
-          semanticScore: input.semanticScore,
-          compositeScore: input.compositeScore,
-          rankTier: input.rankTier,
-          knockoutPassed: input.knockoutPassed,
-          stage: input.stage ?? 'APPLIED',
+          criteriaVerdictsJson: toPrismaNullableJson(criteriaVerdictsJson),
         },
       });
-      return mapCandidateRow(row);
+      if (res.count === 0) {
+        return null;
+      }
+      const row = await tx.candidateApplication.findFirst({
+        where: { tenantId: resolvedTenantId, applicationId },
+      });
+      return row ? mapCandidateRow(row) : null;
+    }, resolvedTenantId);
+  }
+
+  async updateCandidateOfferLetter(
+    tenantId: string,
+    applicationId: string,
+    payload: UpdateCandidateOfferLetterInput,
+  ): Promise<SavedCandidateRecord | null> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const safeObjectKey = assertTenantOfferObjectKey(
+      payload.offerLetterObjectKey,
+      resolvedTenantId,
+    );
+    const sha256 =
+      typeof payload.offerLetterSha256 === 'string'
+        ? payload.offerLetterSha256.trim().toLowerCase()
+        : '';
+    if (!SHA256_HEX_RE.test(sha256)) {
+      throw new BadRequestException(
+        'offerLetterSha256 must be a valid 64-character hexadecimal SHA-256 digest.',
+      );
+    }
+
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      if (typeof tx.candidateApplication.updateMany !== 'function') {
+        throw new BadRequestException(
+          'CandidateApplication updateMany is unavailable in repository transaction.',
+        );
+      }
+      const res = await tx.candidateApplication.updateMany({
+        where: { tenantId: resolvedTenantId, applicationId },
+        data: {
+          offerLetterObjectKey: safeObjectKey,
+          offerLetterSha256: sha256,
+          ...(payload.offerMetadataJson !== undefined
+            ? { offerMetadataJson: toPrismaNullableJson(payload.offerMetadataJson) }
+            : {}),
+        },
+      });
+      if (res.count === 0) {
+        return null;
+      }
+      const row = await tx.candidateApplication.findFirst({
+        where: { tenantId: resolvedTenantId, applicationId },
+      });
+      return row ? mapCandidateRow(row) : null;
     }, resolvedTenantId);
   }
 
@@ -1044,6 +2304,212 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
     }, resolvedTenantId);
   }
 
+  async queryCrossJobTalentRediscovery(
+    tenantId: string,
+    queryEmbedding384: number[],
+    excludeJobId: string | null | undefined,
+    topK: number,
+    minScore?: number,
+  ): Promise<TalentRediscoveryMatch[]> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const safeTopK = Number.isFinite(topK)
+      ? Math.max(1, Math.min(100, Math.floor(topK)))
+      : 10;
+    const vectorLiteral = formatPgVector(queryEmbedding384);
+    const safeMinScore =
+      minScore !== undefined && Number.isFinite(minScore)
+        ? Math.max(0, Math.min(100, minScore))
+        : null;
+    const normalizedExcludeJobId =
+      typeof excludeJobId === 'string' && excludeJobId.trim().length > 0
+        ? excludeJobId.trim()
+        : null;
+
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      await tx.$executeRaw`SET LOCAL hnsw.iterative_scan = 'relaxed_order'`;
+
+      let rows: TalentRediscoveryRawRow[];
+      if (normalizedExcludeJobId && safeMinScore !== null) {
+        rows = await tx.$queryRaw<TalentRediscoveryRawRow[]>`
+          SELECT
+            ca.application_id,
+            ca.job_id,
+            jr.job_title AS original_job_title,
+            ca.source_channel,
+            ca.stage,
+            ca.rank_tier,
+            ca.det_score,
+            ca.bm25_score,
+            ca.semantic_score,
+            ca.composite_score,
+            ca.knockout_passed,
+            ca.converted_employee_id,
+            1 - (ca.cv_embedding <=> ${vectorLiteral}::vector(384)) AS cosine_similarity,
+            ca.created_at
+          FROM candidate_applications ca
+          INNER JOIN job_requisitions jr
+            ON jr.tenant_id = ca.tenant_id
+           AND jr.job_id = ca.job_id
+          WHERE ca.tenant_id = ${resolvedTenantId}::uuid
+            AND ca.job_id <> ${normalizedExcludeJobId}::uuid
+            AND ca.cv_embedding IS NOT NULL
+            AND ca.composite_score >= ${safeMinScore}
+          ORDER BY ca.cv_embedding <=> ${vectorLiteral}::vector(384) ASC
+          LIMIT ${safeTopK}
+        `;
+      } else if (normalizedExcludeJobId) {
+        rows = await tx.$queryRaw<TalentRediscoveryRawRow[]>`
+          SELECT
+            ca.application_id,
+            ca.job_id,
+            jr.job_title AS original_job_title,
+            ca.source_channel,
+            ca.stage,
+            ca.rank_tier,
+            ca.det_score,
+            ca.bm25_score,
+            ca.semantic_score,
+            ca.composite_score,
+            ca.knockout_passed,
+            ca.converted_employee_id,
+            1 - (ca.cv_embedding <=> ${vectorLiteral}::vector(384)) AS cosine_similarity,
+            ca.created_at
+          FROM candidate_applications ca
+          INNER JOIN job_requisitions jr
+            ON jr.tenant_id = ca.tenant_id
+           AND jr.job_id = ca.job_id
+          WHERE ca.tenant_id = ${resolvedTenantId}::uuid
+            AND ca.job_id <> ${normalizedExcludeJobId}::uuid
+            AND ca.cv_embedding IS NOT NULL
+          ORDER BY ca.cv_embedding <=> ${vectorLiteral}::vector(384) ASC
+          LIMIT ${safeTopK}
+        `;
+      } else if (safeMinScore !== null) {
+        rows = await tx.$queryRaw<TalentRediscoveryRawRow[]>`
+          SELECT
+            ca.application_id,
+            ca.job_id,
+            jr.job_title AS original_job_title,
+            ca.source_channel,
+            ca.stage,
+            ca.rank_tier,
+            ca.det_score,
+            ca.bm25_score,
+            ca.semantic_score,
+            ca.composite_score,
+            ca.knockout_passed,
+            ca.converted_employee_id,
+            1 - (ca.cv_embedding <=> ${vectorLiteral}::vector(384)) AS cosine_similarity,
+            ca.created_at
+          FROM candidate_applications ca
+          INNER JOIN job_requisitions jr
+            ON jr.tenant_id = ca.tenant_id
+           AND jr.job_id = ca.job_id
+          WHERE ca.tenant_id = ${resolvedTenantId}::uuid
+            AND ca.cv_embedding IS NOT NULL
+            AND ca.composite_score >= ${safeMinScore}
+          ORDER BY ca.cv_embedding <=> ${vectorLiteral}::vector(384) ASC
+          LIMIT ${safeTopK}
+        `;
+      } else {
+        rows = await tx.$queryRaw<TalentRediscoveryRawRow[]>`
+          SELECT
+            ca.application_id,
+            ca.job_id,
+            jr.job_title AS original_job_title,
+            ca.source_channel,
+            ca.stage,
+            ca.rank_tier,
+            ca.det_score,
+            ca.bm25_score,
+            ca.semantic_score,
+            ca.composite_score,
+            ca.knockout_passed,
+            ca.converted_employee_id,
+            1 - (ca.cv_embedding <=> ${vectorLiteral}::vector(384)) AS cosine_similarity,
+            ca.created_at
+          FROM candidate_applications ca
+          INNER JOIN job_requisitions jr
+            ON jr.tenant_id = ca.tenant_id
+           AND jr.job_id = ca.job_id
+          WHERE ca.tenant_id = ${resolvedTenantId}::uuid
+            AND ca.cv_embedding IS NOT NULL
+          ORDER BY ca.cv_embedding <=> ${vectorLiteral}::vector(384) ASC
+          LIMIT ${safeTopK}
+        `;
+      }
+
+      return rows.map((row) => ({
+        applicationId: row.application_id,
+        jobId: row.job_id,
+        originalJobTitle: row.original_job_title,
+        sourceChannel: row.source_channel,
+        stage: row.stage,
+        rankTier: toRankTier(row.rank_tier),
+        detScore: toNullableNumber(row.det_score),
+        bm25Score: toNullableNumber(row.bm25_score),
+        semanticScore: toNullableNumber(row.semantic_score),
+        compositeScore: toNullableNumber(row.composite_score),
+        knockoutPassed:
+          row.knockout_passed === null || row.knockout_passed === undefined
+            ? true
+            : Boolean(row.knockout_passed),
+        convertedEmployeeId: row.converted_employee_id ?? null,
+        cosineSimilarity: Number(row.cosine_similarity),
+        createdAt:
+          row.created_at instanceof Date
+            ? row.created_at
+            : new Date(row.created_at),
+      }));
+    }, resolvedTenantId);
+  }
+
+  async getCorpusDocumentStats(
+    tenantId: string,
+    jobId?: string,
+    maxDocs: number = DEFAULT_CORPUS_DOCS,
+  ): Promise<CorpusDocumentStats> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const safeMaxDocs = Number.isFinite(maxDocs)
+      ? Math.max(1, Math.min(MAX_CORPUS_DOCS, Math.floor(maxDocs)))
+      : DEFAULT_CORPUS_DOCS;
+
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      const where: Record<string, unknown> = {
+        tenantId: resolvedTenantId,
+        ...(jobId ? { jobId } : {}),
+        scrubbedText: { not: null },
+      };
+
+      const [totalDocs, rows] = await Promise.all([
+        tx.candidateApplication.count({ where }),
+        tx.candidateApplication.findMany({
+          where,
+          orderBy: { createdAt: 'desc' },
+          take: safeMaxDocs,
+          select: { applicationId: true, scrubbedText: true },
+        }),
+      ]);
+
+      const scrubbedDocs = rows
+        .filter(
+          (r): r is PrismaCandidateRow & { scrubbedText: string } =>
+            typeof r.scrubbedText === 'string' && r.scrubbedText.trim().length > 0,
+        )
+        .map((r) => ({
+          applicationId: r.applicationId,
+          scrubbedText: r.scrubbedText,
+        }));
+
+      return {
+        totalDocs,
+        scrubbedDocs,
+      };
+    }, resolvedTenantId);
+  }
+
   async saveEvaluationTrace(
     trace: EvaluationTraceInput,
     tenantId?: string,
@@ -1087,6 +2553,296 @@ export class PrismaRecruitmentRepository implements IRecruitmentRepository {
         rankPosition: created.rankPosition,
         executedAt: created.executedAt,
       };
+    }, resolvedTenantId);
+  }
+
+  async findRuleExecutionTracesForApplication(
+    tenantId: string,
+    applicationId: string,
+  ): Promise<RuleExecutionTraceDetailRecord[]> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      if (typeof tx.ruleExecutionTrace.findMany !== 'function') {
+        return [];
+      }
+      const rows = await tx.ruleExecutionTrace.findMany({
+        where: {
+          tenantId: resolvedTenantId,
+          moduleKey: 'RECRUITMENT',
+          targetRecordId: applicationId,
+        },
+        orderBy: [{ executedAt: 'desc' }, { traceSeq: 'desc' }],
+        take: 50,
+      });
+
+      return rows.map((row) => ({
+        snapshotId: row.snapshotId,
+        traceSeq: row.traceSeq,
+        tenantId: row.tenantId,
+        moduleKey: row.moduleKey ?? 'RECRUITMENT',
+        targetRecordId: row.targetRecordId,
+        factsSummary: toJsonRecordOrNull(row.factsSummary) ?? {},
+        filterVerdict: row.filterVerdict,
+        rankPosition: row.rankPosition ?? null,
+        explainJson: toJsonRecordOrNull(row.explainJson) ?? {},
+        executedAt: row.executedAt,
+      }));
+    }, resolvedTenantId);
+  }
+
+  async appendCandidateStageEvent(
+    tenantId: string,
+    input: AppendCandidateStageEventInput,
+  ): Promise<CandidateStageEventRecord> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const toStage = assertValidStage(input.toStage, 'toStage');
+    const fromStage =
+      input.fromStage !== undefined && input.fromStage !== null
+        ? assertValidStage(input.fromStage, 'fromStage')
+        : null;
+
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      if (!tx.candidateStageEvent) {
+        throw new BadRequestException(
+          'CandidateStageEvent repository delegate is unavailable.',
+        );
+      }
+      const row = await tx.candidateStageEvent.create({
+        data: {
+          tenantId: resolvedTenantId,
+          applicationId: input.applicationId,
+          jobId: input.jobId,
+          fromStage,
+          toStage,
+          reasonCode: input.reasonCode?.trim() || null,
+          reasonNote: input.reasonNote?.trim() || null,
+          actorUserId:
+            input.actorUserId && isValidUuid(input.actorUserId)
+              ? input.actorUserId
+              : null,
+        },
+      });
+      return mapStageEventRow(row);
+    }, resolvedTenantId);
+  }
+
+  async listCandidateStageEvents(
+    tenantId: string,
+    applicationId: string,
+  ): Promise<CandidateStageEventRecord[]> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      if (!tx.candidateStageEvent) {
+        return [];
+      }
+      const rows = await tx.candidateStageEvent.findMany({
+        where: { tenantId: resolvedTenantId, applicationId },
+        orderBy: { createdAt: 'desc' },
+        take: 200,
+      });
+      return rows.map(mapStageEventRow);
+    }, resolvedTenantId);
+  }
+
+  async upsertInterviewScorecard(
+    tenantId: string,
+    input: UpsertInterviewScorecardInput,
+  ): Promise<InterviewScorecardRecord> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const recommendation = assertValidRecommendation(input.recommendation);
+    if (
+      typeof input.overallRating !== 'number' ||
+      !Number.isFinite(input.overallRating) ||
+      input.overallRating < 0 ||
+      input.overallRating > 99.99
+    ) {
+      throw new BadRequestException(
+        'overallRating must be a finite number between 0 and 99.99.',
+      );
+    }
+
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      if (!tx.interviewScorecard) {
+        throw new BadRequestException(
+          'InterviewScorecard repository delegate is unavailable.',
+        );
+      }
+
+      const row = await tx.interviewScorecard.upsert({
+        where: {
+          tenantId_applicationId_interviewerUserId: {
+            tenantId: resolvedTenantId,
+            applicationId: input.applicationId,
+            interviewerUserId: input.interviewerUserId,
+          },
+        },
+        create: {
+          tenantId: resolvedTenantId,
+          applicationId: input.applicationId,
+          jobId: input.jobId,
+          interviewerUserId: input.interviewerUserId,
+          criteriaRatingsJson: input.criteriaRatingsJson,
+          overallRating: Number(input.overallRating.toFixed(2)),
+          recommendation,
+          strengthsNote: input.strengthsNote ?? null,
+          concernsNote: input.concernsNote ?? null,
+          blindModeUsed: input.blindModeUsed ?? true,
+          submittedAt: input.submittedAt ?? null,
+        },
+        update: {
+          criteriaRatingsJson: input.criteriaRatingsJson,
+          overallRating: Number(input.overallRating.toFixed(2)),
+          recommendation,
+          ...(input.strengthsNote !== undefined
+            ? { strengthsNote: input.strengthsNote }
+            : {}),
+          ...(input.concernsNote !== undefined
+            ? { concernsNote: input.concernsNote }
+            : {}),
+          ...(input.blindModeUsed !== undefined
+            ? { blindModeUsed: input.blindModeUsed }
+            : {}),
+          ...(input.submittedAt !== undefined
+            ? { submittedAt: input.submittedAt }
+            : {}),
+        },
+      });
+      return mapScorecardRow(row);
+    }, resolvedTenantId);
+  }
+
+  async listInterviewScorecards(
+    tenantId: string,
+    applicationId: string,
+  ): Promise<InterviewScorecardRecord[]> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      if (!tx.interviewScorecard) {
+        return [];
+      }
+      const rows = await tx.interviewScorecard.findMany({
+        where: { tenantId: resolvedTenantId, applicationId },
+        orderBy: { createdAt: 'asc' },
+        take: 100,
+      });
+      return rows.map(mapScorecardRow);
+    }, resolvedTenantId);
+  }
+
+  async listSkillGraphEdges(
+    tenantId: string,
+    domainTag?: string,
+  ): Promise<SkillGraphEdgeRecord[]> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const trimmedDomain = domainTag?.trim();
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      if (!tx.skillGraphEdge) {
+        return [];
+      }
+      const rows = await tx.skillGraphEdge.findMany({
+        where: {
+          tenantId: resolvedTenantId,
+          ...(trimmedDomain ? { domainTag: trimmedDomain } : {}),
+        },
+        orderBy: [{ sourceSkill: 'asc' }, { targetSkill: 'asc' }],
+        take: 1000,
+      });
+      return rows.map(mapSkillEdgeRow);
+    }, resolvedTenantId);
+  }
+
+  async upsertSkillGraphEdge(
+    tenantId: string,
+    input: UpsertSkillGraphEdgeInput,
+  ): Promise<SkillGraphEdgeRecord> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    const sourceSkill = input.sourceSkill?.trim().slice(0, 120) ?? '';
+    const targetSkill = input.targetSkill?.trim().slice(0, 120) ?? '';
+    if (!sourceSkill || !targetSkill) {
+      throw new BadRequestException(
+        'sourceSkill and targetSkill must be non-empty strings.',
+      );
+    }
+    const relationType = assertValidSkillRelation(input.relationType);
+    const transferWeight =
+      input.transferWeight !== undefined ? input.transferWeight : 0.6;
+    if (
+      typeof transferWeight !== 'number' ||
+      !Number.isFinite(transferWeight) ||
+      transferWeight < 0 ||
+      transferWeight > 1
+    ) {
+      throw new BadRequestException(
+        'transferWeight must be a finite number between 0 and 1.',
+      );
+    }
+
+    const aliasesKm = Array.isArray(input.aliasesKm)
+      ? input.aliasesKm.map((s) => s.trim()).filter(Boolean).slice(0, 50)
+      : [];
+    const aliasesEn = Array.isArray(input.aliasesEn)
+      ? input.aliasesEn.map((s) => s.trim()).filter(Boolean).slice(0, 50)
+      : [];
+
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      if (!tx.skillGraphEdge) {
+        throw new BadRequestException(
+          'SkillGraphEdge repository delegate is unavailable.',
+        );
+      }
+      const row = await tx.skillGraphEdge.upsert({
+        where: {
+          tenantId_sourceSkill_targetSkill_relationType: {
+            tenantId: resolvedTenantId,
+            sourceSkill,
+            targetSkill,
+            relationType,
+          },
+        },
+        create: {
+          tenantId: resolvedTenantId,
+          sourceSkill,
+          targetSkill,
+          relationType,
+          transferWeight: Number(transferWeight.toFixed(3)),
+          aliasesKm,
+          aliasesEn,
+          domainTag: input.domainTag?.trim() || null,
+        },
+        update: {
+          transferWeight: Number(transferWeight.toFixed(3)),
+          aliasesKm,
+          aliasesEn,
+          ...(input.domainTag !== undefined
+            ? { domainTag: input.domainTag?.trim() || null }
+            : {}),
+        },
+      });
+      return mapSkillEdgeRow(row);
+    }, resolvedTenantId);
+  }
+
+  async deleteSkillGraphEdge(
+    tenantId: string,
+    edgeId: string,
+  ): Promise<boolean> {
+    const resolvedTenantId = assertRequiredTenantId(tenantId);
+    return this.tenantPrisma.runInTenantTransaction(async (rawTx) => {
+      const tx = rawTx as RecruitmentTxClient;
+      if (!tx.skillGraphEdge) {
+        return false;
+      }
+      const res = await tx.skillGraphEdge.deleteMany({
+        where: { tenantId: resolvedTenantId, edgeId },
+      });
+      return res.count > 0;
     }, resolvedTenantId);
   }
 

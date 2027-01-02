@@ -32,6 +32,7 @@ import {
   RequirePermission,
   type AuthenticatedUser,
 } from '../../../common/decorators';
+import { Action } from '../../../common/decorators/action.decorator';
 import { ProblemDetailsDto } from '../../../common/dto/problem-details.dto';
 import { SPREADSHEET_FORMATS } from '../../../common/dto/spreadsheet-io.dto';
 import {
@@ -296,7 +297,7 @@ export class DepartmentsController {
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
-  @RequirePermission('core-hr:departments:write', 'TENANT')
+  @Action('core-hr.departments.write')
   @ApiOperation({ summary: 'Create a department in the active tenant' })
   @ApiBody({ type: CreateDepartmentDto })
   @ApiCreatedResponse({ type: DepartmentResponseDto })
@@ -315,12 +316,18 @@ export class DepartmentsController {
       parentDeptId: dto.parentDeptId ?? null,
       deptName: dto.deptName,
       costCenterCode: dto.costCenterCode ?? null,
+      ...(dto.defaultRoleId !== undefined
+        ? { defaultRoleId: dto.defaultRoleId }
+        : {}),
+      ...(dto.defaultApproverRef !== undefined
+        ? { defaultApproverRef: dto.defaultApproverRef }
+        : {}),
       actorUserId: actor.userId,
     });
   }
 
   @Patch(':id')
-  @RequirePermission('core-hr:departments:write', 'TENANT')
+  @Action('core-hr.departments.write')
   @ApiOperation({ summary: 'Update a department in the active tenant' })
   @ApiParam({
     name: 'id',

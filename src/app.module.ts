@@ -6,6 +6,8 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { ClsModule } from 'nestjs-cls';
 import { CsrfGuard, JwtAuthGuard, RbacGuard } from './common/guards';
 import { IdempotencyInterceptor } from './common/interceptors/idempotency.interceptor';
+import { UniversalApprovalInterceptor } from './common/interceptors/universal-approval.interceptor';
+import { ApprovalsCoreModule } from './core/approvals';
 import { validateEnv } from './core/config/env.schema';
 import { CryptoModule } from './core/crypto/crypto.module';
 import { KnowledgePrepModule } from './core/knowledge-prep/knowledge-prep.module';
@@ -14,6 +16,7 @@ import { QueuesModule } from './core/queues/queues.module';
 import { RuleEngineModule } from './core/rule-engine/rule-engine.module';
 import { StorageModule } from './core/storage/storage.module';
 import { TypstModule } from './core/typst/typst.module';
+import { ApprovalsModule } from './modules/approvals/approvals.module';
 import { AttendanceLeaveModule } from './modules/attendance-leave/attendance-leave.module';
 import { AuthIamModule } from './modules/auth-iam/auth-iam.module';
 import { CoreHrModule } from './modules/core-hr/core-hr.module';
@@ -43,6 +46,8 @@ import { SearchModule } from './modules/search/search.module';
     QueuesModule,
     RuleEngineModule,
     KnowledgePrepModule,
+    ApprovalsCoreModule,
+    ApprovalsModule,
     HealthModule,
     AuthIamModule,
     CoreHrModule,
@@ -59,6 +64,7 @@ import { SearchModule } from './modules/search/search.module';
     { provide: APP_GUARD, useClass: CsrfGuard },
     { provide: APP_GUARD, useClass: RbacGuard },
     { provide: APP_INTERCEPTOR, useClass: IdempotencyInterceptor },
+    { provide: APP_INTERCEPTOR, useClass: UniversalApprovalInterceptor },
   ],
 })
 export class AppModule {}

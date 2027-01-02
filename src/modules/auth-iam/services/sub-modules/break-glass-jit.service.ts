@@ -5,6 +5,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { ALL_PERMISSION_TARGETS } from '../../../../common/constants/permissions.catalog';
 import {
@@ -12,6 +13,7 @@ import {
   type BreakGlassLeaseRecord,
   type IAuthRbacRepository,
 } from '../../data-access/interfaces/auth-rbac.repository.interface';
+import { DynamicRbacEngineService } from './dynamic-rbac-engine.service';
 
 export const MAX_BREAK_GLASS_TTL_MINUTES = 240; // 4 hours max TTL
 export const MAX_BREAK_GLASS_SCOPES = 32;
@@ -50,6 +52,8 @@ export class BreakGlassJitService {
   constructor(
     @Inject(AUTH_RBAC_REPOSITORY)
     private readonly authRbacRepo: IAuthRbacRepository,
+    @Optional()
+    private readonly dynamicRbac?: DynamicRbacEngineService,
   ) {}
 
   async listLeases(tenantId: string): Promise<BreakGlassLeaseRecord[]> {
@@ -240,7 +244,22 @@ export class BreakGlassJitService {
     }
 
     // Defense-in-depth: re-validate stored scopes so legacy/corrupted wildcard rows can never be approved.
-    this.normalizeAndValidateScopes(existing.grantedScopes);
+    const validatedScopes = this.normalizeAndValidateScopes(
+      existing.grantedScopes,
+    );
+
+    // PRM-13 ceiling: approver can only approve scopes they themselves permanently hold (or be system OWNER).
+    const rbacEngine =
+      this.dynamicRbac ?? new DynamicRbacEngineService(this.authRbacRepo);
+    await rbacEngine.assertCallerCanAssignGrants(
+      normalizedTenantId,
+      normalizedApproverId,
+      validatedScopes.map((permissionTarget) => ({
+        effect: 'ALLOW' as const,
+        permissionTarget,
+        scopeTier: 'TENANT' as const,
+      })),
+    );
 
     // Mint fresh lease expiration window at approval time (`now + ttlMinutes`)
     const approvedExpiresAt = new Date(

@@ -428,6 +428,40 @@ export class ApprovePayrollCycleDto {
   @IsString({ each: true })
   @MaxLength(500, { each: true })
   blockingErrors?: string[];
+
+  @ApiPropertyOptional({
+    type: Boolean,
+    default: false,
+    description:
+      'Solo-Owner Four-Eyes override flag — ONLY permitted when caller is the sole active system-default OWNER in the tenant, Step-Up MFA is verified, and overrideReason is non-empty.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  soloOwnerOverride?: boolean;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    maxLength: 500,
+    example: 'Single-owner SME payroll sign-off with Step-Up MFA verification',
+    description: 'Mandatory audit justification when soloOwnerOverride is true.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  overrideReason?: string | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    example: '123456',
+    description: '6-digit TOTP Step-Up MFA code required when soloOwnerOverride is true.',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{6}$/, {
+    message: 'stepUpMfaCode must be a 6-digit TOTP code',
+  })
+  stepUpMfaCode?: string;
 }
 
 export class MarkPayrollCyclePaidDto {
@@ -1368,6 +1402,9 @@ export class ApprovePayrollCycleResponseDto {
 
   @ApiProperty({ type: String, format: 'uuid' })
   auditId!: string;
+
+  @ApiPropertyOptional({ type: Boolean, default: false })
+  soloOwnerOverride?: boolean;
 
   @ApiProperty({ type: () => PdfQueueSummaryDto })
   pdfQueue!: PdfQueueSummaryDto;

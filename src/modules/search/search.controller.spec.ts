@@ -147,8 +147,8 @@ describe('SearchController', () => {
     expect(search).not.toHaveBeenCalled();
   });
 
-  it('enforces strict CSV entity allowlist (rejects candidates, leave, commas-only, >200 chars, and caps error reflection)', () => {
-    expect(() => parseSearchTypesCsv('employees,candidates')).toThrow(
+  it('enforces strict CSV entity allowlist (allows blind-safe candidates; rejects payslips, leave, commas-only, >200 chars, and caps error reflection)', () => {
+    expect(() => parseSearchTypesCsv('employees,payslips')).toThrow(
       BadRequestException,
     );
     expect(() => parseSearchTypesCsv('leave')).toThrow(BadRequestException);
@@ -159,10 +159,9 @@ describe('SearchController', () => {
 
     expect(parseSearchTypesCsv(undefined)).toBeUndefined();
     expect(parseSearchTypesCsv('   ')).toBeUndefined();
-    expect(parseSearchTypesCsv('employees, jobs, employees')).toEqual([
-      'employees',
-      'jobs',
-    ]);
+    expect(
+      parseSearchTypesCsv('employees, jobs, candidates, employees'),
+    ).toEqual(['employees', 'jobs', 'candidates']);
 
     try {
       parseSearchTypesCsv(

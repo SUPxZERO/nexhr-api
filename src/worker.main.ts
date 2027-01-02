@@ -37,6 +37,9 @@ import {
 } from './core/storage/r2-storage.service';
 import { TypstPayslipService } from './core/typst/typst-payslip.service';
 import { ResilienceEgressFirewallService } from './modules/integrations/services/sub-modules/resilience-egress-firewall.service';
+import {
+  extractSnapshotScoringOverrides,
+} from './modules/recruitment/services/sub-modules/hybrid-scoring-taxonomy.service';
 import type { AttendanceModeKey } from './modules/attendance-leave/services/constants/statutory-attendance.constants';
 import {
   buildBullmqWorkerOptions,
@@ -953,9 +956,44 @@ export function buildWorkerProcessorRegistry(
                   jobTitle: true,
                   requiredSkills: true,
                   rubricWeights: true,
+                  snapshotId: true,
                 },
               });
-              return jobReq;
+              if (!jobReq) {
+                return null;
+              }
+
+              // Safely read optional job_description column (migration 0013) via to_jsonb so pre-migration DBs never abort the transaction
+              const descRows = await tx.$queryRaw<
+                Array<{ job_description: string | null }>
+              >`
+                SELECT to_jsonb(j)->>'job_description' AS job_description
+                  FROM job_requisitions j
+                 WHERE j.tenant_id = ${tenantId}::uuid
+                   AND j.job_id = ${jobId}::uuid
+                 LIMIT 1
+              `;
+              const jobDescription = descRows[0]?.job_description ?? null;
+
+              // Hydrate frozen KnowledgeRuleSnapshot overrides (tier_cutoffs, bm25Plus, default weights, skillAliases)
+              const snapshot = await tx.knowledgeRuleSnapshot.findFirst({
+                where: {
+                  tenantId,
+                  snapshotId: jobReq.snapshotId,
+                },
+                select: { rulePayload: true },
+              });
+              const snapshotOverrides = snapshot
+                ? extractSnapshotScoringOverrides(snapshot.rulePayload)
+                : undefined;
+
+              return {
+                jobTitle: jobReq.jobTitle,
+                jobDescription,
+                requiredSkills: jobReq.requiredSkills,
+                rubricWeights: jobReq.rubricWeights,
+                snapshotOverrides,
+              };
             }, tenantId),
           saveScore: (result) =>
             prisma.runInTenantTransaction(async (rawTx) => {
@@ -968,43 +1006,65 @@ export function buildWorkerProcessorRegistry(
               const canonicalTier: RankTier = scoreToRankTier(
                 result.compositeScore,
                 result.knockoutPassed,
+                result.tierCutoffsUsed,
               );
-              const updated = await tx.candidateApplication.updateMany({
-                where: {
-                  tenantId: result.tenantId,
-                  applicationId: result.applicationId,
-                },
-                data: {
-                  detScore: result.detScore,
-                  bm25Score: result.bm25Score,
-                  semanticScore: result.semanticScore,
-                  compositeScore: result.compositeScore,
-                  rankTier: canonicalTier,
-                  knockoutPassed: result.knockoutPassed,
-                  stage: 'SCREENED',
-                },
-              });
-              if (updated.count === 0) {
+              const hasValidEmbedding =
+                result.cvEmbedding.length === 384 &&
+                result.cvEmbedding.every((v) => Number.isFinite(v));
+              const vectorLiteral = hasValidEmbedding
+                ? `[${result.cvEmbedding.map((v) => Number(v).toFixed(6)).join(',')}]`
+                : null;
+
+              // P0 Fix: Atomic stage-preserving UPDATE.
+              // - Always persists scores, rank_tier, knockout_passed, and eval_status='SCORED'.
+              // - NEVER downgrades or clobbers stage if HR already moved it past 'APPLIED'
+              //   (and in RESCORE_ONLY mode, leaves even 'APPLIED' untouched).
+              const shouldAdvanceApplied = result.initializeStageIfApplied === true;
+              const updatedCount = vectorLiteral
+                ? await tx.$executeRaw`
+                    UPDATE candidate_applications
+                       SET det_score = ${result.detScore},
+                           bm25_score = ${result.bm25Score},
+                           semantic_score = ${result.semanticScore},
+                           composite_score = ${result.compositeScore},
+                           rank_tier = ${canonicalTier}::"RankTier",
+                           knockout_passed = ${result.knockoutPassed},
+                           eval_status = ${result.evalStatus},
+                           stage = CASE
+                             WHEN ${shouldAdvanceApplied} AND stage = 'APPLIED' THEN 'SCREENED'
+                             ELSE stage
+                           END,
+                           cv_embedding = ${vectorLiteral}::vector(384),
+                           updated_at = NOW()
+                     WHERE tenant_id = ${result.tenantId}::uuid
+                       AND application_id = ${result.applicationId}::uuid
+                  `
+                : await tx.$executeRaw`
+                    UPDATE candidate_applications
+                       SET det_score = ${result.detScore},
+                           bm25_score = ${result.bm25Score},
+                           semantic_score = ${result.semanticScore},
+                           composite_score = ${result.compositeScore},
+                           rank_tier = ${canonicalTier}::"RankTier",
+                           knockout_passed = ${result.knockoutPassed},
+                           eval_status = ${result.evalStatus},
+                           stage = CASE
+                             WHEN ${shouldAdvanceApplied} AND stage = 'APPLIED' THEN 'SCREENED'
+                             ELSE stage
+                           END,
+                           updated_at = NOW()
+                     WHERE tenant_id = ${result.tenantId}::uuid
+                       AND application_id = ${result.applicationId}::uuid
+                  `;
+
+              if (updatedCount === 0) {
                 throw new UnrecoverableError(
                   `[cv-eval-local] CandidateApplication not found in tenant=${result.tenantId} for applicationId=${result.applicationId}.`,
                 );
               }
 
-              if (
-                result.cvEmbedding.length === 384 &&
-                result.cvEmbedding.every((v) => Number.isFinite(v))
-              ) {
-                const vectorLiteral = `[${result.cvEmbedding.map((v) => Number(v).toFixed(6)).join(',')}]`;
-                await tx.$executeRaw`
-                  UPDATE candidate_applications
-                     SET cv_embedding = ${vectorLiteral}::vector(384)
-                   WHERE tenant_id = ${result.tenantId}::uuid
-                     AND application_id = ${result.applicationId}::uuid
-                `;
-              }
-
               cvEvalLogger.log(
-                `persisted application=${result.applicationId} tenant=${result.tenantId} composite=${result.compositeScore} tier=${canonicalTier}`,
+                `persisted application=${result.applicationId} tenant=${result.tenantId} mode=${result.mode} evalStatus=${result.evalStatus} composite=${result.compositeScore} tier=${canonicalTier} knockoutPassed=${result.knockoutPassed} embedding=${result.embeddingEngine}`,
               );
             }, result.tenantId),
         },

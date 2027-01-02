@@ -1,4 +1,4 @@
-import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import { ClsService } from 'nestjs-cls';
 
@@ -6,6 +6,46 @@ export const TENANT_ID_CLS_KEY = 'tenantId';
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const DEFAULT_STARTUP_MAX_ATTEMPTS = 10;
+const DEFAULT_STARTUP_RETRY_DELAY_MS = 500;
+const MAX_STARTUP_RETRY_DELAY_MS = 2_000;
+
+const TRANSIENT_PRISMA_STARTUP_CODES = new Set([
+  'P1001',
+  'P1002',
+  '57P03',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+]);
+
+const TRANSIENT_DB_STARTUP_PATTERN =
+  /can't reach database server|database system is starting up|database system is in recovery|connection refused|econnrefused|econnreset|etimedout|connection terminated unexpectedly/i;
+
+function isTransientDbStartupError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const errObj = err as { code?: unknown; message?: unknown };
+  const message = typeof errObj.message === 'string' ? errObj.message : '';
+  if (/FATAL (?:RLS GUARD|COOKIE CONFIG)/i.test(message)) {
+    return false;
+  }
+  if (
+    typeof errObj.code === 'string' &&
+    TRANSIENT_PRISMA_STARTUP_CODES.has(errObj.code.toUpperCase())
+  ) {
+    return true;
+  }
+  return TRANSIENT_DB_STARTUP_PATTERN.test(message);
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
 
 const PAAS_SHARED_PUBLIC_SUFFIXES = new Set([
   'up.railway.app',
@@ -129,6 +169,8 @@ export class TenantPrismaService
   extends PrismaClient
   implements OnModuleInit, OnModuleDestroy
 {
+  private readonly logger = new Logger(TenantPrismaService.name);
+
   constructor(private readonly cls: ClsService) {
     super();
   }
@@ -170,7 +212,34 @@ export class TenantPrismaService
       return;
     }
 
-    await this.assertLeastPrivilegeRole();
+    const maxAttempts = parsePositiveInt(
+      process.env.PRISMA_STARTUP_MAX_ATTEMPTS,
+      DEFAULT_STARTUP_MAX_ATTEMPTS,
+    );
+    const baseDelayMs = parsePositiveInt(
+      process.env.PRISMA_STARTUP_RETRY_DELAY_MS,
+      DEFAULT_STARTUP_RETRY_DELAY_MS,
+    );
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        await this.assertLeastPrivilegeRole();
+        return;
+      } catch (err) {
+        if (!isTransientDbStartupError(err) || attempt >= maxAttempts) {
+          throw err;
+        }
+        const delayMs = Math.min(
+          baseDelayMs * attempt,
+          MAX_STARTUP_RETRY_DELAY_MS,
+        );
+        const detail = err instanceof Error ? err.message : String(err);
+        this.logger.warn(
+          `PostgreSQL not ready yet (attempt ${attempt}/${maxAttempts}): ${detail}. Retrying in ${delayMs}ms...`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
   }
 
   /**

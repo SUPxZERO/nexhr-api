@@ -10,8 +10,10 @@ import {
   Optional,
   Param,
   Post,
+  Put,
   Req,
   Res,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -58,6 +60,8 @@ import {
   TotpSetupResponseDto,
   TotpVerifyRequestDto,
   TotpVerifyResponseDto,
+  UpdateUserPreferencesRequestDto,
+  UserPreferencesResponseDto,
   WebAuthnCreationOptionsResponseDto,
   WebAuthnCredentialSummaryDto,
   WebAuthnEmailRequestDto,
@@ -73,6 +77,7 @@ import {
   totpDisableSchema,
   totpSetupSchema,
   totpVerifySchema,
+  userPreferencesSchema,
   webAuthnLoginOptionsSchema,
   webAuthnLoginVerifySchema,
   webAuthnRegisterVerifySchema,
@@ -172,6 +177,10 @@ export class AuthIamController {
       activeTenantId: session.activeTenantId,
       roleKeys: session.roleKeys,
       permissions: session.permissions,
+      scopeByTarget: session.scopeByTarget,
+      scopeBindings: session.scopeBindings,
+      piiTiers: session.piiTiers,
+      rbacVersion: session.rbacVersion,
       employeeId: session.employeeId,
       memberships: session.memberships,
     };
@@ -238,6 +247,10 @@ export class AuthIamController {
       activeTenantId: session.activeTenantId,
       roleKeys: session.roleKeys,
       permissions: session.permissions,
+      scopeByTarget: session.scopeByTarget,
+      scopeBindings: session.scopeBindings,
+      piiTiers: session.piiTiers,
+      rbacVersion: session.rbacVersion,
       employeeId: session.employeeId,
       memberships: session.memberships,
     };
@@ -352,6 +365,65 @@ export class AuthIamController {
   }
 
   @AllowAuthenticated()
+  @Get('preferences')
+  @ApiOperation({
+    summary:
+      'Get L4 global personal UI & notification preferences for the authenticated user',
+  })
+  @ApiOkResponse({ type: UserPreferencesResponseDto })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Authentication required',
+  })
+  async getPreferences(
+    @CurrentUser() user: AuthenticatedUser | undefined,
+  ): Promise<UserPreferencesResponseDto> {
+    if (!user?.userId) {
+      throw new UnauthorizedException('Authentication required.');
+    }
+    return this.authIamService.getUserPreferences(user.userId);
+  }
+
+  @AllowAuthenticated()
+  @Put('preferences')
+  @ApiOperation({
+    summary:
+      'Update L4 global personal UI & notification preferences for the authenticated user',
+  })
+  @ApiBody({ type: UpdateUserPreferencesRequestDto })
+  @ApiOkResponse({ type: UserPreferencesResponseDto })
+  @ApiBadRequestResponse({
+    type: ProblemDetailsDto,
+    description: 'Invalid user preferences payload',
+  })
+  @ApiUnauthorizedResponse({
+    type: ProblemDetailsDto,
+    description: 'Authentication required',
+  })
+  async updatePreferences(
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Body() body: unknown,
+  ): Promise<UserPreferencesResponseDto> {
+    if (!user?.userId) {
+      throw new UnauthorizedException('Authentication required.');
+    }
+    const parsed = userPreferencesSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new BadRequestException({
+        type: 'https://docs.nexhr.io/problems/validation-error',
+        title: 'Invalid user preferences payload',
+        detail: parsed.error.issues.map((i) => i.message).join('; '),
+        errors: parsed.error.issues.map((i) => ({
+          field: i.path.join('.') || 'body',
+          code: i.code,
+          message: i.message,
+        })),
+      });
+    }
+    return this.authIamService.updateUserPreferences(user.userId, parsed.data);
+  }
+
+  @AllowAuthenticated()
   @Throttle({ default: { limit: 20, ttl: 60000 } })
   @Post('switch-tenant')
   @HttpCode(HttpStatus.OK)
@@ -402,6 +474,10 @@ export class AuthIamController {
       activeTenantId: session.activeTenantId,
       roleKeys: session.roleKeys,
       permissions: session.permissions,
+      scopeByTarget: session.scopeByTarget,
+      scopeBindings: session.scopeBindings,
+      piiTiers: session.piiTiers,
+      rbacVersion: session.rbacVersion,
       employeeId: session.employeeId,
       memberships: session.memberships,
     };
@@ -606,6 +682,10 @@ export class AuthIamController {
       activeTenantId: session.activeTenantId,
       roleKeys: session.roleKeys,
       permissions: session.permissions,
+      scopeByTarget: session.scopeByTarget,
+      scopeBindings: session.scopeBindings,
+      piiTiers: session.piiTiers,
+      rbacVersion: session.rbacVersion,
       employeeId: session.employeeId,
       memberships: session.memberships,
     };

@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import type { BulkActionResponseDto } from '../../../common/dto/bulk-action.dto';
 import type { ListEnvelope } from '../../../common/dto/list-query.dto';
 import type {
@@ -11,7 +11,7 @@ import type {
   OffboardingBundleInput,
   OffboardingBundleResult,
   SaveOpeningBalancesInput,
-  TenantRecord,
+  TenantOverrideSprawlRecord,
   TenantSummaryRecord,
   UpdateBranchInput,
   UpdateDepartmentInput,
@@ -33,6 +33,7 @@ import {
   type BulkEmployeesActionCommand,
   type CreateEmployeeCommand,
   type EmployeeDetailView,
+  type EmployeePiiClearanceOptions,
   type EmployeePublicView,
   type ImportEmployeesCsvCommand,
   type ImportEmployeesCsvResult,
@@ -49,6 +50,16 @@ import {
   type ImportOpeningBalancesResult,
   type ImportOpeningBalancesSpreadsheetCommand,
 } from './sub-modules/migration-opening-balances.service';
+import {
+  TenantBrandingConfigService,
+  enrichTenantRecord,
+  type BranchConfigPatchInput,
+  type BranchConfigProvenanceView,
+  type EnrichedTenantRecord,
+  type TenantAssetStreamResult,
+  type TenantAssetUploadResult,
+  type UploadedBrandAssetFile,
+} from './sub-modules/tenant-branding-config.service';
 import { TenantOrgHierarchyService } from './sub-modules/tenant-org-hierarchy.service';
 
 @Injectable()
@@ -59,21 +70,105 @@ export class CoreHrService {
     private readonly biTemporalContractFdc: BiTemporalContractFdcService,
     private readonly migrationOpeningBalances: MigrationOpeningBalancesService,
     private readonly extendedEmployeeAssets: ExtendedEmployeeAssetsService,
+    @Optional()
+    private readonly tenantBrandingConfig?: TenantBrandingConfigService,
   ) {}
 
-  findTenantById(tenantId: string): Promise<TenantRecord> {
-    return this.tenantOrgHierarchy.getTenantOrFail(tenantId);
+  async findTenantById(tenantId: string): Promise<EnrichedTenantRecord> {
+    const tenant = await this.tenantOrgHierarchy.getTenantOrFail(tenantId);
+    return this.tenantBrandingConfig
+      ? this.tenantBrandingConfig.enrichTenant(tenant)
+      : enrichTenantRecord(tenant);
   }
 
-  updateTenant(
+  async updateTenant(
     tenantId: string,
     input: UpdateTenantInput,
-  ): Promise<TenantRecord> {
-    return this.tenantOrgHierarchy.updateTenant(tenantId, input);
+  ): Promise<EnrichedTenantRecord> {
+    const updated = await this.tenantOrgHierarchy.updateTenant(tenantId, input);
+    return this.tenantBrandingConfig
+      ? this.tenantBrandingConfig.enrichTenant(updated)
+      : enrichTenantRecord(updated);
   }
 
   getTenantSummary(tenantId: string): Promise<TenantSummaryRecord> {
     return this.tenantOrgHierarchy.getTenantSummary(tenantId);
+  }
+
+  uploadTenantAsset(
+    tenantId: string,
+    kind: string,
+    file: UploadedBrandAssetFile | undefined,
+    actorUserId?: string,
+  ): Promise<TenantAssetUploadResult> {
+    if (!this.tenantBrandingConfig) {
+      throw new Error('TenantBrandingConfigService is not configured.');
+    }
+    return this.tenantBrandingConfig.uploadTenantAsset(
+      tenantId,
+      kind,
+      file,
+      actorUserId,
+    );
+  }
+
+  getTenantAsset(
+    tenantId: string,
+    kind: string,
+  ): Promise<TenantAssetStreamResult> {
+    if (!this.tenantBrandingConfig) {
+      throw new Error('TenantBrandingConfigService is not configured.');
+    }
+    return this.tenantBrandingConfig.getTenantAsset(tenantId, kind);
+  }
+
+  getOverrideSprawl(tenantId: string): Promise<TenantOverrideSprawlRecord> {
+    if (!this.tenantBrandingConfig) {
+      throw new Error('TenantBrandingConfigService is not configured.');
+    }
+    return this.tenantBrandingConfig.getOverrideSprawl(tenantId);
+  }
+
+  getBranchConfig(
+    tenantId: string,
+    branchId: string,
+  ): Promise<BranchConfigProvenanceView> {
+    if (!this.tenantBrandingConfig) {
+      throw new Error('TenantBrandingConfigService is not configured.');
+    }
+    return this.tenantBrandingConfig.getBranchConfig(tenantId, branchId);
+  }
+
+  updateBranchConfig(
+    tenantId: string,
+    branchId: string,
+    patch: BranchConfigPatchInput,
+    actorUserId?: string,
+  ): Promise<BranchConfigProvenanceView> {
+    if (!this.tenantBrandingConfig) {
+      throw new Error('TenantBrandingConfigService is not configured.');
+    }
+    return this.tenantBrandingConfig.updateBranchConfig(
+      tenantId,
+      branchId,
+      patch,
+      actorUserId,
+    );
+  }
+
+  resetBranchConfig(
+    tenantId: string,
+    branchId: string,
+    actorUserId?: string,
+  ): Promise<BranchConfigProvenanceView> {
+    if (!this.tenantBrandingConfig) {
+      throw new Error('TenantBrandingConfigService is not configured.');
+    }
+    return this.tenantBrandingConfig.resetBranchConfig(
+      tenantId,
+      branchId,
+      actorUserId,
+    );
   }
 
   listBranches(tenantId: string): Promise<BranchRecord[]> {
@@ -119,7 +214,7 @@ export class CoreHrService {
   listEmployees(
     tenantId: string,
     query: ListEmployeesQuery,
-    options?: { includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions,
   ): Promise<EmployeePublicView[]> {
     return this.employeeLifecycle.listEmployees(tenantId, query, options);
   }
@@ -127,7 +222,7 @@ export class CoreHrService {
   listEmployeesPage(
     tenantId: string,
     query: ListEmployeesQuery,
-    options?: { includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions,
   ): Promise<ListEnvelope<EmployeePublicView>> {
     return this.employeeLifecycle.listEmployeesPage(tenantId, query, options);
   }
@@ -143,7 +238,7 @@ export class CoreHrService {
   exportEmployeesCsv(
     tenantId: string,
     query: ListEmployeesQuery,
-    options?: { includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions,
   ): Promise<string> {
     return this.employeeLifecycle.exportEmployeesCsv(tenantId, query, options);
   }
@@ -151,7 +246,7 @@ export class CoreHrService {
   exportEmployeesXlsx(
     tenantId: string,
     query: ListEmployeesQuery,
-    options?: { includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions,
   ): Promise<Buffer> {
     return this.employeeLifecycle.exportEmployeesXlsx(tenantId, query, options);
   }
@@ -181,7 +276,7 @@ export class CoreHrService {
   getEmployeeById(
     tenantId: string,
     employeeId: string,
-    options?: { includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions,
   ): Promise<EmployeeDetailView> {
     return this.employeeLifecycle.getEmployeeById(
       tenantId,
@@ -273,7 +368,7 @@ export class CoreHrService {
 
   async saveOpeningBalancesView(
     input: SaveOpeningBalancesInput,
-    options?: { includeSensitive?: boolean },
+    options?: EmployeePiiClearanceOptions,
   ): Promise<EmployeePublicView> {
     const saved =
       await this.migrationOpeningBalances.saveOpeningBalances(input);

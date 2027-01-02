@@ -22,6 +22,8 @@ import {
   DeviceStatus,
   DeviceSyncMode,
   DivisorMode,
+  DocumentLayoutPreset,
+  DocumentTemplateType,
   EnrollRangeScope,
   EnrollRecyclePolicy,
   EnrollmentSyncState,
@@ -37,9 +39,19 @@ import {
   PrismaClient,
   PunchSource,
   RankTier,
+  RevisionResumeMode,
   RuleModuleKey,
   ScopeTier,
+  StageMode,
 } from '@prisma/client';
+import {
+  ROLE_DEFAULT_GRANTS,
+  type SystemRoleKey,
+} from '../src/common/constants/permissions.catalog';
+import {
+  documentBodyBlocksSchema,
+  documentTemplateConfigSchema,
+} from '../src/core/typst/document-template.types';
 
 const ENVELOPE_PREFIX = 'v1:';
 const KEY_LENGTH_BYTES = 32;
@@ -263,147 +275,60 @@ const SEED_TENANTS = [
   },
 ] as const;
 
+function mapCatalogGrants(
+  roleKey: SystemRoleKey,
+): Array<{ effect: GrantEffect; permissionTarget: string; scopeTier: ScopeTier }> {
+  return ROLE_DEFAULT_GRANTS[roleKey].map((g) => ({
+    effect: GrantEffect[g.effect],
+    permissionTarget: g.permissionTarget,
+    scopeTier: ScopeTier[g.scopeTier],
+  }));
+}
+
 const ROLE_DEFS: Array<{
-  roleName: string;
+  roleName: SystemRoleKey;
+  displayNameKh: string;
+  descriptionEn: string;
+  descriptionKh: string;
+  landingRoute: string;
+  presetKey: SystemRoleKey;
   grants: Array<{ effect: GrantEffect; permissionTarget: string; scopeTier: ScopeTier }>;
 }> = [
   {
     roleName: 'OWNER',
-    grants: [
-      { effect: GrantEffect.ALLOW, permissionTarget: '*:*', scopeTier: ScopeTier.TENANT },
-      // Explicit non-wildcard ALLOW grants for all Sensitive controller targets
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:employees:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:employees:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:employees:offboard', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:contracts:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:contracts:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'recruitment:candidates:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'recruitment:candidates:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'recruitment:pii:unmask', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'payroll:cycles:calculate', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'payroll:cycles:approve', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'payroll:payslips:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'payroll:exports:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'config:snapshots:freeze', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'config:snapshots:rollback', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'rbac:roles:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'rbac:grants:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'rbac:break-glass:approve', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'rbac:break-glass:revoke', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'integrations:telegram:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'integrations:fx:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'integrations:devices:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'integrations:devices:approve', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'integrations:webhooks:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'audit:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'audit:worm:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'audit:worm:write', scopeTier: ScopeTier.TENANT },
-    ],
+    displayNameKh: 'ម្ចាស់ក្រុមហ៊ុន',
+    descriptionEn: 'Full company administration, statutory approvals, payroll sign-off, and security governance.',
+    descriptionKh: 'គ្រប់គ្រងក្រុមហ៊ុនពេញលេញ អនុម័តប្រាក់ខែ គោលការណ៍ច្បាប់ និងសុវត្ថិភាពប្រព័ន្ធ។',
+    landingRoute: '/dashboard',
+    presetKey: 'OWNER',
+    grants: mapCatalogGrants('OWNER'),
   },
   {
     roleName: 'HR_ADMIN',
-    grants: [
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:*', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:employees:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:employees:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:employees:offboard', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:contracts:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:contracts:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:branches:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:branches:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:departments:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:departments:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:*', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'leave:*', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'schedules:*', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'holidays:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'holidays:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'payroll:cycles:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'payroll:cycles:calculate', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'payroll:components:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'payroll:components:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'payroll:payslips:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'payroll:exports:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.DENY, permissionTarget: 'payroll:cycles:approve', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'recruitment:*', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'recruitment:jobs:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'recruitment:jobs:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'recruitment:candidates:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'recruitment:candidates:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'recruitment:pii:unmask', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'recruitment:analytics:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'integrations:devices:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'integrations:devices:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'integrations:telegram:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'integrations:fx:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'integrations:fx:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'config:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'config:custom-fields:*', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'config:custom-fields:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'config:custom-fields:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'config:snapshots:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'config:snapshots:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'approvals:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'approvals:decide', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'approvals:write', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'audit:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'audit:worm:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'reports:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'rbac:roles:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'rbac:evaluate', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'rbac:break-glass:read', scopeTier: ScopeTier.TENANT },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'rbac:break-glass:request', scopeTier: ScopeTier.TENANT },
-    ],
+    displayNameKh: 'អ្នកគ្រប់គ្រងធនធានមនុស្ស',
+    descriptionEn: 'Manages employees, contracts, attendance, leave, recruitment, and draft payroll preparation.',
+    descriptionKh: 'គ្រប់គ្រងបុគ្គលិក កិច្ចសន្យា វត្តមាន ច្បាប់ឈប់សម្រាក ការជ្រើសរើសបុគ្គលិក និងការគណនាប្រាក់ខែព្រាង។',
+    landingRoute: '/employees',
+    presetKey: 'HR_ADMIN',
+    grants: mapCatalogGrants('HR_ADMIN'),
   },
   {
     roleName: 'BRANCH_MANAGER',
-    grants: [
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:employees:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:branches:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:departments:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:*', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:punches:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:punches:write', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:schedules:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:schedules:write', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:holidays:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:exceptions:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:exceptions:write', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:qr:issue', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:summaries:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'schedules:*', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'holidays:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'leave:types:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'leave:balances:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'leave:requests:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'leave:requests:write', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'leave:requests:approve', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'approvals:read', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'approvals:decide', scopeTier: ScopeTier.BRANCH },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'payroll:payslips:read', scopeTier: ScopeTier.SELF },
-    ],
+    displayNameKh: 'ប្រធានសាខា',
+    descriptionEn: 'Oversees branch staff attendance, daily schedules, leave approvals, and branch operational requests.',
+    descriptionKh: 'គ្រប់គ្រងវត្តមាន កាលវិភាគការងារ និងអនុម័តច្បាប់ឈប់សម្រាកសម្រាប់បុគ្គលិកក្នុងសាខារបស់ខ្លួន។',
+    landingRoute: '/attendance',
+    presetKey: 'BRANCH_MANAGER',
+    grants: mapCatalogGrants('BRANCH_MANAGER'),
   },
   {
     roleName: 'EMPLOYEE',
-    grants: [
-      { effect: GrantEffect.ALLOW, permissionTarget: 'core-hr:employees:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:modes:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:punches:write', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:punches:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:schedules:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:holidays:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:ot:preview', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'attendance:summaries:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'schedules:templates:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'schedules:daily:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'holidays:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'leave:types:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'leave:balances:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'leave:entitlement:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'leave:requests:read', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'leave:requests:write', scopeTier: ScopeTier.SELF },
-      { effect: GrantEffect.ALLOW, permissionTarget: 'payroll:payslips:read', scopeTier: ScopeTier.SELF },
-    ],
+    displayNameKh: 'បុគ្គលិក',
+    descriptionEn: 'Self-service access to personal profile, daily attendance check-in, leave requests, and own payslips.',
+    descriptionKh: 'មើលព័ត៌មានផ្ទាល់ខ្លួន ចុះវត្តមាន ស្នើសុំច្បាប់ឈប់សម្រាក និងមើលបង្កាន់ដៃប្រាក់ខែផ្ទាល់ខ្លួន។',
+    landingRoute: '/attendance',
+    presetKey: 'EMPLOYEE',
+    grants: mapCatalogGrants('EMPLOYEE'),
   },
 ];
 
@@ -546,15 +471,776 @@ const SYSTEM_METRICS = [
   { metricKey: 'rest_day_hours', labelEn: 'Rest Day Hours', labelKh: 'ម៉ោងថ្ងៃសម្រាក', unitLabel: 'hr', aggregation: MetricAggregation.SUM, source: MetricSource.ATTENDANCE_ENGINE, isSystem: true },
 ];
 
-const APPROVAL_POLICIES = [
-  { actionKey: 'leave.request', requireApproval: true, allowTelegramTap: true, requireStepUpMfa: false },
-  { actionKey: 'ot.request', requireApproval: true, allowTelegramTap: true, requireStepUpMfa: false },
-  { actionKey: 'shift.swap', requireApproval: true, allowTelegramTap: true, requireStepUpMfa: false },
-  { actionKey: 'attendance.adjust', requireApproval: true, allowTelegramTap: true, requireStepUpMfa: false },
-  { actionKey: 'rule.publish', requireApproval: true, allowTelegramTap: false, requireStepUpMfa: true },
-  { actionKey: 'payroll.lock', requireApproval: true, allowTelegramTap: false, requireStepUpMfa: true },
-  { actionKey: 'payroll.component.publish', requireApproval: true, allowTelegramTap: false, requireStepUpMfa: true },
-  { actionKey: 'rbac.tenant_grant', requireApproval: true, allowTelegramTap: false, requireStepUpMfa: true },
+const DEFAULT_APPROVAL_FALLBACK_CHAIN = [
+  'OOO_DELEGATE',
+  'BACKUP_APPROVER',
+  'BRANCH_MANAGER_OR_HR',
+  'OWNER',
+] as const;
+
+interface SeedApprovalStageSpec {
+  stageOrder: number;
+  mode: StageMode;
+  quorum: number;
+  approverType: string;
+  approverRef: string;
+  labelEn: string;
+  labelKh: string;
+  slaHours: number;
+  escalateToRef: string | null;
+  onRevisionAction: RevisionResumeMode;
+}
+
+interface SeedApprovalPolicySpec {
+  actionKey: string;
+  nameEn: string;
+  nameKh: string;
+  requireApproval: boolean;
+  isActive: boolean;
+  isLockedFloor: boolean;
+  ownerBypassOptional: boolean;
+  allowTelegramTap: boolean;
+  requireStepUpMfa: boolean;
+  stages: SeedApprovalStageSpec[];
+}
+
+const APPROVAL_POLICIES: SeedApprovalPolicySpec[] = [
+  // 7 Core Day-1 Canonical FeatureRegistry Approval Policies (Cambodian SME Defaults)
+  {
+    actionKey: 'leave.requests.create',
+    nameEn: 'Leave Request Approval',
+    nameKh: 'ការអនុម័តសំណើសុំច្បាប់ឈប់សម្រាក',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: false,
+    ownerBypassOptional: true,
+    allowTelegramTap: true,
+    requireStepUpMfa: false,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'DIRECT_MANAGER',
+        approverRef: 'DIRECT_MANAGER',
+        labelEn: 'Direct Manager',
+        labelKh: 'អ្នកគ្រប់គ្រងផ្ទាល់',
+        slaHours: 24,
+        escalateToRef: 'HR_ADMIN',
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+      {
+        stageOrder: 2,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'ROLE',
+        approverRef: 'HR_ADMIN',
+        labelEn: 'HR Manager',
+        labelKh: 'ប្រធានធនធានមនុស្ស',
+        slaHours: 24,
+        escalateToRef: 'OWNER',
+        onRevisionAction: RevisionResumeMode.RESUME_CURRENT_STAGE,
+      },
+    ],
+  },
+  {
+    actionKey: 'attendance.exceptions.resolve',
+    nameEn: 'Attendance Exception Resolution',
+    nameKh: 'ការអនុម័តកែសម្រួលករណីវត្តមាន',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: false,
+    ownerBypassOptional: true,
+    allowTelegramTap: true,
+    requireStepUpMfa: false,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'DIRECT_MANAGER',
+        approverRef: 'DIRECT_MANAGER',
+        labelEn: 'Direct Manager',
+        labelKh: 'អ្នកគ្រប់គ្រងផ្ទាល់',
+        slaHours: 24,
+        escalateToRef: 'HR_ADMIN',
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+    ],
+  },
+  {
+    actionKey: 'payroll.cycles.lock',
+    nameEn: 'Payroll Cycle Lock & Sign-Off',
+    nameKh: 'ការចាក់សោ និងអនុម័តបញ្ជីប្រាក់បៀវត្សរ៍',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: true,
+    ownerBypassOptional: false,
+    allowTelegramTap: false,
+    requireStepUpMfa: true,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'ROLE',
+        approverRef: 'OWNER',
+        labelEn: 'Company Owner Sign-Off',
+        labelKh: 'ការអនុម័តពីម្ចាស់ក្រុមហ៊ុន',
+        slaHours: 24,
+        escalateToRef: null,
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+    ],
+  },
+  {
+    actionKey: 'config.snapshots.freeze',
+    nameEn: 'Policy Snapshot Freeze & Publish',
+    nameKh: 'ការចាក់សោ និងផ្សព្វផ្សាយគោលនយោបាយ',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: true,
+    ownerBypassOptional: false,
+    allowTelegramTap: false,
+    requireStepUpMfa: true,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'ROLE',
+        approverRef: 'OWNER',
+        labelEn: 'Company Owner Sign-Off',
+        labelKh: 'ការអនុម័តពីម្ចាស់ក្រុមហ៊ុន',
+        slaHours: 24,
+        escalateToRef: null,
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+    ],
+  },
+  {
+    actionKey: 'rbac.grants.update',
+    nameEn: 'Role Permission Grant Update',
+    nameKh: 'ការកែប្រែសិទ្ធិតួនាទីប្រព័ន្ធ',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: true,
+    ownerBypassOptional: false,
+    allowTelegramTap: false,
+    requireStepUpMfa: true,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'ROLE',
+        approverRef: 'OWNER',
+        labelEn: 'Company Owner Sign-Off',
+        labelKh: 'ការអនុម័តពីម្ចាស់ក្រុមហ៊ុន',
+        slaHours: 24,
+        escalateToRef: null,
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+    ],
+  },
+  {
+    actionKey: 'integrations.devices.approve',
+    nameEn: 'Biometric Device Activation',
+    nameKh: 'ការអនុម័តដាក់ឱ្យប្រើម៉ាស៊ីនស្កេនវត្តមាន',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: false,
+    ownerBypassOptional: true,
+    allowTelegramTap: false,
+    requireStepUpMfa: false,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'ROLE',
+        approverRef: 'HR_ADMIN',
+        labelEn: 'HR Verification',
+        labelKh: 'ការផ្ទៀងផ្ទាត់ដោយធនធានមនុស្ស',
+        slaHours: 24,
+        escalateToRef: 'OWNER',
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+      {
+        stageOrder: 2,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'ROLE',
+        approverRef: 'OWNER',
+        labelEn: 'Company Owner Activation',
+        labelKh: 'ការអនុម័តដាក់ឱ្យប្រើដោយម្ចាស់ក្រុមហ៊ុន',
+        slaHours: 24,
+        escalateToRef: null,
+        onRevisionAction: RevisionResumeMode.RESUME_CURRENT_STAGE,
+      },
+    ],
+  },
+  {
+    actionKey: 'core-hr.contracts.salary.update',
+    nameEn: 'Employee Salary & Contract Revision',
+    nameKh: 'ការកែប្រែប្រាក់បៀវត្សរ៍ និងកិច្ចសន្យាការងារ',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: false,
+    ownerBypassOptional: true,
+    allowTelegramTap: false,
+    requireStepUpMfa: true,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'ROLE',
+        approverRef: 'OWNER',
+        labelEn: 'Company Owner Approval',
+        labelKh: 'ការអនុម័តពីម្ចាស់ក្រុមហ៊ុន',
+        slaHours: 48,
+        escalateToRef: null,
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+    ],
+  },
+  // Backward-compatible legacy action-key aliases (kept cleanly aligned for existing workflows/tests)
+  {
+    actionKey: 'leave.request',
+    nameEn: 'Leave Request Approval (Legacy Alias)',
+    nameKh: 'ការអនុម័តសំណើសុំច្បាប់ឈប់សម្រាក',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: false,
+    ownerBypassOptional: true,
+    allowTelegramTap: true,
+    requireStepUpMfa: false,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'DIRECT_MANAGER',
+        approverRef: 'DIRECT_MANAGER',
+        labelEn: 'Direct Manager',
+        labelKh: 'អ្នកគ្រប់គ្រងផ្ទាល់',
+        slaHours: 24,
+        escalateToRef: 'HR_ADMIN',
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+      {
+        stageOrder: 2,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'ROLE',
+        approverRef: 'HR_ADMIN',
+        labelEn: 'HR Manager',
+        labelKh: 'ប្រធានធនធានមនុស្ស',
+        slaHours: 24,
+        escalateToRef: 'OWNER',
+        onRevisionAction: RevisionResumeMode.RESUME_CURRENT_STAGE,
+      },
+    ],
+  },
+  {
+    actionKey: 'ot.request',
+    nameEn: 'Overtime Request Approval',
+    nameKh: 'ការអនុម័តសំណើថែមម៉ោង',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: false,
+    ownerBypassOptional: true,
+    allowTelegramTap: true,
+    requireStepUpMfa: false,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'DIRECT_MANAGER',
+        approverRef: 'DIRECT_MANAGER',
+        labelEn: 'Direct Manager',
+        labelKh: 'អ្នកគ្រប់គ្រងផ្ទាល់',
+        slaHours: 24,
+        escalateToRef: 'HR_ADMIN',
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+    ],
+  },
+  {
+    actionKey: 'shift.swap',
+    nameEn: 'Shift Swap Approval',
+    nameKh: 'ការអនុម័តផ្លាស់ប្តូរវេនការងារ',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: false,
+    ownerBypassOptional: true,
+    allowTelegramTap: true,
+    requireStepUpMfa: false,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'DIRECT_MANAGER',
+        approverRef: 'DIRECT_MANAGER',
+        labelEn: 'Direct Manager',
+        labelKh: 'អ្នកគ្រប់គ្រងផ្ទាល់',
+        slaHours: 24,
+        escalateToRef: 'HR_ADMIN',
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+    ],
+  },
+  {
+    actionKey: 'attendance.adjust',
+    nameEn: 'Attendance Adjustment Approval',
+    nameKh: 'ការអនុម័តកែសម្រួលវត្តមាន',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: false,
+    ownerBypassOptional: true,
+    allowTelegramTap: true,
+    requireStepUpMfa: false,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'DIRECT_MANAGER',
+        approverRef: 'DIRECT_MANAGER',
+        labelEn: 'Direct Manager',
+        labelKh: 'អ្នកគ្រប់គ្រងផ្ទាល់',
+        slaHours: 24,
+        escalateToRef: 'HR_ADMIN',
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+    ],
+  },
+  {
+    actionKey: 'rule.publish',
+    nameEn: 'Rule Snapshot Publish (Legacy Alias)',
+    nameKh: 'ការផ្សព្វផ្សាយគោលនយោបាយ',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: true,
+    ownerBypassOptional: false,
+    allowTelegramTap: false,
+    requireStepUpMfa: true,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'ROLE',
+        approverRef: 'OWNER',
+        labelEn: 'Company Owner Sign-Off',
+        labelKh: 'ការអនុម័តពីម្ចាស់ក្រុមហ៊ុន',
+        slaHours: 24,
+        escalateToRef: null,
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+    ],
+  },
+  {
+    actionKey: 'payroll.lock',
+    nameEn: 'Payroll Lock Sign-Off (Legacy Alias)',
+    nameKh: 'ការចាក់សោបញ្ជីប្រាក់បៀវត្សរ៍',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: true,
+    ownerBypassOptional: false,
+    allowTelegramTap: false,
+    requireStepUpMfa: true,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'ROLE',
+        approverRef: 'OWNER',
+        labelEn: 'Company Owner Sign-Off',
+        labelKh: 'ការអនុម័តពីម្ចាស់ក្រុមហ៊ុន',
+        slaHours: 24,
+        escalateToRef: null,
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+    ],
+  },
+  {
+    actionKey: 'payroll.component.publish',
+    nameEn: 'Payroll Component Publish',
+    nameKh: 'ការផ្សព្វផ្សាយធាតុផ្សំប្រាក់ខែ',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: false,
+    ownerBypassOptional: true,
+    allowTelegramTap: false,
+    requireStepUpMfa: true,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'ROLE',
+        approverRef: 'OWNER',
+        labelEn: 'Company Owner Sign-Off',
+        labelKh: 'ការអនុម័តពីម្ចាស់ក្រុមហ៊ុន',
+        slaHours: 24,
+        escalateToRef: null,
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+    ],
+  },
+  {
+    actionKey: 'rbac.tenant_grant',
+    nameEn: 'Tenant RBAC Grant Change (Legacy Alias)',
+    nameKh: 'ការកែប្រែសិទ្ធិតួនាទីប្រព័ន្ធ',
+    requireApproval: true,
+    isActive: true,
+    isLockedFloor: true,
+    ownerBypassOptional: false,
+    allowTelegramTap: false,
+    requireStepUpMfa: true,
+    stages: [
+      {
+        stageOrder: 1,
+        mode: StageMode.SEQ,
+        quorum: 1,
+        approverType: 'ROLE',
+        approverRef: 'OWNER',
+        labelEn: 'Company Owner Sign-Off',
+        labelKh: 'ការអនុម័តពីម្ចាស់ក្រុមហ៊ុន',
+        slaHours: 24,
+        escalateToRef: null,
+        onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+      },
+    ],
+  },
+];
+
+const DEFAULT_TENANT_BRANDING_V2 = {
+  defaultPreset: 'nordic-pine',
+  defaultColorMode: 'system',
+  lockThemePreset: false,
+  allowUserColorMode: true,
+  primaryHex: '#1D5E4C',
+} as const;
+
+interface SeedDocumentTemplateSpec {
+  docType: DocumentTemplateType;
+  layoutPreset: DocumentLayoutPreset;
+  nameEn: string;
+  nameKh: string;
+  configJson: Record<string, unknown>;
+  bodyBlocksJson: Array<{
+    headingEn: string;
+    headingKh: string;
+    bodyEn: string;
+    bodyKh: string;
+    enabled: boolean;
+  }>;
+}
+
+const DEFAULT_DOCUMENT_TEMPLATES: SeedDocumentTemplateSpec[] = [
+  {
+    docType: DocumentTemplateType.PAYSLIP,
+    layoutPreset: DocumentLayoutPreset.CAMBODIA_OFFICIAL,
+    nameEn: 'Cambodia Official Monthly Payslip',
+    nameKh: 'បណ្ណប្រាក់បៀវត្សរ៍ផ្លូវការប្រចាំខែ',
+    configJson: {
+      paperSize: 'A4',
+      logoPosition: 'left',
+      languageMode: 'BILINGUAL',
+      showBranchSuffix: true,
+      showTaxNssfId: true,
+      showEmployerNssf: true,
+      showItemizedComponents: true,
+      showYtdLeave: true,
+      showMaskedBank: true,
+      showVerificationQr: true,
+      showDualCurrency: true,
+      showCompanyStamp: true,
+      signatureColumns: 2,
+      signatureLabels: [
+        { roleEn: 'Prepared & Approved By', roleKh: 'រៀបចំ និងអនុម័តដោយ' },
+        { roleEn: 'Employee Acknowledgment', roleKh: 'ការទទួលស្គាល់របស់បុគ្គលិក' },
+      ],
+      footerNoteEn:
+        'Confidential payroll statement issued under the Cambodia Labor Law & GDT Tax on Salary rules.',
+      footerNoteKh:
+        'ឯកសារប្រាក់បៀវត្សរ៍សម្ងាត់ ចេញស្របតាមច្បាប់ស្តីពីការងារ និងបទប្បញ្ញត្តិពន្ធលើប្រាក់បៀវត្សកម្ពុជា។',
+    },
+    bodyBlocksJson: [
+      {
+        headingEn: 'Salary Disbursement Notice',
+        headingKh: 'សេចក្តីជូនដំណឹងអំពីការបើកប្រាក់បៀវត្សរ៍',
+        bodyEn:
+          'This payslip confirms net salary computation for {{employee.fullNameEn}} ({{employee.code}}) at {{employee.branch}} issued on {{document.issueDate}} (Ref: {{document.referenceNo}}).',
+        bodyKh:
+          'បណ្ណប្រាក់បៀវត្សរ៍នេះបញ្ជាក់ការគណនាប្រាក់ខែសុទ្ធសម្រាប់ {{employee.fullNameKh}} ({{employee.code}}) នៅសាខា {{employee.branch}} ចេញថ្ងៃទី {{document.issueDate}} (លេខយោង {{document.referenceNo}})។',
+        enabled: true,
+      },
+    ],
+  },
+  {
+    docType: DocumentTemplateType.CONTRACT_FDC,
+    layoutPreset: DocumentLayoutPreset.CAMBODIA_OFFICIAL,
+    nameEn: 'Fixed-Duration Employment Contract (FDC)',
+    nameKh: 'កិច្ចសន្យាការងារមានថិរវេលាកំណត់ (FDC)',
+    configJson: {
+      paperSize: 'A4',
+      logoPosition: 'left',
+      languageMode: 'BILINGUAL',
+      showBranchSuffix: true,
+      showTaxNssfId: true,
+      showEmployerNssf: true,
+      showItemizedComponents: true,
+      showYtdLeave: false,
+      showMaskedBank: true,
+      showVerificationQr: true,
+      showDualCurrency: true,
+      showCompanyStamp: true,
+      signatureColumns: 2,
+      signatureLabels: [
+        { roleEn: 'Employer Representative', roleKh: 'តំណាងនិយោជក' },
+        { roleEn: 'Employee Signature & Thumbprint', roleKh: 'ហត្ថលេខា និងស្នាមមេដៃនិយោជិត' },
+      ],
+      footerNoteEn:
+        'Subject to Cambodia Labor Law Art. 67 (24-month maximum cumulative FDC duration) and Art. 73 (5% severance pay).',
+      footerNoteKh:
+        'អនុលោមតាមមាត្រា ៦៧ (ថិរវេលាអតិបរមា ២៤ ខែ) និងមាត្រា ៧៣ (ប្រាក់បំណាច់ ៥%) នៃច្បាប់ស្តីពីការងារកម្ពុជា។',
+    },
+    bodyBlocksJson: [
+      {
+        headingEn: '1. Parties & Position',
+        headingKh: '១. ភាគីនៃកិច្ចសន្យា និងតួនាទី',
+        bodyEn:
+          '{{tenant.companyName}} (TIN: {{tenant.taxId}}, NSSF: {{tenant.nssfId}}) agrees to employ {{employee.fullNameEn}} ({{employee.code}}) as {{employee.position}} in {{employee.department}}, {{employee.branch}}.',
+        bodyKh:
+          '{{tenant.khmerName}} (លេខពន្ធដារ {{tenant.taxId}}, ប.ស.ស. {{tenant.nssfId}}) យល់ព្រមជួល {{employee.fullNameKh}} ({{employee.code}}) ក្នុងតួនាទី {{employee.position}} ផ្នែក {{employee.department}} សាខា {{employee.branch}}។',
+        enabled: true,
+      },
+      {
+        headingEn: '2. Contract Duration & Compensation',
+        headingKh: '២. ថិរវេលាកិច្ចសន្យា និងប្រាក់បៀវត្សរ៍',
+        bodyEn:
+          'This {{contract.type}} contract is valid from {{contract.validFrom}} through {{contract.validTo}} with a monthly base salary of USD {{contract.baseSalaryUsd}}.',
+        bodyKh:
+          'កិច្ចសន្យាប្រភេទ {{contract.type}} នេះមានសុពលភាពចាប់ពីថ្ងៃទី {{contract.validFrom}} ដល់ថ្ងៃទី {{contract.validTo}} ដោយមានប្រាក់បៀវត្សរ៍គោល USD {{contract.baseSalaryUsd}} ក្នុងមួយខែ។',
+        enabled: true,
+      },
+    ],
+  },
+  {
+    docType: DocumentTemplateType.CONTRACT_UDC,
+    layoutPreset: DocumentLayoutPreset.CAMBODIA_OFFICIAL,
+    nameEn: 'Undetermined-Duration Employment Contract (UDC)',
+    nameKh: 'កិច្ចសន្យាការងារមានថិរវេលាមិនកំណត់ (UDC)',
+    configJson: {
+      paperSize: 'A4',
+      logoPosition: 'left',
+      languageMode: 'BILINGUAL',
+      showBranchSuffix: true,
+      showTaxNssfId: true,
+      showEmployerNssf: true,
+      showItemizedComponents: true,
+      showYtdLeave: false,
+      showMaskedBank: true,
+      showVerificationQr: true,
+      showDualCurrency: true,
+      showCompanyStamp: true,
+      signatureColumns: 2,
+      signatureLabels: [
+        { roleEn: 'Employer Representative', roleKh: 'តំណាងនិយោជក' },
+        { roleEn: 'Employee Signature & Thumbprint', roleKh: 'ហត្ថលេខា និងស្នាមមេដៃនិយោជិត' },
+      ],
+      footerNoteEn:
+        'Subject to Cambodia Labor Law Art. 75 (notice period) and Art. 89 (bi-annual seniority indemnity).',
+      footerNoteKh:
+        'អនុលោមតាមមាត្រា ៧៥ (ការជូនដំណឹងជាមុន) និងមាត្រា ៨៩ (ប្រាក់បំណាច់អតីតភាពការងារ) នៃច្បាប់ស្តីពីការងារ។',
+    },
+    bodyBlocksJson: [
+      {
+        headingEn: '1. Permanent Appointment',
+        headingKh: '១. ការតែងតាំងអចិន្ត្រៃយ៍',
+        bodyEn:
+          '{{tenant.companyName}} appoints {{employee.fullNameEn}} ({{employee.code}}) under an Undetermined-Duration Contract ({{contract.type}}) effective {{contract.validFrom}} as {{employee.position}}.',
+        bodyKh:
+          '{{tenant.khmerName}} តែងតាំង {{employee.fullNameKh}} ({{employee.code}}) ក្រោមកិច្ចសន្យាមានថិរវេលាមិនកំណត់ ({{contract.type}}) ចាប់ពីថ្ងៃទី {{contract.validFrom}} ក្នុងតួនាទី {{employee.position}}។',
+        enabled: true,
+      },
+      {
+        headingEn: '2. Base Salary & Statutory Benefits',
+        headingKh: '២. ប្រាក់បៀវត្សរ៍គោល និងអត្ថប្រយោជន៍តាមច្បាប់',
+        bodyEn:
+          'Monthly base salary is USD {{contract.baseSalaryUsd}}, with NSSF social security coverage and statutory annual leave per Cambodia Labor Law.',
+        bodyKh:
+          'ប្រាក់បៀវត្សរ៍គោលប្រចាំខែគឺ USD {{contract.baseSalaryUsd}} រួមជាមួយរបប ប.ស.ស. និងច្បាប់ឈប់សម្រាកប្រចាំឆ្នាំតាមច្បាប់ស្តីពីការងារ។',
+        enabled: true,
+      },
+    ],
+  },
+  {
+    docType: DocumentTemplateType.OFFER_LETTER,
+    layoutPreset: DocumentLayoutPreset.CAMBODIA_OFFICIAL,
+    nameEn: 'Official Employment Offer Letter',
+    nameKh: 'លិខិតផ្តល់ជូនការងារផ្លូវការ',
+    configJson: {
+      paperSize: 'A4',
+      logoPosition: 'left',
+      languageMode: 'BILINGUAL',
+      showBranchSuffix: true,
+      showTaxNssfId: true,
+      showEmployerNssf: false,
+      showItemizedComponents: false,
+      showYtdLeave: false,
+      showMaskedBank: false,
+      showVerificationQr: true,
+      showDualCurrency: true,
+      showCompanyStamp: true,
+      signatureColumns: 2,
+      signatureLabels: [
+        { roleEn: 'Authorized Signatory', roleKh: 'អ្នកមានសិទ្ធិចុះហត្ថលេខា' },
+        { roleEn: 'Candidate Acceptance', roleKh: 'ការយល់ព្រមរបស់បេក្ខជន' },
+      ],
+      footerNoteEn:
+        'Offer issued by {{tenant.companyName}} — {{tenant.address}} | {{tenant.phone}}.',
+      footerNoteKh:
+        'ចេញដោយ {{tenant.khmerName}} — {{tenant.address}} | {{tenant.phone}}។',
+    },
+    bodyBlocksJson: [
+      {
+        headingEn: 'Offer of Employment',
+        headingKh: 'ការផ្តល់ជូនការងារ',
+        bodyEn:
+          'We are pleased to offer {{employee.fullNameEn}} the position of {{employee.position}} in {{employee.department}} ({{employee.branch}}), starting {{employee.hireDate}} with a base salary of USD {{contract.baseSalaryUsd}}.',
+        bodyKh:
+          'យើងខ្ញុំមានសេចក្តីរីករាយសូមផ្តល់ជូន {{employee.fullNameKh}} នូវតួនាទីជា {{employee.position}} ក្នុងផ្នែក {{employee.department}} ({{employee.branch}}) ចាប់ផ្តើមថ្ងៃទី {{employee.hireDate}} ជាមួយប្រាក់ខែគោល USD {{contract.baseSalaryUsd}}។',
+        enabled: true,
+      },
+    ],
+  },
+  {
+    docType: DocumentTemplateType.WARNING_LETTER,
+    layoutPreset: DocumentLayoutPreset.CAMBODIA_OFFICIAL,
+    nameEn: 'Formal Disciplinary Warning Notice',
+    nameKh: 'លិខិតព្រមានផ្លូវការផ្នែកវិន័យការងារ',
+    configJson: {
+      paperSize: 'A4',
+      logoPosition: 'left',
+      languageMode: 'BILINGUAL',
+      showBranchSuffix: true,
+      showTaxNssfId: true,
+      showEmployerNssf: false,
+      showItemizedComponents: false,
+      showYtdLeave: false,
+      showMaskedBank: false,
+      showVerificationQr: true,
+      showDualCurrency: false,
+      showCompanyStamp: true,
+      signatureColumns: 3,
+      signatureLabels: [
+        { roleEn: 'HR / Management', roleKh: 'ធនធានមនុស្ស / គណៈគ្រប់គ្រង' },
+        { roleEn: 'Direct Supervisor', roleKh: 'អ្នកគ្រប់គ្រងផ្ទាល់' },
+        { roleEn: 'Employee Acknowledgment', roleKh: 'ការទទួលជ្រាបរបស់បុគ្គលិក' },
+      ],
+      footerNoteEn:
+        'Issued under company Internal Work Rules registered with the Ministry of Labour and Vocational Training.',
+      footerNoteKh:
+        'ចេញអនុលោមតាមបទបញ្ជាផ្ទៃក្នុងក្រុមហ៊ុន ដែលបានចុះបញ្ជីនៅក្រសួងការងារ និងបណ្តុះបណ្តាលវិជ្ជាជីវៈ។',
+    },
+    bodyBlocksJson: [
+      {
+        headingEn: 'Notice of Policy Non-Compliance',
+        headingKh: 'សេចក្តីជូនដំណឹងអំពីការមិនគោរពវិន័យការងារ',
+        bodyEn:
+          'This formal notice (Ref: {{document.referenceNo}}, dated {{document.issueDate}}) is issued to {{employee.fullNameEn}} ({{employee.code}}), {{employee.position}} at {{employee.branch}}, regarding adherence to Internal Work Rules.',
+        bodyKh:
+          'លិខិតព្រមានផ្លូវការនេះ (លេខយោង {{document.referenceNo}} ចុះថ្ងៃទី {{document.issueDate}}) ចេញជូន {{employee.fullNameKh}} ({{employee.code}}) តួនាទី {{employee.position}} សាខា {{employee.branch}} ដើម្បីរំលឹកអំពីការគោរពបទបញ្ជាផ្ទៃក្នុង។',
+        enabled: true,
+      },
+    ],
+  },
+  {
+    docType: DocumentTemplateType.EMPLOYMENT_CERTIFICATE,
+    layoutPreset: DocumentLayoutPreset.CAMBODIA_OFFICIAL,
+    nameEn: 'Certificate of Employment',
+    nameKh: 'លិខិតបញ្ជាក់ការងារ',
+    configJson: {
+      paperSize: 'A4',
+      logoPosition: 'left',
+      languageMode: 'BILINGUAL',
+      showBranchSuffix: true,
+      showTaxNssfId: true,
+      showEmployerNssf: false,
+      showItemizedComponents: false,
+      showYtdLeave: false,
+      showMaskedBank: false,
+      showVerificationQr: true,
+      showDualCurrency: false,
+      showCompanyStamp: true,
+      signatureColumns: 2,
+      signatureLabels: [
+        { roleEn: 'HR Manager', roleKh: 'ប្រធានធនធានមនុស្ស' },
+        { roleEn: 'Managing Director', roleKh: 'អគ្គនាយក' },
+      ],
+      footerNoteEn:
+        'Issued upon employee request under Cambodia Labor Law Art. 93.',
+      footerNoteKh:
+        'ចេញជូនតាមសំណើរបស់និយោជិត ស្របតាមមាត្រា ៩៣ នៃច្បាប់ស្តីពីការងារកម្ពុជា។',
+    },
+    bodyBlocksJson: [
+      {
+        headingEn: 'To Whom It May Concern',
+        headingKh: 'ជូនចំពោះអ្នកពាក់ព័ន្ធ',
+        bodyEn:
+          '{{tenant.companyName}} hereby certifies that {{employee.fullNameEn}} ({{employee.code}}) has been employed as {{employee.position}} in {{employee.department}} since {{employee.hireDate}}. Issued on {{document.issueDate}} (Ref: {{document.referenceNo}}).',
+        bodyKh:
+          '{{tenant.khmerName}} សូមបញ្ជាក់ថា {{employee.fullNameKh}} ({{employee.code}}) បានបម្រើការងារក្នុងតួនាទី {{employee.position}} ផ្នែក {{employee.department}} ចាប់តាំងពីថ្ងៃទី {{employee.hireDate}}។ ចេញថ្ងៃទី {{document.issueDate}} (លេខយោង {{document.referenceNo}})។',
+        enabled: true,
+      },
+    ],
+  },
+  {
+    docType: DocumentTemplateType.LEAVE_OT_SLIP,
+    layoutPreset: DocumentLayoutPreset.COMPACT_A5,
+    nameEn: 'Leave & Overtime Approval Slip',
+    nameKh: 'បណ្ណអនុម័តច្បាប់ឈប់សម្រាក និងការថែមម៉ោង',
+    configJson: {
+      paperSize: 'A5',
+      logoPosition: 'left',
+      languageMode: 'BILINGUAL',
+      showBranchSuffix: true,
+      showTaxNssfId: false,
+      showEmployerNssf: false,
+      showItemizedComponents: false,
+      showYtdLeave: true,
+      showMaskedBank: false,
+      showVerificationQr: true,
+      showDualCurrency: false,
+      showCompanyStamp: false,
+      signatureColumns: 2,
+      signatureLabels: [
+        { roleEn: 'Approving Manager', roleKh: 'អ្នកគ្រប់គ្រងអនុម័ត' },
+        { roleEn: 'Employee Signature', roleKh: 'ហត្ថលេខាបុគ្គលិក' },
+      ],
+      footerNoteEn: 'Operational approval record generated by NEXHR.',
+      footerNoteKh: 'ឯកសារកំណត់ត្រាអនុម័តប្រតិបត្តិការ បង្កើតដោយ NEXHR។',
+    },
+    bodyBlocksJson: [
+      {
+        headingEn: 'Approved Request Record',
+        headingKh: 'កំណត់ត្រាសំណើដែលបានអនុម័ត',
+        bodyEn:
+          'Confirmed request for {{employee.fullNameEn}} ({{employee.code}}), {{employee.department}} — {{employee.branch}} on {{document.issueDate}} (Ref: {{document.referenceNo}}).',
+        bodyKh:
+          'បញ្ជាក់ការអនុម័តសំណើសម្រាប់ {{employee.fullNameKh}} ({{employee.code}}) ផ្នែក {{employee.department}} — {{employee.branch}} នៅថ្ងៃទី {{document.issueDate}} (លេខយោង {{document.referenceNo}})។',
+        enabled: true,
+      },
+    ],
+  },
 ];
 
 const CUSTOM_FIELD_DEFS = [
@@ -694,19 +1380,40 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
   const parityHash = sha256Hex(JSON.stringify(PARITY_STATUTORY_PAYLOAD));
 
   // ---------------------------------------------------------------------------
-  // 1. Seed 3 Tenants (Global table, no RLS)
+  // 1. Seed 3 Tenants (Global table, no RLS) + clean v2 brandingJson defaults
   // ---------------------------------------------------------------------------
   const tenantsBySlug = new Map<string, { tenantId: string; companyName: string }>();
   for (const t of SEED_TENANTS) {
+    const existingTenant = await prisma.tenant.findUnique({
+      where: { domainSlug: t.domainSlug },
+      select: { tenantId: true, brandingJson: true },
+    });
+    const existingBranding =
+      existingTenant?.brandingJson &&
+      typeof existingTenant.brandingJson === 'object' &&
+      !Array.isArray(existingTenant.brandingJson)
+        ? (existingTenant.brandingJson as Record<string, unknown>)
+        : {};
+    const mergedBranding = {
+      ...DEFAULT_TENANT_BRANDING_V2,
+      ...existingBranding,
+    };
+
     const tenant = await prisma.tenant.upsert({
       where: { domainSlug: t.domainSlug },
-      update: { companyName: t.companyName, khmerName: t.khmerName, taxId: t.taxId },
+      update: {
+        companyName: t.companyName,
+        khmerName: t.khmerName,
+        taxId: t.taxId,
+        brandingJson: mergedBranding,
+      },
       create: {
         domainSlug: t.domainSlug,
         companyName: t.companyName,
         khmerName: t.khmerName,
         taxId: t.taxId,
         defaultCurrency: t.defaultCurrency,
+        brandingJson: DEFAULT_TENANT_BRANDING_V2,
         status: 'ACTIVE',
       },
     });
@@ -843,6 +1550,11 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
         const role = await tx.role.upsert({
           where: { tenantId_roleName: { tenantId, roleName: rd.roleName } },
           update: {
+            displayNameKh: rd.displayNameKh,
+            descriptionEn: rd.descriptionEn,
+            descriptionKh: rd.descriptionKh,
+            landingRoute: rd.landingRoute,
+            presetKey: rd.presetKey,
             permissionStrings: rd.grants
               .filter((g) => g.effect === GrantEffect.ALLOW)
               .map((g) => g.permissionTarget),
@@ -850,6 +1562,11 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
           create: {
             tenantId,
             roleName: rd.roleName,
+            displayNameKh: rd.displayNameKh,
+            descriptionEn: rd.descriptionEn,
+            descriptionKh: rd.descriptionKh,
+            landingRoute: rd.landingRoute,
+            presetKey: rd.presetKey,
             permissionStrings: rd.grants
               .filter((g) => g.effect === GrantEffect.ALLOW)
               .map((g) => g.permissionTarget),
@@ -929,17 +1646,78 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
         });
       }
 
-      // Approval policies (idempotent check by actionKey)
+      // Approval policies & default bilingual stages (idempotent by actionKey)
       const existingPolicies = await tx.approvalPolicy.findMany({
-        where: { tenantId },
-        select: { actionKey: true },
+        where: { tenantId, validTo: null },
+        include: { stages: { select: { stageId: true } } },
+        orderBy: { version: 'desc' },
       });
-      const existingPolicyKeys = new Set(existingPolicies.map((p) => p.actionKey));
-      for (const pol of APPROVAL_POLICIES) {
-        if (!existingPolicyKeys.has(pol.actionKey)) {
-          await tx.approvalPolicy.create({
-            data: { tenantId, ...pol, priority: 100 },
+      const existingPolicyByKey = new Map<
+        string,
+        { policyId: string; stageCount: number; nameEn: string | null }
+      >();
+      for (const p of existingPolicies) {
+        if (!existingPolicyByKey.has(p.actionKey)) {
+          existingPolicyByKey.set(p.actionKey, {
+            policyId: p.policyId,
+            stageCount: p.stages.length,
+            nameEn: p.nameEn,
           });
+        }
+      }
+
+      for (const pol of APPROVAL_POLICIES) {
+        const existing = existingPolicyByKey.get(pol.actionKey);
+        if (!existing) {
+          const created = await tx.approvalPolicy.create({
+            data: {
+              tenantId,
+              actionKey: pol.actionKey,
+              nameEn: pol.nameEn,
+              nameKh: pol.nameKh,
+              requireApproval: pol.requireApproval,
+              isActive: pol.isActive,
+              isLockedFloor: pol.isLockedFloor,
+              ownerBypassOptional: pol.ownerBypassOptional,
+              allowTelegramTap: pol.allowTelegramTap,
+              requireStepUpMfa: pol.requireStepUpMfa,
+              fallbackChainJson: [...DEFAULT_APPROVAL_FALLBACK_CHAIN],
+              priority: 100,
+            },
+          });
+          if (pol.stages.length > 0) {
+            await tx.approvalStage.createMany({
+              data: pol.stages.map((st) => ({
+                tenantId,
+                policyId: created.policyId,
+                ...st,
+              })),
+            });
+          }
+        } else {
+          // Backfill Phase 3 bilingual metadata/flags & stages only if not yet populated
+          if (!existing.nameEn) {
+            await tx.approvalPolicy.update({
+              where: { policyId: existing.policyId },
+              data: {
+                nameEn: pol.nameEn,
+                nameKh: pol.nameKh,
+                isActive: pol.isActive,
+                isLockedFloor: pol.isLockedFloor,
+                ownerBypassOptional: pol.ownerBypassOptional,
+                fallbackChainJson: [...DEFAULT_APPROVAL_FALLBACK_CHAIN],
+              },
+            });
+          }
+          if (existing.stageCount === 0 && pol.stages.length > 0) {
+            await tx.approvalStage.createMany({
+              data: pol.stages.map((st) => ({
+                tenantId,
+                policyId: existing.policyId,
+                ...st,
+              })),
+            });
+          }
         }
       }
 
@@ -968,6 +1746,55 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
           },
           create: { tenantId, ...cf },
         });
+      }
+
+      // Seed default v1 Cambodia Official DocumentTemplates (all 7 docTypes, idempotent + schema-repair on legacy v1)
+      const existingDefaultTemplates = await tx.documentTemplate.findMany({
+        where: { tenantId, branchId: null },
+        select: { templateId: true, docType: true, version: true, configJson: true },
+        orderBy: { version: 'asc' },
+      });
+      const existingByType = new Map<
+        DocumentTemplateType,
+        Array<{ templateId: string; version: number; configJson: unknown }>
+      >();
+      for (const dt of existingDefaultTemplates) {
+        const list = existingByType.get(dt.docType) ?? [];
+        list.push({ templateId: dt.templateId, version: dt.version, configJson: dt.configJson });
+        existingByType.set(dt.docType, list);
+      }
+      for (const tpl of DEFAULT_DOCUMENT_TEMPLATES) {
+        // Assert seed payload obeys canonical Typst Zod schemas (zero future drift)
+        documentTemplateConfigSchema.parse(tpl.configJson);
+        documentBodyBlocksSchema.parse(tpl.bodyBlocksJson);
+
+        const existingRows = existingByType.get(tpl.docType) ?? [];
+        if (existingRows.length === 0) {
+          await tx.documentTemplate.create({
+            data: {
+              tenantId,
+              branchId: null,
+              docType: tpl.docType,
+              layoutPreset: tpl.layoutPreset,
+              nameEn: tpl.nameEn,
+              nameKh: tpl.nameKh,
+              configJson: tpl.configJson,
+              bodyBlocksJson: tpl.bodyBlocksJson,
+              isDefault: true,
+              isActive: true,
+              version: 1,
+            },
+          });
+        } else {
+          // Repair legacy seeded v1 rows whose configJson fails canonical schema (e.g. `{ en, kh }` -> `{ roleEn, roleKh }`)
+          const v1Row = existingRows.find((r) => r.version === 1);
+          if (v1Row && !documentTemplateConfigSchema.safeParse(v1Row.configJson).success) {
+            await tx.documentTemplate.update({
+              where: { templateId: v1Row.templateId },
+              data: { configJson: tpl.configJson },
+            });
+          }
+        }
       }
 
       // Seed TelegramBotConfig with encrypted mock token for jl-enterprise (keyed by TELEGRAM_BOT_SECRET_KEY)

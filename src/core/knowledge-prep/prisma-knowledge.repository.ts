@@ -567,21 +567,17 @@ export class PrismaKnowledgeRepository implements IKnowledgeRepository {
             snapshotId: { not: source.snapshotId },
           },
           orderBy: { version: 'desc' },
-          select: { snapshotId: true },
+          select: { snapshotId: true, validFrom: true, validTo: true },
         });
 
-        if (priorPublished.length > 0) {
-          await tx.knowledgeRuleSnapshot.updateMany({
-            where: {
-              tenantId: input.tenantId,
-              snapshotId: { in: priorPublished.map((p) => p.snapshotId) },
-            },
-            data: {
-              status: 'SUPERSEDED',
-              validTo: now,
-            },
-          });
-        }
+        const { supersededIds, cappedIds } =
+          await this.reconcilePriorPublishedSnapshotsInTx(
+            tx,
+            input.tenantId,
+            priorPublished,
+            source.validFrom,
+            now,
+          );
 
         const effectiveFrozenHash = computeCanonicalSha256(source.rulePayload);
         const preservedSupersedesId =
@@ -636,9 +632,8 @@ export class PrismaKnowledgeRepository implements IKnowledgeRepository {
                 before: {
                   snapshotId: source.snapshotId,
                   status: source.status,
-                  supersededSnapshotIds: priorPublished.map(
-                    (p) => p.snapshotId,
-                  ),
+                  supersededSnapshotIds: supersededIds,
+                  cappedSnapshotIds: cappedIds,
                   changeRequestId:
                     linkedChangeRequest?.changeRequestId ?? null,
                   changeRequestStatus: linkedChangeRequest?.status ?? null,
@@ -697,21 +692,17 @@ export class PrismaKnowledgeRepository implements IKnowledgeRepository {
           status: { in: ['PUBLISHED', 'FROZEN'] },
         },
         orderBy: { version: 'desc' },
-        select: { snapshotId: true },
+        select: { snapshotId: true, validFrom: true, validTo: true },
       });
 
-      if (priorPublished.length > 0) {
-        await tx.knowledgeRuleSnapshot.updateMany({
-          where: {
-            tenantId: input.tenantId,
-            snapshotId: { in: priorPublished.map((p) => p.snapshotId) },
-          },
-          data: {
-            status: 'SUPERSEDED',
-            validTo: now,
-          },
-        });
-      }
+      const { supersededIds: directSupersededIds, cappedIds: directCappedIds } =
+        await this.reconcilePriorPublishedSnapshotsInTx(
+          tx,
+          input.tenantId,
+          priorPublished,
+          input.validFrom,
+          now,
+        );
 
       const latest = await tx.knowledgeRuleSnapshot.findFirst({
         where: { tenantId: input.tenantId, moduleKey },
@@ -759,7 +750,8 @@ export class PrismaKnowledgeRepository implements IKnowledgeRepository {
             isStatutoryOverride: created.isStatutoryOverride,
             beforeAfterJson: {
               before: {
-                supersededSnapshotIds: priorPublished.map((p) => p.snapshotId),
+                supersededSnapshotIds: directSupersededIds,
+                cappedSnapshotIds: directCappedIds,
               },
               after: {
                 snapshotId: created.snapshotId,
@@ -875,5 +867,99 @@ export class PrismaKnowledgeRepository implements IKnowledgeRepository {
         recordedAt: created.createdAt,
       };
     }, input.tenantId);
+  }
+
+  /**
+   * Reconciles prior PUBLISHED/FROZEN snapshots when activating a new snapshot at `effectiveValidFrom`.
+   *
+   * - Immediate or backdated activation (`effectiveValidFrom <= now`): marks prior active
+   *   snapshots `SUPERSEDED` with `validTo = now`.
+   * - Future-dated activation (`effectiveValidFrom > now`): preserves currently active
+   *   earlier snapshots as `PUBLISHED` and caps their `validTo = effectiveValidFrom` so
+   *   zero blackout window occurs during `[now, effectiveValidFrom)`, while satisfying the
+   *   GiST `[)` half-open non-overlapping validity range constraint. Any previously scheduled
+   *   future snapshots starting at or after `effectiveValidFrom` are marked `SUPERSEDED`.
+   */
+  private async reconcilePriorPublishedSnapshotsInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    priorPublished: Array<{
+      snapshotId: string;
+      validFrom?: Date | null;
+      validTo?: Date | null;
+    }>,
+    effectiveValidFrom: Date,
+    now: Date,
+  ): Promise<{ supersededIds: string[]; cappedIds: string[] }> {
+    if (priorPublished.length === 0) {
+      return { supersededIds: [], cappedIds: [] };
+    }
+
+    if (effectiveValidFrom.getTime() <= now.getTime()) {
+      const ids = priorPublished.map((p) => p.snapshotId);
+      await tx.knowledgeRuleSnapshot.updateMany({
+        where: {
+          tenantId,
+          snapshotId: { in: ids },
+        },
+        data: {
+          status: 'SUPERSEDED',
+          validTo: now,
+        },
+      });
+      return { supersededIds: ids, cappedIds: [] };
+    }
+
+    const cappedIds: string[] = [];
+    const overlappingFuture: Array<{ snapshotId: string; validFrom: Date }> =
+      [];
+
+    for (const prior of priorPublished) {
+      const priorStartMs =
+        prior.validFrom instanceof Date ? prior.validFrom.getTime() : null;
+      const priorEndMs =
+        prior.validTo instanceof Date ? prior.validTo.getTime() : null;
+
+      if (
+        priorStartMs !== null &&
+        priorStartMs >= effectiveValidFrom.getTime()
+      ) {
+        overlappingFuture.push({
+          snapshotId: prior.snapshotId,
+          validFrom: prior.validFrom!,
+        });
+      } else if (
+        priorEndMs === null ||
+        priorEndMs > effectiveValidFrom.getTime()
+      ) {
+        cappedIds.push(prior.snapshotId);
+      }
+    }
+
+    if (cappedIds.length > 0) {
+      await tx.knowledgeRuleSnapshot.updateMany({
+        where: {
+          tenantId,
+          snapshotId: { in: cappedIds },
+        },
+        data: {
+          validTo: effectiveValidFrom,
+        },
+      });
+    }
+
+    const supersededIds: string[] = [];
+    for (const futureSnap of overlappingFuture) {
+      await tx.knowledgeRuleSnapshot.update({
+        where: { snapshotId: futureSnap.snapshotId },
+        data: {
+          status: 'SUPERSEDED',
+          validTo: futureSnap.validFrom,
+        },
+      });
+      supersededIds.push(futureSnap.snapshotId);
+    }
+
+    return { supersededIds, cappedIds };
   }
 }

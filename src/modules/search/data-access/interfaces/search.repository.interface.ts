@@ -5,6 +5,7 @@ export const SEARCH_ENTITY_TYPES = [
   'branches',
   'departments',
   'jobs',
+  'candidates',
   'devices',
   'payroll_cycles',
   'snapshots',

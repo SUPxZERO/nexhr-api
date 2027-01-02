@@ -598,6 +598,19 @@ describe(
         tokenVersion: 1,
         sessionId: 'sid-2',
       };
+      repo.userRoles.set(`${tenantId}:${secondAdmin.userId}`, [
+        {
+          userRoleId: randomUUID(),
+          tenantId,
+          membershipId: randomUUID(),
+          roleId: randomUUID(),
+          roleName: 'OWNER',
+          roleVersion: 1,
+          isSystemDefault: true,
+          permissionStrings: ['*:*'],
+          assignedAt: new Date(),
+        },
+      ]);
 
       // WebAuthn credentials list & delete
       await repo.updateUserWebAuthnCredentials(

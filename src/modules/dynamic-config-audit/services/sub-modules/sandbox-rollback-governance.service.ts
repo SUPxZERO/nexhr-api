@@ -33,6 +33,7 @@ import {
   type RuleSnapshotRecord,
   type SaveSnapshotAndDiffResult,
 } from '../../data-access/interfaces/dynamic-config.repository.interface';
+import { validateCambodiaStatutoryFloors } from './approval-condition-validator';
 
 export const SNAPSHOT_EXPORT_CSV_HEADERS = [
   'snapshotId',
@@ -339,6 +340,13 @@ export class SandboxRollbackGovernanceService {
         'Statutory override changes require a non-empty overrideJustification for WORM governance.',
       );
     }
+
+    validateCambodiaStatutoryFloors(
+      input.moduleKey,
+      input.proposedPayload,
+      input.isStatutoryOverride,
+      input.overrideJustification,
+    );
 
     if (input.validTo && input.validTo.getTime() <= input.validFrom.getTime()) {
       throw new BadRequestException('validTo must be strictly after validFrom.');

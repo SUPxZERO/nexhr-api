@@ -2,6 +2,7 @@ import type {
   ListEnvelope,
   SortDirection,
 } from '../../../../common/dto/list-query.dto';
+import type { UnitOfWork } from '../../../../common/types/unit-of-work';
 import type { AttendanceModeKey } from '../../services/constants/statutory-attendance.constants';
 
 export const ATTENDANCE_REPOSITORY = Symbol('ATTENDANCE_REPOSITORY');
@@ -101,7 +102,9 @@ export interface DailyScheduleListQuery {
   tenantId: string;
   employeeId?: string;
   branchId?: string;
+  branchIds?: string[];
   departmentId?: string;
+  departmentIds?: string[];
   managerEmployeeId?: string;
   fromDate?: Date;
   toDate?: Date;
@@ -115,6 +118,7 @@ export interface DailyScheduleListQuery {
 export interface ShiftTemplateListQuery {
   tenantId: string;
   branchId?: string;
+  branchIds?: string[];
   includeTenantDefaults?: boolean;
   q?: string;
   sortBy?: string;
@@ -126,6 +130,7 @@ export interface ShiftTemplateListQuery {
 export interface HolidayCalendarListQuery {
   tenantId: string;
   year: number;
+  branchId?: string | null;
   q?: string;
   sortBy?: string;
   sortDir?: SortDirection;
@@ -225,7 +230,9 @@ export interface PunchListQuery {
   tenantId: string;
   employeeId?: string;
   branchId?: string;
+  branchIds?: string[];
   departmentId?: string;
+  departmentIds?: string[];
   managerEmployeeId?: string;
   source?: PunchSourceKey;
   q?: string;
@@ -351,7 +358,9 @@ export interface SummaryListQuery {
   tenantId: string;
   employeeId?: string;
   branchId?: string;
+  branchIds?: string[];
   departmentId?: string;
+  departmentIds?: string[];
   managerEmployeeId?: string;
   q?: string;
   dateFrom?: Date;
@@ -385,7 +394,9 @@ export interface ExceptionListQuery {
   tenantId: string;
   employeeId?: string;
   branchId?: string;
+  branchIds?: string[];
   departmentId?: string;
+  departmentIds?: string[];
   managerEmployeeId?: string;
   q?: string;
   dateFrom?: Date;
@@ -451,7 +462,9 @@ export interface LeaveBalanceListQuery {
   tenantId: string;
   employeeId?: string;
   branchId?: string;
+  branchIds?: string[];
   departmentId?: string;
+  departmentIds?: string[];
   managerEmployeeId?: string;
   leaveTypeId?: string;
   year?: number;
@@ -481,7 +494,9 @@ export interface LeaveRequestListQuery {
   tenantId: string;
   employeeId?: string;
   branchId?: string;
+  branchIds?: string[];
   departmentId?: string;
+  departmentIds?: string[];
   managerEmployeeId?: string;
   status?: LeaveStatusKey;
   leaveType?: string;
@@ -497,6 +512,15 @@ export interface LeaveRequestListQuery {
   includeFacets?: boolean;
 }
 
+export interface LeaveWorkflowSpawnMeta {
+  leaveId: string;
+  targetVersion: number;
+  requesterUserId: string;
+  subjectUserId: string | null;
+  branchId: string | null;
+  departmentId: string | null;
+}
+
 export interface CreateLeaveRequestInput {
   tenantId: string;
   employeeId: string;
@@ -508,6 +532,125 @@ export interface CreateLeaveRequestInput {
   totalDays: string;
   sickMonthTier?: number | null;
   reason?: string | null;
+  startWorkflow?: (
+    uow: UnitOfWork,
+    meta: LeaveWorkflowSpawnMeta,
+  ) => Promise<void>;
+}
+
+export interface LeaveReviewSnapshotRecord {
+  leaveId: string;
+  tenantId: string;
+  employeeId: string;
+  employeeCode: string | null;
+  employeeNameEn: string | null;
+  employeeNameKh: string | null;
+  branchId: string | null;
+  branchName: string | null;
+  departmentId: string | null;
+  departmentName: string | null;
+  requesterUserId: string | null;
+  requesterName: string | null;
+  subjectUserId: string | null;
+  leaveTypeId: string | null;
+  leaveTypeCode: string;
+  leaveTypeNameEn: string | null;
+  leaveTypeNameKh: string | null;
+  isPaid: boolean;
+  startDate: Date;
+  endDate: Date;
+  totalDays: string;
+  sickMonthTier: number | null;
+  status: LeaveStatusKey;
+  reason: string | null;
+  version: number;
+  balanceRemainingBefore: string | null;
+  balanceRemainingAfter: string | null;
+  overlappingDeptLeaveCount: number;
+  overlappingBranchLeaveCount: number;
+  lockedCycleIds: string[];
+  lockedWorkDates: string[];
+}
+
+export interface ApproveLeaveInUowInput {
+  tenantId: string;
+  leaveId: string;
+  approverUserId: string;
+  workflowId?: string | null;
+  comment?: string;
+  soloOwnerOverride?: boolean;
+}
+
+export interface ApproveLeaveInUowResult extends ApproveLeaveRequestResult {
+  postCutoffAdjustmentCreated: boolean;
+  adjustmentIds: string[];
+  lockedCycleIds: string[];
+}
+
+export interface TransitionLeaveStatusInUowInput {
+  tenantId: string;
+  leaveId: string;
+  nextStatus: 'DRAFT' | 'PENDING' | 'REJECTED' | 'CANCELLED';
+  actorUserId: string;
+  workflowId?: string | null;
+  note?: string | null;
+  auditAction: string;
+  refundIfApproved?: boolean;
+}
+
+export interface AttendanceExceptionReviewSnapshotRecord {
+  exceptionId: string;
+  tenantId: string;
+  employeeId: string | null;
+  employeeCode: string | null;
+  employeeNameEn: string | null;
+  employeeNameKh: string | null;
+  branchId: string | null;
+  branchName: string | null;
+  departmentId: string | null;
+  departmentName: string | null;
+  workDate: Date;
+  exceptionType: string;
+  status: string;
+  detailsJson: Record<string, unknown>;
+  scheduledShift: {
+    shiftName: string | null;
+    startTime: string | null;
+    endTime: string | null;
+    attendanceMode: string;
+  } | null;
+  actualPunch: {
+    punchId: string;
+    punchedAt: Date;
+    source: string;
+    geofenceValid: boolean;
+    riskScore: number;
+  } | null;
+  lockedByCycleId: string | null;
+}
+
+export interface ResolveExceptionInUowInput extends ResolveAttendanceExceptionInput {
+  workflowId?: string | null;
+  soloOwnerOverride?: boolean;
+}
+
+export interface ResolveExceptionInUowResult
+  extends ResolveAttendanceExceptionResult {
+  postCutoffAdjustmentCreated: boolean;
+  adjustmentId: string | null;
+  lockedByCycleId: string | null;
+}
+
+export interface AttendanceWormAuditInput {
+  tenantId: string;
+  actorUserId: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  workflowId?: string | null;
+  summaryEn: string;
+  summaryKh: string;
+  beforeAfterJson: Record<string, unknown>;
 }
 
 export interface ApproveLeaveRequestInput {
@@ -579,6 +722,8 @@ export interface LeaveBalanceDeductionResult {
 export interface HolidayCalendarRecord {
   holidayId: string;
   tenantId: string;
+  branchId?: string | null;
+  source?: 'COMPANY' | 'BRANCH';
   officialKhDate: Date;
   observedDate: Date;
   holidayNameKh: string;
@@ -590,6 +735,7 @@ export interface HolidayCalendarRecord {
 
 export interface CreateHolidayCalendarInput {
   tenantId: string;
+  branchId?: string | null;
   officialKhDate: Date;
   observedDate: Date;
   holidayNameKh: string;
@@ -668,10 +814,12 @@ export interface IAttendanceRepository {
   findShiftTemplateById?(
     tenantId: string,
     shiftId: string,
+    uow?: UnitOfWork,
   ): Promise<ShiftScheduleTemplateRecord | null>;
 
   createShiftTemplate(
     input: CreateShiftScheduleTemplateInput,
+    uow?: UnitOfWork,
   ): Promise<ShiftScheduleTemplateRecord>;
 
   appendPunchWithIdempotency(
@@ -800,9 +948,50 @@ export interface IAttendanceRepository {
     options?: Omit<HolidayCalendarListQuery, 'tenantId' | 'year'>,
   ): Promise<HolidayCalendarRecord[]>;
 
+  findHolidayById?(
+    tenantId: string,
+    holidayId: string,
+    uow?: UnitOfWork,
+  ): Promise<HolidayCalendarRecord | null>;
+
   createHolidayCalendar(
     input: CreateHolidayCalendarInput,
+    uow?: UnitOfWork,
   ): Promise<HolidayCalendarRecord>;
+
+  branchExistsInTenant?(tenantId: string, branchId: string): Promise<boolean>;
+
+  loadLeaveReviewSnapshotInUow?(
+    uow: UnitOfWork,
+    tenantId: string,
+    leaveId: string,
+  ): Promise<LeaveReviewSnapshotRecord | null>;
+
+  approveLeaveRequestInUow?(
+    uow: UnitOfWork,
+    input: ApproveLeaveInUowInput,
+  ): Promise<ApproveLeaveInUowResult>;
+
+  transitionLeaveRequestStatusInUow?(
+    uow: UnitOfWork,
+    input: TransitionLeaveStatusInUowInput,
+  ): Promise<{ leave: LeaveRequestRecord; refundedRemainingDays: string | null }>;
+
+  loadAttendanceExceptionReviewSnapshotInUow?(
+    uow: UnitOfWork,
+    tenantId: string,
+    exceptionId: string,
+  ): Promise<AttendanceExceptionReviewSnapshotRecord | null>;
+
+  resolveAttendanceExceptionInUow?(
+    uow: UnitOfWork,
+    input: ResolveExceptionInUowInput,
+  ): Promise<ResolveExceptionInUowResult>;
+
+  writeAuditLogInUow?(
+    uow: UnitOfWork,
+    input: AttendanceWormAuditInput,
+  ): Promise<string | null>;
 
   importHolidaysAtomic?(
     input: ImportHolidaysAtomicInput,

@@ -1,4 +1,5 @@
 import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import { isValidUuid } from '../../../../common/utils/uuid.util';
 import {
   ATTENDANCE_REPOSITORY,
   type HolidayCalendarListQuery,
@@ -48,7 +49,36 @@ export class HolidayCalendarClashService {
         'year must be an integer between 1970 and 2100.',
       );
     }
-    return this.attendanceRepo.findHolidayCalendar(tenantId, year, options);
+    const branchId = options?.branchId ?? null;
+    if (branchId !== null) {
+      if (!isValidUuid(branchId)) {
+        throw new BadRequestException('branchId must be a valid UUID.');
+      }
+      if (typeof this.attendanceRepo.branchExistsInTenant === 'function') {
+        const exists = await this.attendanceRepo.branchExistsInTenant(
+          tenantId,
+          branchId,
+        );
+        if (!exists) {
+          throw new BadRequestException(
+            `Branch ${branchId} not found in active tenant.`,
+          );
+        }
+      }
+    }
+    const rows = await this.attendanceRepo.findHolidayCalendar(
+      tenantId,
+      year,
+      options,
+    );
+    return rows.map((row) => {
+      const normalizedBranchId = row.branchId ?? null;
+      return {
+        ...row,
+        branchId: normalizedBranchId,
+        source: normalizedBranchId ? 'BRANCH' : 'COMPANY',
+      };
+    });
   }
 
   resolveClash(

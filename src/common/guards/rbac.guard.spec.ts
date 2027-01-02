@@ -7,6 +7,7 @@ import {
   REQUIRE_PERMISSION_KEY,
   type AuthenticatedUser,
 } from '../decorators';
+import { ACTION_SCOPE_META } from '../decorators/action.decorator';
 import { RbacGuard } from './rbac.guard';
 import type { AuthIamService } from '../../modules/auth-iam/services/auth-iam.service';
 import type { DynamicRbacEngineService } from '../../modules/auth-iam/services/sub-modules/dynamic-rbac-engine.service';
@@ -14,6 +15,7 @@ import type { DynamicRbacEngineService } from '../../modules/auth-iam/services/s
 function makeContext(params: {
   isPublic?: boolean;
   allowAuthenticated?: boolean;
+  actionScope?: 'SELF' | 'TEAM' | 'DEPARTMENT' | 'BRANCH' | 'TENANT';
   permission?: {
     target: string;
     scope?: 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT';
@@ -28,6 +30,9 @@ function makeContext(params: {
   }
   if (params.allowAuthenticated) {
     Reflect.defineMetadata(ALLOW_AUTHENTICATED_KEY, true, handler);
+  }
+  if (params.actionScope) {
+    Reflect.defineMetadata(ACTION_SCOPE_META, params.actionScope, handler);
   }
   if (params.permission) {
     Reflect.defineMetadata(REQUIRE_PERMISSION_KEY, params.permission, handler);
@@ -134,6 +139,11 @@ describe('RbacGuard default-deny enforcement', () => {
       actorEmployeeId: 'emp-1',
       actorBranchId: 'br-1',
       actorDepartmentId: 'dep-1',
+      hasSensitiveSalaryGrant: false,
+      hasPiiUnmask: false,
+      hasIdentityBankingPii: false,
+      hasCompensationPayrollPii: false,
+      scopeBindings: null,
     });
   });
 
@@ -213,6 +223,9 @@ describe('RbacGuard default-deny enforcement', () => {
       actorDepartmentId: 'dep-1',
       hasSensitiveSalaryGrant: true,
       hasPiiUnmask: false,
+      hasIdentityBankingPii: false,
+      hasCompensationPayrollPii: true,
+      scopeBindings: null,
       grantedClassifications: ['Basic', 'Personal', 'Sensitive'],
     });
     expect(evalCustom).toHaveBeenNthCalledWith(
@@ -365,8 +378,91 @@ describe('RbacGuard default-deny enforcement', () => {
     expect(ctxAbacFail.request.rbacContext).toEqual(
       expect.objectContaining({
         hasSensitiveSalaryGrant: false,
+        hasCompensationPayrollPii: false,
         grantedClassifications: ['Basic', 'Personal'],
       }),
     );
+  });
+
+  it('resolves 3-Pack PII flags independently, hydrates scopeBindings, and honors @Action() 5-tier TEAM scope', async () => {
+    const actorService = {
+      getActorEmployeeContext: vi.fn().mockResolvedValue({
+        employeeId: 'emp-1',
+        branchId: 'br-1',
+        departmentId: 'dep-1',
+      }),
+    } as unknown as AuthIamService;
+
+    const boundBranchIds = [
+      '00000000-0000-0000-0000-0000000000b1',
+      '00000000-0000-0000-0000-0000000000b2',
+    ];
+
+    // 1. Bank-only HR specialist gets hasIdentityBankingPii=true, hasCompensationPayrollPii=false, plus scopeBindings
+    const evalIdentityOnly = vi
+      .fn()
+      .mockResolvedValueOnce({
+        allowed: true,
+        effectiveScope: 'TEAM',
+        decisionCode: 'ALLOWED',
+      })
+      .mockResolvedValueOnce({
+        allowed: true,
+        effectiveScope: 'TEAM',
+        decisionCode: 'ALLOWED',
+      });
+    const guardIdentity = new RbacGuard(
+      new Reflector(),
+      {
+        evaluatePermission: evalIdentityOnly,
+        getEffectiveAccessSnapshot: vi.fn().mockResolvedValue({
+          roleKeys: ['ONBOARDING_CLERK'],
+          permissions: [
+            'core-hr:employees:read',
+            'core-hr:pii:bank:read',
+            'payroll:payslips:read', // SELF payslip MUST NOT unlock core-hr compensation PII!
+          ],
+          scopeByTarget: { 'payroll:payslips:read': 'SELF' },
+          scopeBindings: { branchIds: boundBranchIds },
+          piiTiers: { identityBanking: true, compensationPayroll: false },
+          rbacVersion: 4,
+        }),
+      } as unknown as DynamicRbacEngineService,
+      actorService,
+    );
+
+    const ctxIdentity = makeContext({
+      actionScope: 'TEAM',
+      permission: {
+        target: 'core-hr:employees:read',
+        scope: 'GROUP',
+        sensitivity: 'Personal',
+      },
+      user: { ...baseUser, roleKeys: ['ONBOARDING_CLERK'] },
+    });
+
+    await expect(guardIdentity.canActivate(ctxIdentity.context)).resolves.toBe(
+      true,
+    );
+    expect(evalIdentityOnly).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        permissionTarget: 'core-hr:employees:read',
+        requestedScope: 'TEAM',
+      }),
+    );
+    expect(ctxIdentity.request.rbacContext).toEqual({
+      effectiveScope: 'TEAM',
+      actorUserId: 'user-1',
+      actorEmployeeId: 'emp-1',
+      actorBranchId: 'br-1',
+      actorDepartmentId: 'dep-1',
+      hasSensitiveSalaryGrant: false,
+      hasPiiUnmask: false,
+      hasIdentityBankingPii: true,
+      hasCompensationPayrollPii: false,
+      scopeBindings: { branchIds: boundBranchIds },
+      grantedClassifications: ['Basic', 'Personal', 'Sensitive'],
+    });
   });
 });

@@ -1254,7 +1254,7 @@ describe('RecruitmentModule', () => {
     ).rejects.toBeInstanceOf(ConflictException);
   });
 
-  it('enqueues cv-eval-local via canonical CV_EVAL_QUEUE token and computes channel analytics', async () => {
+  it('avoids double-scoring synchronous evaluations via cv-eval-local queue and computes channel analytics', async () => {
     const h = createHarness();
     const queue: CvEvalQueuePort = { add: vi.fn(async () => ({ id: 'job-1' })) };
     const queuedService = new RecruitmentService(
@@ -1268,7 +1268,7 @@ describe('RecruitmentModule', () => {
       queue,
     );
 
-    await queuedService.evaluateAndSaveCandidate({
+    const outcome = await queuedService.evaluateAndSaveCandidate({
       tenantId: h.defaultJob.tenantId,
       actorUserId: 'user-hr-001',
       jobId: h.defaultJob.jobId,
@@ -1278,16 +1278,10 @@ describe('RecruitmentModule', () => {
       extractedText: 'Cambodia Labor Law, NSSF, Payroll',
     });
 
-    expect(queue.add).toHaveBeenCalledWith(
-      'cv-eval-local',
-      expect.objectContaining({
-        tenantId: h.defaultJob.tenantId,
-        jobId: h.defaultJob.jobId,
-        precomputedEvaluation: expect.objectContaining({
-          knockoutPassed: true,
-        }),
-      }),
-    );
+    expect(outcome.evaluation.knockoutPassed).toBe(true);
+    // Synchronous single-CV evaluation persists full Glass-Box evaluation directly;
+    // cv-eval-local queue is reserved for async batch uploads & RESCORE_ONLY runs (no split-brain double-scoring).
+    expect(queue.add).not.toHaveBeenCalled();
 
     const analytics = await queuedService.getChannelAnalytics(h.defaultJob.tenantId);
     expect(analytics.channels).toHaveLength(1);
@@ -2119,5 +2113,103 @@ describe('RecruitmentModule', () => {
     expect(unmaskedRawXml).not.toContain('KH-SECRET-999');
     expect(unmaskedRawXml).not.toContain('St 271');
     decryptSpy.mockRestore();
+  });
+
+  it('registers Universal Approval delegate onModuleInit and emits recruitment.candidate.converted + contract PDF on conversion', async () => {
+    const h = createHarness();
+    const ecosystemMock = {
+      emitCandidateConvertedEvent: vi.fn(),
+      compileAndStoreEmploymentContractPdf: vi.fn(async () => ({
+        objectKey: 'tenants/t/contracts/c.pdf',
+        sha256: 'c'.repeat(64),
+      })),
+    };
+    const approvalExecutorsMock = {
+      registerDelegate: vi.fn(),
+    };
+
+    const wiredService = new RecruitmentService(
+      h.repo,
+      h.pipelineService,
+      h.parserOcrService,
+      h.hybridScoringService,
+      h.r2Storage,
+      h.fieldEncryption,
+      new RulePipelineRunner(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      ecosystemMock as never,
+      approvalExecutorsMock as never,
+    );
+
+    wiredService.onModuleInit();
+    expect(approvalExecutorsMock.registerDelegate).toHaveBeenCalledTimes(1);
+
+    const evalOutcome = await wiredService.evaluateAndSaveCandidate({
+      tenantId: h.defaultJob.tenantId,
+      actorUserId: 'user-hr-001',
+      jobId: h.defaultJob.jobId,
+      sourceChannel: 'DIRECT',
+      cvObjectKey: `tenants/${h.defaultJob.tenantId}/cvs/hire.pdf`,
+      fileName: 'hire.pdf',
+      extractedText: 'Cambodia Labor Law, NSSF, GDT Tax on Salary, Payroll',
+    });
+
+    const appId = evalOutcome.candidate.applicationId;
+    await wiredService.transitionCandidateStage(
+      appId,
+      h.defaultJob.tenantId,
+      'user-hr-001',
+      'SHORTLISTED',
+    );
+    await wiredService.transitionCandidateStage(
+      appId,
+      h.defaultJob.tenantId,
+      'user-hr-001',
+      'INTERVIEW',
+    );
+    await wiredService.transitionCandidateStage(
+      appId,
+      h.defaultJob.tenantId,
+      'user-hr-001',
+      'OFFER',
+    );
+    await wiredService.transitionCandidateStage(
+      appId,
+      h.defaultJob.tenantId,
+      'user-hr-001',
+      'HIRED',
+    );
+
+    await wiredService.convertCandidateToEmployee({
+      tenantId: h.defaultJob.tenantId,
+      actorUserId: 'user-hr-001',
+      applicationId: appId,
+      employeeCode: 'JL-099',
+      fullNameEn: 'Vanna Sok',
+      fullNameKh: 'វណ្ណា សុខ',
+      branchId: '55555555-5555-5555-5555-555555555555',
+      hireDate: '2026-12-01',
+      contractType: 'UDC',
+      baseSalary: 720,
+    });
+
+    expect(ecosystemMock.emitCandidateConvertedEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId: h.defaultJob.tenantId,
+        applicationId: appId,
+        employeeCode: 'JL-099',
+        contractType: 'UDC',
+      }),
+    );
+    expect(ecosystemMock.compileAndStoreEmploymentContractPdf).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId: h.defaultJob.tenantId,
+        employeeCode: 'JL-099',
+        contractType: 'UDC',
+      }),
+    );
   });
 });

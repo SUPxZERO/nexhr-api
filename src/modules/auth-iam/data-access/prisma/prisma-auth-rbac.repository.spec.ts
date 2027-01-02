@@ -4,7 +4,7 @@ import type { TenantPrismaService } from '../../../../core/prisma/tenant-prisma.
 import { PrismaAuthRbacRepository } from './prisma-auth-rbac.repository';
 
 describe('PrismaAuthRbacRepository SQL & Ephemeral Guarantees', () => {
-  it('filters leasedUntil > NOW() in SQL when querying active break-glass leases for user', async () => {
+  it('queries dedicated RLS break_glass_leases table inside runInTenantTransaction with expiresAt > NOW() in SQL', async () => {
     const tenantId = randomUUID();
     const userId = randomUUID();
     const approverId = randomUUID();
@@ -14,28 +14,32 @@ describe('PrismaAuthRbacRepository SQL & Ephemeral Guarantees', () => {
 
     const findManyMock = vi.fn().mockResolvedValue([
       {
-        jobKey: `break-glass:${tenantId}:${leaseId}`,
-        holderId: approverId,
-        leasedUntil: future,
-        payloadJson: {
-          leaseId,
-          tenantId,
-          requesterUserId: userId,
-          approverUserId: approverId,
-          reason: 'Emergency payroll cutoff check',
-          ttlMinutes: 120,
-          grantedScopes: ['payroll:cycles:approve'],
-          status: 'APPROVED',
-          createdAt: now.toISOString(),
-        },
-        updatedAt: now,
+        leaseId,
+        tenantId,
+        requesterUserId: userId,
+        approverUserId: approverId,
+        revokedByUserId: null,
+        revokedAt: null,
+        reason: 'Emergency payroll cutoff check',
+        ttlMinutes: 120,
+        grantedScopes: ['payroll:cycles:approve'],
+        status: 'APPROVED',
+        expiresAt: future,
+        createdAt: now,
       },
     ]);
 
-    const mockPrisma = {
-      schedulerLease: {
+    const txClient = {
+      breakGlassLease: {
         findMany: findManyMock,
       },
+    };
+    const mockPrisma = {
+      runInTenantTransaction: vi
+        .fn()
+        .mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
+          fn(txClient),
+        ),
     } as unknown as TenantPrismaService;
 
     const repo = new PrismaAuthRbacRepository(mockPrisma);
@@ -47,14 +51,12 @@ describe('PrismaAuthRbacRepository SQL & Ephemeral Guarantees', () => {
 
     expect(findManyMock).toHaveBeenCalledWith({
       where: {
-        jobKey: { startsWith: `break-glass:${tenantId}:` },
-        leasedUntil: { gt: now },
-        AND: [
-          { NOT: { holderId: { startsWith: 'PENDING:' } } },
-          { NOT: { holderId: { startsWith: 'REVOKED:' } } },
-        ],
+        tenantId,
+        requesterUserId: userId,
+        status: 'APPROVED',
+        expiresAt: { gt: now },
       },
-      orderBy: { updatedAt: 'desc' },
+      orderBy: { createdAt: 'desc' },
       take: 50,
     });
     expect(active).toHaveLength(1);
@@ -306,6 +308,20 @@ describe('PrismaAuthRbacRepository SQL & Ephemeral Guarantees', () => {
     const roleGrantCreateMany = vi.fn().mockResolvedValue({ count: 1 });
     const roleGrantFindMany = vi.fn().mockResolvedValue([]);
 
+    const breakGlassFindFirst = vi.fn().mockResolvedValue({
+      leaseId,
+      tenantId: otherTenantId, // Cross-tenant mismatch!
+      requesterUserId: userId,
+      approverUserId: null,
+      revokedByUserId: null,
+      revokedAt: null,
+      reason: 'Tampered row',
+      ttlMinutes: 60,
+      grantedScopes: ['payroll:cycles:read'],
+      status: 'APPROVED',
+      expiresAt: new Date(Date.now() + 60_000),
+      createdAt: new Date(),
+    });
     const txClient = {
       userRole: { findMany: userRoleFindMany },
       role: { findFirst: roleFindFirst, update: roleUpdate },
@@ -314,6 +330,7 @@ describe('PrismaAuthRbacRepository SQL & Ephemeral Guarantees', () => {
         createMany: roleGrantCreateMany,
         findMany: roleGrantFindMany,
       },
+      breakGlassLease: { findFirst: breakGlassFindFirst },
     };
     const mockPrisma = {
       runInTenantTransaction: vi
@@ -321,25 +338,6 @@ describe('PrismaAuthRbacRepository SQL & Ephemeral Guarantees', () => {
         .mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
           fn(txClient),
         ),
-      schedulerLease: {
-        findUnique: vi.fn().mockResolvedValue({
-          jobKey: `break-glass:${tenantId}:${leaseId}`,
-          holderId: userId,
-          leasedUntil: new Date(Date.now() + 60_000),
-          payloadJson: {
-            leaseId,
-            tenantId: otherTenantId, // Cross-tenant mismatch!
-            requesterUserId: userId,
-            approverUserId: null,
-            reason: 'Tampered payload',
-            ttlMinutes: 60,
-            grantedScopes: ['payroll:cycles:read'],
-            status: 'APPROVED',
-            createdAt: new Date().toISOString(),
-          },
-          updatedAt: new Date(),
-        }),
-      },
     } as unknown as TenantPrismaService;
 
     const repo = new PrismaAuthRbacRepository(mockPrisma);
@@ -368,7 +366,28 @@ describe('PrismaAuthRbacRepository SQL & Ephemeral Guarantees', () => {
       data: { roleVersion: 3 },
     });
 
-    // Cross-tenant mismatch in stored break-glass payload must be rejected
+    // Cross-tenant mismatch in break_glass_leases row must be rejected
     expect(await repo.findBreakGlassLeaseById(tenantId, leaseId)).toBeNull();
+  });
+
+  it('atomically increments tenants.rbac_version via SQL RETURNING inside tenant transaction', async () => {
+    const tenantId = randomUUID();
+    const queryRawMock = vi.fn().mockResolvedValue([{ rbac_version: 7 }]);
+    const txClient = {
+      $queryRaw: queryRawMock,
+    };
+    const mockPrisma = {
+      runInTenantTransaction: vi
+        .fn()
+        .mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
+          fn(txClient),
+        ),
+    } as unknown as TenantPrismaService;
+
+    const repo = new PrismaAuthRbacRepository(mockPrisma);
+    const nextVersion = await repo.incrementTenantRoleVersion(tenantId);
+
+    expect(nextVersion).toBe(7);
+    expect(queryRawMock).toHaveBeenCalledTimes(1);
   });
 });

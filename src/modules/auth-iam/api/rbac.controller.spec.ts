@@ -3,7 +3,10 @@ import { inflateRawSync } from 'node:zlib';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { firstValueFrom } from 'rxjs';
 import {
+  ALLOW_AUTHENTICATED_KEY,
   REQUIRE_PERMISSION_KEY,
   type AuthenticatedUser,
   type PermissionRequirement,
@@ -18,7 +21,11 @@ import {
 } from '../../../common/utils/excel-workbook.util';
 import { StrictUuidPipe } from '../../../common/utils/uuid.util';
 import type { AuthIamService } from '../services/auth-iam.service';
-import type { DynamicRbacEngineService } from '../services/sub-modules/dynamic-rbac-engine.service';
+import {
+  RBAC_UPDATED_EVENT,
+  type DynamicRbacEngineService,
+} from '../services/sub-modules/dynamic-rbac-engine.service';
+import type { RbacManagementService } from '../services/sub-modules/rbac-management.service';
 import {
   ROLES_EXPORT_CONTENT_DISPOSITION,
   ROLES_EXPORT_CSV_HEADERS,
@@ -611,5 +618,121 @@ describe('RbacController (Wave 2 Hardening & Roles CSV Export)', () => {
       department: 'FINANCE',
     });
     expect(summary).toBe('=badKey=val; department=FINANCE');
+  });
+
+  it('streams tenant-isolated SSE rbac:updated events and guards all Phase 1B RBAC Studio endpoints with StrictUuidPipe & Sensitive permissions', async () => {
+    const emitter = new EventEmitter2();
+    const rbacMgmt = {
+      getCatalog: vi.fn().mockReturnValue({
+        modules: [],
+        tree: [],
+        presets: [],
+        piiTiers: ['BASIC_DIRECTORY', 'IDENTITY_BANKING', 'COMPENSATION_PAYROLL'],
+      }),
+      updateRole: vi.fn(),
+      deleteRole: vi.fn(),
+      cloneRole: vi.fn(),
+      resetRoleToDefault: vi.fn(),
+      listTenantUsers: vi.fn(),
+      assignUserRoles: vi.fn(),
+      simulateAccess: vi.fn(),
+    };
+    const studioController = new RbacController(
+      authIamService as unknown as AuthIamService,
+      dynamicRbac as unknown as DynamicRbacEngineService,
+      rbacMgmt as unknown as RbacManagementService,
+      emitter,
+    );
+
+    // 1. SSE filters strictly by active tenantId
+    const nextEventPromise = firstValueFrom(
+      studioController.streamRbacEvents(tenantId),
+    );
+    emitter.emit(RBAC_UPDATED_EVENT, {
+      tenantId: otherTenantId,
+      rbacVersion: 99,
+      updatedAt: '2026-12-30T00:00:00.000Z',
+    });
+    emitter.emit(RBAC_UPDATED_EVENT, {
+      tenantId,
+      rbacVersion: 5,
+      updatedAt: '2026-12-30T00:01:00.000Z',
+    });
+    const sseMsg = await nextEventPromise;
+    expect(sseMsg).toEqual({
+      type: 'rbac:updated',
+      data: {
+        type: 'rbac:updated',
+        rbacVersion: 5,
+        updatedAt: '2026-12-30T00:01:00.000Z',
+      },
+    });
+
+    // 2. SSE and catalog routes require authentication (@AllowAuthenticated)
+    expect(
+      Reflect.getMetadata(
+        ALLOW_AUTHENTICATED_KEY,
+        RbacController.prototype.streamRbacEvents,
+      ),
+    ).toBe(true);
+    expect(
+      Reflect.getMetadata(
+        ALLOW_AUTHENTICATED_KEY,
+        RbacController.prototype.getRbacCatalog,
+      ),
+    ).toBe(true);
+    expect(studioController.getRbacCatalog().piiTiers).toHaveLength(3);
+
+    // 3. New privileged studio routes declare Sensitive @RequirePermission
+    const studioPermissions: Record<string, PermissionRequirement> = {
+      updateRole: {
+        target: 'rbac:roles:write',
+        scope: 'TENANT',
+        sensitivity: 'Sensitive',
+      },
+      deleteRole: {
+        target: 'rbac:roles:write',
+        scope: 'TENANT',
+        sensitivity: 'Sensitive',
+      },
+      cloneRole: {
+        target: 'rbac:roles:write',
+        scope: 'TENANT',
+        sensitivity: 'Sensitive',
+      },
+      resetRoleToDefault: {
+        target: 'rbac:grants:write',
+        scope: 'TENANT',
+        sensitivity: 'Sensitive',
+      },
+      listRbacUsers: { target: 'rbac:roles:read', scope: 'TENANT' },
+      assignUserRoles: {
+        target: 'rbac:grants:write',
+        scope: 'TENANT',
+        sensitivity: 'Sensitive',
+      },
+      simulate: { target: 'rbac:evaluate', scope: 'TENANT' },
+    };
+    for (const [methodName, expected] of Object.entries(studioPermissions)) {
+      const handler = (
+        RbacController.prototype as unknown as Record<string, unknown>
+      )[methodName];
+      expect(
+        Reflect.getMetadata(REQUIRE_PERMISSION_KEY, handler as object),
+        `${methodName} permission metadata mismatch`,
+      ).toEqual(expected);
+    }
+
+    // 4. Rejects malformed UUIDs on new parameterized endpoints
+    await expect(
+      studioController.updateRole(tenantId, actor, 'bad-uuid', {
+        roleName: 'NEW_NAME',
+      }),
+    ).rejects.toThrow(BadRequestException);
+    await expect(
+      studioController.assignUserRoles(tenantId, actor, 'bad-uuid', {
+        roles: [{ roleId }],
+      }),
+    ).rejects.toThrow(BadRequestException);
   });
 });

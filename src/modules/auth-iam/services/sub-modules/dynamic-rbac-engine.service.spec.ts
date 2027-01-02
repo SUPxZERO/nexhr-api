@@ -1,4 +1,5 @@
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import type { EventEmitter2 } from '@nestjs/event-emitter';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   ActiveUserRoleRecord,
@@ -9,9 +10,12 @@ import type {
 } from '../../data-access/interfaces/auth-rbac.repository.interface';
 import {
   DynamicRbacEngineService,
+  RBAC_UPDATED_EVENT,
+  SCOPE_ORDER,
   evaluateConditionsJson,
   matchesPermissionPattern,
   roleVerRedisKey,
+  validateConditionsJson,
 } from './dynamic-rbac-engine.service';
 
 function makeRepo(overrides?: {
@@ -79,6 +83,7 @@ describe('DynamicRbacEngineService (Wave 2 Hardening)', () => {
     roleId: 'r-owner',
     roleName: 'OWNER',
     roleVersion: 1,
+    isSystemDefault: true,
     permissionStrings: ['*:*'],
     assignedAt: new Date(),
   };
@@ -533,5 +538,128 @@ describe('DynamicRbacEngineService (Wave 2 Hardening)', () => {
     mockRedis.del.mockClear();
     await engine.invalidateTenantCache(tenantId);
     expect(mockRedis.del).toHaveBeenCalledWith(roleVerRedisKey(tenantId));
+  });
+
+  it('requires isSystemDefault===true for OWNER bypass, enforces 5-tier SCOPE_ORDER, validates conditionsJson allowlist, emits SSE event, and computes EffectiveAccessSnapshot', async () => {
+    // 1. Spoofed custom role named 'OWNER' with isSystemDefault=false MUST NOT bypass PRM-13!
+    const spoofedRepo = makeRepo({
+      roles: [
+        {
+          ...ownerRole,
+          roleId: 'r-spoof',
+          isSystemDefault: false,
+        },
+      ],
+      grants: [],
+    });
+    const spoofEngine = new DynamicRbacEngineService(spoofedRepo);
+    await expect(
+      spoofEngine.assertCallerCanAssignGrants(tenantId, userId, [
+        { effect: 'ALLOW', permissionTarget: '*:*', scopeTier: 'TENANT' },
+      ]),
+    ).rejects.toThrow(/PRM-13/);
+
+    // 2. 5-tier SCOPE_ORDER hierarchy: SELF < TEAM < DEPARTMENT === GROUP < BRANCH < TENANT
+    expect(SCOPE_ORDER.SELF).toBeLessThan(SCOPE_ORDER.TEAM);
+    expect(SCOPE_ORDER.TEAM).toBeLessThan(SCOPE_ORDER.DEPARTMENT);
+    expect(SCOPE_ORDER.DEPARTMENT).toBe(SCOPE_ORDER.GROUP);
+    expect(SCOPE_ORDER.DEPARTMENT).toBeLessThan(SCOPE_ORDER.BRANCH);
+    expect(SCOPE_ORDER.BRANCH).toBeLessThan(SCOPE_ORDER.TENANT);
+
+    const teamRepo = makeRepo({
+      roles: [
+        {
+          ...baseRole,
+          roleName: 'LINE_SUPERVISOR',
+          scopeBindingsJson: {
+            branchIds: ['00000000-0000-0000-0000-0000000000d1'],
+          },
+        },
+      ],
+      grants: [
+        {
+          grantId: 'g-team',
+          tenantId,
+          roleId: 'r-1',
+          effect: 'ALLOW',
+          permissionTarget: 'leave:requests:approve',
+          scopeTier: 'TEAM',
+          conditionsJson: null,
+          version: 1,
+        },
+        {
+          grantId: 'g-self-slip',
+          tenantId,
+          roleId: 'r-1',
+          effect: 'ALLOW',
+          permissionTarget: 'payroll:payslips:read',
+          scopeTier: 'SELF',
+          conditionsJson: null,
+          version: 2,
+        },
+      ],
+      roleVersion: 6,
+    });
+    const emitMock = vi.fn();
+    const teamEngine = new DynamicRbacEngineService(
+      teamRepo,
+      undefined,
+      { emit: emitMock } as unknown as EventEmitter2,
+    );
+
+    const teamOk = await teamEngine.evaluatePermission({
+      tenantId,
+      userId,
+      permissionTarget: 'leave:requests:approve',
+      requestedScope: 'TEAM',
+    });
+    expect(teamOk.allowed).toBe(true);
+    expect(teamOk.effectiveScope).toBe('TEAM');
+
+    const deptDenied = await teamEngine.evaluatePermission({
+      tenantId,
+      userId,
+      permissionTarget: 'leave:requests:approve',
+      requestedScope: 'DEPARTMENT',
+    });
+    expect(deptDenied.allowed).toBe(false);
+    expect(deptDenied.decisionCode).toBe('DENIED_SCOPE_INSUFFICIENT');
+
+    // 3. validateConditionsJson rejects non-allowlisted keys & operators with HTTP 400 INVALID_CONDITION_RULE
+    expect(() =>
+      validateConditionsJson({ hourUtc: { gte: 8, lte: 17 }, status: 'PENDING' }),
+    ).not.toThrow();
+    expect(() => validateConditionsJson({ arbitraryKey: true })).toThrow(
+      BadRequestException,
+    );
+    expect(() =>
+      validateConditionsJson({ amount: { regex: '^100' } }),
+    ).toThrow(/INVALID_CONDITION_RULE/);
+
+    // 4. getEffectiveAccessSnapshot returns scopeByTarget, scopeBindings, rbacVersion, and accurate piiTiers
+    const snapshot = await teamEngine.getEffectiveAccessSnapshot(tenantId, userId);
+    expect(snapshot.rbacVersion).toBe(6);
+    expect(snapshot.scopeByTarget).toEqual({
+      'leave:requests:approve': 'TEAM',
+      'payroll:payslips:read': 'SELF',
+    });
+    expect(snapshot.scopeBindings).toEqual({
+      branchIds: ['00000000-0000-0000-0000-0000000000d1'],
+    });
+    // SELF payslip alone MUST NOT mark compensationPayroll=true
+    expect(snapshot.piiTiers).toEqual({
+      identityBanking: false,
+      compensationPayroll: false,
+    });
+
+    // 5. bumpTenantRoleVersion emits RBAC_UPDATED_EVENT for SSE listeners
+    await teamEngine.bumpTenantRoleVersion(tenantId);
+    expect(emitMock).toHaveBeenCalledWith(
+      RBAC_UPDATED_EVENT,
+      expect.objectContaining({
+        tenantId,
+        rbacVersion: 2,
+      }),
+    );
   });
 });

@@ -114,12 +114,24 @@ export function parseOptionalLimit(
   return maxLimit !== undefined ? Math.min(n, maxLimit) : n;
 }
 
+export type AttendanceScopeTier =
+  | RequiredScopeTier
+  | 'TEAM'
+  | 'DEPARTMENT';
+
+export interface AttendanceScopeBindings {
+  branchIds?: string[];
+  departmentIds?: string[];
+  includeSubDepts?: boolean;
+}
+
 export interface AttendanceRbacContextLike {
-  effectiveScope?: RequiredScopeTier;
+  effectiveScope?: AttendanceScopeTier;
   actorUserId?: string;
   actorEmployeeId?: string | null;
   actorBranchId?: string | null;
   actorDepartmentId?: string | null;
+  scopeBindings?: AttendanceScopeBindings | null;
 }
 
 export interface AttendanceRequestLike {
@@ -130,30 +142,97 @@ export interface AttendanceRequestLike {
 export interface ResolvedReadScopeFilter {
   employeeId?: string;
   branchId?: string;
+  branchIds?: string[];
   departmentId?: string;
+  departmentIds?: string[];
   managerEmployeeId?: string;
 }
 
-const TENANT_WIDE_ROLES = new Set([
-  'SUPER_ADMIN',
-  'TENANT_OWNER',
-  'OWNER',
-  'ADMIN',
-  'HR_ADMIN',
-  'HR_MANAGER',
-  'PAYROLL_OFFICER',
-  'PAYROLL_ADMIN',
-  'AUDITOR',
+const VALID_ATTENDANCE_SCOPES: ReadonlySet<string> = new Set([
+  'SELF',
+  'TEAM',
+  'DEPARTMENT',
+  'GROUP',
+  'BRANCH',
+  'TENANT',
 ]);
 
-const BRANCH_SCOPED_ROLES = new Set(['BRANCH_MANAGER', 'MANAGER']);
+function normalizeIdList(values?: readonly string[] | null): string[] {
+  if (!Array.isArray(values) || values.length === 0) return [];
+  const unique = new Set<string>();
+  for (const raw of values) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) {
+      unique.add(trimmed);
+    }
+  }
+  return Array.from(unique);
+}
 
-const GROUP_SCOPED_ROLES = new Set([
-  'DEPT_MANAGER',
-  'TEAM_LEAD',
-  'SUPERVISOR',
-  'GROUP_LEAD',
-]);
+function resolveAllowedBranchIds(
+  actorScope: UserEmployeeScopeRecord | null,
+  req?: AttendanceRequestLike,
+): string[] {
+  const bound = normalizeIdList(req?.rbacContext?.scopeBindings?.branchIds);
+  if (bound.length > 0) return bound;
+  const single =
+    typeof req?.rbacContext?.actorBranchId === 'string' &&
+    req.rbacContext.actorBranchId.trim().length > 0
+      ? req.rbacContext.actorBranchId.trim()
+      : actorScope?.branchId ?? null;
+  return single ? [single] : [];
+}
+
+function resolveAllowedDepartmentIds(
+  actorScope: UserEmployeeScopeRecord | null,
+  req?: AttendanceRequestLike,
+): string[] {
+  const bound = normalizeIdList(req?.rbacContext?.scopeBindings?.departmentIds);
+  if (bound.length > 0) return bound;
+  const single =
+    typeof req?.rbacContext?.actorDepartmentId === 'string' &&
+    req.rbacContext.actorDepartmentId.trim().length > 0
+      ? req.rbacContext.actorDepartmentId.trim()
+      : actorScope?.departmentId ?? null;
+  return single ? [single] : [];
+}
+
+function matchesBranchFilter(
+  allowedBranchIds: readonly string[],
+  targetBranchId: string | null | undefined,
+): boolean {
+  if (allowedBranchIds.length === 0) return false;
+  return Boolean(targetBranchId) && allowedBranchIds.includes(targetBranchId!);
+}
+
+function toBranchQueryFields(
+  allowedBranchIds: readonly string[],
+  requestedBranchId?: string,
+): { branchId?: string; branchIds?: string[] } {
+  if (requestedBranchId) {
+    return { branchId: requestedBranchId };
+  }
+  if (allowedBranchIds.length === 1) {
+    return { branchId: allowedBranchIds[0] };
+  }
+  if (allowedBranchIds.length > 1) {
+    return { branchIds: [...allowedBranchIds] };
+  }
+  return {};
+}
+
+function toDepartmentQueryFields(
+  allowedDepartmentIds: readonly string[],
+): { departmentId?: string; departmentIds?: string[] } {
+  if (allowedDepartmentIds.length === 1) {
+    return { departmentId: allowedDepartmentIds[0] };
+  }
+  if (allowedDepartmentIds.length > 1) {
+    return { departmentIds: [...allowedDepartmentIds] };
+  }
+  return {};
+}
 
 function stripUndefinedDeep(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -201,59 +280,22 @@ export function requireActor(user: AuthenticatedUser | undefined): string {
   return user.userId;
 }
 
-export function hasTenantWideRole(user: AuthenticatedUser | undefined): boolean {
-  const roles = user?.roleKeys ?? [];
-  return roles.some((role) => TENANT_WIDE_ROLES.has(role.toUpperCase()));
-}
-
-export function hasBranchManagerRole(
-  user: AuthenticatedUser | undefined,
-): boolean {
-  const roles = user?.roleKeys ?? [];
-  return roles.some((role) => BRANCH_SCOPED_ROLES.has(role.toUpperCase()));
-}
-
-export function hasGroupManagerRole(
-  user: AuthenticatedUser | undefined,
-): boolean {
-  const roles = user?.roleKeys ?? [];
-  return roles.some((role) => GROUP_SCOPED_ROLES.has(role.toUpperCase()));
-}
-
-export function hasBranchOrManagerRole(
-  user: AuthenticatedUser | undefined,
-): boolean {
-  return (
-    hasTenantWideRole(user) ||
-    hasBranchManagerRole(user) ||
-    hasGroupManagerRole(user)
-  );
-}
-
-export function inferRoleScopeTier(
-  user: AuthenticatedUser | undefined,
-): RequiredScopeTier {
-  if (!user) return 'SELF';
-  if (hasTenantWideRole(user)) return 'TENANT';
-  if (hasBranchManagerRole(user)) return 'BRANCH';
-  if (hasGroupManagerRole(user)) return 'GROUP';
-  return 'SELF';
-}
-
+/**
+ * Resolves effective caller scope strictly from Dynamic RBAC (`req.rbacContext.effectiveScope`).
+ * Zero hardcoded role-name fallbacks: unannotated/missing RBAC context fails closed to `'SELF'`.
+ */
 export function resolveEffectiveScope(
-  user: AuthenticatedUser | undefined,
+  _user: AuthenticatedUser | undefined,
   req?: AttendanceRequestLike,
-): RequiredScopeTier {
+): AttendanceScopeTier {
   const guardScope = req?.rbacContext?.effectiveScope;
   if (
-    guardScope === 'SELF' ||
-    guardScope === 'GROUP' ||
-    guardScope === 'BRANCH' ||
-    guardScope === 'TENANT'
+    typeof guardScope === 'string' &&
+    VALID_ATTENDANCE_SCOPES.has(guardScope)
   ) {
-    return guardScope;
+    return guardScope as AttendanceScopeTier;
   }
-  return inferRoleScopeTier(user);
+  return 'SELF';
 }
 
 async function resolveActorEmployeeScope(
@@ -270,12 +312,29 @@ async function resolveActorEmployeeScope(
       departmentId: ctx.actorDepartmentId ?? null,
     };
   }
-  if (!user?.userId) return null;
-  return service.resolveUserEmployeeScope(tenantId, user.userId);
+  const dbScope = user?.userId
+    ? await service.resolveUserEmployeeScope(tenantId, user.userId)
+    : null;
+  if (dbScope) {
+    return {
+      employeeId: ctx?.actorEmployeeId ?? dbScope.employeeId,
+      branchId: ctx?.actorBranchId ?? dbScope.branchId,
+      departmentId: ctx?.actorDepartmentId ?? dbScope.departmentId ?? null,
+    };
+  }
+  if (ctx?.actorEmployeeId || ctx?.actorBranchId || ctx?.actorDepartmentId) {
+    return {
+      employeeId: ctx.actorEmployeeId ?? '',
+      branchId: ctx.actorBranchId ?? '',
+      departmentId: ctx.actorDepartmentId ?? null,
+    };
+  }
+  return null;
 }
 
 /**
- * Enforces SELF / GROUP / BRANCH / TENANT scope on employee-targeted reads.
+ * Enforces SELF / TEAM / DEPARTMENT / GROUP / BRANCH / TENANT scope on employee-targeted reads.
+ * Honors `rbacContext.scopeBindings` (`branchIds`, `departmentIds`) alongside actor org bindings.
  */
 export async function enforceEmployeeReadScope(
   service: AttendanceLeaveService,
@@ -295,14 +354,19 @@ export async function enforceEmployeeReadScope(
   }
 
   const scope = await resolveActorEmployeeScope(service, tenantId, user, req);
+  const allowedBranchIds = resolveAllowedBranchIds(scope, req);
+  const allowedDepartmentIds = resolveAllowedDepartmentIds(scope, req);
 
   if (effectiveScope === 'BRANCH') {
-    if (!scope?.branchId) {
+    if (allowedBranchIds.length === 0) {
       throw new ForbiddenException(
         'BRANCH scope violation: user is not assigned to a branch.',
       );
     }
-    if (requestedBranchId && requestedBranchId !== scope.branchId) {
+    if (
+      requestedBranchId &&
+      !matchesBranchFilter(allowedBranchIds, requestedBranchId)
+    ) {
       throw new ForbiddenException(
         'BRANCH scope violation: cannot access another branch.',
       );
@@ -312,7 +376,7 @@ export async function enforceEmployeeReadScope(
         tenantId,
         requestedEmployeeId,
       );
-      if (target && target.branchId !== scope.branchId) {
+      if (target && !matchesBranchFilter(allowedBranchIds, target.branchId)) {
         throw new ForbiddenException(
           'BRANCH scope violation: employee belongs to another branch.',
         );
@@ -320,23 +384,70 @@ export async function enforceEmployeeReadScope(
     }
     return {
       employeeId: requestedEmployeeId,
-      branchId: scope.branchId,
+      ...toBranchQueryFields(allowedBranchIds, requestedBranchId),
     };
   }
 
-  if (effectiveScope === 'GROUP') {
-    if (!scope) {
+  if (effectiveScope === 'DEPARTMENT') {
+    if (allowedDepartmentIds.length === 0) {
       throw new ForbiddenException(
-        'GROUP scope violation: user is not linked to an employee record.',
+        'DEPARTMENT scope violation: user has no department scope binding.',
       );
     }
     if (
       requestedBranchId &&
-      scope.branchId &&
-      requestedBranchId !== scope.branchId
+      allowedBranchIds.length > 0 &&
+      !matchesBranchFilter(allowedBranchIds, requestedBranchId)
     ) {
       throw new ForbiddenException(
-        'GROUP scope violation: cannot access another branch.',
+        'DEPARTMENT scope violation: cannot access another branch.',
+      );
+    }
+    if (requestedEmployeeId && requestedEmployeeId !== scope?.employeeId) {
+      const target = await service.findEmployeeScopeTarget(
+        tenantId,
+        requestedEmployeeId,
+      );
+      if (target) {
+        if (
+          target.branchId &&
+          allowedBranchIds.length > 0 &&
+          !matchesBranchFilter(allowedBranchIds, target.branchId)
+        ) {
+          throw new ForbiddenException(
+            'DEPARTMENT scope violation: cannot access employee in another branch.',
+          );
+        }
+        if (
+          !target.departmentId ||
+          !allowedDepartmentIds.includes(target.departmentId)
+        ) {
+          throw new ForbiddenException(
+            'DEPARTMENT scope violation: cannot access employee outside your department.',
+          );
+        }
+      }
+    }
+    return {
+      employeeId: requestedEmployeeId,
+      ...toBranchQueryFields(allowedBranchIds, requestedBranchId),
+      ...toDepartmentQueryFields(allowedDepartmentIds),
+    };
+  }
+
+  if (effectiveScope === 'TEAM') {
+    if (!scope?.employeeId) {
+      throw new ForbiddenException(
+        'TEAM scope violation: user is not linked to an employee record.',
+      );
+    }
+    if (
+      requestedBranchId &&
+      allowedBranchIds.length > 0 &&
+      !matchesBranchFilter(allowedBranchIds, requestedBranchId)
+    ) {
+      throw new ForbiddenException(
+        'TEAM scope violation: cannot access another branch.',
       );
     }
     if (requestedEmployeeId && requestedEmployeeId !== scope.employeeId) {
@@ -347,17 +458,62 @@ export async function enforceEmployeeReadScope(
       if (target) {
         if (
           target.branchId &&
-          scope.branchId &&
-          target.branchId !== scope.branchId
+          allowedBranchIds.length > 0 &&
+          !matchesBranchFilter(allowedBranchIds, target.branchId)
+        ) {
+          throw new ForbiddenException(
+            'TEAM scope violation: cannot access employee in another branch.',
+          );
+        }
+        if (target.managerId !== scope.employeeId) {
+          throw new ForbiddenException(
+            'TEAM scope violation: cannot access employee outside your direct reporting team.',
+          );
+        }
+      }
+    }
+    return {
+      employeeId: requestedEmployeeId,
+      ...toBranchQueryFields(allowedBranchIds, requestedBranchId),
+      managerEmployeeId: scope.employeeId,
+    };
+  }
+
+  if (effectiveScope === 'GROUP') {
+    if (!scope?.employeeId && allowedDepartmentIds.length === 0) {
+      throw new ForbiddenException(
+        'GROUP scope violation: user is not linked to an employee or department binding.',
+      );
+    }
+    if (
+      requestedBranchId &&
+      allowedBranchIds.length > 0 &&
+      !matchesBranchFilter(allowedBranchIds, requestedBranchId)
+    ) {
+      throw new ForbiddenException(
+        'GROUP scope violation: cannot access another branch.',
+      );
+    }
+    if (requestedEmployeeId && requestedEmployeeId !== scope?.employeeId) {
+      const target = await service.findEmployeeScopeTarget(
+        tenantId,
+        requestedEmployeeId,
+      );
+      if (target) {
+        if (
+          target.branchId &&
+          allowedBranchIds.length > 0 &&
+          !matchesBranchFilter(allowedBranchIds, target.branchId)
         ) {
           throw new ForbiddenException(
             'GROUP scope violation: cannot access employee in another branch.',
           );
         }
         const inSameGroup =
-          (Boolean(scope.departmentId) &&
-            target.departmentId === scope.departmentId) ||
-          target.managerId === scope.employeeId;
+          (allowedDepartmentIds.length > 0 &&
+            Boolean(target.departmentId) &&
+            allowedDepartmentIds.includes(target.departmentId)) ||
+          (Boolean(scope?.employeeId) && target.managerId === scope?.employeeId);
         if (!inSameGroup) {
           throw new ForbiddenException(
             'GROUP scope violation: cannot access employee outside your group.',
@@ -367,14 +523,14 @@ export async function enforceEmployeeReadScope(
     }
     return {
       employeeId: requestedEmployeeId,
-      branchId: requestedBranchId ?? scope.branchId,
-      departmentId: scope.departmentId ?? undefined,
-      managerEmployeeId: scope.employeeId,
+      ...toBranchQueryFields(allowedBranchIds, requestedBranchId),
+      ...toDepartmentQueryFields(allowedDepartmentIds),
+      ...(scope?.employeeId ? { managerEmployeeId: scope.employeeId } : {}),
     };
   }
 
   // SELF scope
-  if (!scope) {
+  if (!scope?.employeeId) {
     throw new ForbiddenException(
       'SELF scope violation: user is not linked to an employee record.',
     );
@@ -410,14 +566,19 @@ export async function enforceEmployeeWriteScope(
   }
 
   const scope = await resolveActorEmployeeScope(service, tenantId, user, req);
+  const allowedBranchIds = resolveAllowedBranchIds(scope, req);
+  const allowedDepartmentIds = resolveAllowedDepartmentIds(scope, req);
 
   if (effectiveScope === 'BRANCH') {
-    if (!scope?.branchId) {
+    if (allowedBranchIds.length === 0) {
       throw new ForbiddenException(
         'BRANCH scope violation: user is not assigned to a branch.',
       );
     }
-    if (targetBranchId && targetBranchId !== scope.branchId) {
+    if (
+      targetBranchId &&
+      !matchesBranchFilter(allowedBranchIds, targetBranchId)
+    ) {
       throw new ForbiddenException(
         'BRANCH scope violation: cannot write records for another branch.',
       );
@@ -426,7 +587,7 @@ export async function enforceEmployeeWriteScope(
       tenantId,
       targetEmployeeId,
     );
-    if (!target || target.branchId !== scope.branchId) {
+    if (!target || !matchesBranchFilter(allowedBranchIds, target.branchId)) {
       throw new ForbiddenException(
         'BRANCH scope violation: target employee belongs to another branch.',
       );
@@ -434,22 +595,111 @@ export async function enforceEmployeeWriteScope(
     return;
   }
 
+  if (effectiveScope === 'DEPARTMENT') {
+    if (allowedDepartmentIds.length === 0) {
+      throw new ForbiddenException(
+        'DEPARTMENT scope violation: user has no department scope binding.',
+      );
+    }
+    if (
+      targetBranchId &&
+      allowedBranchIds.length > 0 &&
+      !matchesBranchFilter(allowedBranchIds, targetBranchId)
+    ) {
+      throw new ForbiddenException(
+        'DEPARTMENT scope violation: cannot write records for another branch.',
+      );
+    }
+    if (targetEmployeeId !== scope?.employeeId) {
+      const target = await service.findEmployeeScopeTarget(
+        tenantId,
+        targetEmployeeId,
+      );
+      if (!target) {
+        throw new ForbiddenException(
+          'DEPARTMENT scope violation: target employee is outside your department.',
+        );
+      }
+      if (
+        target.branchId &&
+        allowedBranchIds.length > 0 &&
+        !matchesBranchFilter(allowedBranchIds, target.branchId)
+      ) {
+        throw new ForbiddenException(
+          'DEPARTMENT scope violation: target employee belongs to another branch.',
+        );
+      }
+      if (
+        !target.departmentId ||
+        !allowedDepartmentIds.includes(target.departmentId)
+      ) {
+        throw new ForbiddenException(
+          'DEPARTMENT scope violation: target employee is outside your department.',
+        );
+      }
+    }
+    return;
+  }
+
+  if (effectiveScope === 'TEAM') {
+    if (!scope?.employeeId) {
+      throw new ForbiddenException(
+        'TEAM scope violation: user is not linked to an employee record.',
+      );
+    }
+    if (
+      targetBranchId &&
+      allowedBranchIds.length > 0 &&
+      !matchesBranchFilter(allowedBranchIds, targetBranchId)
+    ) {
+      throw new ForbiddenException(
+        'TEAM scope violation: cannot write records for another branch.',
+      );
+    }
+    if (targetEmployeeId !== scope.employeeId) {
+      const target = await service.findEmployeeScopeTarget(
+        tenantId,
+        targetEmployeeId,
+      );
+      if (!target) {
+        throw new ForbiddenException(
+          'TEAM scope violation: target employee is outside your direct reporting team.',
+        );
+      }
+      if (
+        target.branchId &&
+        allowedBranchIds.length > 0 &&
+        !matchesBranchFilter(allowedBranchIds, target.branchId)
+      ) {
+        throw new ForbiddenException(
+          'TEAM scope violation: target employee belongs to another branch.',
+        );
+      }
+      if (target.managerId !== scope.employeeId) {
+        throw new ForbiddenException(
+          'TEAM scope violation: target employee is outside your direct reporting team.',
+        );
+      }
+    }
+    return;
+  }
+
   if (effectiveScope === 'GROUP') {
-    if (!scope) {
+    if (!scope?.employeeId && allowedDepartmentIds.length === 0) {
       throw new ForbiddenException(
         'GROUP scope violation: user is not linked to an employee record.',
       );
     }
     if (
       targetBranchId &&
-      scope.branchId &&
-      targetBranchId !== scope.branchId
+      allowedBranchIds.length > 0 &&
+      !matchesBranchFilter(allowedBranchIds, targetBranchId)
     ) {
       throw new ForbiddenException(
         'GROUP scope violation: cannot write records for another branch.',
       );
     }
-    if (targetEmployeeId !== scope.employeeId) {
+    if (targetEmployeeId !== scope?.employeeId) {
       const target = await service.findEmployeeScopeTarget(
         tenantId,
         targetEmployeeId,
@@ -461,17 +711,18 @@ export async function enforceEmployeeWriteScope(
       }
       if (
         target.branchId &&
-        scope.branchId &&
-        target.branchId !== scope.branchId
+        allowedBranchIds.length > 0 &&
+        !matchesBranchFilter(allowedBranchIds, target.branchId)
       ) {
         throw new ForbiddenException(
           'GROUP scope violation: target employee belongs to another branch.',
         );
       }
       const inSameGroup =
-        (Boolean(scope.departmentId) &&
-          target.departmentId === scope.departmentId) ||
-        target.managerId === scope.employeeId;
+        (allowedDepartmentIds.length > 0 &&
+          Boolean(target.departmentId) &&
+          allowedDepartmentIds.includes(target.departmentId)) ||
+        (Boolean(scope?.employeeId) && target.managerId === scope?.employeeId);
       if (!inSameGroup) {
         throw new ForbiddenException(
           'GROUP scope violation: target employee is outside your group.',
@@ -481,7 +732,7 @@ export async function enforceEmployeeWriteScope(
     return;
   }
 
-  if (!scope || targetEmployeeId !== scope.employeeId) {
+  if (!scope?.employeeId || targetEmployeeId !== scope.employeeId) {
     throw new ForbiddenException(
       'SELF scope violation: cannot mutate another employee record.',
     );
@@ -506,7 +757,8 @@ export async function enforceBranchScope(
     return;
   }
   const scope = await resolveActorEmployeeScope(service, tenantId, user, req);
-  if (!scope?.branchId || targetBranchId !== scope.branchId) {
+  const allowedBranchIds = resolveAllowedBranchIds(scope, req);
+  if (!matchesBranchFilter(allowedBranchIds, targetBranchId)) {
     throw new ForbiddenException(
       'BRANCH scope violation: cannot act on another branch.',
     );
@@ -514,8 +766,8 @@ export async function enforceBranchScope(
 }
 
 /**
- * Enforces TENANT / BRANCH / GROUP / SELF branch read scope even when `requestedBranchId`
- * is omitted (ATT-02). Non-tenant actors are always pinned to their own branch.
+ * Enforces TENANT / BRANCH / DEPARTMENT / TEAM / GROUP / SELF branch read scope even when
+ * `requestedBranchId` is omitted (ATT-02). Non-tenant actors are always pinned to their allowed branches.
  */
 export async function enforceBranchReadScope(
   service: AttendanceLeaveService,
@@ -523,7 +775,11 @@ export async function enforceBranchReadScope(
   user: AuthenticatedUser | undefined,
   requestedBranchId?: string,
   req?: AttendanceRequestLike,
-): Promise<{ branchId?: string; effectiveScope: RequiredScopeTier }> {
+): Promise<{
+  branchId?: string;
+  branchIds?: string[];
+  effectiveScope: AttendanceScopeTier;
+}> {
   requireActor(user);
   const effectiveScope = resolveEffectiveScope(user, req);
   if (effectiveScope === 'TENANT') {
@@ -533,24 +789,135 @@ export async function enforceBranchReadScope(
     };
   }
   const scope = await resolveActorEmployeeScope(service, tenantId, user, req);
-  if (!scope?.branchId) {
+  const allowedBranchIds = resolveAllowedBranchIds(scope, req);
+  if (allowedBranchIds.length === 0) {
     throw new ForbiddenException(
       'BRANCH scope violation: user is not assigned to a branch.',
     );
   }
-  if (requestedBranchId && requestedBranchId !== scope.branchId) {
+  if (
+    requestedBranchId &&
+    !matchesBranchFilter(allowedBranchIds, requestedBranchId)
+  ) {
     throw new ForbiddenException(
       'BRANCH scope violation: cannot act on another branch.',
     );
   }
   return {
-    branchId: scope.branchId,
+    ...toBranchQueryFields(allowedBranchIds, requestedBranchId),
     effectiveScope,
   };
 }
 
+function assertTargetInScopedOrg(params: {
+  effectiveScope: Exclude<AttendanceScopeTier, 'TENANT' | 'SELF'>;
+  actorScope: UserEmployeeScopeRecord | null;
+  allowedBranchIds: readonly string[];
+  allowedDepartmentIds: readonly string[];
+  target: {
+    branchId: string | null;
+    departmentId: string | null;
+    managerId: string | null;
+  };
+  actionLabel: string;
+}): void {
+  const {
+    effectiveScope,
+    actorScope,
+    allowedBranchIds,
+    allowedDepartmentIds,
+    target,
+    actionLabel,
+  } = params;
+
+  if (effectiveScope === 'BRANCH') {
+    if (!matchesBranchFilter(allowedBranchIds, target.branchId)) {
+      throw new ForbiddenException(
+        `BRANCH scope violation: cannot ${actionLabel} for another branch.`,
+      );
+    }
+    return;
+  }
+
+  if (effectiveScope === 'DEPARTMENT') {
+    if (allowedDepartmentIds.length === 0) {
+      throw new ForbiddenException(
+        `DEPARTMENT scope violation: user has no department scope binding.`,
+      );
+    }
+    if (
+      target.branchId &&
+      allowedBranchIds.length > 0 &&
+      !matchesBranchFilter(allowedBranchIds, target.branchId)
+    ) {
+      throw new ForbiddenException(
+        `DEPARTMENT scope violation: cannot ${actionLabel} for another branch.`,
+      );
+    }
+    if (
+      !target.departmentId ||
+      !allowedDepartmentIds.includes(target.departmentId)
+    ) {
+      throw new ForbiddenException(
+        `DEPARTMENT scope violation: target employee is outside your department.`,
+      );
+    }
+    return;
+  }
+
+  if (effectiveScope === 'TEAM') {
+    if (!actorScope?.employeeId) {
+      throw new ForbiddenException(
+        `TEAM scope violation: user is not linked to an employee record.`,
+      );
+    }
+    if (
+      target.branchId &&
+      allowedBranchIds.length > 0 &&
+      !matchesBranchFilter(allowedBranchIds, target.branchId)
+    ) {
+      throw new ForbiddenException(
+        `TEAM scope violation: cannot ${actionLabel} for another branch.`,
+      );
+    }
+    if (target.managerId !== actorScope.employeeId) {
+      throw new ForbiddenException(
+        `TEAM scope violation: target employee is outside your direct reporting team.`,
+      );
+    }
+    return;
+  }
+
+  // GROUP scope (department OR direct reports)
+  if (!actorScope?.employeeId && allowedDepartmentIds.length === 0) {
+    throw new ForbiddenException(
+      `GROUP scope violation: user is not linked to an employee record.`,
+    );
+  }
+  if (
+    target.branchId &&
+    allowedBranchIds.length > 0 &&
+    !matchesBranchFilter(allowedBranchIds, target.branchId)
+  ) {
+    throw new ForbiddenException(
+      `GROUP scope violation: cannot ${actionLabel} for another branch.`,
+    );
+  }
+  const inGroup =
+    (allowedDepartmentIds.length > 0 &&
+      Boolean(target.departmentId) &&
+      allowedDepartmentIds.includes(target.departmentId!)) ||
+    (Boolean(actorScope?.employeeId) &&
+      target.managerId === actorScope?.employeeId);
+  if (!inGroup) {
+    throw new ForbiddenException(
+      `GROUP scope violation: target employee is outside your department or reporting group.`,
+    );
+  }
+}
+
 /**
- * Enforces BRANCH / GROUP / TENANT scope on leave approve & reject actions (S5-04).
+ * Enforces BRANCH / DEPARTMENT / TEAM / GROUP / TENANT scope on leave approve & reject actions (S5-04).
  */
 export async function enforceLeaveDecisionScope(
   service: AttendanceLeaveService,
@@ -582,50 +949,20 @@ export async function enforceLeaveDecisionScope(
     user,
     req,
   );
-
-  if (effectiveScope === 'BRANCH') {
-    if (
-      !actorScope?.branchId ||
-      !target.branchId ||
-      target.branchId !== actorScope.branchId
-    ) {
-      throw new ForbiddenException(
-        'BRANCH scope violation: cannot approve or reject leave for another branch.',
-      );
-    }
-    return;
-  }
-
-  // GROUP scope
-  if (!actorScope) {
-    throw new ForbiddenException(
-      'GROUP scope violation: user is not linked to an employee record.',
-    );
-  }
-  if (
-    target.branchId &&
-    actorScope.branchId &&
-    target.branchId !== actorScope.branchId
-  ) {
-    throw new ForbiddenException(
-      'GROUP scope violation: cannot approve or reject leave for another branch.',
-    );
-  }
-  const inGroup =
-    (Boolean(actorScope.departmentId) &&
-      target.departmentId === actorScope.departmentId) ||
-    target.managerId === actorScope.employeeId;
-  if (!inGroup) {
-    throw new ForbiddenException(
-      'GROUP scope violation: target employee is outside your department or reporting group.',
-    );
-  }
+  assertTargetInScopedOrg({
+    effectiveScope,
+    actorScope,
+    allowedBranchIds: resolveAllowedBranchIds(actorScope, req),
+    allowedDepartmentIds: resolveAllowedDepartmentIds(actorScope, req),
+    target,
+    actionLabel: 'approve or reject leave',
+  });
 }
 
 /**
  * Enforces scope & authorization for leave cancellation (`POST /leave/requests/:leaveId/cancel`):
  * - Self-cancel is permitted on PENDING / DRAFT leave requests.
- * - Cancelling APPROVED leave (or another employee's leave) requires HR/Manager within TENANT/BRANCH/GROUP scope.
+ * - Cancelling APPROVED leave (or another employee's leave) requires TENANT/BRANCH/DEPARTMENT/TEAM/GROUP scope.
  */
 export async function authorizeLeaveCancelScope(
   service: AttendanceLeaveService,
@@ -636,7 +973,7 @@ export async function authorizeLeaveCancelScope(
 ): Promise<{ allowApprovedCancel: boolean }> {
   const actorUserId = requireActor(user);
   // ATT-03: Respect Dynamic RBAC guardScope strictly without hardcoded role-key escalation.
-  const managementScope: RequiredScopeTier = resolveEffectiveScope(user, req);
+  const managementScope: AttendanceScopeTier = resolveEffectiveScope(user, req);
 
   const target = await service.findLeaveRequestScopeTarget(tenantId, leaveId);
   if (!target) {
@@ -666,51 +1003,27 @@ export async function authorizeLeaveCancelScope(
     return { allowApprovedCancel: true };
   }
 
-  if (managementScope === 'BRANCH') {
-    if (
-      !actorScope?.branchId ||
-      !target.branchId ||
-      target.branchId !== actorScope.branchId
-    ) {
-      throw new ForbiddenException(
-        'BRANCH scope violation: cannot cancel leave for another branch.',
-      );
-    }
-    return { allowApprovedCancel: true };
+  if (managementScope === 'SELF') {
+    throw new ForbiddenException(
+      isSelf
+        ? 'Four-Eyes Segregation of Duties violation: employees cannot self-cancel an already APPROVED leave request.'
+        : 'SELF scope violation: cannot cancel another employee leave request.',
+    );
   }
 
-  if (managementScope === 'GROUP') {
-    if (!actorScope) {
-      throw new ForbiddenException(
-        'GROUP scope violation: user is not linked to an employee record.',
-      );
-    }
-    const inGroup =
-      (Boolean(actorScope.departmentId) &&
-        target.departmentId === actorScope.departmentId) ||
-      target.managerId === actorScope.employeeId;
-    if (
-      !inGroup ||
-      (target.branchId &&
-        actorScope.branchId &&
-        target.branchId !== actorScope.branchId)
-    ) {
-      throw new ForbiddenException(
-        'GROUP scope violation: cannot cancel leave outside your department or reporting group.',
-      );
-    }
-    return { allowApprovedCancel: true };
-  }
-
-  throw new ForbiddenException(
-    isSelf
-      ? 'Four-Eyes Segregation of Duties violation: employees cannot self-cancel an already APPROVED leave request.'
-      : 'SELF scope violation: cannot cancel another employee leave request.',
-  );
+  assertTargetInScopedOrg({
+    effectiveScope: managementScope,
+    actorScope,
+    allowedBranchIds: resolveAllowedBranchIds(actorScope, req),
+    allowedDepartmentIds: resolveAllowedDepartmentIds(actorScope, req),
+    target,
+    actionLabel: 'cancel leave',
+  });
+  return { allowApprovedCancel: true };
 }
 
 /**
- * Enforces BRANCH / GROUP / TENANT scope on attendance exception resolution (S5-14).
+ * Enforces BRANCH / DEPARTMENT / TEAM / GROUP / TENANT scope on attendance exception resolution (S5-14).
  */
 export async function enforceExceptionResolutionScope(
   service: AttendanceLeaveService,
@@ -744,41 +1057,12 @@ export async function enforceExceptionResolutionScope(
     user,
     req,
   );
-
-  if (effectiveScope === 'BRANCH') {
-    if (
-      !actorScope?.branchId ||
-      !target.branchId ||
-      target.branchId !== actorScope.branchId
-    ) {
-      throw new ForbiddenException(
-        'BRANCH scope violation: cannot resolve attendance exception for another branch.',
-      );
-    }
-    return;
-  }
-
-  if (!actorScope) {
-    throw new ForbiddenException(
-      'GROUP scope violation: user is not linked to an employee record.',
-    );
-  }
-  if (
-    target.branchId &&
-    actorScope.branchId &&
-    target.branchId !== actorScope.branchId
-  ) {
-    throw new ForbiddenException(
-      'GROUP scope violation: cannot resolve attendance exception for another branch.',
-    );
-  }
-  const inGroup =
-    (Boolean(actorScope.departmentId) &&
-      target.departmentId === actorScope.departmentId) ||
-    target.managerId === actorScope.employeeId;
-  if (!inGroup) {
-    throw new ForbiddenException(
-      'GROUP scope violation: target employee is outside your department or reporting group.',
-    );
-  }
+  assertTargetInScopedOrg({
+    effectiveScope,
+    actorScope,
+    allowedBranchIds: resolveAllowedBranchIds(actorScope, req),
+    allowedDepartmentIds: resolveAllowedDepartmentIds(actorScope, req),
+    target,
+    actionLabel: 'resolve attendance exception',
+  });
 }

@@ -1141,7 +1141,7 @@ describe('AuthIamService & Security Guards', { timeout: 30_000 }, () => {
         effect: 'ALLOW',
         permissionTarget: 'core-hr:employees:read',
         scopeTier: 'BRANCH',
-        conditionsJson: { businessHoursOnly: true },
+        conditionsJson: { hourUtc: { gte: 8, lte: 17 } },
         version: 1,
       },
       {
@@ -1181,7 +1181,7 @@ describe('AuthIamService & Security Guards', { timeout: 30_000 }, () => {
     expect(listedHr?.grants).toHaveLength(3);
     expect(listedHr?.grants[0].scopeTier).toBe('BRANCH');
     expect(listedHr?.grants[0].conditionsJson).toEqual({
-      businessHoursOnly: true,
+      hourUtc: { gte: 8, lte: 17 },
     });
 
     // 2. Even OWNER cannot mutate system-default OWNER role grants!
@@ -1193,6 +1193,7 @@ describe('AuthIamService & Security Guards', { timeout: 30_000 }, () => {
         roleId: ownerRoleId,
         roleName: 'OWNER',
         roleVersion: 1,
+        isSystemDefault: true,
         permissionStrings: ['*:*'],
         assignedAt: new Date(),
       },
@@ -1237,7 +1238,23 @@ describe('AuthIamService & Security Guards', { timeout: 30_000 }, () => {
       ),
     ).rejects.toThrow(/PRM-13/);
 
-    // 3b. Non-OWNER cannot escalate BRANCH -> TENANT or drop caller ABAC conditions
+    // 3b. Non-OWNER cannot escalate BRANCH -> TENANT, drop caller ABAC conditions, or supply non-allowlisted condition keys
+    await expect(
+      service.replaceRoleGrants(
+        tenantA,
+        customRoleId,
+        [
+          {
+            effect: 'ALLOW',
+            permissionTarget: 'core-hr:employees:read',
+            scopeTier: 'BRANCH',
+            conditionsJson: { businessHoursOnly: true },
+          },
+        ],
+        hrUserId,
+      ),
+    ).rejects.toThrow(/INVALID_CONDITION_RULE/);
+
     await expect(
       service.replaceRoleGrants(
         tenantA,
@@ -1247,7 +1264,7 @@ describe('AuthIamService & Security Guards', { timeout: 30_000 }, () => {
             effect: 'ALLOW',
             permissionTarget: 'core-hr:employees:read',
             scopeTier: 'TENANT',
-            conditionsJson: { businessHoursOnly: true },
+            conditionsJson: { hourUtc: { gte: 8, lte: 17 } },
           },
         ],
         hrUserId,
@@ -1326,7 +1343,7 @@ describe('AuthIamService & Security Guards', { timeout: 30_000 }, () => {
           effect: 'ALLOW',
           permissionTarget: 'core-hr:employees:read',
           scopeTier: 'SELF',
-          conditionsJson: { businessHoursOnly: true },
+          conditionsJson: { hourUtc: { gte: 8, lte: 17 } },
         },
         {
           effect: 'ALLOW',
@@ -1382,6 +1399,24 @@ describe('AuthIamService & Security Guards', { timeout: 30_000 }, () => {
     ).rejects.toThrow(ForbiddenException);
 
     const approverId = randomUUID();
+    // Approver without OWNER or payroll:cycles:approve grant is blocked by PRM-13
+    await expect(
+      service.approveBreakGlassLease(tenantA, lease.leaseId, approverId),
+    ).rejects.toThrow(/PRM-13/);
+
+    repo.userRoles.set(`${tenantA}:${approverId}`, [
+      {
+        userRoleId: randomUUID(),
+        tenantId: tenantA,
+        membershipId: randomUUID(),
+        roleId: randomUUID(),
+        roleName: 'OWNER',
+        roleVersion: 1,
+        isSystemDefault: true,
+        permissionStrings: ['*:*'],
+        assignedAt: new Date(),
+      },
+    ]);
     const beforeApproveMs = Date.now();
     const approved = await service.approveBreakGlassLease(
       tenantA,
@@ -1516,6 +1551,11 @@ describe('AuthIamService & Security Guards', { timeout: 30_000 }, () => {
       actorEmployeeId: 'emp-1',
       actorBranchId: 'branch-1',
       actorDepartmentId: 'dept-1',
+      hasSensitiveSalaryGrant: false,
+      hasPiiUnmask: false,
+      hasIdentityBankingPii: false,
+      hasCompensationPayrollPii: false,
+      scopeBindings: null,
     });
   });
 

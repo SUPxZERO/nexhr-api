@@ -53,13 +53,17 @@ export const REPORT_ENTITY_DOMAIN_PERMISSION: Readonly<
   worm_audit_logs: 'audit:worm:read',
   change_requests: 'config:snapshots:read',
   custom_field_definitions: 'config:custom-fields:read',
+  job_requisitions: 'recruitment:jobs:read',
+  candidate_applications: 'recruitment:candidates:read',
 };
 
 const SCOPE_RANK: Readonly<Record<ReportScopeTier, number>> = {
   SELF: 1,
-  GROUP: 2,
-  BRANCH: 3,
-  TENANT: 4,
+  TEAM: 2,
+  DEPARTMENT: 3,
+  GROUP: 3,
+  BRANCH: 4,
+  TENANT: 5,
 };
 
 function minReportScope(
@@ -145,6 +149,25 @@ const CHANGE_REQUEST_STATUS_VALUES = new Set([
   'INVALIDATED',
   'CANCELLED',
 ]);
+const JOB_REQUISITION_STATUS_VALUES = new Set(['DRAFT', 'OPEN', 'CLOSED']);
+const CANDIDATE_STAGE_VALUES = new Set([
+  'APPLIED',
+  'SCREENING',
+  'SCREENED',
+  'SHORTLISTED',
+  'INTERVIEW',
+  'OFFER',
+  'HIRED',
+  'REJECTED',
+  'WITHDRAWN',
+]);
+const CANDIDATE_EVAL_STATUS_VALUES = new Set([
+  'QUEUED',
+  'PARSING',
+  'SCORED',
+  'FAILED',
+]);
+const CANDIDATE_RANK_TIER_VALUES = new Set(['A', 'B', 'C', 'D']);
 
 const REPORT_COLUMN_SCHEMAS: Readonly<
   Record<AllowedReportEntity, Readonly<Record<string, ReportColumnSchema>>>
@@ -244,6 +267,39 @@ const REPORT_COLUMN_SCHEMAS: Readonly<
     version: { kind: 'int' },
     createdAt: { kind: 'date' },
   },
+  job_requisitions: {
+    jobId: { kind: 'uuid' },
+    departmentId: { kind: 'uuid' },
+    snapshotId: { kind: 'uuid' },
+    defaultRoleId: { kind: 'uuid', nullable: true },
+    jobTitle: { kind: 'string' },
+    headcount: { kind: 'int' },
+    status: { kind: 'enum', enumValues: JOB_REQUISITION_STATUS_VALUES },
+    version: { kind: 'int' },
+    createdAt: { kind: 'date' },
+    updatedAt: { kind: 'date' },
+  },
+  // Strictly blind-safe columns ONLY — candidatePiiEnc, cvObjectKey, and scrubbedText are permanently excluded (BR-22)
+  candidate_applications: {
+    applicationId: { kind: 'uuid' },
+    jobId: { kind: 'uuid' },
+    sourceChannel: { kind: 'string' },
+    stage: { kind: 'enum', enumValues: CANDIDATE_STAGE_VALUES },
+    evalStatus: { kind: 'enum', enumValues: CANDIDATE_EVAL_STATUS_VALUES },
+    rankTier: {
+      kind: 'enum',
+      nullable: true,
+      enumValues: CANDIDATE_RANK_TIER_VALUES,
+    },
+    detScore: { kind: 'decimal', nullable: true },
+    bm25Score: { kind: 'decimal', nullable: true },
+    semanticScore: { kind: 'decimal', nullable: true },
+    compositeScore: { kind: 'decimal', nullable: true },
+    knockoutPassed: { kind: 'boolean' },
+    convertedEmployeeId: { kind: 'uuid', nullable: true },
+    createdAt: { kind: 'date' },
+    updatedAt: { kind: 'date' },
+  },
 };
 
 const ALLOWED_REPORT_FIELDS: Record<AllowedReportEntity, ReadonlySet<string>> = {
@@ -260,6 +316,12 @@ const ALLOWED_REPORT_FIELDS: Record<AllowedReportEntity, ReadonlySet<string>> = 
   change_requests: new Set(Object.keys(REPORT_COLUMN_SCHEMAS.change_requests)),
   custom_field_definitions: new Set(
     Object.keys(REPORT_COLUMN_SCHEMAS.custom_field_definitions),
+  ),
+  job_requisitions: new Set(
+    Object.keys(REPORT_COLUMN_SCHEMAS.job_requisitions),
+  ),
+  candidate_applications: new Set(
+    Object.keys(REPORT_COLUMN_SCHEMAS.candidate_applications),
   ),
 };
 
@@ -484,6 +546,8 @@ const REPORT_ENTITY_LABELS: Readonly<Record<AllowedReportEntity, string>> = {
   worm_audit_logs: 'WORM Audit Logs',
   change_requests: 'Change Requests',
   custom_field_definitions: 'Custom Field Definitions',
+  job_requisitions: 'Job Requisitions',
+  candidate_applications: 'Candidate Applications (Blind-Safe)',
 };
 
 function formatReportColumnHeader(field: string): string {
@@ -1010,9 +1074,14 @@ export class WormAuditReportBuilderService {
       );
     }
 
-    if (effectiveScope === 'GROUP' && !callerScope.actorDepartmentId) {
+    if (
+      (effectiveScope === 'GROUP' ||
+        effectiveScope === 'DEPARTMENT' ||
+        effectiveScope === 'TEAM') &&
+      !callerScope.actorDepartmentId
+    ) {
       throw new ForbiddenException(
-        `GROUP scope report query on "${entity}" requires an assigned employee department.`,
+        `${effectiveScope} scope report query on "${entity}" requires an assigned employee department.`,
       );
     }
 
@@ -1030,7 +1099,10 @@ export class WormAuditReportBuilderService {
 
     if (
       entity === 'payroll_cycles' &&
-      (effectiveScope === 'SELF' || effectiveScope === 'GROUP')
+      (effectiveScope === 'SELF' ||
+        effectiveScope === 'TEAM' ||
+        effectiveScope === 'DEPARTMENT' ||
+        effectiveScope === 'GROUP')
     ) {
       throw new ForbiddenException(
         `Insufficient scope (${effectiveScope}) to query report entity "payroll_cycles" (requires BRANCH or TENANT scope).`,

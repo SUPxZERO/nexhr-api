@@ -7,6 +7,7 @@ import {
 import { Reflector } from '@nestjs/core';
 import {
   PERMISSIONS,
+  SENSITIVE_COMPENSATION_PAYROLL_TARGETS,
   SENSITIVE_SALARY_PERMISSION_TARGETS,
 } from '../constants/permissions.catalog';
 import {
@@ -15,30 +16,64 @@ import {
   REQUIRE_PERMISSION_KEY,
   type AuthenticatedUser,
   type PermissionRequirement,
-  type RequiredScopeTier,
   type RequiredSensitivityTier,
 } from '../decorators';
+import { ACTION_SCOPE_META } from '../decorators/action.decorator';
+import type { ActionScopeTier } from '../../core/registry';
+import type {
+  ScopeTierType,
+  UserRoleScopeBindings,
+} from '../../modules/auth-iam/data-access/interfaces/auth-rbac.repository.interface';
 import { AuthIamService } from '../../modules/auth-iam/services/auth-iam.service';
 import { DynamicRbacEngineService } from '../../modules/auth-iam/services/sub-modules/dynamic-rbac-engine.service';
 
 export interface RbacContext {
-  effectiveScope: RequiredScopeTier;
+  effectiveScope: ScopeTierType;
   actorUserId: string;
   actorEmployeeId: string | null;
   actorBranchId: string | null;
   actorDepartmentId: string | null;
   hasSensitiveSalaryGrant?: boolean;
   hasPiiUnmask?: boolean;
+  hasIdentityBankingPii?: boolean;
+  hasCompensationPayrollPii?: boolean;
+  scopeBindings?: UserRoleScopeBindings | null;
   grantedClassifications?: RequiredSensitivityTier[];
 }
+
+export type RbacRequestContext = RbacContext;
 
 interface RbacRequestLike {
   user?: AuthenticatedUser;
   rbacContext?: RbacContext;
 }
 
-const SENSITIVE_SALARY_TARGET_SET: ReadonlySet<string> = new Set(
-  SENSITIVE_SALARY_PERMISSION_TARGETS,
+const CORE_HR_IDENTITY_BANKING_TARGETS: readonly string[] = [
+  PERMISSIONS.CORE_HR_PII_IDENTITY_READ,
+  PERMISSIONS.CORE_HR_PII_BANK_READ,
+  PERMISSIONS.CORE_HR_PII_BANK_WRITE,
+];
+
+const CORE_HR_COMPENSATION_TARGETS: readonly string[] = [
+  ...SENSITIVE_SALARY_PERMISSION_TARGETS,
+  PERMISSIONS.CORE_HR_SALARY_WRITE,
+  PERMISSIONS.CORE_HR_CONTRACTS_WRITE,
+  PERMISSIONS.CORE_HR_CONTRACTS_EXPORT,
+  PERMISSIONS.CORE_HR_ADVANCES_READ,
+  PERMISSIONS.CORE_HR_ADVANCES_WRITE,
+  PERMISSIONS.CORE_HR_EMPLOYEES_OPENING_BALANCES_WRITE,
+];
+
+const CORE_HR_IDENTITY_BANKING_SET: ReadonlySet<string> = new Set(
+  CORE_HR_IDENTITY_BANKING_TARGETS,
+);
+
+const CORE_HR_COMPENSATION_SET: ReadonlySet<string> = new Set(
+  CORE_HR_COMPENSATION_TARGETS,
+);
+
+const COMPENSATION_PAYROLL_TARGET_SET: ReadonlySet<string> = new Set(
+  SENSITIVE_COMPENSATION_PAYROLL_TARGETS,
 );
 
 @Injectable()
@@ -92,6 +127,11 @@ export class RbacGuard implements CanActivate {
         actorEmployeeId: actorCtx?.employeeId ?? null,
         actorBranchId: actorCtx?.branchId ?? null,
         actorDepartmentId: actorCtx?.departmentId ?? null,
+        hasSensitiveSalaryGrant: false,
+        hasPiiUnmask: false,
+        hasIdentityBankingPii: false,
+        hasCompensationPayrollPii: false,
+        scopeBindings: null,
       };
       return true;
     }
@@ -117,11 +157,17 @@ export class RbacGuard implements CanActivate {
       departmentId: actorCtx?.departmentId ?? null,
     };
 
+    const actionScope = this.reflector.getAllAndOverride<
+      ActionScopeTier | undefined
+    >(ACTION_SCOPE_META, targets);
+    const requestedScope: ScopeTierType =
+      actionScope ?? requirement!.scope ?? 'TENANT';
+
     const decision = await this.dynamicRbac.evaluatePermission({
       tenantId,
       userId,
       permissionTarget: requirement!.target,
-      requestedScope: requirement!.scope ?? 'TENANT',
+      requestedScope,
       fieldSensitivity: requirement!.sensitivity,
       context: evalContext,
     });
@@ -132,14 +178,20 @@ export class RbacGuard implements CanActivate {
       );
     }
 
-    const { hasSensitiveSalaryGrant, hasPiiUnmask, grantedClassifications } =
-      await this.resolveSensitiveCapabilities({
-        tenantId,
-        userId,
-        requirement: requirement!,
-        effectiveScope: decision.effectiveScope,
-        evalContext,
-      });
+    const {
+      hasSensitiveSalaryGrant,
+      hasPiiUnmask,
+      hasIdentityBankingPii,
+      hasCompensationPayrollPii,
+      scopeBindings,
+      grantedClassifications,
+    } = await this.resolveSensitiveCapabilities({
+      tenantId,
+      userId,
+      requirement: requirement!,
+      effectiveScope: decision.effectiveScope,
+      evalContext,
+    });
 
     request.rbacContext = {
       effectiveScope: decision.effectiveScope,
@@ -149,6 +201,9 @@ export class RbacGuard implements CanActivate {
       actorDepartmentId: actorCtx?.departmentId ?? null,
       hasSensitiveSalaryGrant,
       hasPiiUnmask,
+      hasIdentityBankingPii,
+      hasCompensationPayrollPii,
+      scopeBindings,
       grantedClassifications,
     };
 
@@ -156,19 +211,20 @@ export class RbacGuard implements CanActivate {
   }
 
   /**
-   * Resolves Sensitive field-classification flags strictly from Dynamic RBAC
-   * grants (never hardcoded role keys).
+   * Resolves 3-Pack Sensitive PII capabilities and per-user `scopeBindings`
+   * strictly from Dynamic RBAC grants (never hardcoded role keys).
    *
-   * Uses `getEffectivePermissions()` as a zero-audit pre-filter so normal
-   * EMPLOYEE/BRANCH_MANAGER requests without explicit non-wildcard Sensitive
-   * grants do not generate false-positive WORM permission-denial logs, then
-   * confirms scope sufficiency & ABAC conditions via `evaluatePermission()`.
+   * Uses `getEffectiveAccessSnapshot()` / `getEffectivePermissions()` as a
+   * zero-audit pre-filter so normal EMPLOYEE/BRANCH_MANAGER requests without
+   * explicit non-wildcard Sensitive grants do not generate false-positive WORM
+   * permission-denial logs, then confirms scope sufficiency & ABAC conditions
+   * via `evaluatePermission()`.
    */
   private async resolveSensitiveCapabilities(params: {
     tenantId: string;
     userId: string;
     requirement: PermissionRequirement;
-    effectiveScope: RequiredScopeTier;
+    effectiveScope: ScopeTierType;
     evalContext: {
       actorEmployeeId: string | null;
       branchId: string | null;
@@ -177,48 +233,89 @@ export class RbacGuard implements CanActivate {
   }): Promise<{
     hasSensitiveSalaryGrant: boolean;
     hasPiiUnmask: boolean;
+    hasIdentityBankingPii: boolean;
+    hasCompensationPayrollPii: boolean;
+    scopeBindings: UserRoleScopeBindings | null;
     grantedClassifications: RequiredSensitivityTier[];
   }> {
+    const target = params.requirement.target;
     const primaryPassedSensitive = params.requirement.sensitivity === 'Sensitive';
+    const isCoreHrRoute = target.startsWith('core-hr:');
+    const isPayrollRoute = target.startsWith('payroll:');
+    const isRecruitmentRoute = target.startsWith('recruitment:');
 
-    let hasSensitiveSalaryGrant =
-      primaryPassedSensitive &&
-      SENSITIVE_SALARY_TARGET_SET.has(params.requirement.target);
+    const compensationTargetList = isPayrollRoute
+      ? SENSITIVE_COMPENSATION_PAYROLL_TARGETS
+      : CORE_HR_COMPENSATION_TARGETS;
+    const compensationTargetSet = isPayrollRoute
+      ? COMPENSATION_PAYROLL_TARGET_SET
+      : CORE_HR_COMPENSATION_SET;
+
+    let hasCompensationPayrollPii =
+      primaryPassedSensitive && compensationTargetSet.has(target);
     let hasPiiUnmask =
+      primaryPassedSensitive && target === PERMISSIONS.RECRUITMENT_PII_UNMASK;
+    let hasIdentityBankingPii =
       primaryPassedSensitive &&
-      params.requirement.target === PERMISSIONS.RECRUITMENT_PII_UNMASK;
+      (isRecruitmentRoute
+        ? target === PERMISSIONS.RECRUITMENT_PII_UNMASK
+        : CORE_HR_IDENTITY_BANKING_SET.has(target));
 
-    if (
-      (!hasSensitiveSalaryGrant || !hasPiiUnmask) &&
-      typeof this.dynamicRbac.getEffectivePermissions === 'function'
-    ) {
+    let scopeBindings: UserRoleScopeBindings | null = null;
+    let effectivePerms: string[] | null = null;
+
+    if (typeof this.dynamicRbac.getEffectiveAccessSnapshot === 'function') {
+      const snapshot = await this.dynamicRbac.getEffectiveAccessSnapshot(
+        params.tenantId,
+        params.userId,
+      );
+      effectivePerms = snapshot?.permissions ?? [];
+      scopeBindings = snapshot?.scopeBindings ?? null;
+    } else if (typeof this.dynamicRbac.getEffectivePermissions === 'function') {
       const effective = await this.dynamicRbac.getEffectivePermissions(
         params.tenantId,
         params.userId,
       );
+      effectivePerms = effective?.permissions ?? [];
+    }
+
+    if (effectivePerms !== null) {
       const explicitNonWildcardPerms = new Set(
-        (effective?.permissions ?? []).filter((perm) => !perm.includes('*')),
+        effectivePerms.filter((perm) => !perm.includes('*')),
       );
 
-      const candidateSalaryTargets = !hasSensitiveSalaryGrant
-        ? SENSITIVE_SALARY_PERMISSION_TARGETS.filter((target) =>
-            explicitNonWildcardPerms.has(target),
-          )
+      const candidateCompTargets = !hasCompensationPayrollPii
+        ? compensationTargetList.filter((t) => explicitNonWildcardPerms.has(t))
         : [];
+      const candidateIdentityTargets =
+        !hasIdentityBankingPii && !isRecruitmentRoute
+          ? CORE_HR_IDENTITY_BANKING_TARGETS.filter((t) =>
+              explicitNonWildcardPerms.has(t),
+            )
+          : [];
       const checkPiiUnmask =
         !hasPiiUnmask &&
         explicitNonWildcardPerms.has(PERMISSIONS.RECRUITMENT_PII_UNMASK);
 
-      const [salaryAllowed, piiAllowed] = await Promise.all([
-        candidateSalaryTargets.length > 0
+      const [compAllowed, identityAllowed, piiAllowed] = await Promise.all([
+        candidateCompTargets.length > 0
           ? this.evaluateAnySensitiveTarget(
-              candidateSalaryTargets,
+              candidateCompTargets,
               params.tenantId,
               params.userId,
               params.effectiveScope,
               params.evalContext,
             )
-          : Promise.resolve(hasSensitiveSalaryGrant),
+          : Promise.resolve(hasCompensationPayrollPii),
+        candidateIdentityTargets.length > 0
+          ? this.evaluateAnySensitiveTarget(
+              candidateIdentityTargets,
+              params.tenantId,
+              params.userId,
+              params.effectiveScope,
+              params.evalContext,
+            )
+          : Promise.resolve(hasIdentityBankingPii),
         checkPiiUnmask
           ? this.evaluateSensitiveTarget(
               PERMISSIONS.RECRUITMENT_PII_UNMASK,
@@ -230,16 +327,20 @@ export class RbacGuard implements CanActivate {
           : Promise.resolve(hasPiiUnmask),
       ]);
 
-      hasSensitiveSalaryGrant = salaryAllowed;
+      hasCompensationPayrollPii = compAllowed;
       hasPiiUnmask = piiAllowed;
+      hasIdentityBankingPii = isRecruitmentRoute ? piiAllowed : identityAllowed;
     }
+
+    const hasSensitiveSalaryGrant = hasCompensationPayrollPii;
 
     const grantedClassifications: RequiredSensitivityTier[] = ['Basic'];
     const targetDomainSensitive =
       primaryPassedSensitive ||
-      (params.requirement.target.startsWith('core-hr:') &&
-        hasSensitiveSalaryGrant) ||
-      (params.requirement.target.startsWith('recruitment:') && hasPiiUnmask);
+      (isCoreHrRoute &&
+        (hasCompensationPayrollPii || hasIdentityBankingPii)) ||
+      (isPayrollRoute && hasCompensationPayrollPii) ||
+      (isRecruitmentRoute && hasPiiUnmask);
 
     if (
       targetDomainSensitive ||
@@ -254,6 +355,9 @@ export class RbacGuard implements CanActivate {
     return {
       hasSensitiveSalaryGrant,
       hasPiiUnmask,
+      hasIdentityBankingPii,
+      hasCompensationPayrollPii,
+      scopeBindings,
       grantedClassifications,
     };
   }
@@ -262,7 +366,7 @@ export class RbacGuard implements CanActivate {
     targets: readonly string[],
     tenantId: string,
     userId: string,
-    requestedScope: RequiredScopeTier,
+    requestedScope: ScopeTierType,
     evalContext: {
       actorEmployeeId: string | null;
       branchId: string | null;
@@ -288,7 +392,7 @@ export class RbacGuard implements CanActivate {
     permissionTarget: string,
     tenantId: string,
     userId: string,
-    requestedScope: RequiredScopeTier,
+    requestedScope: ScopeTierType,
     evalContext: {
       actorEmployeeId: string | null;
       branchId: string | null;

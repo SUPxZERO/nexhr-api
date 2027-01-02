@@ -46,6 +46,8 @@ import {
 import {
   MetaConfigService,
   type MergedLayoutPreferenceResult,
+  type ResetLayoutInput,
+  type ResetLayoutResult,
   type UpsertLayoutInput,
 } from './sub-modules/meta-config.service';
 import {
@@ -352,6 +354,10 @@ export class DynamicConfigAuditService {
     input: UpsertLayoutInput,
   ): Promise<RoleLayoutPreferenceRecord> {
     return this.requireMetaConfig().upsertLayoutPreference(input);
+  }
+
+  deleteLayoutPreference(input: ResetLayoutInput): Promise<ResetLayoutResult> {
+    return this.requireMetaConfig().deleteLayoutPreference(input);
   }
 
   private requireMetaConfig(): MetaConfigService {

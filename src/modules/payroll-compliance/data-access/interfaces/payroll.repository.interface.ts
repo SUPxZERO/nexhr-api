@@ -1,3 +1,5 @@
+import type { UnitOfWork } from '../../../../common/types/unit-of-work';
+
 export const PAYROLL_REPOSITORY = Symbol('PAYROLL_REPOSITORY');
 
 /**
@@ -304,6 +306,7 @@ export interface PayrollCycleSummary {
   totalDisbursement: string;
   preparerId: string;
   approverId: string | null;
+  soloOwnerOverride?: boolean;
   glExportBatchId: string | null;
   lockedAt: Date | null;
   createdAt: Date;
@@ -387,6 +390,15 @@ export interface ApproveCyclePersistInput {
   approverId: string;
   preparerId: string;
   summaryEn: string;
+  soloOwnerOverride?: boolean;
+  overrideReason?: string | null;
+}
+
+export interface SoloOwnerOverrideEligibilityRecord {
+  isActiveSystemDefaultOwner: boolean;
+  activeOwnerCount: number;
+  mfaEnabled: boolean;
+  totpSecretEnc: string | null;
 }
 
 export interface MarkCyclePaidPersistInput {
@@ -431,6 +443,46 @@ export interface PayrollCycleExportAggregate {
   totalNetKhr: string;
   totalTaxKhr: string;
   totalNssfKhr: string;
+}
+
+export interface ApproveCyclePersistResult {
+  cycleId: string;
+  cycleStatus: 'LOCKED';
+  approverId: string;
+  lockedAt: Date;
+  auditId: string;
+  lockedAttendanceSummaryCount?: number;
+  lockedDailyScheduleCount?: number;
+}
+
+export interface CreateForwardPayrollAdjustmentInput {
+  tenantId: string;
+  employeeId: string;
+  originCycleId: string;
+  componentCode: string;
+  deltaAmountKhr: string;
+  sourceType: string;
+  diffJson: Record<string, unknown>;
+  actorUserId: string;
+  targetCycleId?: string | null;
+  approvalWorkflowId?: string | null;
+  status?: 'PENDING' | 'APPROVED';
+  summaryEn?: string;
+}
+
+export interface PayrollAdjustmentRecord {
+  adjustmentId: string;
+  tenantId: string;
+  employeeId: string;
+  originCycleId: string;
+  targetCycleId: string | null;
+  componentCode: string;
+  deltaAmountKhr: string;
+  sourceType: string;
+  diffJson: Record<string, unknown>;
+  status: string;
+  approvalWorkflowId: string | null;
+  createdAt: Date;
 }
 
 export interface RecordPayrollWormAuditInput {
@@ -501,7 +553,40 @@ export interface IPayrollRepository {
 
   approveCycleAndAudit(
     input: ApproveCyclePersistInput,
-  ): Promise<{ cycleId: string; cycleStatus: 'LOCKED'; approverId: string; lockedAt: Date; auditId: string }>;
+  ): Promise<ApproveCyclePersistResult>;
+
+  approveCycleAndAuditInUow?(
+    uow: UnitOfWork,
+    input: ApproveCyclePersistInput,
+  ): Promise<ApproveCyclePersistResult>;
+
+  findCycleByIdInUow?(
+    uow: UnitOfWork,
+    tenantId: string,
+    cycleId: string,
+  ): Promise<PayrollCycleSummary | null>;
+
+  listPayslipsForCycleInUow?(
+    uow: UnitOfWork,
+    tenantId: string,
+    cycleId: string,
+  ): Promise<PayslipDetailRecord[]>;
+
+  findPreviousCycleTotalsInUow?(
+    uow: UnitOfWork,
+    tenantId: string,
+    periodMonth: string,
+  ): Promise<PreviousCycleTotals | null>;
+
+  createForwardPayrollAdjustmentInUow?(
+    uow: UnitOfWork,
+    input: CreateForwardPayrollAdjustmentInput,
+  ): Promise<PayrollAdjustmentRecord>;
+
+  recordWormAuditLogInUow?(
+    uow: UnitOfWork,
+    input: RecordPayrollWormAuditInput,
+  ): Promise<{ auditId: string }>;
 
   markCyclePaidAndAudit(
     input: MarkCyclePaidPersistInput,
@@ -526,6 +611,11 @@ export interface IPayrollRepository {
     tenantId: string,
     userId: string,
   ): Promise<ActorEmployeeScopeRecord | null>;
+
+  getSoloOwnerOverrideEligibility?(
+    tenantId: string,
+    userId: string,
+  ): Promise<SoloOwnerOverrideEligibilityRecord | null>;
 
   recordWormAuditLog?(
     input: RecordPayrollWormAuditInput,

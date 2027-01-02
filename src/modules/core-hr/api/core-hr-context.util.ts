@@ -7,24 +7,47 @@ import type { AuthenticatedUser } from '../../../common/decorators';
 
 export type EffectiveScope = 'SELF' | 'GROUP' | 'BRANCH' | 'TENANT';
 
+export type RawRbacScopeTier =
+  | EffectiveScope
+  | 'TEAM'
+  | 'DEPARTMENT';
+
+export interface CoreHrScopeBindings {
+  branchIds?: string[];
+  departmentIds?: string[];
+  includeSubDepts?: boolean;
+}
+
 export interface CoreHrRbacContext {
   effectiveScope: EffectiveScope;
   actorUserId: string;
   actorEmployeeId: string | null;
   actorBranchId: string | null;
   actorDepartmentId: string | null;
+  scopeBindings?: CoreHrScopeBindings | null;
   hasSensitiveSalaryGrant?: boolean;
+  hasIdentityBankingPii?: boolean;
+  hasCompensationPayrollPii?: boolean;
+}
+
+export interface EmployeePiiClearance {
+  includeSensitive: boolean;
+  hasIdentityBankingPii: boolean;
+  hasCompensationPayrollPii: boolean;
 }
 
 export interface CoreHrRequestLike {
   user?: AuthenticatedUser;
   rbacContext?: {
-    effectiveScope?: EffectiveScope | 'DEPARTMENT';
+    effectiveScope?: RawRbacScopeTier;
     actorUserId?: string;
     actorEmployeeId?: string | null;
     actorBranchId?: string | null;
     actorDepartmentId?: string | null;
+    scopeBindings?: CoreHrScopeBindings | null;
     hasSensitiveSalaryGrant?: boolean;
+    hasIdentityBankingPii?: boolean;
+    hasCompensationPayrollPii?: boolean;
   };
 }
 
@@ -52,10 +75,10 @@ export function requireActorUser(
 }
 
 function normalizeScopeTier(
-  rawScope?: EffectiveScope | 'DEPARTMENT',
+  rawScope?: RawRbacScopeTier,
 ): EffectiveScope {
   if (!rawScope) return 'SELF';
-  if (rawScope === 'DEPARTMENT') return 'GROUP';
+  if (rawScope === 'DEPARTMENT' || rawScope === 'TEAM') return 'GROUP';
   if (
     rawScope === 'SELF' ||
     rawScope === 'GROUP' ||
@@ -67,9 +90,50 @@ function normalizeScopeTier(
   throw new ForbiddenException(`Invalid RBAC scope tier: ${String(rawScope)}`);
 }
 
+function normalizeScopeBindings(
+  raw: CoreHrScopeBindings | null | undefined,
+): CoreHrScopeBindings | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const branchIds = Array.isArray(raw.branchIds)
+    ? Array.from(
+        new Set(
+          raw.branchIds
+            .filter((v): v is string => typeof v === 'string')
+            .map((v) => v.trim())
+            .filter((v) => v.length > 0),
+        ),
+      )
+    : undefined;
+  const departmentIds = Array.isArray(raw.departmentIds)
+    ? Array.from(
+        new Set(
+          raw.departmentIds
+            .filter((v): v is string => typeof v === 'string')
+            .map((v) => v.trim())
+            .filter((v) => v.length > 0),
+        ),
+      )
+    : undefined;
+  const includeSubDepts =
+    typeof raw.includeSubDepts === 'boolean' ? raw.includeSubDepts : undefined;
+  if (
+    (!branchIds || branchIds.length === 0) &&
+    (!departmentIds || departmentIds.length === 0) &&
+    includeSubDepts === undefined
+  ) {
+    return null;
+  }
+  return {
+    ...(branchIds && branchIds.length > 0 ? { branchIds } : {}),
+    ...(departmentIds && departmentIds.length > 0 ? { departmentIds } : {}),
+    ...(includeSubDepts !== undefined ? { includeSubDepts } : {}),
+  };
+}
+
 /**
  * Resolves caller RBAC scope context and FAILS CLOSED (403) whenever a
- * `BRANCH`- or `GROUP`-scoped actor lacks a bound `actorBranchId` / `actorDepartmentId`.
+ * `BRANCH`- or `GROUP`-scoped actor lacks a bound `actorBranchId` / `actorDepartmentId`
+ * (or matching `scopeBindings`).
  */
 export function resolveRbacContext(
   request: CoreHrRequestLike,
@@ -84,6 +148,9 @@ export function resolveRbacContext(
   const effectiveScope = normalizeScopeTier(
     request.rbacContext?.effectiveScope,
   );
+  const scopeBindings = normalizeScopeBindings(
+    request.rbacContext?.scopeBindings,
+  );
   const actorEmployeeId =
     typeof request.rbacContext?.actorEmployeeId === 'string' &&
     request.rbacContext.actorEmployeeId.trim().length > 0
@@ -93,12 +160,12 @@ export function resolveRbacContext(
     typeof request.rbacContext?.actorBranchId === 'string' &&
     request.rbacContext.actorBranchId.trim().length > 0
       ? request.rbacContext.actorBranchId.trim()
-      : null;
+      : (scopeBindings?.branchIds?.[0] ?? null);
   const actorDepartmentId =
     typeof request.rbacContext?.actorDepartmentId === 'string' &&
     request.rbacContext.actorDepartmentId.trim().length > 0
       ? request.rbacContext.actorDepartmentId.trim()
-      : null;
+      : (scopeBindings?.departmentIds?.[0] ?? null);
 
   if (effectiveScope === 'BRANCH' && !actorBranchId) {
     throw new ForbiddenException(
@@ -111,13 +178,35 @@ export function resolveRbacContext(
     );
   }
 
+  const rawRbac = request.rbacContext as
+    | {
+        hasSensitiveSalaryGrant?: boolean;
+        hasIdentityBankingPii?: boolean;
+        hasCompensationPayrollPii?: boolean;
+      }
+    | undefined;
+  const hasSensitiveSalaryGrant = rawRbac?.hasSensitiveSalaryGrant === true;
+  const hasIdentityBankingPii =
+    typeof rawRbac?.hasIdentityBankingPii === 'boolean'
+      ? rawRbac.hasIdentityBankingPii
+      : undefined;
+  const hasCompensationPayrollPii =
+    typeof rawRbac?.hasCompensationPayrollPii === 'boolean'
+      ? rawRbac.hasCompensationPayrollPii
+      : undefined;
+
   return {
     effectiveScope,
     actorUserId,
     actorEmployeeId,
     actorBranchId,
     actorDepartmentId,
-    hasSensitiveSalaryGrant: request.rbacContext?.hasSensitiveSalaryGrant === true,
+    ...(scopeBindings ? { scopeBindings } : {}),
+    hasSensitiveSalaryGrant,
+    ...(hasIdentityBankingPii !== undefined ? { hasIdentityBankingPii } : {}),
+    ...(hasCompensationPayrollPii !== undefined
+      ? { hasCompensationPayrollPii }
+      : {}),
   };
 }
 
@@ -149,16 +238,32 @@ export function assertEmployeeInRbacScope(
   }
 
   if (rbac.effectiveScope === 'BRANCH') {
-    if (!rbac.actorBranchId || employee.branchId !== rbac.actorBranchId) {
+    const allowedBranches =
+      rbac.scopeBindings?.branchIds && rbac.scopeBindings.branchIds.length > 0
+        ? rbac.scopeBindings.branchIds
+        : rbac.actorBranchId
+          ? [rbac.actorBranchId]
+          : [];
+    if (
+      allowedBranches.length === 0 ||
+      !allowedBranches.includes(employee.branchId)
+    ) {
       throw new ForbiddenException('Access denied outside BRANCH scope.');
     }
     return;
   }
 
   if (rbac.effectiveScope === 'GROUP') {
+    const allowedDepts =
+      rbac.scopeBindings?.departmentIds &&
+      rbac.scopeBindings.departmentIds.length > 0
+        ? rbac.scopeBindings.departmentIds
+        : rbac.actorDepartmentId
+          ? [rbac.actorDepartmentId]
+          : [];
     if (
-      !rbac.actorDepartmentId ||
-      employee.departmentId !== rbac.actorDepartmentId
+      allowedDepts.length === 0 ||
+      !allowedDepts.includes(employee.departmentId)
     ) {
       throw new ForbiddenException('Access denied outside GROUP scope.');
     }
@@ -166,15 +271,48 @@ export function assertEmployeeInRbacScope(
 }
 
 /**
- * CHR-01: Sensitive salary/PII unmasking is derived STRICTLY from Dynamic RBAC
- * (`rbacContext.hasSensitiveSalaryGrant === true`). Hardcoded role-name fallbacks
+ * Resolves 3-Pack PII visibility strictly from Dynamic RBAC flags:
+ * - Pack 1 (BASIC_DIRECTORY): both flags false -> strips NSSF, bank, national ID, salary/wages.
+ * - Pack 2 (IDENTITY_BANKING): `hasIdentityBankingPii: true` -> exposes identity & banking only.
+ * - Pack 3 (COMPENSATION_PAYROLL): `hasCompensationPayrollPii: true` -> exposes compensation/salary.
+ */
+export function resolveEmployeePiiClearance(
+  rbacContext: Pick<
+    CoreHrRbacContext,
+    | 'hasSensitiveSalaryGrant'
+    | 'hasIdentityBankingPii'
+    | 'hasCompensationPayrollPii'
+  >,
+): EmployeePiiClearance {
+  const hasCompensationPayrollPii =
+    rbacContext.hasCompensationPayrollPii ??
+    rbacContext.hasSensitiveSalaryGrant === true;
+  const hasIdentityBankingPii =
+    rbacContext.hasIdentityBankingPii ??
+    rbacContext.hasSensitiveSalaryGrant === true;
+  return {
+    includeSensitive: hasIdentityBankingPii && hasCompensationPayrollPii,
+    hasIdentityBankingPii,
+    hasCompensationPayrollPii,
+  };
+}
+
+/**
+ * CHR-01: Sensitive salary/compensation unmasking is derived STRICTLY from Dynamic RBAC
+ * (`hasCompensationPayrollPii ?? hasSensitiveSalaryGrant`). Hardcoded role-name fallbacks
  * are forbidden so custom Sensitive roles are allowed and revoked named roles fail closed.
  */
 export function canViewSensitiveSalary(
-  rbacContext: Pick<CoreHrRbacContext, 'hasSensitiveSalaryGrant'>,
+  rbacContext: Pick<
+    CoreHrRbacContext,
+    'hasSensitiveSalaryGrant' | 'hasCompensationPayrollPii'
+  >,
   _user?: AuthenticatedUser,
 ): boolean {
-  return rbacContext.hasSensitiveSalaryGrant === true;
+  return (
+    rbacContext.hasCompensationPayrollPii ??
+    rbacContext.hasSensitiveSalaryGrant === true
+  );
 }
 
 export function parseBoundedQueryString(

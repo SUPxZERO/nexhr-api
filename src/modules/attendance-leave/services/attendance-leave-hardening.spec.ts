@@ -809,6 +809,97 @@ describe('KnowledgeRuleSnapshot statutory override gating (Art. 144 & leave defa
     expect(ovrPolicy.maternityDays).toBe(120);
     expect(ovrPolicy.statutoryOverrideApplied).toBe(true);
   });
+
+  it('enforces Cambodia Labor Law hard floors even when isStatutoryOverride is true unless dual waiver metadata is supplied', async () => {
+    const belowFloorPayloads: Array<{ label: string; rulePayload: Record<string, unknown> }> = [
+      { label: 'annualLeave < 18', rulePayload: { annualLeaveDaysPerYear: 15 } },
+      { label: 'maternity < 90', rulePayload: { maternityDays: 60 } },
+      { label: 'nightWindowStart != 22:00', rulePayload: { nightWindowStart: '23:00' } },
+      { label: 'nightWindowEnd != 05:00', rulePayload: { nightWindowEnd: '04:00' } },
+      { label: 'dayOt < 1.5', rulePayload: { dayOtMultiplier: 1.25 } },
+      { label: 'nightOt < 2.0', rulePayload: { nightOtMultiplier: 1.5 } },
+      { label: 'holidayOt < 2.0', rulePayload: { publicHolidayOtMultiplier: 1.75 } },
+      { label: 'restDayOt < 2.0', rulePayload: { restDayOtMultiplier: 1.5 } },
+      {
+        label: 'sickLeave Month 1 < 100%',
+        rulePayload: { sickLeaveSlidingScalePct: { MONTH_1: 80, MONTH_2_TO_3: 60, MONTH_4_PLUS: 0 } },
+      },
+      {
+        label: 'sickLeave Month 2-3 < 60%',
+        rulePayload: { sickLeaveSlidingScalePct: { MONTH_1: 100, MONTH_2_TO_3: 50, MONTH_4_PLUS: 0 } },
+      },
+    ];
+
+    for (const testCase of belowFloorPayloads) {
+      const { service } = buildService({
+        findActiveKnowledgeRuleSnapshot: vi.fn().mockResolvedValue({
+          snapshotId: `snap-floor-${testCase.label}`,
+          tenantId: 't1',
+          moduleKey: 'LEAVE_POLICY',
+          versionTag: 'v-below',
+          rulePayload: testCase.rulePayload,
+          validFrom: new Date('2026-01-01T00:00:00.000Z'),
+          validTo: null,
+          isStatutoryOverride: true,
+          status: 'PUBLISHED',
+        }),
+      });
+
+      await expect(
+        service.resolveEffectiveLeavePolicy('t1'),
+      ).rejects.toThrow(/STATUTORY_FLOOR_VIOLATION/);
+    }
+
+    // Partial waiver (missing statutoryWaiverApprovedBy) MUST still fail closed with BadRequestException
+    const { service: partialWaiverSvc } = buildService({
+      findActiveKnowledgeRuleSnapshot: vi.fn().mockResolvedValue({
+        snapshotId: 'snap-partial-waiver',
+        tenantId: 't1',
+        moduleKey: 'LEAVE_POLICY',
+        versionTag: 'v-partial',
+        rulePayload: {
+          annualLeaveDaysPerYear: 12,
+          statutoryWaiverReason: 'MLVT Prakas special exemption',
+          statutoryWaiverApprovedBy: '   ',
+        },
+        validFrom: new Date('2026-01-01T00:00:00.000Z'),
+        validTo: null,
+        isStatutoryOverride: true,
+        status: 'PUBLISHED',
+      }),
+    });
+    await expect(
+      partialWaiverSvc.resolveEffectiveLeavePolicy('t1'),
+    ).rejects.toThrow(BadRequestException);
+
+    // Explicit dual audit waiver (non-empty statutoryWaiverReason AND statutoryWaiverApprovedBy) permits override
+    const { service: dualWaiverSvc } = buildService({
+      findActiveKnowledgeRuleSnapshot: vi.fn().mockResolvedValue({
+        snapshotId: 'snap-waived',
+        tenantId: 't1',
+        moduleKey: 'LEAVE_POLICY',
+        versionTag: 'v-waived',
+        rulePayload: {
+          annualLeaveDaysPerYear: 15,
+          maternityDays: 80,
+          statutoryWaiverReason: 'MLVT Decree #2026-09 pilot waiver',
+          statutoryWaiverApprovedBy: '55555555-5555-4555-8555-555555555501',
+        },
+        validFrom: new Date('2026-01-01T00:00:00.000Z'),
+        validTo: null,
+        isStatutoryOverride: true,
+        status: 'PUBLISHED',
+      }),
+    });
+    const waived = await dualWaiverSvc.resolveEffectiveLeavePolicy('t1');
+    expect(waived.annualLeaveDaysPerYear).toBe(15);
+    expect(waived.maternityDays).toBe(80);
+    expect(waived.statutoryWaiverApplied).toBe(true);
+    expect(waived.statutoryWaiverReason).toBe('MLVT Decree #2026-09 pilot waiver');
+    expect(waived.statutoryWaiverApprovedBy).toBe(
+      '55555555-5555-4555-8555-555555555501',
+    );
+  });
 });
 
 describe('Wave 4 Leave & Holiday Hardening (Art. 166, GiST 23P01, CSV export/import, bulk-decide)', () => {
