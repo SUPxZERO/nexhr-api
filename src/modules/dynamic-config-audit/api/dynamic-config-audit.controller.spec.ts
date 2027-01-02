@@ -380,9 +380,16 @@ describe('DynamicConfigAuditController & AuditLogsController (Layer 2 Contract &
       scope: 'TENANT',
       sensitivity: 'Sensitive',
     });
-    expect(getPerm(cfgProto, 'prepareRollback')?.target).toBe(
-      'config:snapshots:write',
-    );
+    expect(getPerm(cfgProto, 'prepareRollback')).toEqual({
+      target: 'config:snapshots:rollback',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
+    expect(getPerm(cfgProto, 'upsertWorkflowPolicy')).toEqual({
+      target: 'config:write',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
     expect(getPerm(cfgProto, 'runReportQuery')?.target).toBe('reports:read');
     expect(getPerm(cfgProto, 'exportReportCsv')?.target).toBe('reports:read');
     expect(getPerm(cfgProto, 'upsertFeatureFlag')?.target).toBe('config:write');

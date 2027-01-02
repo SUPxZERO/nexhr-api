@@ -486,6 +486,7 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
     ).toEqual({
       target: 'recruitment:candidates:write',
       scope: 'TENANT',
+      sensitivity: 'Sensitive',
     });
     expect(
       Reflect.getMetadata(HTTP_CODE_METADATA, proto.bulkTransitionCandidateStages),
@@ -995,5 +996,104 @@ describe('RecruitmentController RBAC & OpenAPI HTTP Contract', () => {
     expect(orchestrator.listSkillGraph).toHaveBeenCalledTimes(1);
     expect(orchestrator.upsertSkillGraphEdge).toHaveBeenCalledTimes(1);
     expect(orchestrator.deleteSkillGraphEdge).toHaveBeenCalledWith(tenantId, 'u-hr-1', edgeId);
+  });
+
+  it('DEF-M11-003 & DEF-M07-002: marks bulkTransitionCandidateStages and upsertCandidateScorecard Sensitive and streams CV/offer downloads safely', async () => {
+    const bulkMeta = Reflect.getMetadata(
+      REQUIRE_PERMISSION_KEY,
+      RecruitmentController.prototype.bulkTransitionCandidateStages,
+    ) as { target: string; scope: string; sensitivity?: string };
+    const scorecardMeta = Reflect.getMetadata(
+      REQUIRE_PERMISSION_KEY,
+      RecruitmentController.prototype.upsertCandidateScorecard,
+    ) as { target: string; scope: string; sensitivity?: string };
+    expect(bulkMeta).toEqual({
+      target: 'recruitment:candidates:write',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
+    expect(scorecardMeta).toEqual({
+      target: 'recruitment:candidates:write',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
+
+    const fakePdf = Buffer.from('%PDF-1.4\n%offer', 'utf8');
+    const orchestrator = {
+      downloadCandidateCv: vi.fn().mockResolvedValue({
+        buffer: fakePdf,
+        fileName: 'candidate-cv.pdf',
+        mimeType: 'application/pdf',
+      }),
+      downloadOfferLetterPdf: vi.fn().mockResolvedValue({
+        buffer: fakePdf,
+        fileName: 'nexhr-offer-letter-11111111.pdf',
+        mimeType: 'application/pdf',
+      }),
+    };
+    const controller = new RecruitmentController(
+      {} as RecruitmentService,
+      undefined,
+      orchestrator as unknown as RecruitmentIntelligenceOrchestratorService,
+    );
+
+    const makeRes = () => {
+      const headers = new Map<string, string>();
+      let statusCode = 0;
+      let sent: Buffer | undefined;
+      return {
+        headers,
+        get statusCode() {
+          return statusCode;
+        },
+        get sent() {
+          return sent;
+        },
+        res: {
+          setHeader: (name: string, value: string) => headers.set(name, value),
+          status: (code: number) => {
+            statusCode = code;
+            return {
+              send: (body: Buffer) => {
+                sent = body;
+              },
+            };
+          },
+        },
+      };
+    };
+
+    const cvRes = makeRes();
+    await controller.downloadCandidateCv(
+      'tenant-jl-001',
+      { userId: 'u-hr-1', tenantId: 'tenant-jl-001' } as never,
+      '11111111-1111-4111-8111-111111111111',
+      { blindMode: false },
+      cvRes.res,
+      { rbacContext: { hasPiiUnmask: true } },
+    );
+    expect(cvRes.statusCode).toBe(200);
+    expect(cvRes.headers.get('Content-Type')).toBe('application/pdf');
+    expect(cvRes.headers.get('Content-Disposition')).toBe(
+      'attachment; filename="candidate-cv.pdf"',
+    );
+    expect(cvRes.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(cvRes.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(cvRes.sent?.equals(fakePdf)).toBe(true);
+
+    const offerRes = makeRes();
+    await controller.downloadOfferLetterPdf(
+      'tenant-jl-001',
+      '11111111-1111-4111-8111-111111111111',
+      offerRes.res,
+    );
+    expect(offerRes.statusCode).toBe(200);
+    expect(offerRes.headers.get('Content-Type')).toBe('application/pdf');
+    expect(offerRes.headers.get('Content-Disposition')).toBe(
+      'attachment; filename="nexhr-offer-letter-11111111.pdf"',
+    );
+    expect(offerRes.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(offerRes.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(offerRes.sent?.equals(fakePdf)).toBe(true);
   });
 });

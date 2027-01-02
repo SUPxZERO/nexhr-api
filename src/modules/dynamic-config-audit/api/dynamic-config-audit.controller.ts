@@ -515,7 +515,7 @@ export class DynamicConfigAuditController {
   }
 
   @Put('workflows/:actionKey')
-  @RequirePermission('config:write')
+  @RequirePermission('config:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
       'Create or version an approval workflow policy and its stages immutably with WORM audit',
@@ -741,7 +741,7 @@ export class DynamicConfigAuditController {
   }
 
   @Post('snapshots/rollback')
-  @RequirePermission('config:snapshots:write')
+  @RequirePermission('config:snapshots:rollback', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
       'Prepare a forward-only rollback snapshot referencing an earlier snapshot ID',

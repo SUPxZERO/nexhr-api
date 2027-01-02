@@ -885,7 +885,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
             tenantId,
             employeeId: { in: employeeIds },
             issuedDate: { lte: periodEnd },
-            status: { in: ['ACTIVE', 'SETTLED'] },
+            status: { in: ['ACTIVE', 'PAID_OFF'] },
           },
           orderBy: [{ issuedDate: 'asc' }, { createdAt: 'asc' }],
         });
@@ -1345,7 +1345,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
         where: { advanceId: advId, tenantId },
         data: {
           remainingAmt: nextRemaining.toFixed(2),
-          status: nextRemaining.gt(0) ? 'ACTIVE' : 'SETTLED',
+          status: nextRemaining.gt(0) ? 'ACTIVE' : 'PAID_OFF',
         },
       });
     }
@@ -1425,7 +1425,7 @@ export class PrismaPayrollRepository implements IPayrollRepository {
           where: { advanceId: advId, tenantId },
           data: {
             remainingAmt: newRemNative.toFixed(2),
-            status: newRemNative.lte(0) ? 'SETTLED' : 'ACTIVE',
+            status: newRemNative.lte(0) ? 'PAID_OFF' : 'ACTIVE',
           },
         });
         await db.staffAdvanceDeduction.create({

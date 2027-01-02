@@ -135,6 +135,7 @@ export interface AttendanceIngestResult {
 
 export const BIOMETRIC_DEBOUNCE_WINDOW_SECONDS = 120;
 export const MISSING_CHECKOUT_AUTO_REG_HOURS = 14;
+export const OVERNIGHT_DUTY_LOOKBACK_HOURS = 16;
 const CAMBODIA_UTC_OFFSET_MS = 7 * 60 * 60 * 1000;
 const DEFAULT_SHIFT_REQUIRED_MINUTES = 480;
 
@@ -190,12 +191,19 @@ export function evaluateBiometricFsmTransition(input: {
   previousPunchedAt: Date | null;
   currentPunchedAt: Date;
   inoutFlag?: number | null;
+  allowOvernightCheckout?: boolean;
 }): {
   fsmState: WorkerFsmState;
   debounced: boolean;
   requiresCheckoutAutoReg: boolean;
 } {
-  const { previousState, previousPunchedAt, currentPunchedAt, inoutFlag } = input;
+  const {
+    previousState,
+    previousPunchedAt,
+    currentPunchedAt,
+    inoutFlag,
+    allowOvernightCheckout,
+  } = input;
   const deltaSeconds = previousPunchedAt
     ? Math.abs(
         Math.round(
@@ -216,9 +224,11 @@ export function evaluateBiometricFsmTransition(input: {
   const hoursSincePrev = previousPunchedAt
     ? (currentPunchedAt.getTime() - previousPunchedAt.getTime()) / 3_600_000
     : 0;
+  const maxOpenHours = allowOvernightCheckout
+    ? OVERNIGHT_DUTY_LOOKBACK_HOURS + 0.001
+    : MISSING_CHECKOUT_AUTO_REG_HOURS;
   const requiresCheckoutAutoReg =
-    previousState === 'CHECKED_IN' &&
-    hoursSincePrev >= MISSING_CHECKOUT_AUTO_REG_HOURS;
+    previousState === 'CHECKED_IN' && hoursSincePrev >= maxOpenHours;
 
   if (requiresCheckoutAutoReg) {
     return {
@@ -365,33 +375,61 @@ export async function processAttendanceIngestJob(
   }
 
   const punchedAt = parsedTime;
-  const workDate = toCambodiaWorkDate(punchedAt);
+  const punchedWorkDate = toCambodiaWorkDate(punchedAt);
   const serverNow = new Date();
   const clockSkewSeconds = Math.round(
     (serverNow.getTime() - punchedAt.getTime()) / 1000,
   );
 
-  const schedule = port.findDailySchedule
-    ? await port.findDailySchedule(tenantId, enrollment.employeeId, workDate)
-    : null;
-
   const punchContext = port.listEmployeePunchesForContext
     ? await port.listEmployeePunchesForContext(
         tenantId,
         enrollment.employeeId,
-        workDate,
+        punchedWorkDate,
         punchedAt,
       )
     : { latestPunch: null, dayPunches: [] };
 
+  const latestPunch = punchContext.latestPunch;
+  const latestPunchElapsedMs = latestPunch
+    ? punchedAt.getTime() - latestPunch.punchedAt.getTime()
+    : -1;
+  const isOpenOvernightAnchor =
+    latestPunch !== null &&
+    !latestPunch.debounced &&
+    (latestPunch.fsmState === 'CHECKED_IN' ||
+      latestPunch.fsmState === 'MEAL_BREAK_OUT' ||
+      latestPunch.fsmState === 'MEAL_BREAK_IN') &&
+    toCambodiaWorkDate(latestPunch.punchedAt).getTime() <
+      punchedWorkDate.getTime() &&
+    latestPunchElapsedMs >= 0 &&
+    latestPunchElapsedMs <= OVERNIGHT_DUTY_LOOKBACK_HOURS * 3_600_000;
+
+  // Anchor overnight OUT punches to the open duty's Cambodia workDate
+  const workDate = isOpenOvernightAnchor
+    ? toCambodiaWorkDate(latestPunch.punchedAt)
+    : punchedWorkDate;
+
+  const schedule = port.findDailySchedule
+    ? await port.findDailySchedule(tenantId, enrollment.employeeId, workDate)
+    : null;
+
   const transition = evaluateBiometricFsmTransition({
-    previousState: punchContext.latestPunch?.fsmState ?? null,
-    previousPunchedAt: punchContext.latestPunch?.punchedAt ?? null,
+    previousState: latestPunch?.fsmState ?? null,
+    previousPunchedAt: latestPunch?.punchedAt ?? null,
     currentPunchedAt: punchedAt,
     inoutFlag,
+    allowOvernightCheckout: isOpenOvernightAnchor,
   });
 
   const nonDebouncedPrior = punchContext.dayPunches.filter((p) => !p.debounced);
+  if (
+    isOpenOvernightAnchor &&
+    latestPunch &&
+    !nonDebouncedPrior.some((p) => p.punchId === latestPunch.punchId)
+  ) {
+    nonDebouncedPrior.push(latestPunch);
+  }
   const effectiveDayPunches = transition.debounced
     ? nonDebouncedPrior
     : [

@@ -199,7 +199,7 @@ export class PayrollComplianceController {
   }
 
   @Post('pay-groups')
-  @RequirePermission('payroll:cycles:calculate', 'TENANT')
+  @RequirePermission('payroll:pay-groups:write', 'TENANT', 'Sensitive')
   @ApiOperation({ summary: 'Create a pay group for the current tenant' })
   @ApiCreatedResponse({ type: PayGroupResponseDto, description: 'Created pay group' })
   @ApiResponse({ status: 401, type: ProblemDetailsDto })
@@ -231,7 +231,7 @@ export class PayrollComplianceController {
   }
 
   @Post('components')
-  @RequirePermission('payroll:cycles:calculate', 'TENANT')
+  @RequirePermission('payroll:components:write', 'TENANT', 'Sensitive')
   @ApiOperation({ summary: 'Create a dynamic payroll component definition (Kahn DAG validated)' })
   @ApiCreatedResponse({
     type: PayrollComponentResponseDto,
@@ -255,7 +255,7 @@ export class PayrollComplianceController {
 
   @Post('formula/validate')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('payroll:cycles:calculate', 'TENANT')
+  @RequirePermission('payroll:cycles:calculate', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary: 'Validate a pure decimal.js AST formula DAG (depth<=8, nodes<=64, zero eval)',
   })
@@ -446,7 +446,7 @@ export class PayrollComplianceController {
   }
 
   @Post('cycles/:id/final-settlement')
-  @RequirePermission('payroll:cycles:calculate', 'TENANT', 'Sensitive')
+  @RequirePermission('payroll:settlement:calculate', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary: 'Compute & persist Cambodian PAY-18/19 employee final settlement (pro-rata wages + Art. 73 FDC 5% / Prakas 443 UDC exit + unused AL encashment - unpaid StaffAdvance)',
   })
@@ -592,7 +592,7 @@ export class PayrollComplianceController {
   }
 
   @Get('cycles/:id/payslips/export')
-  @RequirePermission('payroll:payslips:read', 'SELF', 'Sensitive')
+  @RequirePermission('payroll:payslips:export', 'TENANT', 'Sensitive')
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
@@ -660,7 +660,7 @@ export class PayrollComplianceController {
 
   @Post('cycles/:id/payslips/bulk-pdf')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('payroll:payslips:read', 'SELF', 'Sensitive')
+  @RequirePermission('payroll:payslips:bulk-pdf', 'TENANT', 'Sensitive')
   @Header('Cache-Control', 'no-store')
   @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
@@ -775,7 +775,7 @@ export class PayrollComplianceController {
   }
 
   @Get('payslips/:id/explain')
-  @RequirePermission('payroll:payslips:read', 'SELF', 'Sensitive')
+  @RequirePermission('payroll:payslips:explain', 'SELF', 'Sensitive')
   @ApiOperation({
     summary:
       'Get RuleExecutionTrace explanation and dynamic line items for a payslip (SELF/GROUP/BRANCH/TENANT scope enforced)',

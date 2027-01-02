@@ -1,6 +1,9 @@
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { createHash } from 'node:crypto';
-import { BadRequestException } from '@nestjs/common';
+import {
+  BadRequestException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
 import { createUnitOfWork } from '../../../../common/types/unit-of-work';
 import { ApprovalRegistryService } from '../../../../core/approvals';
@@ -363,6 +366,72 @@ describe('RecruitmentApprovalExecutorsService & RecruitmentEcosystemService', ()
     expect(fdcViolation.fdcCompliance.durationMonths).toBe(24);
     expect(fdcViolation.fdcCompliance.compliant).toBe(false);
     expect(fdcViolation.fdcCompliance.warningEn).toContain('Art. 67');
+
+    // 3. Explicit nbcRateOverride works even without IntegrationsService
+    const ecosystemNoIntegrations = new RecruitmentEcosystemService();
+    const overrideRes = await ecosystemNoIntegrations.simulateCambodianOfferCost(
+      TENANT_ID,
+      {
+        baseSalary: 500,
+        salaryCurrency: 'USD',
+        contractType: 'UDC',
+        effectiveDate: '2026-06-01',
+        nbcRateOverride: '4080',
+      },
+    );
+    expect(overrideRes.nbcRateSource).toBe('OVERRIDE');
+    expect(overrideRes.nbcRate).toBe('4080.00');
+    expect(overrideRes.grossKhr).toBe('2040000');
+
+    // 4. Fail-closed 422 NBC_FX_RATE_MISSING when no IntegrationsService and no override (INV-02)
+    await expect(
+      ecosystemNoIntegrations.simulateCambodianOfferCost(TENANT_ID, {
+        baseSalary: 500,
+        salaryCurrency: 'USD',
+        contractType: 'UDC',
+        effectiveDate: '2026-06-01',
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(UnprocessableEntityException);
+      const response = (err as UnprocessableEntityException).getResponse() as Record<
+        string,
+        unknown
+      >;
+      expect(response.code).toBe('NBC_FX_RATE_MISSING');
+      return true;
+    });
+
+    // 5. Fail-closed 422 NBC_FX_RATE_MISSING when tenant NBC FX rate lookup fails/missing
+    const failingNbcService = new RecruitmentEcosystemService(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        getEffectiveNbcRate: vi
+          .fn()
+          .mockRejectedValue(new UnprocessableEntityException('No NBC rate')),
+      } as unknown as IntegrationsService,
+    );
+    await expect(
+      failingNbcService.simulateCambodianOfferCost(TENANT_ID, {
+        baseSalary: 500,
+        salaryCurrency: 'USD',
+        contractType: 'UDC',
+        effectiveDate: '2026-06-01',
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(UnprocessableEntityException);
+      const response = (err as UnprocessableEntityException).getResponse() as Record<
+        string,
+        unknown
+      >;
+      expect(response.code).toBe('NBC_FX_RATE_MISSING');
+      return true;
+    });
   });
 
   it('suggests holiday-safe Phnom Penh interview slots skipping Cambodia public holidays & Sundays', async () => {

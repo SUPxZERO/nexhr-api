@@ -316,6 +316,7 @@ export const ROLE_DEFAULT_GRANTS: Readonly<
     { effect: 'ALLOW', permissionTarget: 'rbac:users:assign', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'rbac:break-glass:approve', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'rbac:break-glass:revoke', scopeTier: 'TENANT' },
+    { effect: 'ALLOW', permissionTarget: 'config:write', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'config:snapshots:freeze', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'config:snapshots:rollback', scopeTier: 'TENANT' },
     { effect: 'ALLOW', permissionTarget: 'integrations:devices:write', scopeTier: 'TENANT' },

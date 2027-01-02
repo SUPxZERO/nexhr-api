@@ -233,7 +233,7 @@ export class ContractsController {
   }
 
   @Get('export')
-  @RequirePermission('core-hr:contracts:read', 'SELF', 'Personal')
+  @RequirePermission('core-hr:contracts:export', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
       'Export bi-temporal UDC/FDC contracts for an employee as executive styled Excel (.xlsx, default) or UTF-8 BOM CSV (?format=csv)',
@@ -399,7 +399,7 @@ export class ContractsController {
 
   @Patch(':contractId')
   @SetMetadata(ACTION_KEY_META, 'core-hr.contracts.salary.update')
-  @RequirePermission('core-hr:contracts:write', 'TENANT', 'Sensitive')
+  @RequirePermission('core-hr:salary:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary: 'Update a bi-temporal UDC/FDC contract',
   })

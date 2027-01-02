@@ -40,6 +40,14 @@ const DEFAULT_JSON_BODY_LIMIT = '1mb';
 const RECRUITMENT_UPLOAD_JSON_LIMIT = '15mb';
 const URLENCODED_PARAMETER_LIMIT = 1000;
 const CORS_PREFLIGHT_MAX_AGE_SECONDS = 600;
+export const CORS_EXPOSED_HEADERS = [
+  'Content-Disposition',
+  'Content-Length',
+  'X-Request-Id',
+  'X-WORM-Chain-Head',
+  'X-Snapshot-Frozen-Hash',
+  'ETag',
+] as const;
 const HTTP_KEEP_ALIVE_TIMEOUT_MS = 65_000;
 const HTTP_HEADERS_TIMEOUT_MS = 66_000;
 const SWAGGER_DOCS_PATH_REGEX = /^\/api\/docs(?:\/|$)/;
@@ -120,7 +128,7 @@ async function bootstrap(): Promise<void> {
       'X-CSRF-Token',
       'Idempotency-Key',
     ],
-    exposedHeaders: ['Content-Disposition', 'Content-Length', 'X-Request-Id'],
+    exposedHeaders: [...CORS_EXPOSED_HEADERS],
     maxAge: CORS_PREFLIGHT_MAX_AGE_SECONDS,
   });
 

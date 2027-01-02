@@ -611,11 +611,20 @@ describe('Core-HR Org, Tenants & Contracts Controllers — Wave 3 RBAC, UUID, Ex
         REQUIRE_PERMISSION_KEY,
         ContractsController.prototype.exportContracts,
       ) as PermissionRequirement;
-      const listPerm = Reflect.getMetadata(
+      expect(exportPerm).toEqual({
+        target: 'core-hr:contracts:export',
+        scope: 'TENANT',
+        sensitivity: 'Sensitive',
+      });
+      const updatePerm = Reflect.getMetadata(
         REQUIRE_PERMISSION_KEY,
-        ContractsController.prototype.listContracts,
+        ContractsController.prototype.updateContract,
       ) as PermissionRequirement;
-      expect(exportPerm).toEqual(listPerm);
+      expect(updatePerm).toEqual({
+        target: 'core-hr:salary:write',
+        scope: 'TENANT',
+        sensitivity: 'Sensitive',
+      });
     });
   });
 

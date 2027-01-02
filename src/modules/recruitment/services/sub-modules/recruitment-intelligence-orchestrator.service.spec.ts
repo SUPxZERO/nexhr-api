@@ -379,6 +379,7 @@ function createOrchestratorHarness() {
     jobEmbeddings,
     knowledgePrep,
     ecosystemService,
+    r2Storage,
     cvEvalQueue,
   };
 }
@@ -757,5 +758,92 @@ describe('RecruitmentIntelligenceOrchestratorService', () => {
       createdEdge.edgeId,
     );
     expect(deleted.deleted).toBe(true);
+  });
+
+  it('DEF-M07-002: rewrites local-r2:// URIs to authenticated download endpoints and streams binaries safely', async () => {
+    const h = createOrchestratorHarness();
+    await h.orchestrator.batchUploadCandidates({
+      tenantId: TENANT_ID,
+      actorUserId: ACTOR_ID,
+      jobId: JOB_ID,
+      files: [
+        {
+          originalname: 'candidate-download.txt',
+          mimetype: 'text/plain',
+          buffer: Buffer.from(
+            'Sokha Meas\nCambodia Labor Law, NSSF, Payroll, 5 years experience',
+          ),
+          size: 64,
+        },
+      ],
+      asyncMode: false,
+    });
+    const [candA] = [...h.candidates.values()];
+
+    // 1. CV preview rewrites local-r2:// to API path
+    vi.mocked(h.r2Storage.getPresignedDownloadUrl).mockResolvedValueOnce(
+      'local-r2://tenants/t/cv.pdf?expires=123',
+    );
+    const preview = await h.orchestrator.getCandidateCvPreview(
+      TENANT_ID,
+      candA.applicationId,
+      { blindMode: false, hasPiiUnmask: true },
+    );
+    expect(preview.presignedDownloadUrl).toBe(
+      `/api/v1/recruitment/candidates/${candA.applicationId}/cv/download?blindMode=false`,
+    );
+
+    // 2. Offer letter PDF rewrites local-r2:// to API path
+    vi.mocked(h.ecosystemService.compileAndStoreOfferLetterPdf).mockResolvedValueOnce({
+      docType: 'OFFER_LETTER',
+      objectKey: `tenants/${TENANT_ID}/offers/offer-1.pdf`,
+      sha256: 'e'.repeat(64),
+      downloadUrl: 'local-r2://tenants/t/offers/offer-1.pdf?expires=123',
+      fileName: 'offer-1.pdf',
+      byteLength: 1024,
+      renderer: 'TYPST',
+      verificationHash: '0'.repeat(64),
+      referenceNo: 'OFR-2026-002',
+    });
+    const offerPdf = await h.orchestrator.generateOfferLetterPdf({
+      tenantId: TENANT_ID,
+      applicationId: candA.applicationId,
+      actorUserId: ACTOR_ID,
+      contractType: 'UDC',
+      baseSalaryUsd: 900,
+      startDate: '2026-07-01',
+    });
+    expect(offerPdf.downloadUrl).toBe(
+      `/api/v1/recruitment/candidates/${candA.applicationId}/offer-letter/pdf/download`,
+    );
+
+    // 3. downloadCandidateCv blocks blind mode and streams when unmasked
+    await expect(
+      h.orchestrator.downloadCandidateCv(TENANT_ID, candA.applicationId, {
+        blindMode: true,
+        hasPiiUnmask: true,
+      }),
+    ).rejects.toThrow(/blindMode=false/);
+
+    const fakePdf = Buffer.from('%PDF-1.4\n%test', 'utf8');
+    (h.r2Storage as unknown as { getObject: ReturnType<typeof vi.fn> }).getObject = vi
+      .fn()
+      .mockResolvedValue(fakePdf);
+    const downloadedCv = await h.orchestrator.downloadCandidateCv(
+      TENANT_ID,
+      candA.applicationId,
+      { blindMode: false, hasPiiUnmask: true },
+    );
+    expect(downloadedCv.buffer.equals(fakePdf)).toBe(true);
+    expect(downloadedCv.mimeType).toBe('text/plain');
+
+    // 4. downloadOfferLetterPdf streams stored offer letter PDF
+    const downloadedOffer = await h.orchestrator.downloadOfferLetterPdf(
+      TENANT_ID,
+      candA.applicationId,
+    );
+    expect(downloadedOffer.buffer.equals(fakePdf)).toBe(true);
+    expect(downloadedOffer.mimeType).toBe('application/pdf');
+    expect(downloadedOffer.fileName).toContain('nexhr-offer-letter-');
   });
 });

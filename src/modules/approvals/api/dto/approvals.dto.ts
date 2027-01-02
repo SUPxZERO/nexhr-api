@@ -74,6 +74,7 @@ export const listApprovalsInboxQuerySchema = z
   .object({
     tab: z.enum(INBOX_TABS).default('NEEDS_MY_ACTION'),
     q: z.string().max(200).optional(),
+    category: z.string().max(64).optional(),
     actionKey: z.string().max(96).optional(),
     status: z.string().max(32).optional(),
     page: z.coerce.number().int().min(1).default(1),

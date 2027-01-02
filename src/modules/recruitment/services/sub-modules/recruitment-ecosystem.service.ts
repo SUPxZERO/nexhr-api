@@ -6,6 +6,7 @@ import {
   NotFoundException,
   OnModuleInit,
   Optional,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import Decimal from 'decimal.js';
@@ -78,7 +79,6 @@ export {
   type TelegramCvReceivedEvent,
 };
 
-export const DEFAULT_NBC_FALLBACK_RATE_KHR = '4100';
 export const FDC_ART67_MAX_MONTHS = 24;
 export const MIN_BLIND_UNMASK_TTL_MINUTES = 15;
 export const MAX_BLIND_UNMASK_TTL_MINUTES = 120;
@@ -244,7 +244,7 @@ export interface CambodianOfferCostSimulation {
   readonly dependentsCount: number;
   readonly salaryCurrency: 'USD' | 'KHR';
   readonly nbcRate: string;
-  readonly nbcRateSource: 'NBC_PUBLISHED' | 'OVERRIDE' | 'FALLBACK_DEFAULT';
+  readonly nbcRateSource: 'NBC_PUBLISHED' | 'OVERRIDE';
   readonly effectiveDate: string;
   readonly grossUsd: string;
   readonly grossKhr: string;
@@ -1348,34 +1348,57 @@ export class RecruitmentEcosystemService {
       input.effectiveDate?.trim() || formatDateIsoUtc(new Date());
 
     let nbcRateDec: Decimal;
-    let nbcRateSource: 'NBC_PUBLISHED' | 'OVERRIDE' | 'FALLBACK_DEFAULT';
+    let nbcRateSource: 'NBC_PUBLISHED' | 'OVERRIDE';
 
     if (
       input.nbcRateOverride !== undefined &&
       input.nbcRateOverride !== null &&
       String(input.nbcRateOverride).trim() !== ''
     ) {
-      const overrideDec = new Decimal(String(input.nbcRateOverride).trim());
+      let overrideDec: Decimal;
+      try {
+        overrideDec = new Decimal(String(input.nbcRateOverride).trim());
+      } catch {
+        throw new BadRequestException('nbcRateOverride must be a positive number.');
+      }
       if (!overrideDec.isFinite() || overrideDec.lte(0)) {
         throw new BadRequestException('nbcRateOverride must be a positive number.');
       }
       nbcRateDec = overrideDec;
       nbcRateSource = 'OVERRIDE';
     } else if (this.integrationsService) {
+      let resolvedRate: Decimal | null = null;
       try {
         const rateRes = await this.integrationsService.getEffectiveNbcRate(
           tenantId,
           effectiveDate,
         );
-        nbcRateDec = new Decimal(rateRes.usdToKhr);
-        nbcRateSource = 'NBC_PUBLISHED';
+        if (rateRes?.usdToKhr !== undefined && rateRes?.usdToKhr !== null) {
+          const parsed = new Decimal(String(rateRes.usdToKhr).trim());
+          if (parsed.isFinite() && parsed.gt(0)) {
+            resolvedRate = parsed;
+          }
+        }
       } catch {
-        nbcRateDec = new Decimal(DEFAULT_NBC_FALLBACK_RATE_KHR);
-        nbcRateSource = 'FALLBACK_DEFAULT';
+        resolvedRate = null;
       }
+      if (!resolvedRate) {
+        throw new UnprocessableEntityException({
+          code: 'NBC_FX_RATE_MISSING',
+          title: 'NBC Exchange Rate Missing',
+          message: `NBC_FX_RATE_MISSING: No published NBC USD/KHR exchange rate found for ${effectiveDate}. Configure a tenant NBC rate or supply nbcRateOverride.`,
+          detail: `NBC_FX_RATE_MISSING: No published NBC USD/KHR exchange rate found for ${effectiveDate}. Configure a tenant NBC rate or supply nbcRateOverride.`,
+        });
+      }
+      nbcRateDec = resolvedRate;
+      nbcRateSource = 'NBC_PUBLISHED';
     } else {
-      nbcRateDec = new Decimal(DEFAULT_NBC_FALLBACK_RATE_KHR);
-      nbcRateSource = 'FALLBACK_DEFAULT';
+      throw new UnprocessableEntityException({
+        code: 'NBC_FX_RATE_MISSING',
+        title: 'NBC Exchange Rate Missing',
+        message: `NBC_FX_RATE_MISSING: No published NBC USD/KHR exchange rate found for ${effectiveDate}. Configure a tenant NBC rate or supply nbcRateOverride.`,
+        detail: `NBC_FX_RATE_MISSING: No published NBC USD/KHR exchange rate found for ${effectiveDate}. Configure a tenant NBC rate or supply nbcRateOverride.`,
+      });
     }
 
     const grossKhr =

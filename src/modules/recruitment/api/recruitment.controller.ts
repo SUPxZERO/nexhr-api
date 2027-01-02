@@ -651,7 +651,7 @@ export class RecruitmentController {
 
   @Post('jobs/:jobId/candidates/bulk-stage')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('recruitment:candidates:write', 'TENANT')
+  @RequirePermission('recruitment:candidates:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
       'Bulk transition up to 200 candidate applications for a job requisition with per-item tenant/job ownership, ATS FSM enforcement, and WORM audit (CANDIDATES_BULK_STAGE_UPDATED)',
@@ -1250,6 +1250,48 @@ export class RecruitmentController {
     );
   }
 
+  @Get('candidates/:applicationId/cv/download')
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Stream unmasked original candidate CV over authenticated HTTP (requires blindMode=false and recruitment:pii:unmask Sensitive clearance)',
+  })
+  @ApiParam({ name: 'applicationId', format: 'uuid' })
+  @ApiQuery({ name: 'blindMode', required: false, type: Boolean })
+  @ApiProduces('application/pdf', 'application/octet-stream')
+  @ApiResponse({ status: 200, description: 'Unmasked original CV file stream.' })
+  @ApiResponse({ status: 403, type: ProblemDetailsDto, description: 'Blind mode or missing recruitment:pii:unmask clearance.' })
+  @ApiResponse({ status: 404, type: ProblemDetailsDto, description: 'Candidate application or CV file not found.' })
+  async downloadCandidateCv(
+    @CurrentTenant() tenantId: string | null,
+    @CurrentUser() user: AuthenticatedUser | undefined,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
+    @Query() query: BlindModeQueryDto,
+    @Res() res: {
+      setHeader(name: string, value: string): unknown;
+      status(code: number): { send(body: Buffer): unknown };
+    },
+    @Req() req?: RecruitmentRequestLike,
+  ): Promise<void> {
+    const resolvedTenantId = requireTenant(tenantId);
+    const blindAccess = await this.resolveBlindAccess(
+      resolvedTenantId,
+      user,
+      req,
+      query?.blindMode,
+    );
+    const file = await this.requireOrchestrator().downloadCandidateCv(
+      resolvedTenantId,
+      applicationId,
+      blindAccess,
+    );
+    res.setHeader('Content-Type', file.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${file.fileName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.status(HttpStatus.OK).send(file.buffer);
+  }
+
   @Patch('candidates/:applicationId/criteria/:criterionKey')
   @RequirePermission('recruitment:candidates:write', 'TENANT')
   @ApiOperation({
@@ -1358,7 +1400,7 @@ export class RecruitmentController {
   }
 
   @Post('candidates/:applicationId/scorecards')
-  @RequirePermission('recruitment:candidates:write', 'TENANT')
+  @RequirePermission('recruitment:candidates:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
       'Create or update the authenticated interviewer scorecard for a candidate and unlock peer calibration view on submit',
@@ -1424,6 +1466,35 @@ export class RecruitmentController {
       candidateFullNameKh: dto.candidateFullNameKh,
       branchId: dto.branchId,
     });
+  }
+
+  @Get('candidates/:applicationId/offer-letter/pdf/download')
+  @RequirePermission('recruitment:candidates:read', 'TENANT')
+  @ApiOperation({
+    summary:
+      'Stream generated bilingual EN/KM Offer Letter PDF over authenticated HTTP (used directly when local-r2 fallback is active)',
+  })
+  @ApiParam({ name: 'applicationId', format: 'uuid' })
+  @ApiProduces('application/pdf')
+  @ApiResponse({ status: 200, description: 'Offer letter PDF binary stream.' })
+  @ApiResponse({ status: 404, type: ProblemDetailsDto, description: 'Candidate application or offer letter PDF not found.' })
+  async downloadOfferLetterPdf(
+    @CurrentTenant() tenantId: string | null,
+    @Param('applicationId', new StrictUuidPipe('applicationId')) applicationId: string,
+    @Res() res: {
+      setHeader(name: string, value: string): unknown;
+      status(code: number): { send(body: Buffer): unknown };
+    },
+  ): Promise<void> {
+    const file = await this.requireOrchestrator().downloadOfferLetterPdf(
+      requireTenant(tenantId),
+      applicationId,
+    );
+    res.setHeader('Content-Type', file.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${file.fileName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.status(HttpStatus.OK).send(file.buffer);
   }
 
   @Post('candidates/:applicationId/request-unmask')

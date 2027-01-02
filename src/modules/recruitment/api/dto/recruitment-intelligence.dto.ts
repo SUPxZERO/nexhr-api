@@ -104,7 +104,13 @@ export class BatchUploadCandidatesBodyDto {
     description: 'When true, enqueues heavy CVs onto cv-eval-local BullMQ worker.',
   })
   @IsOptional()
-  @Transform(({ value }) => parseOptionalBool(value))
+  @Transform(({ obj, value }) => {
+    const raw =
+      obj && typeof obj === 'object' && 'asyncMode' in obj
+        ? (obj as Record<string, unknown>).asyncMode
+        : value;
+    return parseOptionalBool(raw);
+  })
   @IsBoolean()
   asyncMode?: boolean;
 }

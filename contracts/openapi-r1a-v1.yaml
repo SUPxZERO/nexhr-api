@@ -24,6 +24,11 @@ paths:
           in: query
           schema:
             type: string
+        - name: category
+          required: false
+          in: query
+          schema:
+            type: string
         - name: q
           required: false
           in: query
@@ -9576,6 +9581,58 @@ paths:
         presigned R2 URL ONLY when unmasked)
       tags:
         - recruitment
+  /api/v1/recruitment/candidates/{applicationId}/cv/download:
+    get:
+      operationId: RecruitmentController_downloadCandidateCv
+      parameters:
+        - name: applicationId
+          required: true
+          in: path
+          schema:
+            format: uuid
+            type: string
+        - name: blindMode
+          required: false
+          in: query
+          description: When true (default), enforces BR-22 blind mode. Passing false requires recruitment:pii:unmask (Sensitive).
+          schema:
+            default: true
+            type: boolean
+      responses:
+        '200':
+          description: Unmasked original CV file stream.
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Blind mode or missing recruitment:pii:unmask clearance.
+          content:
+            application/pdf:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            application/octet-stream:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: Candidate application or CV file not found.
+          content:
+            application/pdf:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+            application/octet-stream:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: >-
+        Stream unmasked original candidate CV over authenticated HTTP (requires blindMode=false and
+        recruitment:pii:unmask Sensitive clearance)
+      tags:
+        - recruitment
   /api/v1/recruitment/candidates/{applicationId}/criteria/{criterionKey}:
     patch:
       operationId: RecruitmentController_overrideCandidateCriterion
@@ -9838,6 +9895,45 @@ paths:
       summary: >-
         Compile 1-click bilingual EN/KM Typst Offer Letter PDF, store in R2 with SHA-256 checksum, update candidate
         offer metadata, and return presigned download URL
+      tags:
+        - recruitment
+  /api/v1/recruitment/candidates/{applicationId}/offer-letter/pdf/download:
+    get:
+      operationId: RecruitmentController_downloadOfferLetterPdf
+      parameters:
+        - name: applicationId
+          required: true
+          in: path
+          schema:
+            format: uuid
+            type: string
+      responses:
+        '200':
+          description: Offer letter PDF binary stream.
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '403':
+          description: Insufficient RBAC permission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+        '404':
+          description: Candidate application or offer letter PDF not found.
+          content:
+            application/pdf:
+              schema:
+                $ref: '#/components/schemas/ProblemDetailsDto'
+      security:
+        - cookieAuth: []
+        - bearer: []
+      summary: >-
+        Stream generated bilingual EN/KM Offer Letter PDF over authenticated HTTP (used directly when local-r2 fallback
+        is active)
       tags:
         - recruitment
   /api/v1/recruitment/candidates/{applicationId}/request-unmask:

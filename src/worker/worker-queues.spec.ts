@@ -1591,4 +1591,148 @@ describe('Worker Queue Processors', () => {
       expect(hungClose).toHaveBeenCalledWith(true);
     });
   });
+
+  describe('DEF-M10-001: Overnight duty lookback & strict Art. 144 22:00-05:00 nightMinutes2205', () => {
+    function makeIngestHarness(
+      inPunch: { punchId: string; punchedAt: Date },
+      requiredMinutes: number,
+    ) {
+      const upsertDailyAttendanceSummary = vi.fn(async () => undefined);
+      const createIdempotentPunch = vi.fn(async () => ({
+        punchId: 'punch-out',
+        duplicate: false,
+      }));
+      const findDailySchedule = vi.fn(async () => ({
+        dailySchedId: 'sched-1',
+        shiftId: 'shift-overnight',
+        attendanceMode: 'FIXED_SHIFT' as const,
+        resolvedShiftSnap: { durationMinutes: requiredMinutes },
+        isNight2205: true,
+        dutyInstanceId: 'duty-1',
+      }));
+      const port = {
+        resolveEnrollment: vi.fn(async () => ({
+          employeeId: 'emp-1',
+          branchId: 'br-1',
+          enrollmentId: 'enr-1',
+        })),
+        findDailySchedule,
+        listEmployeePunchesForContext: vi.fn(async () => ({
+          latestPunch: {
+            punchId: inPunch.punchId,
+            punchedAt: inPunch.punchedAt,
+            fsmState: 'CHECKED_IN' as const,
+            debounced: false,
+          },
+          dayPunches: [
+            {
+              punchId: inPunch.punchId,
+              punchedAt: inPunch.punchedAt,
+              fsmState: 'CHECKED_IN' as const,
+              debounced: false,
+            },
+          ],
+        })),
+        createIdempotentPunch,
+        upsertDailyAttendanceSummary,
+        createAttendanceException: vi.fn(async () => undefined),
+        markRawLogStatus: vi.fn(async () => undefined),
+      };
+      return { port, findDailySchedule, createIdempotentPunch, upsertDailyAttendanceSummary };
+    }
+
+    it('computes 240m worked / 240m night for 22:30 ICT -> 02:30 ICT anchored to prior workDate', async () => {
+      // 2026-12-01 22:30 ICT = 2026-12-01T15:30:00Z
+      // 2026-12-02 02:30 ICT = 2026-12-01T19:30:00Z
+      const h = makeIngestHarness(
+        { punchId: 'p-in', punchedAt: new Date('2026-12-01T15:30:00.000Z') },
+        240,
+      );
+      const res = await processAttendanceIngestJob(
+        {
+          id: 'job-ov-1',
+          data: {
+            tenantId: TEST_TENANT_ID,
+            rawLogId: 'raw-ov-1',
+            deviceId: 'dev-1',
+            deviceSn: 'SN1',
+            enrollId: 7,
+            deviceTime: '2026-12-01T19:30:00.000Z',
+          },
+        },
+        h.port,
+      );
+
+      expect(res.fsmState).toBe('CHECKED_OUT');
+      expect(h.findDailySchedule).toHaveBeenCalledWith(
+        TEST_TENANT_ID,
+        'emp-1',
+        new Date('2026-12-01T00:00:00.000Z'),
+      );
+      const summary = h.upsertDailyAttendanceSummary.mock.calls[0][0];
+      expect(summary.workDate).toEqual(new Date('2026-12-01T00:00:00.000Z'));
+      expect(summary.workedMinutes).toBe(240);
+      expect(summary.night2205NormalMinutes + summary.nightOt2205Minutes).toBe(240);
+      expect(h.createIdempotentPunch.mock.calls[0][0].nightMinutes2205).toBe(240);
+    });
+
+    it('computes 840m worked / 420m night (strictly 22:00-05:00) for 17:30 ICT -> 07:30 ICT', async () => {
+      // 2026-12-01 17:30 ICT = 2026-12-01T10:30:00Z
+      // 2026-12-02 07:30 ICT = 2026-12-02T00:30:00Z
+      const h = makeIngestHarness(
+        { punchId: 'p-in-14h', punchedAt: new Date('2026-12-01T10:30:00.000Z') },
+        840,
+      );
+      const res = await processAttendanceIngestJob(
+        {
+          id: 'job-ov-2',
+          data: {
+            tenantId: TEST_TENANT_ID,
+            rawLogId: 'raw-ov-2',
+            deviceId: 'dev-1',
+            deviceSn: 'SN1',
+            enrollId: 7,
+            deviceTime: '2026-12-02T00:30:00.000Z',
+          },
+        },
+        h.port,
+      );
+
+      expect(res.fsmState).toBe('CHECKED_OUT');
+      const summary = h.upsertDailyAttendanceSummary.mock.calls[0][0];
+      expect(summary.workDate).toEqual(new Date('2026-12-01T00:00:00.000Z'));
+      expect(summary.workedMinutes).toBe(840);
+      expect(summary.night2205NormalMinutes + summary.nightOt2205Minutes).toBe(420);
+      expect(h.createIdempotentPunch.mock.calls[0][0].nightMinutes2205).toBe(420);
+    });
+
+    it('computes 0m night for daytime 08:00 ICT -> 17:00 ICT', async () => {
+      // 2026-12-01 08:00 ICT = 2026-12-01T01:00:00Z
+      // 2026-12-01 17:00 ICT = 2026-12-01T10:00:00Z
+      const h = makeIngestHarness(
+        { punchId: 'p-in-day', punchedAt: new Date('2026-12-01T01:00:00.000Z') },
+        540,
+      );
+      const res = await processAttendanceIngestJob(
+        {
+          id: 'job-day-1',
+          data: {
+            tenantId: TEST_TENANT_ID,
+            rawLogId: 'raw-day-1',
+            deviceId: 'dev-1',
+            deviceSn: 'SN1',
+            enrollId: 7,
+            deviceTime: '2026-12-01T10:00:00.000Z',
+          },
+        },
+        h.port,
+      );
+
+      expect(res.fsmState).toBe('CHECKED_OUT');
+      const summary = h.upsertDailyAttendanceSummary.mock.calls[0][0];
+      expect(summary.workedMinutes).toBe(540);
+      expect(summary.night2205NormalMinutes + summary.nightOt2205Minutes).toBe(0);
+      expect(h.createIdempotentPunch.mock.calls[0][0].nightMinutes2205).toBe(0);
+    });
+  });
 });

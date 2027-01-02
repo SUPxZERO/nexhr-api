@@ -49,9 +49,9 @@
   gutter: 10pt,
   ..if logoFile != none and logoFile != "" { (image(logoFile, height: if paperSize == "a5" { 24pt } else { 34pt }),) } else { () },
   [
-    #if mode != "EN_ONLY" [#text(size: if paperSize == "a5" { 11pt } else { 13pt }, weight: "bold", fill: accent)[#companyKh] \]
-    #if mode != "KM_ONLY" [#text(size: if paperSize == "a5" { 9pt } else { 10.5pt }, weight: "bold", fill: rgb("#1f2937"))[#companyEn] \]
-    #if branchSuffix != none and branchSuffix != "" [#text(size: 8pt, fill: rgb("#374151"))[#branchSuffix] \]
+    #if mode != "EN_ONLY" [#text(size: if paperSize == "a5" { 11pt } else { 13pt }, weight: "bold", fill: accent)[#companyKh] #linebreak()]
+    #if mode != "KM_ONLY" [#text(size: if paperSize == "a5" { 9pt } else { 10.5pt }, weight: "bold", fill: rgb("#1f2937"))[#companyEn] #linebreak()]
+    #if branchSuffix != none and branchSuffix != "" [#text(size: 8pt, fill: rgb("#374151"))[#branchSuffix] #linebreak()]
     #text(size: 8.5pt, fill: rgb("#4b5563"))[ប័ណ្ណបើកប្រាក់បៀវត្ស / Employee Payslip]
   ],
   align(right)[

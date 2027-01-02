@@ -159,10 +159,12 @@ interface TxLike {
   };
   approvalWorkflowInstance?: {
     findFirst?(args: unknown): Promise<Record<string, unknown> | null>;
+    findMany?(args: unknown): Promise<Array<Record<string, unknown>>>;
     create(args: unknown): Promise<Record<string, unknown>>;
     updateMany(args: unknown): Promise<unknown>;
   };
   approvalActionLog?: {
+    findMany?(args: unknown): Promise<Array<Record<string, unknown>>>;
     create(args: unknown): Promise<Record<string, unknown>>;
   };
   employee: {
@@ -177,6 +179,7 @@ interface TxLike {
   };
   userAccount?: {
     findFirst?(args: unknown): Promise<Record<string, unknown> | null>;
+    findMany?(args: unknown): Promise<Array<Record<string, unknown>>>;
   };
   payrollAdjustment?: {
     create(args: unknown): Promise<Record<string, unknown>>;
@@ -2481,7 +2484,18 @@ export class PrismaAttendanceRepository
 
       const hasNextPage = rows.length > limit;
       const pageRows = hasNextPage ? rows.slice(0, limit) : rows;
-      const items = pageRows.map((row) => this.mapLeaveRequestRow(row));
+      const approvalStepsByLeaveId = await this.hydrateLeaveApprovalSteps(
+        tx,
+        query.tenantId,
+        pageRows.map((row) => String(row.leaveId)),
+      );
+      const items = pageRows.map((row) => {
+        const mapped = this.mapLeaveRequestRow(row);
+        const steps = approvalStepsByLeaveId.get(mapped.leaveId);
+        return steps && steps.length > 0
+          ? ({ ...mapped, approvalSteps: steps } as LeaveRequestRecord)
+          : mapped;
+      });
       const lastItem = items[items.length - 1];
       const nextCursor =
         hasNextPage && lastItem
@@ -4212,13 +4226,9 @@ export class PrismaAttendanceRepository
       } else if (typeof tx.userAccount?.findFirst === 'function') {
         const ua = await tx.userAccount.findFirst({
           where: { userId: requesterUserId },
-          select: { fullName: true, email: true },
+          select: { email: true },
         });
-        requesterName = ua?.fullName
-          ? String(ua.fullName)
-          : ua?.email
-            ? String(ua.email)
-            : requesterName;
+        requesterName = ua?.email ? String(ua.email) : requesterName;
       }
     }
 
@@ -4895,6 +4905,213 @@ export class PrismaAttendanceRepository
       },
     });
     return row?.auditId ? String(row.auditId) : null;
+  }
+
+  private async hydrateLeaveApprovalSteps(
+    tx: TxLike,
+    tenantId: string,
+    leaveIds: string[],
+  ): Promise<Map<string, Array<Record<string, unknown>>>> {
+    const result = new Map<string, Array<Record<string, unknown>>>();
+    if (
+      leaveIds.length === 0 ||
+      typeof tx.approvalWorkflowInstance?.findMany !== 'function'
+    ) {
+      return result;
+    }
+
+    const wfRows = await tx.approvalWorkflowInstance.findMany({
+      where: {
+        tenantId,
+        targetEntityType: 'LeaveRequest',
+        targetEntityId: { in: leaveIds },
+      },
+      orderBy: [{ createdAt: 'desc' }],
+    });
+    if (wfRows.length === 0) {
+      return result;
+    }
+
+    // Keep the most recent workflow per leave request
+    const latestWfByLeaveId = new Map<string, Record<string, unknown>>();
+    for (const wf of wfRows) {
+      const targetId = String(wf.targetEntityId ?? '');
+      if (targetId && !latestWfByLeaveId.has(targetId)) {
+        latestWfByLeaveId.set(targetId, wf);
+      }
+    }
+
+    const workflowIds = Array.from(latestWfByLeaveId.values())
+      .map((wf) => String(wf.workflowId ?? ''))
+      .filter(Boolean);
+
+    const logsByWorkflowId = new Map<string, Array<Record<string, unknown>>>();
+    const actorIds = new Set<string>();
+    if (
+      workflowIds.length > 0 &&
+      typeof tx.approvalActionLog?.findMany === 'function'
+    ) {
+      const logRows = await tx.approvalActionLog.findMany({
+        where: { tenantId, workflowId: { in: workflowIds } },
+        orderBy: [{ stageOrder: 'asc' }, { decidedAt: 'asc' }],
+      });
+      for (const log of logRows) {
+        const wfId = String(log.workflowId ?? '');
+        if (!wfId) continue;
+        const list = logsByWorkflowId.get(wfId) ?? [];
+        list.push(log);
+        logsByWorkflowId.set(wfId, list);
+        if (typeof log.actorUserId === 'string' && log.actorUserId) {
+          actorIds.add(log.actorUserId);
+        }
+      }
+    }
+
+    for (const wf of latestWfByLeaveId.values()) {
+      const snap = wf.stepsSnapshot as { stages?: unknown[] } | null | undefined;
+      if (Array.isArray(snap?.stages)) {
+        for (const st of snap.stages) {
+          const rec = st as Record<string, unknown>;
+          if (Array.isArray(rec.resolvedApproverUserIds)) {
+            for (const uid of rec.resolvedApproverUserIds) {
+              if (typeof uid === 'string' && uid) actorIds.add(uid);
+            }
+          }
+        }
+      }
+    }
+
+    const actorNames = new Map<string, string>();
+    const actorIdList = Array.from(actorIds);
+    if (actorIdList.length > 0 && typeof tx.employee?.findMany === 'function') {
+      const empRows = await tx.employee.findMany({
+        where: { tenantId, userId: { in: actorIdList } },
+        select: { userId: true, fullNameEn: true },
+      });
+      for (const e of empRows) {
+        const uid = e.userId ? String(e.userId) : '';
+        const name = e.fullNameEn ? String(e.fullNameEn).trim() : '';
+        if (uid && name) {
+          actorNames.set(uid.toLowerCase(), name);
+        }
+      }
+    }
+    const missingActorIds = actorIdList.filter(
+      (uid) => !actorNames.has(uid.toLowerCase()),
+    );
+    if (
+      missingActorIds.length > 0 &&
+      typeof tx.userAccount?.findMany === 'function'
+    ) {
+      const uaRows = await tx.userAccount.findMany({
+        where: { userId: { in: missingActorIds } },
+        select: { userId: true, email: true },
+      });
+      for (const ua of uaRows) {
+        const uid = ua.userId ? String(ua.userId) : '';
+        const email = ua.email ? String(ua.email).trim() : '';
+        if (uid && email) {
+          actorNames.set(uid.toLowerCase(), email);
+        }
+      }
+    }
+
+    for (const [leaveId, wf] of latestWfByLeaveId.entries()) {
+      const wfId = String(wf.workflowId ?? '');
+      const logs = logsByWorkflowId.get(wfId) ?? [];
+      const snap = wf.stepsSnapshot as { stages?: unknown[] } | null | undefined;
+      const stages = Array.isArray(snap?.stages)
+        ? (snap.stages as Array<Record<string, unknown>>)
+        : [];
+      const steps: Array<Record<string, unknown>> = [];
+
+      if (stages.length > 0) {
+        for (const st of stages) {
+          const stageOrder = Number(st.stageOrder ?? steps.length + 1);
+          const stageLogs = logs.filter(
+            (l) => Number(l.stageOrder ?? 0) === stageOrder,
+          );
+          const latestLog =
+            stageLogs.length > 0 ? stageLogs[stageLogs.length - 1] : null;
+          const resolvedIds = Array.isArray(st.resolvedApproverUserIds)
+            ? st.resolvedApproverUserIds.map(String)
+            : [];
+          const actorUid = latestLog?.actorUserId
+            ? String(latestLog.actorUserId)
+            : resolvedIds[0] ?? null;
+          const actorName = actorUid
+            ? actorNames.get(actorUid.toLowerCase()) ?? actorUid
+            : null;
+          const decidedAtIso =
+            latestLog?.decidedAt instanceof Date
+              ? latestLog.decidedAt.toISOString()
+              : latestLog?.decidedAt
+                ? new Date(String(latestLog.decidedAt)).toISOString()
+                : null;
+          const role =
+            String(st.labelEn ?? st.approverRef ?? `Stage ${stageOrder}`).trim() ||
+            `Stage ${stageOrder}`;
+          const status = latestLog?.decision
+            ? String(latestLog.decision)
+            : wf.decision === 'APPROVED'
+              ? 'APPROVED'
+              : wf.decision === 'REJECTED' &&
+                  Number(wf.currentStage ?? 1) === stageOrder
+                ? 'REJECTED'
+                : wf.decision === 'ESCALATED' &&
+                    Number(wf.currentStage ?? 1) === stageOrder
+                  ? 'ESCALATED'
+                  : wf.decision === 'CANCELLED'
+                    ? 'CANCELLED'
+                    : 'PENDING';
+
+          steps.push({
+            stepOrder: stageOrder,
+            role,
+            stage: `Stage ${stageOrder}`,
+            status,
+            actorName,
+            approverName: actorName,
+            decidedBy: latestLog?.actorUserId ? actorName : null,
+            decidedAt: decidedAtIso,
+            timestamp: decidedAtIso,
+            comment: latestLog?.comment ? String(latestLog.comment) : null,
+          });
+        }
+      } else {
+        for (const [idx, log] of logs.entries()) {
+          const stageOrder = Number(log.stageOrder ?? idx + 1);
+          const actorUid = log.actorUserId ? String(log.actorUserId) : null;
+          const actorName = actorUid
+            ? actorNames.get(actorUid.toLowerCase()) ?? actorUid
+            : null;
+          const decidedAtIso =
+            log.decidedAt instanceof Date
+              ? log.decidedAt.toISOString()
+              : log.decidedAt
+                ? new Date(String(log.decidedAt)).toISOString()
+                : null;
+          steps.push({
+            stepOrder: stageOrder,
+            role: `Stage ${stageOrder}`,
+            stage: `Stage ${stageOrder}`,
+            status: String(log.decision ?? wf.decision ?? 'PENDING'),
+            actorName,
+            approverName: actorName,
+            decidedBy: actorName,
+            decidedAt: decidedAtIso,
+            timestamp: decidedAtIso,
+            comment: log.comment ? String(log.comment) : null,
+          });
+        }
+      }
+
+      if (steps.length > 0) {
+        result.set(leaveId, steps);
+      }
+    }
+
+    return result;
   }
 
   private mapLeaveRequestRow(row: Record<string, unknown>): LeaveRequestRecord {

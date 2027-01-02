@@ -37,6 +37,7 @@ describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
     const allowed = new Set([
       'integrations:devices:read',
       'integrations:devices:write',
+      'integrations:devices:import',
       'integrations:devices:approve',
       'integrations:telegram:read',
       'integrations:telegram:write',
@@ -139,9 +140,39 @@ describe('IntegrationsController RBAC, Route Safety & DTO Validation', () => {
         REQUIRE_PERMISSION_KEY,
         proto.importDeviceEnrollmentsCsv,
       ),
-    ).toEqual(
-      Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.createDeviceEnrollment),
-    );
+    ).toEqual({
+      target: 'integrations:devices:import',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
+    expect(
+      Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.createDevice),
+    ).toEqual({
+      target: 'integrations:devices:write',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
+    expect(
+      Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.updateDevice),
+    ).toEqual({
+      target: 'integrations:devices:write',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
+    expect(
+      Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.upsertTelegramConfig),
+    ).toEqual({
+      target: 'integrations:telegram:write',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
+    expect(
+      Reflect.getMetadata(REQUIRE_PERMISSION_KEY, proto.upsertNbcRate),
+    ).toEqual({
+      target: 'integrations:fx:write',
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+    });
 
     // Serial lookup MUST live under devices/by-serial/:serialNumber so it never collides with devices/:id
     expect(Reflect.getMetadata(PATH_METADATA, proto.getDeviceBySerial)).toBe(

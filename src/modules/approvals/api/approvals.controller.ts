@@ -209,6 +209,7 @@ export class ApprovalsController {
   })
   @ApiQuery({ name: 'tab', required: false, enum: [...INBOX_TABS] })
   @ApiQuery({ name: 'q', required: false, type: String })
+  @ApiQuery({ name: 'category', required: false, type: String })
   @ApiQuery({ name: 'actionKey', required: false, type: String })
   @ApiQuery({ name: 'status', required: false, type: String })
   @ApiQuery({ name: 'page', required: false, type: Number })
@@ -227,6 +228,7 @@ export class ApprovalsController {
       scopeTier: extractScopeTier(req),
       tab: parsed.tab ?? 'NEEDS_MY_ACTION',
       q: parsed.q,
+      category: parsed.category,
       actionKey: parsed.actionKey,
       status: parsed.status,
       page: parsed.page ?? 1,
@@ -294,7 +296,7 @@ export class ApprovalsController {
 
   @Post('policies/preset')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('config:write', 'TENANT')
+  @RequirePermission('config:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
       'Apply a 1-click governance preset (lean_sme | standard_growth | strict_audit) across approvable actions',
@@ -337,7 +339,7 @@ export class ApprovalsController {
   }
 
   @Put('policies/:actionKey')
-  @RequirePermission('config:write', 'TENANT')
+  @RequirePermission('config:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
       'Create or immutably version an ApprovalPolicy for a canonical FEATURE_REGISTRY actionKey (enforces anti-loop & statutory floors)',

@@ -162,4 +162,56 @@ describe('Canonical RBAC permissions catalog', () => {
       ).toBe(true);
     }
   });
+
+  it('enforces explicit non-wildcard M11 Sensitive grants for OWNER and denies OWNER-only Sensitive targets to HR_ADMIN', () => {
+    const ownerExplicitAllows = new Set(
+      ROLE_DEFAULT_GRANTS.OWNER.filter(
+        (g) => g.effect === 'ALLOW' && !g.permissionTarget.includes('*'),
+      ).map((g) => g.permissionTarget),
+    );
+    const hrAdminExplicitAllows = new Set(
+      ROLE_DEFAULT_GRANTS.HR_ADMIN.filter(
+        (g) => g.effect === 'ALLOW' && !g.permissionTarget.includes('*'),
+      ).map((g) => g.permissionTarget),
+    );
+    const employeeExplicitSelfAllows = new Set(
+      ROLE_DEFAULT_GRANTS.EMPLOYEE.filter(
+        (g) =>
+          g.effect === 'ALLOW' &&
+          g.scopeTier === 'SELF' &&
+          !g.permissionTarget.includes('*'),
+      ).map((g) => g.permissionTarget),
+    );
+
+    const ownerOnlySensitiveTargets = [
+      'core-hr:employees:opening-balances:write',
+      'core-hr:contracts:export',
+      'core-hr:salary:write',
+      'payroll:pay-groups:write',
+      'payroll:settlement:calculate',
+      'payroll:payslips:export',
+      'payroll:payslips:bulk-pdf',
+      'payroll:payslips:explain',
+      'integrations:devices:import',
+      'integrations:telegram:write',
+      'config:write',
+      'config:snapshots:rollback',
+    ] as const;
+
+    for (const target of ownerOnlySensitiveTargets) {
+      expect(
+        ownerExplicitAllows.has(target),
+        `OWNER missing explicit Sensitive target: ${target}`,
+      ).toBe(true);
+      expect(
+        hrAdminExplicitAllows.has(target),
+        `HR_ADMIN must NOT hold explicit OWNER-only Sensitive target: ${target}`,
+      ).toBe(false);
+    }
+
+    // M06-14: EMPLOYEE retains SELF access to own payslip explain trace
+    expect(employeeExplicitSelfAllows.has('payroll:payslips:explain')).toBe(
+      true,
+    );
+  });
 });

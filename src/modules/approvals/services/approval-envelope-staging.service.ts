@@ -397,6 +397,20 @@ export class ApprovalEnvelopeStagingService {
       this.fieldEncryption,
     );
 
+    // Close/supersede prior REVISION_REQUESTED workflow & changeRequest so it
+    // no longer matches partial unique index uq_approval_pending_target
+    // (WHERE decision IN ('PENDING', 'ESCALATED', 'REVISION_REQUESTED'))
+    // before inserting the new PENDING workflow row.
+    if (instance.decision === 'REVISION_REQUESTED') {
+      await this.repository.markWorkflowInvalidated(
+        tenantId,
+        workflowId,
+        actorUserId,
+        `Superseded by rebased change request for ${changeRequest.actionKey}.`,
+        changeRequest.changeRequestId,
+      );
+    }
+
     const restaged = await this.stageMakerCheckerChange({
       tenantId,
       actionKey: changeRequest.actionKey,

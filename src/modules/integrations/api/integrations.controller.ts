@@ -267,7 +267,7 @@ export class IntegrationsController {
   }
 
   @Post('devices')
-  @RequirePermission('integrations:devices:write', 'TENANT')
+  @RequirePermission('integrations:devices:write', 'TENANT', 'Sensitive')
   @ApiOperation({ summary: 'Register a new biometric device for active tenant' })
   @ApiCreatedResponse({
     description: 'Biometric device created',
@@ -387,7 +387,7 @@ export class IntegrationsController {
   }
 
   @Patch('devices/:id')
-  @RequirePermission('integrations:devices:write', 'TENANT')
+  @RequirePermission('integrations:devices:write', 'TENANT', 'Sensitive')
   @ApiOperation({ summary: 'Update a biometric device configuration' })
   @ApiParam({
     name: 'id',
@@ -572,7 +572,7 @@ export class IntegrationsController {
 
   @Post('devices/:id/enrollments/import')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('integrations:devices:write', 'TENANT')
+  @RequirePermission('integrations:devices:import', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
       'Import factory employee biometric device enrollments from Excel (.xlsx base64) or UTF-8 CSV with zip-bomb protection, dry-run preview, tenant employee validation, idempotent upsert, and WORM audit',
@@ -824,7 +824,7 @@ export class IntegrationsController {
   }
 
   @Put('telegram/config')
-  @RequirePermission('integrations:telegram:write', 'TENANT')
+  @RequirePermission('integrations:telegram:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
       'Create or update tenant Telegram bot group config (omitting botToken retains existing encrypted token)',
@@ -1100,7 +1100,7 @@ export class IntegrationsController {
   }
 
   @Put('fx/nbc')
-  @RequirePermission('integrations:fx:write', 'TENANT')
+  @RequirePermission('integrations:fx:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
       'Persist a validated NBC USD/KHR official rate ([3000, 6000]) and close prior open-ended validity window',

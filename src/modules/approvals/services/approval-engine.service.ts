@@ -7,6 +7,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { authenticator } from 'otplib';
 import {
   BulkActionResponseDto,
   BulkItemResultDto,
@@ -31,6 +32,7 @@ import { evaluatePolicyConditions } from './approval-conditions.util';
 import {
   assertTelegramChannelAllowed,
   buildSyntheticFallbackPolicy,
+  claimStepUpTotpCode,
   commitRejectDecisionInTx,
   commitRevisionDecisionInTx,
   executeFinalApprovalHookInTx,
@@ -391,6 +393,25 @@ export class ApprovalEngineService {
             actedOnBehalfOfId = auth.actedOnBehalfOfId;
           }
 
+          // Enforce stage-level Step-Up MFA unconditionally for ALL approvers
+          // (soloOwnerOverride already validated and consumed TOTP replay slot above).
+          if (!soloOwnerVerified && currentStage.requireStepUpMfa === true) {
+            const mfaOk = this.verifyStageStepUpMfa({
+              actorIdentity: ctx.actorIdentity,
+              stepUpVerified: input.stepUpVerified === true,
+              stepUpMfaCode: input.stepUpMfaCode,
+            });
+            if (!mfaOk) {
+              throw new ForbiddenException({
+                type: 'https://docs.nexhr.io/problems/step-up-mfa-required',
+                title: 'Step-Up MFA Required',
+                code: 'STEP_UP_MFA_REQUIRED',
+                message:
+                  'STEP_UP_MFA_REQUIRED: This approval stage requires verified Step-Up MFA (valid TOTP code from an MFA-enabled account).',
+              });
+            }
+          }
+
           const decisionMeta: ApprovalDecisionMeta = {
             actorUserId: input.actorUserId,
             onBehalfOfId: actedOnBehalfOfId,
@@ -580,5 +601,54 @@ export class ApprovalEngineService {
       }
     }
     return buildBulkActionResponse(results);
+  }
+
+  private verifyStageStepUpMfa(params: {
+    readonly actorIdentity: {
+      readonly userId: string;
+      readonly mfaEnabled: boolean;
+      readonly totpSecretEnc: string | null;
+    };
+    readonly stepUpVerified: boolean;
+    readonly stepUpMfaCode?: string;
+  }): boolean {
+    if (params.actorIdentity.mfaEnabled !== true) {
+      return false;
+    }
+    if (params.stepUpVerified) {
+      return true;
+    }
+    const trimmedCode =
+      typeof params.stepUpMfaCode === 'string'
+        ? params.stepUpMfaCode.trim()
+        : '';
+    if (
+      !trimmedCode ||
+      !params.actorIdentity.totpSecretEnc ||
+      !this.fieldEncryption
+    ) {
+      return false;
+    }
+    try {
+      const aad = FieldEncryptionService.formatAad(
+        params.actorIdentity.userId,
+        'user_accounts',
+        'totp_secret_enc',
+      );
+      const secret = this.fieldEncryption.decrypt(
+        params.actorIdentity.totpSecretEnc,
+        aad,
+      );
+      if (!secret) {
+        return false;
+      }
+      const verifier = authenticator.clone({ window: 1 });
+      if (!verifier.verify({ token: trimmedCode, secret })) {
+        return false;
+      }
+      return claimStepUpTotpCode(params.actorIdentity.userId, trimmedCode);
+    } catch {
+      return false;
+    }
   }
 }

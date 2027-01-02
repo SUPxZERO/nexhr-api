@@ -117,6 +117,7 @@ export class ApprovalInboxQueryService {
     readonly tab: ApprovalsInboxTab;
     readonly q?: string;
     readonly actionKey?: string;
+    readonly category?: string;
     readonly status?: string;
     readonly page: number;
     readonly limit: number;
@@ -139,16 +140,19 @@ export class ApprovalInboxQueryService {
           ? undefined
           : ACTIVE_DECISIONS;
 
+    const inboxFilter = {
+      decisions: decisionsFilter,
+      requesterId:
+        params.tab === 'SUBMITTED_BY_ME' ? params.actorUserId : undefined,
+      actionKey: params.actionKey,
+      ...(params.category ? { category: params.category } : {}),
+      q: params.q,
+      take: 400,
+    };
+
     const rawRows = await this.repository.listTenantWorkflowsForInbox(
       params.tenantId,
-      {
-        decisions: decisionsFilter,
-        requesterId:
-          params.tab === 'SUBMITTED_BY_ME' ? params.actorUserId : undefined,
-        actionKey: params.actionKey,
-        q: params.q,
-        take: 400,
-      },
+      inboxFilter,
     );
 
     const nowMs = Date.now();

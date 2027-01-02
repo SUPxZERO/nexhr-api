@@ -358,6 +358,7 @@ export class PrismaApprovalsRepository implements IApprovalsRepository {
       decisions?: readonly ApprovalDecisionStatus[];
       requesterId?: string;
       actionKey?: string;
+      category?: string;
       q?: string;
       take?: number;
     },
@@ -365,6 +366,134 @@ export class PrismaApprovalsRepository implements IApprovalsRepository {
     return this.prisma.runInTenantTransaction(async (txRaw) => {
       const tx = txRaw as ApprovalsTxClient;
       const q = filter.q?.trim();
+      const rawCategory = filter.category?.trim();
+      const category =
+        rawCategory && rawCategory.toUpperCase() !== 'ALL'
+          ? rawCategory
+          : undefined;
+
+      const andClauses: Prisma.ApprovalWorkflowInstanceWhereInput[] = [];
+
+      if (category) {
+        const catLower = category.toLowerCase();
+        andClauses.push({
+          OR: [
+            { actionKey: { startsWith: `${catLower}.`, mode: 'insensitive' } },
+            { actionKey: { startsWith: `${catLower}_`, mode: 'insensitive' } },
+            { targetEntityType: { contains: category, mode: 'insensitive' } },
+          ],
+        });
+      }
+
+      if (q) {
+        const matchedUserIds = new Set<string>();
+        const matchedLeaveIds = new Set<string>();
+        const txLookup = tx as unknown as {
+          employee?: {
+            findMany?(
+              args: Prisma.EmployeeFindManyArgs,
+            ): Promise<Array<{ userId?: string | null }>>;
+          };
+          userAccount?: {
+            findMany?(
+              args: Prisma.UserAccountFindManyArgs,
+            ): Promise<Array<{ userId?: string | null }>>;
+          };
+          leaveRequest?: {
+            findMany?(
+              args: Prisma.LeaveRequestFindManyArgs,
+            ): Promise<Array<{ leaveId?: string | null }>>;
+          };
+        };
+        if (typeof txLookup.employee?.findMany === 'function') {
+          const empMatches = await txLookup.employee.findMany({
+            where: {
+              tenantId,
+              userId: { not: null },
+              OR: [
+                { employeeCode: { contains: q, mode: 'insensitive' } },
+                { fullNameEn: { contains: q, mode: 'insensitive' } },
+                { fullNameKh: { contains: q, mode: 'insensitive' } },
+              ],
+            },
+            select: { userId: true },
+            take: 100,
+          });
+          for (const emp of empMatches) {
+            if (emp.userId) matchedUserIds.add(String(emp.userId));
+          }
+        }
+        if (typeof txLookup.userAccount?.findMany === 'function') {
+          const uaMatches = await txLookup.userAccount.findMany({
+            where: {
+              email: { contains: q, mode: 'insensitive' },
+            },
+            select: { userId: true },
+            take: 100,
+          });
+          for (const ua of uaMatches) {
+            if (ua.userId) matchedUserIds.add(String(ua.userId));
+          }
+        }
+        if (typeof txLookup.leaveRequest?.findMany === 'function') {
+          const leaveMatches = await txLookup.leaveRequest.findMany({
+            where: {
+              tenantId,
+              employee: {
+                is: {
+                  tenantId,
+                  OR: [
+                    { employeeCode: { contains: q, mode: 'insensitive' } },
+                    { fullNameEn: { contains: q, mode: 'insensitive' } },
+                    { fullNameKh: { contains: q, mode: 'insensitive' } },
+                  ],
+                },
+              },
+            },
+            select: { leaveId: true },
+            take: 200,
+          });
+          for (const leave of leaveMatches) {
+            if (leave.leaveId) matchedLeaveIds.add(String(leave.leaveId));
+          }
+        }
+        const userIdList = Array.from(matchedUserIds);
+        const leaveIdList = Array.from(matchedLeaveIds);
+
+        andClauses.push({
+          OR: [
+            { actionKey: { contains: q, mode: 'insensitive' } },
+            { targetEntityType: { contains: q, mode: 'insensitive' } },
+            { targetEntityId: { contains: q, mode: 'insensitive' } },
+            { comment: { contains: q, mode: 'insensitive' } },
+            {
+              changeRequest: {
+                is: {
+                  OR: [
+                    { summaryEn: { contains: q, mode: 'insensitive' } },
+                    { summaryKh: { contains: q, mode: 'insensitive' } },
+                  ],
+                },
+              },
+            },
+            ...(userIdList.length > 0
+              ? [
+                  { requesterId: { in: userIdList } },
+                  { subjectUserId: { in: userIdList } },
+                ]
+              : []),
+            ...(leaveIdList.length > 0
+              ? [
+                  {
+                    targetEntityType: 'LeaveRequest',
+                    targetEntityId: { in: leaveIdList },
+                  },
+                ]
+              : []),
+          ],
+        });
+      }
+
       const rows = await tx.approvalWorkflowInstance.findMany({
         where: {
           tenantId,
@@ -373,16 +502,7 @@ export class PrismaApprovalsRepository implements IApprovalsRepository {
             : {}),
           ...(filter.requesterId ? { requesterId: filter.requesterId } : {}),
           ...(filter.actionKey ? { actionKey: filter.actionKey } : {}),
-          ...(q
-            ? {
-                OR: [
-                  { actionKey: { contains: q, mode: 'insensitive' } },
-                  { targetEntityType: { contains: q, mode: 'insensitive' } },
-                  { targetEntityId: { contains: q, mode: 'insensitive' } },
-                  { comment: { contains: q, mode: 'insensitive' } },
-                ],
-              }
-            : {}),
+          ...(andClauses.length > 0 ? { AND: andClauses } : {}),
         },
         orderBy: { createdAt: 'desc' },
         take: Math.min(Math.max(1, filter.take ?? 200), 500),

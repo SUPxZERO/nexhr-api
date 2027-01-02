@@ -2047,23 +2047,21 @@ describe('PayrollComplianceController & PrismaPayrollRepository Deep Hardening',
         REQUIRE_PERMISSION_KEY,
         PayrollComplianceController.prototype.exportCyclePayslips,
       ),
-    ).toEqual(
-      Reflect.getMetadata(
-        REQUIRE_PERMISSION_KEY,
-        PayrollComplianceController.prototype.listCyclePayslips,
-      ),
-    );
+    ).toEqual({
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+      target: 'payroll:payslips:export',
+    });
     expect(
       Reflect.getMetadata(
         REQUIRE_PERMISSION_KEY,
         PayrollComplianceController.prototype.bulkDownloadCyclePayslipsPdf,
       ),
-    ).toEqual(
-      Reflect.getMetadata(
-        REQUIRE_PERMISSION_KEY,
-        PayrollComplianceController.prototype.getPayslipPdf,
-      ),
-    );
+    ).toEqual({
+      scope: 'TENANT',
+      sensitivity: 'Sensitive',
+      target: 'payroll:payslips:bulk-pdf',
+    });
 
     const cyclesHeaders =
       (Reflect.getMetadata(

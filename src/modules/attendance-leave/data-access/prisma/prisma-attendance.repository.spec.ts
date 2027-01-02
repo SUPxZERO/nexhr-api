@@ -1266,4 +1266,163 @@ describe('PrismaAttendanceRepository SQL invariants (GiST, leave_balances, PostG
     });
     expect(tx.approvalWorkflowInstance.create).not.toHaveBeenCalled();
   });
+
+  it('DEF-M08-001: loadLeaveReviewSnapshotInUow never selects UserAccount.fullName for proxy submissions', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    const userAccountFindFirst = vi.fn().mockResolvedValue({
+      email: 'proxy.owner@jl.test',
+    });
+    (tx as Record<string, unknown>).userAccount = {
+      findFirst: userAccountFindFirst,
+    };
+    (tx.approvalWorkflowInstance as Record<string, unknown>).findFirst = vi
+      .fn()
+      .mockResolvedValueOnce({
+        workflowId: 'wf-proxy-1',
+        requesterId: '22222222-2222-4222-8222-222222222222',
+        createdAt: new Date('2026-06-01T00:00:00.000Z'),
+      });
+    tx.leaveRequest.findFirst.mockResolvedValueOnce({
+      leaveId: 'lv-proxy-snap-1',
+      tenantId: 't-1',
+      employeeId: 'emp-sub',
+      leaveTypeId: 'lt-al',
+      leaveType: 'AL',
+      startDate: new Date('2026-06-08T00:00:00.000Z'),
+      endDate: new Date('2026-06-09T00:00:00.000Z'),
+      totalDays: '2',
+      sickMonthTier: null,
+      status: 'PENDING',
+      reason: 'Proxy snapshot test',
+      version: 1,
+    });
+    tx.employee.findFirst
+      .mockResolvedValueOnce({
+        employeeId: 'emp-sub',
+        userId: '11111111-1111-4111-8111-111111111111',
+        employeeCode: 'JL-010',
+        fullNameEn: 'Subordinate Worker',
+        fullNameKh: 'កម្មករ',
+        branchId: 'br-1',
+        departmentId: 'dept-1',
+      })
+      .mockResolvedValueOnce(null); // requester has no Employee row -> falls back to UserAccount
+    tx.leaveType.findFirst.mockResolvedValueOnce({
+      leaveTypeId: 'lt-al',
+      code: 'AL',
+      nameEn: 'Annual Leave',
+      nameKh: 'ច្បាប់ប្រចាំឆ្នាំ',
+      isPaid: true,
+    });
+    tx.leaveBalance.findMany.mockResolvedValueOnce([]);
+    tx.leaveRequest.findMany.mockResolvedValueOnce([]);
+    tx.dailyAttendanceSummary.findMany.mockResolvedValueOnce([]);
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    const uow = createUnitOfWork('t-1', tx);
+    const snap = await repo.loadLeaveReviewSnapshotInUow(
+      uow,
+      't-1',
+      'lv-proxy-snap-1',
+    );
+
+    expect(userAccountFindFirst).toHaveBeenCalledWith({
+      where: { userId: '22222222-2222-4222-8222-222222222222' },
+      select: { email: true },
+    });
+    const selectArg = userAccountFindFirst.mock.calls[0][0].select;
+    expect(selectArg).not.toHaveProperty('fullName');
+    expect(snap?.requesterName).toBe('proxy.owner@jl.test');
+  });
+
+  it('DEF-M05-002: listLeaveRequests hydrates approvalSteps[] from ApprovalWorkflowInstance and ApprovalActionLog', async () => {
+    const { tenantPrisma, tx } = createMockTenantPrisma(vi.fn());
+    const decidedAt = new Date('2026-06-02T03:15:00.000Z');
+    tx.leaveRequest.findMany.mockResolvedValueOnce([
+      {
+        leaveId: 'lv-dag-1',
+        tenantId: 't-1',
+        employeeId: 'emp-1',
+        leaveTypeId: 'lt-al',
+        leaveType: 'AL',
+        startDate: new Date('2026-06-08T00:00:00.000Z'),
+        endDate: new Date('2026-06-09T00:00:00.000Z'),
+        totalDays: '2',
+        sickMonthTier: null,
+        status: 'PENDING',
+        reason: 'DAG test',
+        createdAt: new Date('2026-06-01T00:00:00.000Z'),
+      },
+    ]);
+    (tx.approvalWorkflowInstance as Record<string, unknown>).findMany = vi
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          workflowId: 'wf-dag-1',
+          targetEntityId: 'lv-dag-1',
+          decision: 'PENDING',
+          currentStage: 2,
+          stepsSnapshot: {
+            stages: [
+              {
+                stageOrder: 1,
+                labelEn: 'Direct Manager',
+                approverRef: 'DIRECT_MANAGER',
+                resolvedApproverUserIds: ['u-mgr'],
+              },
+              {
+                stageOrder: 2,
+                labelEn: 'HR Admin',
+                approverRef: 'HR_ADMIN',
+                resolvedApproverUserIds: ['u-hr'],
+              },
+            ],
+          },
+        },
+      ]);
+    (tx.approvalActionLog as Record<string, unknown>).findMany = vi
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          workflowId: 'wf-dag-1',
+          stageOrder: 1,
+          actorUserId: 'u-mgr',
+          decision: 'APPROVED',
+          decidedAt,
+          comment: 'Looks good',
+        },
+      ]);
+    (tx.employee as Record<string, unknown>).findMany = vi
+      .fn()
+      .mockResolvedValueOnce([
+        { userId: 'u-mgr', fullNameEn: 'Sokha Manager' },
+        { userId: 'u-hr', fullNameEn: 'Dara HR' },
+      ]);
+
+    const repo = new PrismaAttendanceRepository(tenantPrisma as never);
+    const result = await repo.listLeaveRequests({
+      tenantId: 't-1',
+      limit: 10,
+    });
+
+    const item = result.items[0] as unknown as {
+      approvalSteps?: Array<Record<string, unknown>>;
+    };
+    expect(item.approvalSteps).toHaveLength(2);
+    expect(item.approvalSteps?.[0]).toMatchObject({
+      stepOrder: 1,
+      role: 'Direct Manager',
+      status: 'APPROVED',
+      actorName: 'Sokha Manager',
+      decidedAt: decidedAt.toISOString(),
+      comment: 'Looks good',
+    });
+    expect(item.approvalSteps?.[1]).toMatchObject({
+      stepOrder: 2,
+      role: 'HR Admin',
+      status: 'PENDING',
+      actorName: 'Dara HR',
+      decidedAt: null,
+    });
+  });
 });

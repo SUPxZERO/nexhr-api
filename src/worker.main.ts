@@ -53,6 +53,7 @@ import {
 import {
   assertSafeOutboundUrl,
   getCambodiaWorkDayUtcBounds,
+  OVERNIGHT_DUTY_LOOKBACK_HOURS,
   processAttendanceIngestJob,
   processCvEvalLocalJob,
   processMaintenanceWormJob,
@@ -62,6 +63,7 @@ import {
   redactSecrets,
   resolveTenantTelegramBotToken,
   scoreToRankTier,
+  toCambodiaWorkDate,
   type AttendanceIngestJobData,
   type CvEvalLocalJobData,
   type LockedPayslipSnapshot,
@@ -570,36 +572,54 @@ export function buildWorkerProcessorRegistry(
               const tx = asPrismaTx(rawTx);
               const { startUtc, endUtc } = getCambodiaWorkDayUtcBounds(workDate);
 
-              const [latestRow, dayRows] = await Promise.all([
-                tx.attendancePunch.findFirst({
-                  where: {
-                    tenantId,
-                    employeeId,
-                    punchedAt: { lte: currentPunchedAt },
-                  },
-                  orderBy: { punchedAt: 'desc' },
-                  select: {
-                    punchId: true,
-                    punchedAt: true,
-                    fsmState: true,
-                    debounced: true,
-                  },
-                }),
-                tx.attendancePunch.findMany({
-                  where: {
-                    tenantId,
-                    employeeId,
-                    punchedAt: { gte: startUtc, lt: endUtc },
-                  },
-                  orderBy: { punchedAt: 'asc' },
-                  select: {
-                    punchId: true,
-                    punchedAt: true,
-                    fsmState: true,
-                    debounced: true,
-                  },
-                }),
-              ]);
+              const latestRow = await tx.attendancePunch.findFirst({
+                where: {
+                  tenantId,
+                  employeeId,
+                  punchedAt: { lte: currentPunchedAt },
+                },
+                orderBy: { punchedAt: 'desc' },
+                select: {
+                  punchId: true,
+                  punchedAt: true,
+                  fsmState: true,
+                  debounced: true,
+                },
+              });
+
+              const isOpenOvernightAnchor =
+                latestRow !== null &&
+                !latestRow.debounced &&
+                (latestRow.fsmState === 'CHECKED_IN' ||
+                  latestRow.fsmState === 'MEAL_BREAK_OUT' ||
+                  latestRow.fsmState === 'MEAL_BREAK_IN') &&
+                toCambodiaWorkDate(latestRow.punchedAt).getTime() <
+                  workDate.getTime() &&
+                currentPunchedAt.getTime() - latestRow.punchedAt.getTime() >=
+                  0 &&
+                currentPunchedAt.getTime() - latestRow.punchedAt.getTime() <=
+                  OVERNIGHT_DUTY_LOOKBACK_HOURS * 3_600_000;
+
+              const windowStartUtc = isOpenOvernightAnchor
+                ? getCambodiaWorkDayUtcBounds(
+                    toCambodiaWorkDate(latestRow.punchedAt),
+                  ).startUtc
+                : startUtc;
+
+              const dayRows = await tx.attendancePunch.findMany({
+                where: {
+                  tenantId,
+                  employeeId,
+                  punchedAt: { gte: windowStartUtc, lt: endUtc },
+                },
+                orderBy: { punchedAt: 'asc' },
+                select: {
+                  punchId: true,
+                  punchedAt: true,
+                  fsmState: true,
+                  debounced: true,
+                },
+              });
 
               const mapPunch = (row: {
                 punchId: string;

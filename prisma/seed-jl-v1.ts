@@ -2019,6 +2019,7 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
 
     // 30 JL Employees + Bi-Temporal EmploymentContracts + LeaveBalances
     const employeeUserId = userIds.get('employee@jl-enterprise.kh')!;
+    const branchManagerUserId = userIds.get('manager@jl-enterprise.kh')!;
     const alType = await tx.leaveType.findUniqueOrThrow({ where: { tenantId_code: { tenantId, code: 'AL' } } });
     const slType = await tx.leaveType.findUniqueOrThrow({ where: { tenantId_code: { tenantId, code: 'SL' } } });
     const employeeIdByCode = new Map<string, string>();
@@ -2027,7 +2028,13 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
       const row = JL_EMPLOYEES_30[i];
       const branchId = branchIdByName.get(row.branchName)!;
       const departmentId = deptIdByName.get(row.department)!;
-      const isLinkedDemoEmployee = row.code === 'JL-001';
+      // Bind P4 EMPLOYEE -> JL-001 and P3 BRANCH_MANAGER -> JL-002 (existing JL-PP-HQ employee; no 31st row)
+      const linkedUserId =
+        row.code === 'JL-001'
+          ? employeeUserId
+          : row.code === 'JL-002'
+            ? branchManagerUserId
+            : null;
       const devicePin = String(10001 + i);
 
       const openingHistory = buildOpening6mWageHistory(row.prior6mAvgWageKhr);
@@ -2040,7 +2047,7 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
             tenantId,
             branchId,
             departmentId,
-            userId: isLinkedDemoEmployee ? employeeUserId : null,
+            userId: linkedUserId,
             employeeCode: row.code,
             fullNameEn: row.fullNameEn,
             fullNameKh: row.fullNameKh,
@@ -2065,11 +2072,20 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
             },
           },
         });
-      } else if (!Array.isArray(emp.opening6mWageHistory)) {
-        emp = await tx.employee.update({
-          where: { employeeId: emp.employeeId },
-          data: { opening6mWageHistory: openingHistory },
-        });
+      } else {
+        const updateData: { opening6mWageHistory?: typeof openingHistory; userId?: string } = {};
+        if (!Array.isArray(emp.opening6mWageHistory)) {
+          updateData.opening6mWageHistory = openingHistory;
+        }
+        if (linkedUserId && emp.userId !== linkedUserId) {
+          updateData.userId = linkedUserId;
+        }
+        if (Object.keys(updateData).length > 0) {
+          emp = await tx.employee.update({
+            where: { employeeId: emp.employeeId },
+            data: updateData,
+          });
+        }
       }
       employeeIdByCode.set(row.code, emp.employeeId);
 
@@ -2357,6 +2373,79 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
     const ownerUserId = userIds.get('owner@jl-enterprise.kh')!;
     const managerUserId = userIds.get('manager@jl-enterprise.kh')!;
     const hrUserId = userIds.get('hr@jl-enterprise.kh')!;
+    const leavePolicy = await tx.approvalPolicy.findFirst({
+      where: { tenantId, actionKey: 'leave.requests.create', validTo: null },
+      include: { stages: { orderBy: { stageOrder: 'asc' } } },
+    });
+    const frozenLeaveAt = new Date('2026-12-07T08:00:00.000Z');
+    const leaveDueAt = new Date(frozenLeaveAt.getTime() + 24 * 60 * 60 * 1000);
+    const leaveStepsSnapshot = {
+      actionKey: 'leave.requests.create',
+      policyId: leavePolicy?.policyId ?? 'seeded-leave-policy',
+      policyVersion: leavePolicy?.version ?? 1,
+      requireApproval: true,
+      allowTelegramTap: true,
+      requireStepUpMfa: false,
+      ownerBypassOptional: true,
+      isLockedFloor: false,
+      subjectUserId: null,
+      branchId: hqBranchId,
+      departmentId: null,
+      frozenAt: frozenLeaveAt.toISOString(),
+      fallbackChain: ['PRIMARY'],
+      stages:
+        leavePolicy && leavePolicy.stages.length > 0
+          ? leavePolicy.stages.map((st) => ({
+              stageId: st.stageId,
+              stageOrder: st.stageOrder,
+              originalStageOrder: st.stageOrder,
+              mode: st.mode,
+              quorum: st.quorum,
+              approverType: st.approverType,
+              approverRef: st.approverRef,
+              labelEn: st.labelEn ?? null,
+              labelKh: st.labelKh ?? null,
+              onRevisionAction: st.onRevisionAction,
+              slaHours: st.slaHours,
+              escalateToRef: st.escalateToRef ?? null,
+              allowInlineEdit: false,
+              allowTelegramTap: true,
+              requireStepUpMfa: false,
+              resolvedApproverUserIds:
+                st.stageOrder === 1
+                  ? [managerUserId, hrUserId, ownerUserId]
+                  : [hrUserId, ownerUserId],
+              fallbackTierUsed: 'PRIMARY',
+              fallbackReason: null,
+              delegatedFromUserIds: [],
+            }))
+          : [
+              {
+                stageId: 'seeded-leave-stage-1',
+                stageOrder: 1,
+                originalStageOrder: 1,
+                mode: StageMode.SEQ,
+                quorum: 1,
+                approverType: 'DIRECT_MANAGER',
+                approverRef: 'DIRECT_MANAGER',
+                labelEn: 'Direct Manager',
+                labelKh: 'អ្នកគ្រប់គ្រងផ្ទាល់',
+                onRevisionAction: RevisionResumeMode.RESTART_STAGE_1,
+                slaHours: 24,
+                escalateToRef: 'HR_ADMIN',
+                allowInlineEdit: false,
+                allowTelegramTap: true,
+                requireStepUpMfa: false,
+                resolvedApproverUserIds: [managerUserId, hrUserId, ownerUserId],
+                fallbackTierUsed: 'PRIMARY',
+                fallbackReason: null,
+                delegatedFromUserIds: [],
+              },
+            ],
+      deduplicatedStages: [],
+      soloOwnerRequired: false,
+      warnings: [],
+    };
     const leaveSpecs = [
       { empCode: 'JL-002', code: 'AL', start: '2026-12-10', end: '2026-12-11', days: 2, status: LeaveStatus.APPROVED, reason: 'Family visit in Siem Reap' },
       { empCode: 'JL-003', code: 'SL', start: '2026-12-14', end: '2026-12-15', days: 2, status: LeaveStatus.APPROVED, reason: 'Medical checkup' },
@@ -2397,15 +2486,32 @@ export async function seedJlV1(prisma: PrismaClient): Promise<void> {
             tenantId,
             requesterId: hrUserId,
             approverId: ls.status === LeaveStatus.APPROVED ? managerUserId : null,
+            actionKey: 'leave.requests.create',
+            policyId: leavePolicy?.policyId ?? null,
+            policyVersion: leavePolicy?.version ?? null,
             targetEntityType: 'LeaveRequest',
             targetEntityId: lr.leaveId,
             targetVersion: 1,
             payloadHash: sha256Hex(`${lr.leaveId}|${ls.start}|${ls.end}`),
             currentStage: 1,
-            totalStages: 1,
+            totalStages: leaveStepsSnapshot.stages.length,
+            stepsSnapshot: leaveStepsSnapshot,
+            dueAt: ls.status === LeaveStatus.PENDING ? leaveDueAt : null,
             decision: ls.status === LeaveStatus.APPROVED ? ApprovalDecision.APPROVED : ApprovalDecision.PENDING,
             decidedAt: ls.status === LeaveStatus.APPROVED ? new Date('2026-12-08T09:00:00.000Z') : null,
             comment: ls.status === LeaveStatus.APPROVED ? 'Approved per leave balance check' : null,
+          },
+        });
+      } else if (!wf.actionKey || !wf.stepsSnapshot || (ls.status === LeaveStatus.PENDING && !wf.dueAt)) {
+        wf = await tx.approvalWorkflowInstance.update({
+          where: { workflowId: wf.workflowId },
+          data: {
+            actionKey: 'leave.requests.create',
+            policyId: leavePolicy?.policyId ?? null,
+            policyVersion: leavePolicy?.version ?? null,
+            totalStages: leaveStepsSnapshot.stages.length,
+            stepsSnapshot: leaveStepsSnapshot,
+            dueAt: ls.status === LeaveStatus.PENDING ? leaveDueAt : wf.dueAt,
           },
         });
       }

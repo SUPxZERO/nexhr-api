@@ -663,7 +663,7 @@ export class EmployeesController {
 
   @Post('bulk')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('core-hr:employees:write', 'BRANCH')
+  @RequirePermission('core-hr:employees:write', 'BRANCH', 'Sensitive')
   @ApiOperation({
     summary:
       'Execute RBAC-scoped bulk status change or branch/department transfer across up to 200 employees with WORM audit',
@@ -724,7 +724,7 @@ export class EmployeesController {
 
   @Post('opening-balances/import')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('core-hr:employees:write', 'TENANT', 'Sensitive')
+  @RequirePermission('core-hr:employees:opening-balances:write', 'TENANT', 'Sensitive')
   @ApiOperation({
     summary:
       'Atomically batch import Day-1 migration opening balances from Excel (.xlsx), CSV, or JSON items with dryRun preview',
@@ -936,7 +936,7 @@ export class EmployeesController {
   }
 
   @Put(':id/opening-balances')
-  @RequirePermission('core-hr:employees:write', 'TENANT', 'Sensitive')
+  @RequirePermission('core-hr:employees:opening-balances:write', 'TENANT', 'Sensitive')
   @ApiOperation({ summary: 'Save Day-1 migration opening balances' })
   @ApiParam({
     name: 'id',

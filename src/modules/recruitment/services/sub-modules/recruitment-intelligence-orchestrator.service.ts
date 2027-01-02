@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Inject,
   Injectable,
   Logger,
@@ -1397,11 +1398,14 @@ export class RecruitmentIntelligenceOrchestratorService {
     let presignedDownloadUrl: string | null = null;
     if (!identity.effectiveBlindMode) {
       try {
-        presignedDownloadUrl = await this.r2StorageService.getPresignedDownloadUrl(
+        const rawUrl = await this.r2StorageService.getPresignedDownloadUrl(
           candidate.cvObjectKey,
           PRESIGNED_CV_TTL_SECONDS,
           { tenantId },
         );
+        presignedDownloadUrl = rawUrl.startsWith('local-r2://')
+          ? `/api/v1/recruitment/candidates/${candidate.applicationId}/cv/download?blindMode=false`
+          : rawUrl;
       } catch (err) {
         this.logger.warn(
           `Presigned CV URL skipped for ${applicationId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -2444,7 +2448,105 @@ export class RecruitmentIntelligenceOrchestratorService {
       params.tenantId,
     );
 
-    return stored;
+    const safeResult: StoredRecruitmentPdfResult = stored.downloadUrl.startsWith(
+      'local-r2://',
+    )
+      ? {
+          ...stored,
+          downloadUrl: `/api/v1/recruitment/candidates/${candidate.applicationId}/offer-letter/pdf/download`,
+        }
+      : stored;
+
+    return safeResult;
+  }
+
+  async downloadCandidateCv(
+    tenantId: string,
+    applicationId: string,
+    options: { blindMode: boolean; hasPiiUnmask: boolean },
+  ): Promise<{ buffer: Buffer; fileName: string; mimeType: string }> {
+    const candidate = await this.recruitmentRepo.findCandidateById(
+      applicationId,
+      tenantId,
+    );
+    if (!candidate) {
+      throw new NotFoundException(
+        `Candidate application ${applicationId} not found.`,
+      );
+    }
+
+    const identity = this.resolveMaskedIdentity(
+      candidate.candidatePiiEnc,
+      candidate.applicationId,
+      tenantId,
+      options,
+    );
+    if (identity.effectiveBlindMode) {
+      throw new ForbiddenException(
+        'Unmasked CV download requires blindMode=false and recruitment:pii:unmask clearance.',
+      );
+    }
+
+    let buffer: Buffer;
+    try {
+      buffer = await this.r2StorageService.getObject(
+        candidate.cvObjectKey,
+        tenantId,
+      );
+    } catch {
+      throw new NotFoundException(
+        `CV file for candidate application ${applicationId} is not available in storage.`,
+      );
+    }
+
+    const parsedCv = candidate.parsedCvJson ?? {};
+    const mimeType =
+      typeof parsedCv.mimeType === 'string' && parsedCv.mimeType.trim()
+        ? parsedCv.mimeType.trim()
+        : 'application/pdf';
+    const rawFileName =
+      identity.candidate?.fileName ?? `${identity.anonymizedCode}.pdf`;
+    const fileName =
+      rawFileName
+        // eslint-disable-next-line no-control-regex
+        .replace(/["\\/\r\n\x00-\x1f\x7f]/g, '_')
+        .trim()
+        .slice(0, 180) || `${identity.anonymizedCode}.pdf`;
+
+    return { buffer, fileName, mimeType };
+  }
+
+  async downloadOfferLetterPdf(
+    tenantId: string,
+    applicationId: string,
+  ): Promise<{ buffer: Buffer; fileName: string; mimeType: string }> {
+    const candidate = await this.recruitmentRepo.findCandidateById(
+      applicationId,
+      tenantId,
+    );
+    if (!candidate) {
+      throw new NotFoundException(
+        `Candidate application ${applicationId} not found.`,
+      );
+    }
+    const objectKey = candidate.offerLetterObjectKey?.trim();
+    if (!objectKey) {
+      throw new NotFoundException(
+        `Offer letter PDF has not been generated for candidate application ${applicationId}.`,
+      );
+    }
+
+    let buffer: Buffer;
+    try {
+      buffer = await this.r2StorageService.getObject(objectKey, tenantId);
+    } catch {
+      throw new NotFoundException(
+        `Offer letter PDF for candidate application ${applicationId} is not available in storage.`,
+      );
+    }
+
+    const fileName = `nexhr-offer-letter-${candidate.applicationId.slice(0, 8)}.pdf`;
+    return { buffer, fileName, mimeType: 'application/pdf' };
   }
 
   async requestBlindUnmaskLease(params: {

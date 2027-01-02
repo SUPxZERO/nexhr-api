@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ForbiddenException } from '@nestjs/common';
+import { authenticator } from 'otplib';
 import { createUnitOfWork } from '../../../common/types/unit-of-work';
 import {
   ApprovalRegistryService,
@@ -331,5 +333,151 @@ describe('Approvals Engine — 4-Tier Fallback, Lark Dedup, ESCALATED, UPCOMING_
     repo.findActivePoliciesForAction.mockResolvedValueOnce([salaryPolicy]);
     const rebased = await engine.rebaseStaleChangeRequest(TENANT_ID, WF_ID, REQUESTER_ID);
     expect(rebased.targetVersion).toBe(4);
+  });
+
+  it('DEF-M08-002: enforces requireStepUpMfa unconditionally for non-self approvers and solo-owner override', async () => {
+    const { engine, setLockedCtx } = createHarness();
+    const secret = authenticator.generateSecret();
+    const validTotp = authenticator.generate(secret);
+    const encSecret = fieldEncryption.encrypt(
+      secret,
+      FieldEncryptionService.formatAad(HR_ID, 'user_accounts', 'totp_secret_enc'),
+    );
+
+    const mfaWf: ApprovalWorkflowEntity = {
+      workflowId: WF_ID, tenantId: TENANT_ID, snapshotId: null, changeRequestId: null,
+      actionKey: 'payroll.cycles.lock', policyId: 'pol-mfa', policyVersion: 1,
+      requesterId: REQUESTER_ID, subjectUserId: null, branchId: BRANCH_ID, departmentId: DEPT_ID,
+      approverId: null, delegatedFromId: null, targetEntityType: 'PayrollCycle', targetEntityId: 'cyc-mfa',
+      targetVersion: 1, payloadHash: 'c'.repeat(64), currentStage: 1, totalStages: 1,
+      revisionTargetStage: null, soloOwnerOverride: false, decision: 'PENDING',
+      dueAt: null, escalateAt: null, decidedAt: null, comment: null, createdAt: new Date(), updatedAt: new Date(),
+      stepsSnapshot: {
+        stages: [{
+          stageId: 's1', stageOrder: 1, originalStageOrder: 1, mode: 'SEQ', quorum: 1,
+          approverType: 'ROLE', approverRef: 'HR_ADMIN', allowTelegramTap: false, requireStepUpMfa: true,
+          resolvedApproverUserIds: [HR_ID], fallbackTierUsed: 'PRIMARY', delegatedFromUserIds: [],
+        }],
+      },
+    };
+
+    // (a) Non-self approver with bogus '000000' -> 403 STEP_UP_MFA_REQUIRED
+    setLockedCtx({
+      instance: mfaWf,
+      actorIdentity: { ...makeIdentity(HR_ID, ['HR_ADMIN']), mfaEnabled: true, totpSecretEnc: encSecret },
+    });
+    await expect(
+      engine.decideWorkflow({
+        tenantId: TENANT_ID, workflowId: WF_ID, actorUserId: HR_ID, decision: 'APPROVED', stepUpMfaCode: '000000',
+      }),
+    ).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'STEP_UP_MFA_REQUIRED' }),
+    });
+
+    // (a2) Non-self approver with MFA disabled -> 403 STEP_UP_MFA_REQUIRED even if code provided
+    setLockedCtx({
+      instance: mfaWf,
+      actorIdentity: { ...makeIdentity(HR_ID, ['HR_ADMIN']), mfaEnabled: false, totpSecretEnc: encSecret },
+    });
+    await expect(
+      engine.decideWorkflow({
+        tenantId: TENANT_ID, workflowId: WF_ID, actorUserId: HR_ID, decision: 'APPROVED', stepUpMfaCode: validTotp,
+      }),
+    ).rejects.toThrow(ForbiddenException);
+
+    // (b) Non-self approver with enabled MFA + valid TOTP succeeds
+    setLockedCtx({
+      instance: mfaWf,
+      actorIdentity: { ...makeIdentity(HR_ID, ['HR_ADMIN']), mfaEnabled: true, totpSecretEnc: encSecret },
+    });
+    const okRes = await engine.decideWorkflow({
+      tenantId: TENANT_ID, workflowId: WF_ID, actorUserId: HR_ID, decision: 'APPROVED', stepUpMfaCode: validTotp,
+    });
+    expect(okRes.decision).toBe('APPROVED');
+  });
+
+  it('DEF-M08-004: rebaseStaleChangeRequest closes prior REVISION_REQUESTED workflow before inserting new PENDING row', async () => {
+    const { repo, registry, engine } = createHarness();
+    const callOrder: string[] = [];
+    repo.markWorkflowInvalidated.mockImplementationOnce(async () => {
+      callOrder.push('markWorkflowInvalidated');
+    });
+    repo.createWorkflowInUow.mockImplementationOnce(async (_u, inp) => {
+      callOrder.push('createWorkflowInUow');
+      return {
+        workflowId: '66666666-6666-4666-8666-666666666699',
+        ...inp, snapshotId: null, approverId: null, delegatedFromId: null,
+        currentStage: 1, revisionTargetStage: null, soloOwnerOverride: false, decision: 'PENDING',
+        decidedAt: null, comment: null, createdAt: new Date(), updatedAt: new Date(),
+      };
+    });
+
+    registry.registerMutationExecutor({
+      actionId: 'core-hr.contracts.salary.update',
+      entityType: 'EmploymentContract',
+      loadBeforeSnapshot: vi.fn(async () => ({
+        version: 2, snapshot: { baseSalaryUsd: 900 },
+        subjectEmployeeId: EMP_ID, subjectUserId: SUBJECT_ID, branchId: BRANCH_ID, departmentId: DEPT_ID,
+      })),
+      execute: vi.fn(),
+    });
+    repo.findActiveUsersByRole.mockResolvedValue([
+      { userId: OWNER_ID, fullName: 'Owner', roleNames: ['OWNER'], branchId: null, departmentId: null, isActive: true },
+    ]);
+    const policy = makePolicy({
+      actionKey: 'core-hr.contracts.salary.update',
+      stages: [{ ...makePolicy().stages[1], stageOrder: 1, approverRef: 'OWNER' }],
+    });
+    const storedCr: ChangeRequestEntity = {
+      changeRequestId: CR_ID, tenantId: TENANT_ID, entityType: 'EmploymentContract', entityId: EMP_ID,
+      actionKey: 'core-hr.contracts.salary.update', operationType: 'UPDATE', baseVersion: 1,
+      beforeJson: { baseSalaryUsd: 800 }, beforeHash: 'a'.repeat(64), proposedJson: { baseSalaryUsd: 1100 },
+      diffJson: [], sensitivePayloadEnc: null, impactJson: null,
+      summaryEn: 'Salary update', summaryKh: 'កែប្រាក់ខែ', effectiveFrom: new Date(), revertOfId: null,
+      status: 'PENDING_APPROVAL', workflowId: WF_ID, requestedById: REQUESTER_ID, subjectEmployeeId: EMP_ID,
+      artifactObjectKey: null, executedAt: null, executionResultJson: null, executionError: null,
+      createdAt: new Date(), updatedAt: new Date(),
+    };
+    const wfEntity: ApprovalWorkflowEntity = {
+      workflowId: WF_ID, tenantId: TENANT_ID, snapshotId: null, changeRequestId: CR_ID,
+      actionKey: 'core-hr.contracts.salary.update', policyId: policy.policyId, policyVersion: 1,
+      requesterId: REQUESTER_ID, subjectUserId: SUBJECT_ID, branchId: BRANCH_ID, departmentId: DEPT_ID,
+      approverId: null, delegatedFromId: null, targetEntityType: 'EmploymentContract', targetEntityId: EMP_ID,
+      targetVersion: 1, payloadHash: 'a'.repeat(64), currentStage: 1, totalStages: 1,
+      revisionTargetStage: 1, soloOwnerOverride: false, decision: 'REVISION_REQUESTED',
+      dueAt: null, escalateAt: null, decidedAt: null, comment: 'Fix salary', createdAt: new Date(), updatedAt: new Date(),
+      stepsSnapshot: {},
+    };
+    repo.findWorkflowWithDetails.mockResolvedValueOnce({ instance: wfEntity, changeRequest: storedCr, actionLogs: [] });
+    repo.findActivePoliciesForAction.mockResolvedValueOnce([policy]);
+
+    const res = await engine.rebaseStaleChangeRequest(TENANT_ID, WF_ID, REQUESTER_ID);
+    expect(res.previousWorkflowId).toBe(WF_ID);
+    expect(repo.markWorkflowInvalidated).toHaveBeenCalledWith(
+      TENANT_ID, WF_ID, REQUESTER_ID, expect.stringContaining('Superseded'), CR_ID,
+    );
+    expect(callOrder).toEqual(['markWorkflowInvalidated', 'createWorkflowInUow']);
+  });
+
+  it('DEF-M08-006: ApprovalInboxQueryService forwards explicit category independently of q', async () => {
+    const { repo, inboxQuery } = createHarness();
+    const listSpy = vi.fn().mockResolvedValue([]);
+    (repo as Record<string, unknown>).listTenantWorkflowsForInbox = listSpy;
+
+    await inboxQuery.listInbox({
+      tenantId: TENANT_ID,
+      actorUserId: OWNER_ID,
+      scopeTier: 'TENANT',
+      tab: 'NEEDS_MY_ACTION',
+      category: 'leave',
+      q: 'Sokha',
+      page: 1,
+      limit: 25,
+    });
+
+    expect(listSpy).toHaveBeenCalledWith(
+      TENANT_ID,
+      expect.objectContaining({ category: 'leave', q: 'Sokha' }),
+    );
   });
 });

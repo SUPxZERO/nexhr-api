@@ -30,8 +30,8 @@ function extractEntityId(
   if (!params || typeof params !== 'object') return null;
   for (const key of [
     'id',
-    'employeeId',
     'contractId',
+    'employeeId',
     'branchId',
     'departmentId',
     'fieldDefId',
